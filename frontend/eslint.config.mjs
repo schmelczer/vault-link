@@ -1,6 +1,7 @@
 import eslint from "@eslint/js";
 import tseslint from "typescript-eslint";
 import unusedImports from "eslint-plugin-unused-imports";
+import exportedFunctionsFirst from "./eslint-rules/exported-functions-first.mjs";
 
 export default [
     {
@@ -94,7 +95,20 @@ export default [
     }),
     {
         files: ["sync-client/**/*.ts"],
+        plugins: {
+            local: {
+                rules: {
+                    "exported-functions-first": exportedFunctionsFirst
+                }
+            }
+        },
         rules: {
+            "local/exported-functions-first": "error",
+            // Exported functions may call helpers declared later in the file.
+            "@typescript-eslint/no-use-before-define": [
+                "error",
+                { functions: false, variables: false }
+            ],
             curly: ["error", "all"],
             "padding-line-between-statements": [
                 "error",

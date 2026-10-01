@@ -12,11 +12,6 @@ const reservedDeviceName =
     /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/u;
 
 const encoder = new TextEncoder();
-const getByteLength = (value: string): number => encoder.encode(value).length;
-
-// NFC -> uppercase -> NFC matches the server's locale-independent alias rules.
-const getPathKey = (path: RelativePath): string =>
-    path.normalize("NFC").toUpperCase().normalize("NFC");
 
 export const arePathAliases = (
     left: RelativePath,
@@ -39,26 +34,6 @@ export function findPathWithSameSpelling(
 
 export const isInternalPath = (path: RelativePath): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
-
-function validatePath(path: RelativePath): void {
-    if (!path || path !== path.normalize("NFC") || isInternalPath(path)) {
-        throw new Error(`Invalid portable path: ${path}`);
-    }
-
-    for (const part of path.split("/")) {
-        if (
-            !part ||
-            part === "." ||
-            part === ".." ||
-            /[<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) ||
-            reservedDeviceName.test(
-                (part.split(".")[0] ?? "").replace(/ +$/u, "").toUpperCase()
-            )
-        ) {
-            throw new Error(`Invalid portable path: ${path}`);
-        }
-    }
-}
 
 export function validatePortablePaths(paths: Iterable<RelativePath>): void {
     const nodes = new Map<
@@ -86,6 +61,92 @@ export function validatePortablePaths(paths: Iterable<RelativePath>): void {
             nodes.set(key, node);
             parent = node.id;
         });
+    }
+}
+
+// Deterministic allocation also handles a file blocking an ancestor directory.
+export function allocatePortablePath(
+    wanted: RelativePath,
+    id: DocumentId,
+    occupied: readonly RelativePath[]
+): RelativePath {
+    id = truncateToByteLength(
+        sanitizeFileName(id.replaceAll("/", "_")),
+        MAX_CONFLICT_ID_BYTES
+    );
+
+    const originals = wanted.split("/");
+    const parts = originals.map((part, index) => {
+        const portable = sanitizeFileName(part);
+
+        return getByteLength(portable) > MAX_COMPONENT_BYTES
+            ? fitName(
+                portable,
+                ` (conflict ${id})`,
+                index === originals.length - 1
+            )
+            : portable;
+    });
+
+    if (isInternalPath(parts.join("/"))) {
+        parts[0] = "_" + parts[0];
+    }
+
+    const current = [...parts];
+    const occupiedParts = occupied.map((path) => path.split("/"));
+    const suffix = ` (conflict ${id})`;
+    const limit = (occupied.length + 1) * (parts.length + 1);
+
+    for (let attempt = 0; attempt <= limit; attempt++) {
+        let conflictAt: number | undefined = undefined;
+        for (const other of occupiedParts) {
+            const index = findConflictIndex(current, other);
+
+            if (
+                index !== undefined &&
+                (conflictAt === undefined || index < conflictAt)
+            ) {
+                conflictAt = index;
+            }
+        }
+
+        if (conflictAt === undefined) {
+            return current.join("/");
+        }
+
+        current[conflictAt] = fitName(
+            parts[conflictAt] ?? "",
+            suffix + (attempt ? ` (${attempt})` : ""),
+            conflictAt === current.length - 1
+        );
+    }
+
+    throw new Error(`Unable to allocate a portable path: ${wanted}`);
+}
+
+const getByteLength = (value: string): number => encoder.encode(value).length;
+
+// NFC -> uppercase -> NFC matches the server's locale-independent alias rules.
+const getPathKey = (path: RelativePath): string =>
+    path.normalize("NFC").toUpperCase().normalize("NFC");
+
+function validatePath(path: RelativePath): void {
+    if (!path || path !== path.normalize("NFC") || isInternalPath(path)) {
+        throw new Error(`Invalid portable path: ${path}`);
+    }
+
+    for (const part of path.split("/")) {
+        if (
+            !part ||
+            part === "." ||
+            part === ".." ||
+            /[<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) ||
+            reservedDeviceName.test(
+                (part.split(".")[0] ?? "").replace(/ +$/u, "").toUpperCase()
+            )
+        ) {
+            throw new Error(`Invalid portable path: ${path}`);
+        }
     }
 }
 
@@ -157,64 +218,4 @@ function fitName(name: string, suffix: string, file: boolean): string {
     return sanitizeFileName(
         truncateToByteLength(stem, stemBudget) + suffix + extension
     );
-}
-
-// Deterministic allocation also handles a file blocking an ancestor directory.
-export function allocatePortablePath(
-    wanted: RelativePath,
-    id: DocumentId,
-    occupied: readonly RelativePath[]
-): RelativePath {
-    id = truncateToByteLength(
-        sanitizeFileName(id.replaceAll("/", "_")),
-        MAX_CONFLICT_ID_BYTES
-    );
-
-    const originals = wanted.split("/");
-    const parts = originals.map((part, index) => {
-        const portable = sanitizeFileName(part);
-
-        return getByteLength(portable) > MAX_COMPONENT_BYTES
-            ? fitName(
-                portable,
-                ` (conflict ${id})`,
-                index === originals.length - 1
-            )
-            : portable;
-    });
-
-    if (isInternalPath(parts.join("/"))) {
-        parts[0] = "_" + parts[0];
-    }
-
-    const current = [...parts];
-    const occupiedParts = occupied.map((path) => path.split("/"));
-    const suffix = ` (conflict ${id})`;
-    const limit = (occupied.length + 1) * (parts.length + 1);
-
-    for (let attempt = 0; attempt <= limit; attempt++) {
-        let conflictAt: number | undefined = undefined;
-        for (const other of occupiedParts) {
-            const index = findConflictIndex(current, other);
-
-            if (
-                index !== undefined &&
-                (conflictAt === undefined || index < conflictAt)
-            ) {
-                conflictAt = index;
-            }
-        }
-
-        if (conflictAt === undefined) {
-            return current.join("/");
-        }
-
-        current[conflictAt] = fitName(
-            parts[conflictAt] ?? "",
-            suffix + (attempt ? ` (${attempt})` : ""),
-            conflictAt === current.length - 1
-        );
-    }
-
-    throw new Error(`Unable to allocate a portable path: ${wanted}`);
 }
