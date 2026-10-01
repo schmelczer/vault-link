@@ -1,6 +1,6 @@
 import type { RelativePath } from "./database";
 import type { Logger } from "../tracing/logger";
-import { globsToRegexes } from "../utils/globs-to-regexes";
+import { makeRe } from "minimatch";
 import { isInternalPath } from "../utils/portable-path";
 import { Lock } from "../utils/data-structures/locks";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -35,11 +35,6 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     syncIntervalMs: undefined
 };
 
-const redactSettings = (value: Partial<SyncSettings>): object => ({
-    ...value,
-    ...(value.token === undefined ? {} : { token: "[REDACTED]" })
-});
-
 export class Settings {
     public readonly onSettingsChanged = new EventListeners<
         (newSettings: SyncSettings, oldSettings: SyncSettings) => unknown
@@ -59,14 +54,20 @@ export class Settings {
             ...structuredClone(initialState ?? {})
         };
 
-        this.ignorePatterns = globsToRegexes(
-            this.settings.ignorePatterns,
-            logger
+        this.ignorePatterns = this.compileIgnorePatterns(
+            this.settings.ignorePatterns
         );
 
         this.logger.debug(
-            `Loaded settings: ${JSON.stringify(redactSettings(this.settings), null, 2)}`
+            `Loaded settings: ${JSON.stringify(Settings.redactSettings(this.settings), null, 2)}`
         );
+    }
+
+    private static redactSettings(value: Partial<SyncSettings>): object {
+        return {
+            ...value,
+            ...(value.token === undefined ? {} : { token: "[REDACTED]" })
+        };
     }
 
     public isIgnored(path: RelativePath): boolean {
@@ -104,7 +105,7 @@ export class Settings {
 
         const change = await this.lock.withLock(async () => {
             this.logger.debug(
-                `Updating settings with: ${JSON.stringify(redactSettings(update))}`
+                `Updating settings with: ${JSON.stringify(Settings.redactSettings(update))}`
             );
 
             const oldSettings = this.getSettings();
@@ -113,9 +114,8 @@ export class Settings {
             this.settings = next;
 
             if (update.ignorePatterns !== undefined) {
-                this.ignorePatterns = globsToRegexes(
-                    next.ignorePatterns,
-                    this.logger
+                this.ignorePatterns = this.compileIgnorePatterns(
+                    next.ignorePatterns
                 );
             }
 
@@ -127,5 +127,23 @@ export class Settings {
         if (notify) {
             await this.onSettingsChanged.triggerAsync(...change);
         }
+    }
+
+    private compileIgnorePatterns(globs: readonly string[]): RegExp[] {
+        return (
+            globs
+                .map((pattern) => {
+                    const result = makeRe(pattern, { dot: true });
+                    if (result === false) {
+                        this.logger.warn(
+                            `Failed to parse ${pattern}' as a glob pattern, skipping it`
+                        );
+                    }
+
+                    return result;
+                })
+                // eslint-disable-next-line no-restricted-syntax -- Filtering out false values, not removing a specific item
+                .filter((pattern) => pattern !== false)
+        );
     }
 }

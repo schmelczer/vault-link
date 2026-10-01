@@ -2,7 +2,9 @@ import {
     MAX_HISTORY_ENTRY_COUNT,
     TIMEOUT_FOR_MERGING_HISTORY_ENTRIES_IN_SECONDS
 } from "../consts";
-import type { RelativePath } from "../persistence/database";
+import type { DocumentId, RelativePath } from "../persistence/database";
+import type { FileManifestEntries } from "../types/file-manifest-entries";
+import type { PlannedContentWrite } from "../file-operations/file-plan-executor";
 import type { Logger } from "./logger";
 import { removeFromArray } from "../utils/remove-from-array";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -114,6 +116,33 @@ export class SyncHistory {
         this.updateSuccessCount(historyEntry);
     }
 
+    public recordManifestApplication(
+        before: Readonly<FileManifestEntries>,
+        after: Readonly<FileManifestEntries>,
+        writes: Readonly<Record<DocumentId, PlannedContentWrite>>,
+        message: string
+    ): void {
+        for (const id of new Set([
+            ...Object.keys(before),
+            ...Object.keys(after)
+        ])) {
+            const from = before[id];
+            const to = after[id];
+            if (from === to && writes[id] === undefined) {
+                continue;
+            }
+
+            const details = this.describeFileChange(from, to);
+            if (details !== undefined) {
+                this.addHistoryEntry({
+                    status: SyncStatus.SUCCESS,
+                    message,
+                    details
+                });
+            }
+        }
+    }
+
     public reset(): void {
         this._entries.length = 0;
         this.status = {
@@ -121,6 +150,27 @@ export class SyncHistory {
             error: 0
         };
         this.onHistoryUpdated.trigger(this.status);
+    }
+
+    private describeFileChange(
+        from: RelativePath | undefined,
+        to: RelativePath | undefined
+    ): SyncDetails | undefined {
+        if (from !== undefined && to !== undefined) {
+            return from === to
+                ? { type: SyncType.UPDATE, relativePath: to }
+                : { type: SyncType.MOVE, relativePath: to, movedFrom: from };
+        }
+
+        if (to !== undefined) {
+            return { type: SyncType.CREATE, relativePath: to };
+        }
+
+        if (from !== undefined) {
+            return { type: SyncType.DELETE, relativePath: from };
+        }
+
+        return undefined;
     }
 
     private findSimilarRecentUpdateEntry(

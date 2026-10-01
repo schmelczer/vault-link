@@ -89,3 +89,19 @@ it("file eligibility follows successfully saved settings", async () => {
     assert(!settings.isIgnored("private/note.md"));
     assert(!settings.isOversized(1024 * 1024 + 1));
 });
+
+it("ignore globs match hidden files and update with settings", async () => {
+    const settings = new Settings(
+        new Logger(),
+        { ignorePatterns: [".git/**"] },
+        async () => undefined
+    );
+
+    assert(settings.isIgnored(".git/objects/object"));
+    assert(settings.isIgnored(".git/objects/.object"));
+    assert(!settings.isIgnored("notes/object.md"));
+
+    await settings.setSettings({ ignorePatterns: ["notes/**"] });
+    assert(!settings.isIgnored(".git/objects/.object"));
+    assert(settings.isIgnored("notes/.hidden.md"));
+});

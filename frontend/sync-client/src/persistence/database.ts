@@ -59,14 +59,6 @@ export function createEmptyDatabase(vaultKey: string): StoredDatabase {
     };
 }
 
-function canBindToAnotherVault(state: StoredDatabase): boolean {
-    return (
-        state.lastSeenUpdateId === undefined &&
-        !state.pending &&
-        Object.keys(state.actualFileManifest).length === 0
-    );
-}
-
 export class Database {
     public state: StoredDatabase;
     private needsReload = false;
@@ -77,18 +69,18 @@ export class Database {
         private readonly saveData: (data: StoredDatabase) => Promise<void>,
         private readonly loadData: () => Promise<StoredDatabase | undefined>
     ) {
-        const state =
+        this.state =
             initial === undefined
                 ? createEmptyDatabase(vaultKey)
                 : structuredClone(initial);
 
-        if (state.vaultKey !== vaultKey && !canBindToAnotherVault(state)) {
+        if (this.state.vaultKey !== vaultKey && !this.canBindToAnotherVault()) {
             throw new Error(
                 "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
             );
         }
 
-        this.state = { ...state, vaultKey };
+        this.state = { ...this.state, vaultKey };
     }
 
     public get length(): number {
@@ -101,7 +93,7 @@ export class Database {
             return;
         }
 
-        if (!canBindToAnotherVault(this.state)) {
+        if (!this.canBindToAnotherVault()) {
             throw new Error(
                 "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
             );
@@ -152,5 +144,11 @@ export class Database {
         await this.commit(this.state);
     }
 
-
+    private canBindToAnotherVault(): boolean {
+        return (
+            this.state.lastSeenUpdateId === undefined &&
+            !this.state.pending &&
+            Object.keys(this.state.actualFileManifest).length === 0
+        );
+    }
 }
