@@ -5,7 +5,8 @@ import { MemoryDisk } from "../../../test-support/storage";
 import { Database, createEmptyDatabase } from "../persistence/database";
 import type { ServerConfig } from "../services/server-config";
 import { hash } from "../utils/hash";
-import { FileOperations } from "./file-operations";
+import { LocalEventJournal } from "../sync-operations/local-event-journal";
+import { FilePlanExecutor } from "./file-plan-executor";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -25,7 +26,7 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         async () => undefined,
         async () => undefined
     );
-    const files = new FileOperations(disk, database, {} as ServerConfig);
+    const files = new FilePlanExecutor(disk, database, {} as ServerConfig);
     const renames: string[] = [];
     disk.boundary = (label): void => {
         if (label.startsWith("visible:rename:")) {
@@ -35,7 +36,12 @@ test("a path swap uses a conflict path only as a temporary destination", async (
 
     const next = structuredClone(database.state);
     next.actualFileManifest = { a: "b.md", b: "a.md" };
-    await files.applyChanges(next, () => undefined);
+    const localEvents = new LocalEventJournal(
+        async () => files.readWorkingIdentityState(),
+        () => undefined,
+        { entries: [], save: async (): Promise<void> => undefined }
+    );
+    await files.executeFilePlan(next, {}, localEvents, localEvents.generation);
 
     assert.deepEqual(renames, [
         "b.md->b (conflict b).md", // Free B without losing its contents.

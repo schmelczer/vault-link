@@ -1,7 +1,7 @@
 import { FileKind } from "./filesystem-operations";
 import { v4 as uuid } from "uuid";
 import type { FileSystemOperations } from "./filesystem-operations";
-import type { FileChangeSession } from "./file-change-session";
+import type { FilePlanSession } from "./file-plan-session";
 import { posix } from "path";
 import type {
     DocumentId,
@@ -32,15 +32,21 @@ export class FileRenamer {
             path: RelativePath,
             size: number
         ) => boolean
-    ) { }
+    ) {}
 
-    public async prepareDestination(
-        session: FileChangeSession,
+    /**
+     * Returns an unoccupied destination path with its parent directories created.
+     * Relocates movable blockers and updates the session's manifests, removing
+     * blocking directories once empty. If a blocker cannot be moved, allocates
+     * an alternative destination path.
+     */
+    public async ensureClearPath(
+        session: FilePlanSession,
         id: DocumentId,
         path: RelativePath
     ): Promise<RelativePath> {
         const { current, planned } = session;
-        for (; ;) {
+        for (;;) {
             const collision = await this.findCollision(path);
             if (!collision) {
                 break;
@@ -130,7 +136,8 @@ export class FileRenamer {
                 !info || // doesn't exist anymore
                 this.isProtectedFile(child, info.size) ||
                 (collision.kind === FileKind.Directory &&
-                    (occupant === undefined || planned.actualFileManifest[occupant] === child))
+                    (occupant === undefined ||
+                        planned.actualFileManifest[occupant] === child))
             ) {
                 return undefined;
             }
@@ -159,7 +166,7 @@ export class FileRenamer {
 
     private async relocateOccupants(
         occupants: Occupant[],
-        session: FileChangeSession
+        session: FilePlanSession
     ): Promise<void> {
         const { current, planned } = session;
         for (const occupant of occupants) {
@@ -171,13 +178,15 @@ export class FileRenamer {
 
             session.beforeFileMutation();
             current.actualFileManifest[occupant.id] = displaced;
+            current.documents[occupant.id] ??= { observedHash: "" };
             await this.fs.rename(occupant.path, displaced);
 
-            if (!current.documents[occupant.id]) {
-                current.documents[occupant.id] = { observedHash: "" };
+            if (!planned.documents[occupant.id]) {
                 planned.documents[occupant.id] = { observedHash: "" };
                 planned.actualFileManifest[occupant.id] = displaced;
-            } else if (planned.actualFileManifest[occupant.id] === occupant.path) {
+            } else if (
+                planned.actualFileManifest[occupant.id] === occupant.path
+            ) {
                 planned.actualFileManifest[occupant.id] = displaced;
             }
         }
