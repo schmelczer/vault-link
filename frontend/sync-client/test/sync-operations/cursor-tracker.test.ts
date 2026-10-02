@@ -6,22 +6,22 @@ import {
     createEmptyDatabase,
     type RelativePath,
     type VaultUpdateId
-} from "../persistence/database";
-import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import type { WebSocketManager } from "../services/websocket-manager";
-import type { ClientCursors } from "../services/types/ClientCursors";
-import { EventListeners } from "../utils/data-structures/event-listeners";
-import { hash } from "../utils/hash";
-import { CursorTracker } from "./cursor-tracker";
+} from "../../src/persistence/database";
+import type { FileSystemOperations } from "../../src/file-operations/filesystem-operations";
+import type { WebSocketManager } from "../../src/services/websocket-manager";
+import type { ClientCursors } from "../../src/services/types/ClientCursors";
+import { EventListeners } from "../../src/utils/data-structures/event-listeners";
+import { hash } from "../../src/utils/hash";
+import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
 
 function createDatabase(digest: string): Database {
     const state = createEmptyDatabase("test");
-    state.local.document = "note.md";
+    state.actualFileManifest.document = "note.md";
     state.documents.document = { base: { vaultUpdateId: 1, hash: digest } };
     return new Database(
         state,
-        async () => undefined,
         "test",
+        async () => undefined,
         async () => undefined
     );
 }
@@ -151,7 +151,7 @@ it(
             });
             assert.equal(sent.length, 3);
             path = "renamed.md";
-            database.state.local.document = path;
+            database.state.actualFileManifest.document = path;
             await notifier.triggerAsync(path);
             assert.equal(
                 sent.at(-1)?.documentsWithCursors[0]?.relative_path,

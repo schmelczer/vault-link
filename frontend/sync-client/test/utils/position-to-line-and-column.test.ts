@@ -1,6 +1,6 @@
 import { describe, test } from "node:test";
 import assert from "node:assert";
-import { positionToLineAndColumn } from "./position-to-line-and-column";
+import { positionToLineAndColumn } from "../../src/utils/position-to-line-and-column";
 
 describe("positionToLineAndColumn", () => {
     test("converts position to line and column in multi-line text", () => {

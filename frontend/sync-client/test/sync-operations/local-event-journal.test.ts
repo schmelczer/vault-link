@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createEmptyDatabase } from "../../src/persistence/database";
+import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
+import { LocalEventType, type LocalEvent } from "../../src/sync-operations/local-events";
+import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
+import { awaitAll } from "../../src/utils/await-all";
+
+test("a planning generation stays invalid after its events have been consumed by a scan", async () => {
+    const state = createEmptyDatabase("test");
+    const journal = new LocalEventJournal(
+        async () => structuredClone(state),
+        () => undefined,
+        { entries: [], save: async (): Promise<void> => undefined }
+    );
+    const planningGeneration = journal.generation;
+    await journal.record({
+        type: LocalEventType.Create,
+        path: "user.md",
+        changeId: "create"
+    });
+    journal.entries.splice(0);
+
+    assert.throws(() => {
+        journal.assertGeneration(planningGeneration);
+    }, LocalChangesDuringReconciliation);
+    assert.doesNotThrow(() => {
+        journal.assertGeneration(journal.generation);
+    });
+});
+
+test("flush waits for an event recorded while an earlier event is being saved", async () => {
+    const state = createEmptyDatabase("test");
+    const firstSaving = Promise.withResolvers<undefined>();
+    const secondSaving = Promise.withResolvers<undefined>();
+    const releaseFirst = Promise.withResolvers<undefined>();
+    const releaseSecond = Promise.withResolvers<undefined>();
+    const persisted: LocalEvent[][] = [];
+    let saves = 0;
+    const journal = new LocalEventJournal(
+        async () => structuredClone(state),
+        () => undefined,
+        {
+            entries: [],
+            save: async (events): Promise<void> => {
+                if (++saves === 1) {
+                    firstSaving.resolve(undefined);
+                    await releaseFirst.promise;
+                } else {
+                    secondSaving.resolve(undefined);
+                    await releaseSecond.promise;
+                }
+
+                persisted.push(events);
+            }
+        }
+    );
+    const first = journal.record({
+        type: LocalEventType.Create,
+        path: "a.md",
+        changeId: "a"
+    });
+    await firstSaving.promise;
+    let flushed = false;
+    const flushing = journal.flush().then(() => {
+        flushed = true;
+    });
+    const second = journal.record({
+        type: LocalEventType.Create,
+        path: "b.md",
+        changeId: "b"
+    });
+    releaseFirst.resolve(undefined);
+    await secondSaving.promise;
+    await Promise.resolve();
+    assert.equal(flushed, false);
+    releaseSecond.resolve(undefined);
+    await awaitAll([first, second, flushing]);
+
+    assert.equal(flushed, true);
+    assert.deepEqual(
+        persisted.at(-1)?.map((event) => event.changeId),
+        ["a", "b"]
+    );
+    const batch = await journal.readBatchAfter(state);
+    assert.equal(batch.generation, journal.generation);
+});
+
+test("flush retries identity attribution after a failed state reload", async () => {
+    const state = createEmptyDatabase("test");
+    state.lastSeenUpdateId = 0;
+    state.actualFileManifest.a = "a.md";
+    state.documents.a = { observedHash: "hash" };
+    let reads = 0;
+    const persisted: LocalEvent[][] = [];
+    const journal = new LocalEventJournal(
+        async () => {
+            if (++reads === 1) {
+                throw new Error("uncertain reload");
+            }
+
+            return structuredClone(state);
+        },
+        () => undefined,
+        {
+            entries: [],
+            save: async (events): Promise<void> => {
+                persisted.push(events);
+            }
+        }
+    );
+    const event: LocalEvent = {
+        type: LocalEventType.Move,
+        oldPath: "a.md",
+        relativePath: "user.md",
+        changeId: "move"
+    };
+    await assert.rejects(journal.record(event), /uncertain reload/);
+    await journal.flush();
+
+    assert.deepEqual(event.identities, { a: "a.md" });
+    assert.deepEqual(persisted.at(-1)?.[0]?.identities, { a: "a.md" });
+    assert.deepEqual(state.actualFileManifest, { a: "a.md" });
+});

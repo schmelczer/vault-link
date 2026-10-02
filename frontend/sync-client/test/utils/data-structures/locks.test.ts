@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Lock } from "./locks";
+import { Lock } from "../../../src/utils/data-structures/locks";
 
 test("queued operations run in order and retain their results", async () => {
     const lock = new Lock();

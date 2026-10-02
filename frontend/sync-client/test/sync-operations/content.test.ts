@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { toHashedSnapshot, type HashedSnapshot } from "../snapshot";
-import { mergeContent } from "./content";
+import { toHashedSnapshot, type HashedSnapshot } from "../../src/snapshot";
+import { mergeContent } from "../../src/sync-operations/content";
 
 const extensions = ["md"];
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>

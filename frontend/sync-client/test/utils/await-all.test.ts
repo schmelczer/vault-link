@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert";
-import { awaitAll } from "./await-all";
+import { awaitAll } from "../../src/utils/await-all";
 
 void test("awaitAll resolves promises of the same type", async () => {
     const promises = [

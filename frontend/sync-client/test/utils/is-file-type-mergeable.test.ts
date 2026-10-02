@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { isFileTypeMergeable } from "./is-file-type-mergeable";
+import { isFileTypeMergeable } from "../../src/utils/is-file-type-mergeable";
 
 const mergeableExtensions = ["md", "txt"];
 describe("isFileTypeMergeable", () => {

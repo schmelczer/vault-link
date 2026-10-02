@@ -2,11 +2,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryDisk } from "../../../test-support/storage";
-import { Database, createEmptyDatabase } from "../persistence/database";
-import type { ServerConfig } from "../services/server-config";
-import { hash } from "../utils/hash";
-import { LocalEventJournal } from "../sync-operations/local-event-journal";
-import { FilePlanExecutor } from "./file-plan-executor";
+import { Database, createEmptyDatabase } from "../../src/persistence/database";
+import type { ServerConfig } from "../../src/services/server-config";
+import { hash } from "../../src/utils/hash";
+import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
+import { FilePlanExecutor } from "../../src/file-operations/file-plan-executor";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 

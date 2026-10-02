@@ -1,10 +1,10 @@
-import { HISTORY_HEADER } from "../consts";
+import { HISTORY_HEADER } from "../../src/consts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Settings } from "../persistence/settings";
-import { Logger } from "../tracing/logger";
-import { SyncResetError } from "../errors/errors";
-import { SyncService } from "./sync-service";
+import { Settings } from "../../src/persistence/settings";
+import { Logger } from "../../src/tracing/logger";
+import { SyncResetError } from "../../src/errors/errors";
+import { SyncService } from "../../src/services/sync-service";
 
 const settings = (): Settings =>
     new Settings(

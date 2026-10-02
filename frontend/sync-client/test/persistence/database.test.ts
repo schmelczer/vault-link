@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Database, createEmptyDatabase } from "./database";
+import { Database, createEmptyDatabase } from "../../src/persistence/database";
 
 test("current state keeps absent optional fields absent across save and reload", async () => {
     const initial = createEmptyDatabase("vault");

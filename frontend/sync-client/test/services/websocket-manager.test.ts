@@ -1,12 +1,12 @@
-import { WebSocketMessageType } from "./protocol-types";
+import { WebSocketMessageType } from "../../src/services/protocol-types";
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert";
 import { createServer } from "node:net";
-import { WebSocketManager } from "./websocket-manager";
-import { WEBSOCKET_RECEIVE_TIMEOUT_MS } from "../consts";
-import { Logger } from "../tracing/logger";
-import { Settings } from "../persistence/settings";
+import { WebSocketManager } from "../../src/services/websocket-manager";
+import { WEBSOCKET_RECEIVE_TIMEOUT_MS } from "../../src/consts";
+import { Logger } from "../../src/tracing/logger";
+import { Settings } from "../../src/persistence/settings";
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const WebSocket = require("ws") as typeof globalThis.WebSocket;
 

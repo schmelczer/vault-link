@@ -3,17 +3,17 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { ConflictingPathError } from "../errors/errors";
+import { ConflictingPathError } from "../../src/errors/errors";
 import {
     allocatePortablePath,
     validatePortablePaths,
     arePathAliases,
     findPathWithSameSpelling,
     isInternalPath
-} from "./portable-path";
+} from "../../src/utils/portable-path";
 
 test("a small deeply nested manifest fits within a bounded validation heap", () => {
-    const source = pathToFileURL(resolve(__dirname, "portable-path.ts")).href;
+    const source = pathToFileURL(resolve(__dirname, "../../src/utils/portable-path.ts")).href;
     const result = spawnSync(
         process.execPath,
         [

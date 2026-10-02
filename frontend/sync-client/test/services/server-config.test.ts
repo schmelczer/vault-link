@@ -1,11 +1,11 @@
-import { awaitAll } from "../utils/await-all";
+import { awaitAll } from "../../src/utils/await-all";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ServerConfig } from "./server-config";
-import { SyncService } from "./sync-service";
-import { Settings } from "../persistence/settings";
-import { Logger } from "../tracing/logger";
-import { SUPPORTED_API_VERSION } from "../consts";
+import { ServerConfig } from "../../src/services/server-config";
+import { SyncService } from "../../src/services/sync-service";
+import { Settings } from "../../src/persistence/settings";
+import { Logger } from "../../src/tracing/logger";
+import { SUPPORTED_API_VERSION } from "../../src/consts";
 
 const config = {
     supportedApiVersion: SUPPORTED_API_VERSION,

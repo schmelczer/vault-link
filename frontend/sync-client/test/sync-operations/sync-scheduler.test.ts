@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
-import { Settings, type SyncSettings } from "../persistence/settings";
-import { Logger } from "../tracing/logger";
-import { PermanentSyncError } from "../errors/errors";
-import { SyncPhase, SyncScheduler } from "./sync-scheduler";
+import { Settings, type SyncSettings } from "../../src/persistence/settings";
+import { Logger } from "../../src/tracing/logger";
+import { PermanentSyncError } from "../../src/errors/errors";
+import { SyncPhase, SyncScheduler } from "../../src/sync-operations/sync-scheduler";
 
 function createScheduler(
     overrides: Partial<SyncSettings> = {},
@@ -31,6 +31,91 @@ describe("Sync scheduler transitions", () => {
     });
     afterEach(() => {
         mock.timers.reset();
+    });
+
+    it("a reentrant work observer cannot start a second attempt", async () => {
+        const gate = Promise.withResolvers<undefined>();
+        let calls = 0;
+        let notified = false;
+        const scheduler = new SyncScheduler(
+            new Settings(new Logger(), {}, async () => undefined),
+            async () => {
+                scheduler.beginPass();
+                calls++;
+                await gate.promise;
+            },
+            (count) => {
+                if (count === 1 && !notified) {
+                    notified = true;
+                    scheduler.requestSync();
+                }
+            },
+            () => false
+        );
+        scheduler.start();
+        try {
+            assert.equal(calls, 1);
+        } finally {
+            gate.resolve(undefined);
+            await scheduler.stop();
+        }
+    });
+
+    it("a work observer can stop the scheduler before any work starts", async () => {
+        let calls = 0;
+        const scheduler = new SyncScheduler(
+            new Settings(new Logger(), {}, async () => undefined),
+            async () => {
+                calls++;
+            },
+            (count) => {
+                if (count === 1) {
+                    void scheduler.stop();
+                }
+            },
+            () => false
+        );
+        scheduler.start();
+        await scheduler.waitUntilFinished();
+        assert.equal(calls, 0);
+        assert.equal(scheduler.currentPhase, SyncPhase.Stopped);
+    });
+
+    it("a completion observer can start another attempt without losing its phase", async () => {
+        const gate = Promise.withResolvers<undefined>();
+        let calls = 0;
+        const scheduler = new SyncScheduler(
+            new Settings(
+                new Logger(),
+                { syncIntervalMs: 25 },
+                async () => undefined
+            ),
+            async () => {
+                scheduler.beginPass();
+                if (++calls === 2) {
+                    await gate.promise;
+                }
+            },
+            (count) => {
+                if (count === 0 && calls === 1) {
+                    scheduler.requestSync();
+                }
+            },
+            () => false
+        );
+        scheduler.start();
+        try {
+            // Let the first attempt finish and its observer start the second.
+            for (let turn = 0; turn < 5; turn++) {
+                await Promise.resolve();
+            }
+
+            assert.equal(calls, 2);
+            assert.equal(scheduler.currentPhase, SyncPhase.Running);
+        } finally {
+            gate.resolve(undefined);
+            await scheduler.stop();
+        }
     });
 
     for (const interval of [undefined, 0]) {

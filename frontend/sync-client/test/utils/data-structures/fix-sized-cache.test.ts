@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { FixedSizeDocumentCache } from "./fix-sized-cache";
+import { FixedSizeDocumentCache } from "../../../src/utils/data-structures/fix-sized-cache";
 
 describe("fixedSizeDocumentCache", () => {
     it("happyPath", async () => {

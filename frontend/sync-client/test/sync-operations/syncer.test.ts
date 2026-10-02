@@ -1,20 +1,20 @@
-import { PushContentType } from "../services/protocol-types";
-import { ContentSync, selectContentHead } from "./content-sync";
+import { PushContentType } from "../../src/services/protocol-types";
+import { ContentSync, selectContentHead } from "../../src/sync-operations/content-sync";
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import type { Database, RelativePath } from "../persistence/database";
-import { Settings } from "../persistence/settings";
-import type { FileOperations } from "../file-operations/file-operations";
-import type { SyncService } from "../services/sync-service";
-import type { ServerConfig } from "../services/server-config";
-import type { WebSocketManager } from "../services/websocket-manager";
-import { Logger } from "../tracing/logger";
-import type { SyncHistory } from "../tracing/sync-history";
-import { EventListeners } from "../utils/data-structures/event-listeners";
-import { Syncer } from "./syncer";
-import { FixedSizeDocumentCache } from "../utils/data-structures/fix-sized-cache";
-import { toHashedSnapshot } from "../snapshot";
+import type { Database, RelativePath } from "../../src/persistence/database";
+import { Settings } from "../../src/persistence/settings";
+import type { FilePlanExecutor } from "../../src/file-operations/file-plan-executor";
+import type { SyncService } from "../../src/services/sync-service";
+import type { ServerConfig } from "../../src/services/server-config";
+import type { WebSocketManager } from "../../src/services/websocket-manager";
+import { Logger } from "../../src/tracing/logger";
+import type { SyncHistory } from "../../src/tracing/sync-history";
+import { EventListeners } from "../../src/utils/data-structures/event-listeners";
+import { Syncer } from "../../src/sync-operations/syncer";
+import { FixedSizeDocumentCache } from "../../src/utils/data-structures/fix-sized-cache";
+import { toHashedSnapshot } from "../../src/snapshot";
 import { undiff } from "reconcile-text";
 
 describe("Syncer per-file state and event delivery", () => {
@@ -34,19 +34,20 @@ describe("Syncer per-file state and event delivery", () => {
     } {
         const database = {
             state: {
-                local: { document: "note.md" },
+                vaultKey: "test-vault",
+                actualFileManifest: { document: "note.md" },
                 documents: {
                     document: {
                         observedHash: "hash",
                         base: { ...head, hash: "hash" }
                     }
                 },
-                fileManifest: {
+                parentFileManifest: {
                     fileManifestId: 1,
                     entries: { document: "note.md" }
                 },
                 lastSeenUpdateId: 0
-            },
+            } satisfies Database["state"],
             findDocumentId: (path: RelativePath) =>
                 path === "note.md" ? "document" : undefined
         } as unknown as Database;
@@ -73,7 +74,7 @@ describe("Syncer per-file state and event delivery", () => {
             ),
             service,
             websocket,
-            {} as FileOperations,
+            {} as FilePlanExecutor,
             {} as ServerConfig,
             {} as SyncHistory,
             new FixedSizeDocumentCache(1024)
@@ -92,9 +93,9 @@ describe("Syncer per-file state and event delivery", () => {
         assert.strictEqual(syncer.isDocumentUpToDate("missing.md"), false);
 
         const internals = syncer as unknown as {
-            unsyncablePaths: Set<RelativePath>;
+            ignoredFiles: Set<RelativePath>;
         };
-        internals.unsyncablePaths.add("note.md");
+        internals.ignoredFiles.add("note.md");
         assert.strictEqual(syncer.isDocumentUpToDate("note.md"), false);
     });
 
@@ -130,7 +131,7 @@ describe("Syncer diff uploads", () => {
             {
                 getDocumentVersionContent: async () => parent
             } as unknown as SyncService,
-            {} as FileOperations,
+            {} as FilePlanExecutor,
             {
                 getConfig: async () => ({ mergeableFileExtensions: ["md"] })
             } as ServerConfig,

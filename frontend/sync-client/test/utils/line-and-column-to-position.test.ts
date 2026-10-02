@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { lineAndColumnToPosition } from "./line-and-column-to-position";
+import { lineAndColumnToPosition } from "../../src/utils/line-and-column-to-position";
 
 describe("lineAndColumnToPosition", () => {
     it("should return the correct position for the first line", () => {

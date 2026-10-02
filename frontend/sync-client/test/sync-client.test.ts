@@ -1,9 +1,44 @@
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- No filesystem operation is reached before initialization. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SyncClient } from "./sync-client";
-import type { FileSystemOperations } from "./file-operations/filesystem-operations";
-import { awaitAll } from "./utils/await-all";
+import { SyncClient } from "../src/sync-client";
+import type { FileSystemOperations } from "../src/file-operations/filesystem-operations";
+import { awaitAll } from "../src/utils/await-all";
+
+test("destroy cancels startup's stalled configuration request", async () => {
+    const entered = Promise.withResolvers<AbortSignal>();
+    const response = Promise.withResolvers<Response>();
+    const client = await SyncClient.create({
+        fs: {} as FileSystemOperations,
+        persistence: {
+            load: async () => ({
+                settings: { isSyncEnabled: true, remoteUri: "http://test" }
+            }),
+            save: async () => undefined
+        },
+        fetch: async (_, init) => {
+            assert.ok(init?.signal);
+            entered.resolve(init.signal);
+            return response.promise;
+        }
+    });
+    const starting = client.start();
+    const signal = await entered.promise;
+    const destroying = client.destroy();
+    try {
+        assert.equal(signal.aborted, true);
+        await awaitAll([starting, destroying]);
+    } finally {
+        response.resolve(
+            Response.json({
+                supportedApiVersion: 4,
+                isAuthenticated: true,
+                mergeableFileExtensions: []
+            })
+        );
+        await awaitAll([starting, destroying]);
+    }
+});
 
 test("destroy during startup metadata work cannot restart the client", async () => {
     const saving = Promise.withResolvers<undefined>();

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { EventListeners } from "./event-listeners";
+import { EventListeners } from "../../../src/utils/data-structures/event-listeners";
 
 describe("EventListeners", () => {
     it("isolates throwing and rejecting observers and still notifies later listeners", async () => {

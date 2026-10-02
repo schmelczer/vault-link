@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { Logger, LogLevel } from "../tracing/logger";
-import { Settings } from "./settings";
+import { Logger, LogLevel } from "../../src/tracing/logger";
+import { Settings } from "../../src/persistence/settings";
 
 describe("Settings logging", () => {
     it("redacts tokens while loading and updating settings", async () => {

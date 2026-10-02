@@ -1,4 +1,4 @@
-import { rateLimit } from "./rate-limit";
+import { rateLimit } from "../../src/utils/rate-limit";
 import { describe, it, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert";
 
