@@ -1,11 +1,11 @@
 import type { StoredDatabase } from "./database";
 import type { SyncSettings } from "./settings";
-import type { LocalChange } from "../sync-operations/local-changes";
+import type { LocalEvent } from "../sync-operations/local-events";
 
 export type StoredClient = Partial<{
     settings: Partial<SyncSettings>;
     database: StoredDatabase;
-    localChanges: LocalChange[];
+    localChanges: LocalEvent[];  // host-reported local events
     localChangesVaultKey: string;
     historyCheckpoint: { vaultKey: string; checkpoint?: string };
 }>;
