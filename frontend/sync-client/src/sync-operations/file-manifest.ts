@@ -1,7 +1,8 @@
+import { cloneFileState } from "../persistence/database";
 import type { FileManifest } from "../services/types/FileManifest";
 import type {
     DocumentId,
-    StoredDatabase,
+    FileState,
     RelativePath
 } from "../persistence/database";
 import type { FileManifestEntries } from "../types/file-manifest-entries";
@@ -96,11 +97,12 @@ export function mergeFileManifests(
 
 // Merge remote paths while retaining excluded occupants and their original bases.
 export function reconcileFileManifest(
-    next: StoredDatabase,
+    state: FileState,
     remote: FileManifest,
     isIgnored: (path: RelativePath) => boolean,
     ignoredFiles: ReadonlySet<RelativePath>
-): void {
+): FileState {
+    const next = cloneFileState(state);
     const before = next.actualFileManifest;
     const base = { ...next.parentFileManifest.entries };
     for (const [id, path] of Object.entries(before)) {
@@ -166,10 +168,12 @@ export function reconcileFileManifest(
             }
         }
     }
+
+    return next;
 }
 
 export function buildUploadManifest(
-    state: StoredDatabase,
+    state: FileState,
     ignoredFiles: ReadonlySet<RelativePath>
 ): FileManifestEntries {
     // Do not publish a new document until its initial content is acknowledged.

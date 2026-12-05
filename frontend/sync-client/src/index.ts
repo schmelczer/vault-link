@@ -72,7 +72,6 @@ export type { FileManifestEntries } from "./types/file-manifest-entries";
 
 export {
     LocalEventType,
-    LocalEventType as LocalChangeType,
     type LocalEvent
 } from "./sync-operations/local-events";
 export { SyncEventType } from "./services/protocol-types";

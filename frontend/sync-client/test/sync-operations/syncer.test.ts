@@ -1,11 +1,14 @@
 import { PushContentType } from "../../src/services/protocol-types";
-import { ContentSync, selectContentHead } from "../../src/sync-operations/content-sync";
+import {
+    ContentSync,
+    selectContentHead
+} from "../../src/sync-operations/content-sync";
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import assert from "node:assert";
 import { describe, it } from "node:test";
 import type { Database, RelativePath } from "../../src/persistence/database";
 import { Settings } from "../../src/persistence/settings";
-import type { FilePlanExecutor } from "../../src/file-operations/file-plan-executor";
+import type { FileApplication } from "../../src/file-operations/file-application";
 import type { SyncService } from "../../src/services/sync-service";
 import type { ServerConfig } from "../../src/services/server-config";
 import type { WebSocketManager } from "../../src/services/websocket-manager";
@@ -26,78 +29,6 @@ describe("Syncer per-file state and event delivery", () => {
         deviceId: "device",
         contentSize: 4
     };
-
-    function fixture(): {
-        database: Database;
-        websocket: WebSocketManager;
-        syncer: Syncer;
-    } {
-        const database = {
-            state: {
-                vaultKey: "test-vault",
-                actualFileManifest: { document: "note.md" },
-                documents: {
-                    document: {
-                        observedHash: "hash",
-                        base: { ...head, hash: "hash" }
-                    }
-                },
-                parentFileManifest: {
-                    fileManifestId: 1,
-                    entries: { document: "note.md" }
-                },
-                lastSeenUpdateId: 0
-            } satisfies Database["state"],
-            findDocumentId: (path: RelativePath) =>
-                path === "note.md" ? "document" : undefined
-        } as unknown as Database;
-        const websocket = {
-            onWebSocketStatusChanged: new EventListeners<
-                (connected: boolean) => unknown
-            >(),
-            onRemoteVaultUpdateReceived: new EventListeners<
-                () => Promise<void>
-            >()
-        } as unknown as WebSocketManager;
-        const service = {
-            events: async () => {
-                return { headEventId: 0, endEventId: 0, events: [] };
-            }
-        } as unknown as SyncService;
-        const syncer = new Syncer(
-            {} as Logger,
-            database,
-            new Settings(
-                new Logger(),
-                { syncIntervalMs: 0 },
-                async () => undefined
-            ),
-            service,
-            websocket,
-            {} as FilePlanExecutor,
-            {} as ServerConfig,
-            {} as SyncHistory,
-            new FixedSizeDocumentCache(1024)
-        );
-        (syncer as unknown as { hasScanned: boolean }).hasScanned = true;
-        return {
-            database,
-            websocket,
-            syncer
-        };
-    }
-
-    it("reports only a genuinely current path as up to date", () => {
-        const { syncer } = fixture();
-        assert.strictEqual(syncer.isDocumentUpToDate("note.md"), true);
-        assert.strictEqual(syncer.isDocumentUpToDate("missing.md"), false);
-
-        const internals = syncer as unknown as {
-            ignoredFiles: Set<RelativePath>;
-        };
-        internals.ignoredFiles.add("note.md");
-        assert.strictEqual(syncer.isDocumentUpToDate("note.md"), false);
-    });
 
     it("projects content responses to metadata before persistence", () => {
         const projected = selectContentHead({
@@ -131,7 +62,7 @@ describe("Syncer diff uploads", () => {
             {
                 getDocumentVersionContent: async () => parent
             } as unknown as SyncService,
-            {} as FilePlanExecutor,
+            {} as FileApplication,
             {
                 getConfig: async () => ({ mergeableFileExtensions: ["md"] })
             } as ServerConfig,

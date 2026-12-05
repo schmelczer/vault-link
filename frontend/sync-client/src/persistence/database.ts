@@ -20,13 +20,17 @@ export interface DocumentState {
 
     // A remote version still to be incorporated, including excluded downloads.
     remote?: ContentHead;
+
+    // Recognize a completed write if its final metadata save was interrupted.
+    application?: {
+        base: { vaultUpdateId: VaultUpdateId; hash: string };
+        resultHash: string;
+    };
 }
 
 export type { PendingRequest } from "./requests";
 
-export interface StoredDatabase {
-    readonly vaultKey: string;
-
+export interface FileState {
     // Last incorporated server manifest; the base for the next three-way path merge.
     parentFileManifest: FileManifest;
 
@@ -36,18 +40,37 @@ export interface StoredDatabase {
     // Per-document merge bases and observations; content bytes are not stored here.
     documents: Record<DocumentId, DocumentState>;
 
-    // Absent until a vault snapshot is applied; also marks a durable history reset.
-    lastSeenUpdateId?: VaultUpdateId;
-
-    // Exact request to resolve before observing a newer remote base.
-    pending?: PendingRequest;
-
     // Commits consumption of the saved notification queue with the identity map.
     lastAppliedLocalChangeId?: string;
 
     // Server path at the start of exclusion, retained as the path-merge base.
     // null means the document was absent from the server manifest at that time.
     excluded?: Record<DocumentId, RelativePath | null>;
+}
+
+export interface StoredDatabase extends FileState {
+    readonly vaultKey: string;
+    // Absent until a snapshot is incorporated, including after a history reset.
+    lastSeenUpdateId?: VaultUpdateId;
+    // Retry this exact request before reading a newer remote base.
+    pending?: PendingRequest;
+}
+
+export function cloneFileState(state: FileState): FileState {
+    const files: FileState = {
+        parentFileManifest: state.parentFileManifest,
+        actualFileManifest: state.actualFileManifest,
+        documents: state.documents
+    };
+    if (state.lastAppliedLocalChangeId !== undefined) {
+        files.lastAppliedLocalChangeId = state.lastAppliedLocalChangeId;
+    }
+
+    if (state.excluded !== undefined) {
+        files.excluded = state.excluded;
+    }
+
+    return structuredClone(files);
 }
 
 export function createEmptyDatabase(vaultKey: string): StoredDatabase {

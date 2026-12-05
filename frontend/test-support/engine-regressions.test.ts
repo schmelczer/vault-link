@@ -1,10 +1,12 @@
-import { LocalChangeType } from "../sync-client/src/sync-operations/local-changes";
+import { LocalEventType } from "../sync-client/src/sync-operations/local-events";
 import { SyncEventType } from "../sync-client/src/services/protocol-types";
-import { SyncPhase } from "../sync-client/src/sync-operations/sync-scheduler";
 import assert from "node:assert/strict";
 import { PermanentSyncError } from "../sync-client/src/errors/errors";
 import { test } from "node:test";
-import { Database, createEmptyDatabase } from "../sync-client/src/persistence/database";
+import {
+    Database,
+    createEmptyDatabase
+} from "../sync-client/src/persistence/database";
 import { Syncer } from "../sync-client/src/sync-operations/syncer";
 import { SyncClient } from "../sync-client/src/sync-client";
 import type { StoredClient } from "../sync-client/src/persistence/metadata-persistence-provider";
@@ -17,11 +19,12 @@ import { bytes, head, fixture } from "./sync-fixture";
 test("offline content notifications need no saves and restart reads the current bytes", async () => {
     const disk = new MemoryDisk();
     await disk.userWrite("a.md", bytes("original"));
-    const initial = createEmptyDatabase(JSON.stringify(["http://offline.test", "test"]));
+    const initial = createEmptyDatabase(
+        JSON.stringify(["http://offline.test", "test"])
+    );
     initial.lastSeenUpdateId = 0;
     initial.actualFileManifest = { a: "a.md" };
     initial.documents.a = {
-
         observedHash: (await toHashedSnapshot({ content: bytes("original") }))
             .hash
     };
@@ -41,21 +44,16 @@ test("offline content notifications need no saves and restart reads the current 
         }
         await client.destroy();
         assert.deepEqual(store.snapshot(), saved);
-        store.boundary = () => { };
+        store.boundary = () => {};
         // A final edit has no notification at all.
         await disk.userWrite("a.md", bytes("latest offline bytes"));
         client = await SyncClient.create({ fs: disk, persistence: store });
         const internals = client as unknown as {
             database: Database;
-            syncer: {
-                scheduler: { phase: SyncPhase };
-                refreshLocalFiles(): Promise<void>;
-                prepareNextUpload(): Promise<boolean>;
-            };
+            syncer: Syncer;
         };
-        await internals.syncer.refreshLocalFiles();
-        internals.syncer.scheduler.phase = SyncPhase.Idle;
-        assert.equal(await internals.syncer.prepareNextUpload(), true);
+        await internals.syncer.engine.refreshLocalFiles();
+        assert.equal(await internals.syncer.engine.prepareNextUpload(), true);
         const pending = internals.database.state.pending;
         assert(pending?.type === "content");
         assert.equal(pending.documentId, "a");
@@ -66,7 +64,7 @@ test("offline content notifications need no saves and restart reads the current 
             "latest offline bytes"
         );
     } finally {
-        store.boundary = () => { };
+        store.boundary = () => {};
         await client.destroy();
     }
 });
@@ -75,7 +73,9 @@ test("namespace notifications preserve the acknowledged prefix on restart", asyn
     const disk = new MemoryDisk();
     await disk.userWrite("d.md", bytes("A"));
     await disk.userWrite("b.md", bytes("B"));
-    const initial = createEmptyDatabase(JSON.stringify(["http://offline.test", "test"]));
+    const initial = createEmptyDatabase(
+        JSON.stringify(["http://offline.test", "test"])
+    );
     initial.lastSeenUpdateId = 0;
     initial.actualFileManifest = { a: "c.md", b: "b.md" };
     initial.parentFileManifest.entries = { ...initial.actualFileManifest };
@@ -84,7 +84,6 @@ test("namespace notifications preserve the acknowledged prefix on restart", asyn
         ["b", "B"]
     ])
         initial.documents[id] = {
-
             observedHash: (await toHashedSnapshot({ content: bytes(content) }))
                 .hash
         };
@@ -95,14 +94,14 @@ test("namespace notifications preserve the acknowledged prefix on restart", asyn
         localChangesVaultKey: initial.vaultKey,
         localChanges: [
             {
-                type: LocalChangeType.Move,
+                type: LocalEventType.Move,
                 oldPath: "a.md",
                 relativePath: "b.md",
                 identities: { a: "a.md" },
                 changeId: "consumed-move"
             },
             {
-                type: LocalChangeType.Move,
+                type: LocalEventType.Move,
                 oldPath: "c.md",
                 relativePath: "d.md",
                 identities: { a: "c.md" },
@@ -115,9 +114,9 @@ test("namespace notifications preserve the acknowledged prefix on restart", asyn
     try {
         const internals = client as unknown as {
             database: Database;
-            syncer: { refreshLocalFiles(): Promise<void> };
+            syncer: Syncer;
         };
-        await internals.syncer.refreshLocalFiles();
+        await internals.syncer.engine.refreshLocalFiles();
         assert.deepEqual(internals.database.state.actualFileManifest, {
             a: "d.md",
             b: "b.md"
@@ -148,7 +147,7 @@ test("remote binary replacement and deletion do not create backup artifacts", as
     );
     assert.deepEqual(await f.disk.listFilesRecursively(), ["a.bin"]);
     assert.deepEqual(f.disk.userFiles(), new Map([["a.bin", bytes("remote")]]));
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: {}
     });
@@ -158,7 +157,10 @@ test("remote binary replacement and deletion do not create backup artifacts", as
 test("rejected content recovery remains idempotent across a rename and network failure", async () => {
     let offline = true;
     const f = await fixture(undefined, {
-        putFileContent: async () => ({ type: "StaleBase", ...head("a", 2, "remote") }),
+        putFileContent: async () => ({
+            type: "StaleBase",
+            ...head("a", 2, "remote")
+        }),
         getDocumentVersionContent: async () => {
             if (offline) throw new Error("offline");
             return bytes("base");
@@ -176,7 +178,10 @@ test("rejected content recovery remains idempotent across a rename and network f
         request: {
             requestId: "request",
             parentVersionId: 1,
-            content: { type: "Snapshot", value: Buffer.from(snapshot.content).toString("base64") }
+            content: {
+                type: "Snapshot",
+                value: Buffer.from(snapshot.content).toString("base64")
+            }
         }
     };
     await f.database.save();
@@ -185,9 +190,9 @@ test("rejected content recovery remains idempotent across a rename and network f
         oldPath: "a.md",
         relativePath: "renamed.md"
     });
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /offline/);
+    await assert.rejects(f.engine.completePendingUpload(), /offline/);
     offline = false;
-    await f.internals.uploads.completePendingUpload();
+    await f.engine.completePendingUpload();
     assert.equal(f.database.state.pending, undefined);
     assert.equal(f.database.state.actualFileManifest.a, "renamed.md");
 });
@@ -217,7 +222,7 @@ test("an unmaterialized file with a directory at its path is deconflicted", asyn
     f.database.state.parentFileManifest.entries.a = "folder";
     await f.database.save();
     f.database.state.documents.a.remote = head("a", 2, "remote");
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
     assert(
         [...f.disk.userFiles().values()].some(
             (value) => Buffer.from(value).toString() === "remote"
@@ -233,7 +238,7 @@ test("an unmaterialized file with a directory at its path is deconflicted", asyn
 test("ignored materialized content survives remote deletion", async () => {
     const f = await fixture();
     await f.settings.setSettings({ ignorePatterns: ["a.md"] });
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: {}
     });
@@ -242,7 +247,9 @@ test("ignored materialized content survives remote deletion", async () => {
 });
 
 test("unfinished initializeFromServerSnapshot cannot be rebound to another vault", async () => {
-    const database = createEmptyDatabase(JSON.stringify(["http://example.test", "old"]));
+    const database = createEmptyDatabase(
+        JSON.stringify(["http://example.test", "old"])
+    );
     // A scan may commit local identities before the first remote application.
     database.actualFileManifest = { a: "a.md" };
     database.documents.a = { observedHash: "" };
@@ -277,7 +284,10 @@ test("a rejected upload pauses all sync across restarts until an explicit retry"
         putFileContent: async (id: string, request: unknown) => {
             sent.push({ id, request: structuredClone(request) });
             if (reject) throw new PermanentSyncError("HTTP 413");
-            return { type: "Accepted" as const, ...head(id, sent.length + 2, "small") };
+            return {
+                type: "Accepted" as const,
+                ...head(id, sent.length + 2, "small")
+            };
         }
     };
     let f = await fixture({ "a.md": "too large", "b.md": "other" }, service);
@@ -289,7 +299,10 @@ test("a rejected upload pauses all sync across restarts until an explicit retry"
     await assert.rejects(f.syncer.waitUntilFinished(), /413/);
     const pending = structuredClone(f.database.state.pending!);
     assert.equal(pending.rejection, "HTTP 413");
-    assert.deepEqual(sent.map(({ id }) => id), ["a"]);
+    assert.deepEqual(
+        sent.map(({ id }) => id),
+        ["a"]
+    );
     const reads = eventReads;
     await f.disk.userWrite("a.md", bytes("small"));
     await f.syncer.syncLocallyUpdatedFile({ relativePath: "a.md" });
@@ -308,8 +321,15 @@ test("a rejected upload pauses all sync across restarts until an explicit retry"
     await f.syncer.retryRejectedRequests();
     f.syncer.requestSync();
     await f.syncer.waitUntilFinished();
-    assert.deepEqual(sent.map(({ id }) => id), ["a", "a", "a", "b"]);
-    assert.deepEqual(sent[1], sent[0], "resolve the old request before uploading corrected bytes");
+    assert.deepEqual(
+        sent.map(({ id }) => id),
+        ["a", "a", "a", "b"]
+    );
+    assert.deepEqual(
+        sent[1],
+        sent[0],
+        "resolve the old request before uploading corrected bytes"
+    );
     assert.notDeepEqual(sent[2].request, sent[0].request);
     assert.equal(f.database.state.pending, undefined);
     assert.deepEqual((await f.disk.read("a.md"))?.content, bytes("small"));
@@ -325,11 +345,10 @@ test("a transient upload failure retries the exact request and recovers its ackn
             return { type: "Accepted", ...head("a", 2, "local") };
         }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /lost upload reply/);
+    await f.engine.prepareNextUpload();
+    await assert.rejects(f.engine.completePendingUpload(), /lost upload reply/);
     assert(f.database.state.pending);
-    await f.internals.uploads.completePendingUpload();
+    await f.engine.completePendingUpload();
     assert.equal(requests.length, 2);
     assert.deepEqual(requests[1], requests[0]);
     assert.equal(f.database.state.documents.a.base!.vaultUpdateId, 2);
@@ -344,13 +363,12 @@ test("a persisted upload rejection pauses without filesystem writes", async () =
             throw new PermanentSyncError("HTTP 413");
         }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.prepareNextUpload();
     f.disk.boundary = (label) => {
         if (!label.startsWith("read:"))
             throw new Error("Unexpected filesystem mutation");
     };
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
     assert.equal(uploads, 1);
     assert.equal(f.database.state.pending?.rejection, "HTTP 413");
     assert.deepEqual(f.disk.userFiles(), new Map([["a.md", bytes("local")]]));
@@ -361,20 +379,22 @@ test("an explicit retry recovers an earlier accepted upload after a permanent re
     const f = await fixture(undefined, {
         putFileContent: async (_id, request) => {
             requests.push(structuredClone(request));
-            if (requests.length === 1) throw new PermanentSyncError("HTTP 413 after proxy reconfiguration");
+            if (requests.length === 1)
+                throw new PermanentSyncError(
+                    "HTTP 413 after proxy reconfiguration"
+                );
             return { type: "Accepted", ...head("a", 2, "local") };
         }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
+    await f.engine.prepareNextUpload();
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
     await assert.rejects(f.syncer.waitUntilFinished(), /413/);
     await f.syncer.retryRejectedRequests();
-    await f.internals.uploads.completePendingUpload();
+    await f.engine.completePendingUpload();
     assert.deepEqual(requests[1], requests[0]);
     assert.equal(f.database.state.documents.a.base?.vaultUpdateId, 2);
     assert.equal(f.database.state.pending, undefined);
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    assert.equal(await f.engine.prepareNextUpload(), false);
     await f.syncer.waitUntilFinished();
     assert.deepEqual(f.disk.userFiles(), new Map([["a.md", bytes("local")]]));
 });
@@ -404,16 +424,17 @@ test("rejected manifests are resolved before publishing later namespace changes"
         base: { ...head("a", 1, "x"), hash: "hash" }
     };
     await f.database.save();
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
+    assert.equal(await f.engine.prepareNextUpload(), false);
     f.database.state.actualFileManifest = {};
     reject = false;
     await f.syncer.retryRejectedRequests();
-    await f.internals.uploads.completePendingUpload();
-    assert.deepEqual(f.database.state.parentFileManifest.entries, { a: "new.md" });
-    assert(await f.internals.prepareNextUpload());
-    await f.internals.uploads.completePendingUpload();
+    await f.engine.completePendingUpload();
+    assert.deepEqual(f.database.state.parentFileManifest.entries, {
+        a: "new.md"
+    });
+    assert(await f.engine.prepareNextUpload());
+    await f.engine.completePendingUpload();
     assert.deepEqual(f.database.state.parentFileManifest.entries, {});
 });
 
@@ -439,10 +460,10 @@ test("offline delete/recreate identities survive restarting before any network c
     const second = await SyncClient.create({ fs: disk, persistence });
     try {
         const internals = second as unknown as {
-            syncer: { refreshLocalFiles(): Promise<void> };
+            syncer: Syncer;
             database: Database;
         };
-        await internals.syncer.refreshLocalFiles();
+        await internals.syncer.engine.refreshLocalFiles();
         assert.equal(internals.database.state.actualFileManifest.a, undefined);
         assert.equal(
             Object.values(internals.database.state.actualFileManifest).filter(
@@ -480,12 +501,12 @@ test("offline notifications bind an otherwise empty client to its vault", async 
 test("unignoring a deleted file resumes the deferred remote deletion without resurrection", async () => {
     const f = await fixture();
     await f.settings.setSettings({ ignorePatterns: ["a.md"] });
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: {}
     });
     await f.settings.setSettings({ ignorePatterns: [] });
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
     assert.equal(f.disk.userFiles().size, 0);
     assert.deepEqual(f.database.state.actualFileManifest, {});
 });
@@ -493,7 +514,7 @@ test("unignoring a deleted file resumes the deferred remote deletion without res
 test("an ignored file does not move when a remote rename targets its path", async () => {
     const f = await fixture({ "a.md": "A", "b.md": "B" });
     await f.settings.setSettings({ ignorePatterns: ["a.md"] });
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: { a: "c.md", b: "a.md" }
     });
@@ -504,8 +525,7 @@ test("an ignored file does not move when a remote rename targets its path", asyn
             ["b.md", bytes("B")]
         ])
     );
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    assert.equal(await f.engine.prepareNextUpload(), false);
     assert.deepEqual(
         f.disk.userFiles(),
         new Map([
@@ -536,30 +556,30 @@ for (const kind of ["path", "content"] as const) {
                 relativePath: "c.md"
             });
         }
-        await f.internals.applyEventBatch({
+        await f.engine.applyEventBatch({
             headEventId: 3,
             endEventId: 3,
             events: [2, 3].map((id) =>
                 kind === "path"
                     ? {
-                        eventId: id,
-                        requestId: String(id),
-                        type: SyncEventType.FileManifest,
-                        fileManifest: {
-                            fileManifestId: id,
-                            entries: { a: id === 2 ? "b.md" : "a.md" }
-                        }
-                    }
+                          eventId: id,
+                          requestId: String(id),
+                          type: SyncEventType.FileManifest,
+                          fileManifest: {
+                              fileManifestId: id,
+                              entries: { a: id === 2 ? "b.md" : "a.md" }
+                          }
+                      }
                     : {
-                        eventId: id,
-                        requestId: String(id),
-                        type: SyncEventType.Content,
-                        document: head(
-                            "a",
-                            id,
-                            id === 2 ? "temporary" : "base"
-                        )
-                    }
+                          eventId: id,
+                          requestId: String(id),
+                          type: SyncEventType.Content,
+                          document: head(
+                              "a",
+                              id,
+                              id === 2 ? "temporary" : "base"
+                          )
+                      }
             )
         });
         assert.equal(
@@ -568,7 +588,8 @@ for (const kind of ["path", "content"] as const) {
         );
         assert.equal(
             Buffer.from(
-                (await f.disk.read(f.database.state.actualFileManifest.a))!.content
+                (await f.disk.read(f.database.state.actualFileManifest.a))!
+                    .content
             ).toString(),
             "local"
         );
@@ -636,20 +657,17 @@ test("ignoring a locally renamed file defers its move without forgetting the loc
         relativePath: "ignored.md"
     });
     await f.settings.setSettings({ ignorePatterns: ["ignored.md"] });
-    await f.internals.refreshLocalFiles();
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), false);
-    await f.internals.applyRemoteChanges({
+    await f.engine.refreshLocalFiles();
+    assert.equal(await f.engine.prepareNextUpload(), false);
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: { a: "a.md" }
     });
     await f.settings.setSettings({ ignorePatterns: [] });
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
     assert.equal(f.database.state.actualFileManifest.a, "ignored.md");
     assert.equal(
-        Buffer.from(
-            (await f.disk.read("ignored.md"))!.content
-        ).toString(),
+        Buffer.from((await f.disk.read("ignored.md"))!.content).toString(),
         "local"
     );
 });
@@ -659,25 +677,23 @@ test("a notified deletion of an ignored file does not delete its server membersh
     await f.settings.setSettings({ ignorePatterns: ["a.md"] });
     await f.disk.userDelete("a.md");
     await f.syncer.syncLocallyDeletedFile("a.md");
-    await f.internals.refreshLocalFiles();
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    await f.engine.refreshLocalFiles();
+    assert.equal(await f.engine.prepareNextUpload(), false);
     assert.equal(f.database.state.actualFileManifest.a, undefined);
     await f.settings.setSettings({ ignorePatterns: [] });
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
-    assert(await f.internals.prepareNextUpload());
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
+    assert(await f.engine.prepareNextUpload());
     assert.equal(f.database.state.pending?.type, "fileManifest");
 });
 
 test("an incoming ignored document cannot force an existing ignored file to move", async () => {
     const f = await fixture();
     await f.settings.setSettings({ ignorePatterns: ["a.md", "*conflict*"] });
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 2,
         entries: { a: "b.md", other: "a.md" }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.prepareNextUpload();
     assert.deepEqual(f.disk.userFiles(), new Map([["a.md", bytes("local")]]));
     assert.equal(
         new Set(Object.values(f.database.state.actualFileManifest)).size,
@@ -691,14 +707,16 @@ test("rejected content is reported to callers and an explicit retry clears the r
             throw new PermanentSyncError("HTTP 413");
         }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
+    await f.engine.prepareNextUpload();
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
     await assert.rejects(f.syncer.waitUntilFinished(), /413/);
     assert(f.syncer.isBusy);
     await f.syncer.retryRejectedRequests();
     assert.equal(f.database.state.pending?.rejection, undefined);
-    assert(f.database.state.pending, "explicit retry must retain the exact request");
+    assert(
+        f.database.state.pending,
+        "explicit retry must retain the exact request"
+    );
 });
 
 test("notification saves cannot roll back an uncertain engine commit, even if the first reload fails", async () => {
@@ -732,7 +750,7 @@ test("notification saves cannot roll back an uncertain engine commit, even if th
         next.lastSeenUpdateId = 2;
         store.boundary = (label) => {
             if (label === "durable:save") {
-                store.boundary = () => { };
+                store.boundary = () => {};
                 throw new Error("durable save failed");
             }
         };
@@ -746,7 +764,7 @@ test("notification saves cannot roll back an uncertain engine commit, even if th
             client.syncLocallyCreatedFile("a.md"),
             /reload failed/
         );
-        await internals.syncer.flushLocalChanges();
+        await internals.syncer.flushLocalEvents();
         assert.equal(store.snapshot().database!.lastSeenUpdateId, 2);
         await internals.database.reloadFromSave();
         assert.equal(internals.database.state.lastSeenUpdateId, 2);
@@ -782,15 +800,23 @@ for (const edited of [false, true]) {
                 fileManifest: { fileManifestId: 3, entries: { a: "a.md" } },
                 documents: [remote]
             }),
-            getDocumentVersionContent: async ({ vaultUpdateId }: { vaultUpdateId: number }) => {
-                assert.equal(vaultUpdateId, 2, "never read a version from the abandoned history");
+            getDocumentVersionContent: async ({
+                vaultUpdateId
+            }: {
+                vaultUpdateId: number;
+            }) => {
+                assert.equal(
+                    vaultUpdateId,
+                    2,
+                    "never read a version from the abandoned history"
+                );
                 return bytes("restored");
             }
         };
         let f = await fixture({ "a.md": "old branch" }, service);
         const hash = f.database.state.documents.a.observedHash!;
         f.database.state.documents.a.base = { vaultUpdateId: 50, hash };
-        await (f.syncer as unknown as { recoverServerHistory(): Promise<void> }).recoverServerHistory();
+        await f.engine.recoverServerHistory();
         assert.equal(f.database.state.lastSeenUpdateId, undefined);
         assert.deepEqual(f.database.state.documents.a, {
             observedHash: hash,
@@ -798,13 +824,25 @@ for (const edited of [false, true]) {
         });
         if (edited) await f.disk.userWrite("a.md", bytes("my new edit"));
         f = await fixture({}, service, f);
-        await (f.syncer as unknown as { initializeFromServerSnapshot(): Promise<void> }).initializeFromServerSnapshot();
+        await f.engine.initializeFromServerSnapshot();
         assert.equal(f.database.state.lastSeenUpdateId, 3);
-        assert.deepEqual((await f.disk.read("a.md"))?.content, bytes("restored"));
-        const other = Object.keys(f.database.state.actualFileManifest).filter((id) => id !== "a");
+        assert.deepEqual(
+            (await f.disk.read("a.md"))?.content,
+            bytes("restored")
+        );
+        const other = Object.keys(f.database.state.actualFileManifest).filter(
+            (id) => id !== "a"
+        );
         assert.equal(other.length, edited ? 1 : 0);
         if (edited) {
-            assert.deepEqual((await f.disk.read(f.database.state.actualFileManifest[other[0]]))?.content, bytes("my new edit"));
+            assert.deepEqual(
+                (
+                    await f.disk.read(
+                        f.database.state.actualFileManifest[other[0]]
+                    )
+                )?.content,
+                bytes("my new edit")
+            );
             assert.equal(f.database.state.documents[other[0]].base, undefined);
         }
     });

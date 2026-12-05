@@ -6,18 +6,10 @@ import { LocalChangesDuringReconciliation } from "../sync-client/src/errors/erro
 import type { FileManifest } from "../sync-client/src/services/types/FileManifest";
 import type { EventBatch } from "../sync-client/src/services/types/EventBatch";
 import type { RemoteApplicationOptions } from "../sync-client/src/sync-operations/remote-changes";
-import { SyncPhase } from "../sync-client/src/sync-operations/sync-scheduler";
 import { SyncEventType } from "../sync-client/src/services/protocol-types";
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
-const recovery = (f: Fixture) =>
-    f.syncer as unknown as {
-        recoverServerHistory(): Promise<void>;
-        applyRemoteChanges(
-            manifest: FileManifest,
-            options: RemoteApplicationOptions
-        ): Promise<void>;
-    };
+const recovery = (f: Awaited<ReturnType<typeof fixture>>) => f.engine;
 
 for (const operation of [
     "delete",
@@ -90,7 +82,7 @@ for (const operation of [
             bytes("UNRELATED NEW DOCUMENT")
         );
         assert.deepEqual(f.disk.userFiles().get("user-b.bin"), bytes("B"));
-        await f.internals.refreshLocalFiles();
+        await f.engine.refreshLocalFiles();
         assert.equal(f.database.state.actualFileManifest.b, "user-b.bin");
         assert.notEqual(f.database.findDocumentId(source), "b");
         assert.equal(f.database.state.lastSeenUpdateId, 0);
@@ -185,7 +177,7 @@ test("a notified create during download destination preparation keeps the new lo
         await f.syncer.syncLocallyCreatedFile("new.md");
     };
     await assert.rejects(
-        f.internals.applyEventBatch(batch),
+        f.engine.applyEventBatch(batch),
         LocalChangesDuringReconciliation
     );
     assert(changed);
@@ -193,7 +185,7 @@ test("a notified create during download destination preparation keeps the new lo
         f.disk.userFiles().get("new.md"),
         bytes("NEW LOCAL DOCUMENT")
     );
-    await f.internals.applyEventBatch(batch);
+    await f.engine.applyEventBatch(batch);
     const local = Object.entries(f.database.state.actualFileManifest).find(
         ([id]) => id !== "remote"
     );
@@ -224,9 +216,8 @@ test("an incoming ignored document stays ignored through conflict allocation and
     await f.settings.setSetting("ignorePatterns", ["private.md"]);
     const manifest = { fileManifestId: 2, entries: { remote: "private.md" } };
     for (let pass = 0; pass < 2; pass++) {
-        await f.internals.applyRemoteChanges(manifest);
-        f.internals.scheduler.phase = SyncPhase.Idle;
-        assert.equal(await f.internals.prepareNextUpload(), false);
+        await f.engine.applyRemoteChanges(manifest);
+        assert.equal(await f.engine.prepareNextUpload(), false);
         assert.equal(downloads, 0);
         assert.deepEqual(
             f.disk.userFiles(),
@@ -234,7 +225,7 @@ test("an incoming ignored document stays ignored through conflict allocation and
         );
     }
     await f.settings.setSetting("ignorePatterns", []);
-    await f.internals.applyRemoteChanges(manifest);
+    await f.engine.applyRemoteChanges(manifest);
     assert.equal(downloads, 1);
     assert.equal(f.database.state.excluded?.remote, undefined);
     assert.deepEqual(
@@ -255,15 +246,14 @@ test("moving a materialized file out of an ignored path can publish its new path
         hash: f.database.state.documents.private.observedHash!
     };
     await f.settings.setSetting("ignorePatterns", ["private.md"]);
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
     await f.disk.userRename("private.md", "public.md");
     await f.syncer.syncLocallyUpdatedFile({
         oldPath: "private.md",
         relativePath: "public.md"
     });
-    await f.internals.applyRemoteChanges(f.database.state.parentFileManifest);
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), true);
+    await f.engine.applyRemoteChanges(f.database.state.parentFileManifest);
+    assert.equal(await f.engine.prepareNextUpload(), true);
     const pending = f.database.state.pending;
     assert(pending?.type === SyncEventType.FileManifest);
     assert.deepEqual(pending.request.entries, { private: "public.md" });
@@ -302,21 +292,26 @@ for (const phase of ["before", "durable"] as const) {
                 }
             ]
         };
-        let saves = 0;
+        let failed = false;
         f.persistence.boundary = (label) => {
-            if (label === `${phase}:save` && ++saves === 2) {
+            // Fail the metadata commit after the file has actually been replaced.
+            const written =
+                new TextDecoder().decode(f.disk.userFiles().get("a.md")) ===
+                "bx";
+            if (!failed && label === `${phase}:save` && written) {
+                failed = true;
                 throw new Error("application save failed");
             }
         };
         await assert.rejects(
-            f.internals.applyEventBatch(batch),
+            f.engine.applyEventBatch(batch),
             /application save failed/
         );
         const merged = f.disk.userFiles().get("a.md")!;
         assert.deepEqual(merged, bytes("bx"));
         f.persistence.boundary = () => {};
         f = await fixture({}, service, f);
-        await f.internals.applyEventBatch(batch);
+        await f.engine.applyEventBatch(batch);
         assert.deepEqual(f.disk.userFiles().get("a.md"), merged);
         assert.equal(f.database.state.lastSeenUpdateId, 2);
     });
@@ -371,7 +366,7 @@ for (const operation of ["delete", "write", "rename"] as const) {
             bytes("UNRELATED NEW DOCUMENT")
         );
         assert.deepEqual(f.disk.userFiles().get("user-b.bin"), bytes("B"));
-        await f.internals.refreshLocalFiles();
+        await f.engine.refreshLocalFiles();
         assert.equal(f.database.state.actualFileManifest.b, "user-b.bin");
         assert.notEqual(f.database.findDocumentId("b.bin"), "b");
         // An interrupted batch must not acknowledge remote events it did not apply.
@@ -413,7 +408,7 @@ for (const protection of ["ignored", "oversized"] as const) {
             });
             assert.deepEqual(f.disk.userFiles().get("a.bin"), bytes(local));
             f = await fixture({}, service, f);
-            await f.internals.applyRemoteChanges(snapshot.fileManifest);
+            await f.engine.applyRemoteChanges(snapshot.fileManifest);
             assert.deepEqual(f.disk.userFiles().get("a.bin"), bytes(remote));
             const recovered = Object.entries(
                 f.database.state.actualFileManifest
@@ -424,7 +419,7 @@ for (const protection of ["ignored", "oversized"] as const) {
                     f.disk.userFiles().get(recovered[0][1]),
                     bytes(local)
                 );
-            await f.internals.applyRemoteChanges(snapshot.fileManifest);
+            await f.engine.applyRemoteChanges(snapshot.fileManifest);
             assert.equal(f.disk.userFiles().size, dirty ? 2 : 1);
         });
     }
@@ -447,8 +442,7 @@ test("a clean document absent from a restored snapshot follows remote deletion w
         cursor: 0,
         initial: snapshot
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    assert.equal(await f.engine.prepareNextUpload(), false);
     assert.equal(f.database.state.pending, undefined);
     assert.equal(f.disk.userFiles().size, 0);
 });
@@ -481,13 +475,12 @@ for (const protection of ["eligible", "ignored", "oversized"] as const) {
             initial: snapshot
         });
         await f.settings.setSettings({ ignorePatterns: [], maxFileSizeMB: 10 });
-        await f.internals.applyRemoteChanges(snapshot.fileManifest);
+        await f.engine.applyRemoteChanges(snapshot.fileManifest);
         assert.deepEqual(
             f.disk.userFiles().get("a.bin"),
             bytes("NEW LOCAL DOCUMENT")
         );
-        f.internals.scheduler.phase = SyncPhase.Idle;
-        assert.equal(await f.internals.prepareNextUpload(), true);
+        assert.equal(await f.engine.prepareNextUpload(), true);
         const { pending } = f.database.state;
         assert(pending?.type === SyncEventType.Content);
         assert.notEqual(pending.documentId, "a");
@@ -519,7 +512,7 @@ test("delete/recreate after an uncertain application save does not reuse the del
     await f.disk.userWrite("renamed.md", bytes("SAME BYTES"));
     await f.syncer.syncLocallyCreatedFile("renamed.md");
     await f.syncer.reloadLocalState();
-    await f.internals.refreshLocalFiles();
+    await f.engine.refreshLocalFiles();
     assert.notEqual(f.database.findDocumentId("renamed.md"), "a");
     assert.deepEqual(f.disk.userFiles().get("renamed.md"), bytes("SAME BYTES"));
 });

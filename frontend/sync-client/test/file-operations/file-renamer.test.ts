@@ -6,7 +6,7 @@ import { Database, createEmptyDatabase } from "../../src/persistence/database";
 import type { ServerConfig } from "../../src/services/server-config";
 import { hash } from "../../src/utils/hash";
 import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
-import { FilePlanExecutor } from "../../src/file-operations/file-plan-executor";
+import { FileApplication } from "../../src/file-operations/file-application";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -26,7 +26,7 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         async () => undefined,
         async () => undefined
     );
-    const files = new FilePlanExecutor(disk, database, {} as ServerConfig);
+    const files = new FileApplication(disk, database, {} as ServerConfig);
     const renames: string[] = [];
     disk.boundary = (label): void => {
         if (label.startsWith("visible:rename:")) {

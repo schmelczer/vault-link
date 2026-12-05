@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createEmptyDatabase } from "../../src/persistence/database";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
-import { LocalEventType, type LocalEvent } from "../../src/sync-operations/local-events";
+import {
+    LocalEventType,
+    type LocalEvent
+} from "../../src/sync-operations/local-events";
 import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
 import { awaitAll } from "../../src/utils/await-all";
 
@@ -118,7 +121,104 @@ test("flush retries identity attribution after a failed state reload", async () 
     await assert.rejects(journal.record(event), /uncertain reload/);
     await journal.flush();
 
-    assert.deepEqual(event.identities, { a: "a.md" });
+    assert.equal(event.identities, undefined);
+    assert.deepEqual(journal.entries[0]?.identities, { a: "a.md" });
     assert.deepEqual(persisted.at(-1)?.[0]?.identities, { a: "a.md" });
     assert.deepEqual(state.actualFileManifest, { a: "a.md" });
+});
+
+test("queued notifications bind against earlier notifications before paths are reused", async () => {
+    const state = createEmptyDatabase("test");
+    state.lastSeenUpdateId = 0;
+    state.actualFileManifest.original = "a.md";
+    state.documents.original = { observedHash: "hash" };
+    const journal = new LocalEventJournal(
+        async () => structuredClone(state),
+        () => undefined,
+        { entries: [], save: async (): Promise<void> => undefined },
+        () => "replacement"
+    );
+    await awaitAll([
+        journal.record({
+            type: LocalEventType.Move,
+            oldPath: "a.md",
+            relativePath: "b.md",
+            changeId: "first"
+        }),
+        journal.record({
+            type: LocalEventType.Create,
+            path: "a.md",
+            changeId: "second"
+        }),
+        journal.record({
+            type: LocalEventType.Move,
+            oldPath: "b.md",
+            relativePath: "c.md",
+            changeId: "third"
+        })
+    ]);
+    assert.deepEqual(journal.entries[0]?.identities, { original: "a.md" });
+    const [, created] = journal.entries;
+    assert.equal(
+        created?.type === LocalEventType.Create && created.documentId,
+        "replacement"
+    );
+    assert.deepEqual(journal.entries[2]?.identities, { original: "b.md" });
+});
+
+test("retrying a notification save keeps the identity already allocated for that notification", async () => {
+    const state = createEmptyDatabase("test");
+    state.lastSeenUpdateId = 0;
+    let allocations = 0;
+    let saves = 0;
+    const journal = new LocalEventJournal(
+        async () => structuredClone(state),
+        () => undefined,
+        {
+            entries: [],
+            save: async (): Promise<void> => {
+                if (++saves === 1) {
+                    throw new Error("save failed");
+                }
+            }
+        },
+        () => `new-${++allocations}`
+    );
+    await assert.rejects(
+        journal.record({
+            type: LocalEventType.Create,
+            path: "a.md",
+            changeId: "create"
+        }),
+        /save failed/
+    );
+    await journal.flush();
+    assert.equal(allocations, 1);
+    const [created] = journal.entries;
+    assert.equal(
+        created?.type === LocalEventType.Create && created.documentId,
+        "new-1"
+    );
+});
+
+test("notifications before bootstrap stay unbound for first-contact identity adoption", async () => {
+    const state = createEmptyDatabase("test");
+    const journal = new LocalEventJournal(
+        async () => structuredClone(state),
+        () => undefined,
+        { entries: [], save: async (): Promise<void> => undefined },
+        () => {
+            throw new Error("Cannot allocate before bootstrap");
+        }
+    );
+    await journal.record({
+        type: LocalEventType.Create,
+        path: "a.md",
+        changeId: "create"
+    });
+    const [created] = journal.entries;
+    assert.equal(
+        created?.type === LocalEventType.Create && created.documentId,
+        undefined
+    );
 });

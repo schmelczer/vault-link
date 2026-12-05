@@ -7,7 +7,7 @@ import {
     type StoredDatabase
 } from "../sync-client/src/persistence/database";
 import { Settings } from "../sync-client/src/persistence/settings";
-import { FilePlanExecutor } from "../sync-client/src/file-operations/file-plan-executor";
+import { FileApplication } from "../sync-client/src/file-operations/file-application";
 import { Syncer } from "../sync-client/src/sync-operations/syncer";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import { Logger } from "../sync-client/src/tracing/logger";
@@ -51,7 +51,12 @@ async function fixture(syncIntervalMs: number | undefined) {
         const eventId = ++headEventId;
         versions.set(eventId, new Uint8Array(content));
         latest = head(eventId);
-        events.push({ eventId, requestId, type: SyncEventType.Content, document: latest });
+        events.push({
+            eventId,
+            requestId,
+            type: SyncEventType.Content,
+            document: latest
+        });
         return latest;
     };
     const batch = (after = 2): EventBatch =>
@@ -91,7 +96,10 @@ async function fixture(syncIntervalMs: number | undefined) {
     const initial = createEmptyDatabase("polling-test");
     initial.lastSeenUpdateId = 2;
     initial.actualFileManifest = { [documentId]: "note.bin" };
-    initial.parentFileManifest = { fileManifestId: 2, entries: { ...initial.actualFileManifest } };
+    initial.parentFileManifest = {
+        fileManifestId: 2,
+        entries: { ...initial.actualFileManifest }
+    };
     const hash = (await toHashedSnapshot({ content: bytes("base") })).hash;
     initial.documents[documentId] = {
         remote: latest,
@@ -123,17 +131,17 @@ async function fixture(syncIntervalMs: number | undefined) {
             (batch: EventBatch) => Promise<void>
         >()
     };
-    const syncer = new Syncer(
-        logger,
-        database,
-        settings,
-        service as SyncService,
-        websocket as unknown as WebSocketManager,
-        new FilePlanExecutor(disk.session(), database, config),
-        config,
-        new SyncHistory(logger),
-        new FixedSizeDocumentCache(0)
-    );
+    const syncer = new Syncer({
+        logger: logger,
+        database: database,
+        settings: settings,
+        service: service as SyncService,
+        websocket: websocket as unknown as WebSocketManager,
+        files: new FileApplication(disk.session(), database, config),
+        serverConfig: config,
+        history: new SyncHistory(logger),
+        contentCache: new FixedSizeDocumentCache(0)
+    });
     return {
         disk,
         database,

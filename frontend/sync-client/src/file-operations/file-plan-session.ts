@@ -1,50 +1,38 @@
+import { v4 as uuid } from "uuid";
 import type {
     DocumentId,
-    RelativePath,
-    StoredDatabase
+    FileState,
+    RelativePath
 } from "../persistence/database";
-import { replayLocalEventIntoState } from "../sync-operations/local-events";
+import {
+    applyLocalEvent,
+    bindLocalEvent
+} from "../sync-operations/local-events";
 import type { LocalEventJournal } from "../sync-operations/local-event-journal";
-import type { PlannedContentWrite } from "./file-plan-executor";
+import type { PlannedContentWrite } from "./file-plan";
 
-/**
- * Tracks one file manifest plan and the identities of files it has moved or written.
- * The accepted local-event revision stays fixed until mutations start. Afterward,
- * host events are incorporated into both states between documents before advancing it.
- * Events arriving inside a document operation invalidate captured paths. Completed
- * filesystem mutations remain available for the executor to save before retrying.
- */
+// current tracks physical identities; result records successful application outcomes.
 export class FilePlanSession {
     public readonly affectedPaths = new Set<RelativePath>();
     private mutationsStarted = false;
-    private acceptedLocalEventRevision: number;
 
     public constructor(
-        public readonly current: StoredDatabase,
-        public readonly planned: StoredDatabase,
-
-        // Library content updates by document ID, with optional merge bases.
-        public readonly plannedWrites: Partial<
-            Record<DocumentId, PlannedContentWrite>
+        public readonly current: FileState,
+        public readonly result: FileState,
+        public readonly plannedWrites: Readonly<
+            Partial<Record<DocumentId, PlannedContentWrite>>
         >,
-
-        // Host-reported creates, moves and deletes, including events arriving during execution.
         private readonly localEvents: LocalEventJournal,
-
-        // Captured before preparing the target state and downloading its content.
-        planningLocalEventRevision: number,
-
+        private localEventRevision: number,
         private readonly isProtectedPath: (path: RelativePath) => boolean
-    ) {
-        this.acceptedLocalEventRevision = planningLocalEventRevision;
-    }
+    ) {}
 
     public get hasMutations(): boolean {
         return this.mutationsStarted;
     }
 
     public abortIfStale(): void {
-        this.localEvents.assertRevision(this.acceptedLocalEventRevision);
+        this.localEvents.assertRevision(this.localEventRevision);
     }
 
     public beforeFileMutation(): void {
@@ -52,20 +40,40 @@ export class FilePlanSession {
         this.mutationsStarted = true;
     }
 
-    /** Update current and planned metadata for local filesystem changes that already happened. */
+    // Between complete documents, preserve host changes in the incorporation result.
     public async incorporateLocalEvents(): Promise<void> {
-        const batch = await this.localEvents.readBatchAfter(this.planned);
+        const batch = await this.localEvents.readBatchAfter(this.result);
         if (!this.mutationsStarted) {
             this.abortIfStale();
         }
 
         for (const event of batch.events) {
-            for (const state of [this.current, this.planned]) {
-                replayLocalEventIntoState(state, event, this.isProtectedPath);
-                state.lastAppliedLocalChangeId = event.changeId;
-            }
+            const bound = bindLocalEvent(this.current, event, uuid);
+            Object.assign(
+                this.current,
+                applyLocalEvent(this.current, bound, this.isProtectedPath)
+            );
+            Object.assign(
+                this.result,
+                applyLocalEvent(this.result, bound, this.isProtectedPath)
+            );
+            this.current.lastAppliedLocalChangeId = event.changeId;
+            this.result.lastAppliedLocalChangeId = event.changeId;
         }
 
-        this.acceptedLocalEventRevision = batch.revision;
+        this.localEventRevision = batch.revision;
+    }
+
+    // On interruption, replay into physical identities once and discard the target.
+    public async incorporateInterruptedEvents(): Promise<void> {
+        const batch = await this.localEvents.readBatchAfter(this.current);
+        for (const event of batch.events) {
+            const bound = bindLocalEvent(this.current, event, uuid);
+            Object.assign(
+                this.current,
+                applyLocalEvent(this.current, bound, this.isProtectedPath)
+            );
+            this.current.lastAppliedLocalChangeId = event.changeId;
+        }
     }
 }

@@ -1,9 +1,16 @@
-import type { RelativePath, StoredDatabase } from "../persistence/database";
+import { v4 as uuid } from "uuid";
+import type {
+    DocumentId,
+    FileState,
+    RelativePath,
+    StoredDatabase
+} from "../persistence/database";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 import {
     LocalEventType,
     getPendingLocalEvents,
-    replayLocalEventIntoState,
+    applyLocalEvent,
+    bindLocalEvent,
     type LocalEvent
 } from "./local-events";
 
@@ -21,9 +28,12 @@ export class LocalEventJournal {
     private notificationSaveFailed = false;
 
     public constructor(
-        private readonly readWorkingIdentityState: () => Promise<StoredDatabase>,
+        private readonly readWorkingIdentityState: () => Promise<
+            FileState & Pick<StoredDatabase, "lastSeenUpdateId">
+        >,
         private readonly onEvent: () => void,
-        private readonly storage: LocalEventStorage
+        private readonly storage: LocalEventStorage,
+        private readonly createId: () => DocumentId = uuid
     ) {
         this.entries = storage.entries;
     }
@@ -40,7 +50,9 @@ export class LocalEventJournal {
     }
 
     /** Read attributed, persisted events and their revision as one stable batch. */
-    public async readBatchAfter(state: StoredDatabase): Promise<{
+    public async readBatchAfter(
+        state: Pick<FileState, "lastAppliedLocalChangeId">
+    ): Promise<{
         events: readonly LocalEvent[];
         revision: number;
     }> {
@@ -72,6 +84,7 @@ export class LocalEventJournal {
     }
 
     public async record(event: LocalEvent): Promise<void> {
+        const recorded = structuredClone(event);
         this.currentRevision++;
         if (event.type === LocalEventType.Move) {
             this.pendingPaths.add(event.oldPath);
@@ -81,9 +94,9 @@ export class LocalEventJournal {
         }
 
         const previous = [...this.entries];
-        this.entries.push(event);
+        this.entries.push(recorded);
         const saving = this.notificationSaving.then(async () => {
-            await this.captureLocalEventIdentities(event, previous);
+            await this.captureLocalEventIdentities(recorded, previous);
             await this.storage.save(structuredClone(this.entries));
             this.notificationSaveFailed = false;
         });
@@ -99,19 +112,6 @@ export class LocalEventJournal {
 
     public async flush(): Promise<void> {
         await this.flushLatest();
-    }
-
-    /** @deprecated Capture revision explicitly before planning. */
-    public checkpoint(): () => void {
-        const { revision } = this;
-        return () => {
-            this.assertRevision(revision);
-        };
-    }
-
-    /** @deprecated Compatibility for callers outside sync-client. */
-    public async saveRemainingChanges(): Promise<void> {
-        await this.saveRemainingEvents();
     }
 
     private async flushLatest(): Promise<number> {
@@ -149,10 +149,13 @@ export class LocalEventJournal {
             return;
         }
 
+        let projection: FileState = state;
         for (const pending of getPendingLocalEvents(state, previous)) {
-            replayLocalEventIntoState(state, pending, () => false);
+            const bound = bindLocalEvent(projection, pending, this.createId);
+            Object.assign(pending, bound);
+            projection = applyLocalEvent(projection, bound, () => false);
         }
 
-        replayLocalEventIntoState(state, event, () => false);
+        Object.assign(event, bindLocalEvent(projection, event, this.createId));
     }
 }

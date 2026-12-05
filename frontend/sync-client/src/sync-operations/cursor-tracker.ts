@@ -65,7 +65,7 @@ export class CursorTracker {
         });
         this.webSocketManager.onRemoteCursorsUpdateReceived.add(
             async (clientCursors) => {
-                const sessionRevision = this.sessionRevision;
+                const { sessionRevision } = this;
                 await this.updateLock.withLock(async () => {
                     if (sessionRevision !== this.sessionRevision) {
                         return;
@@ -102,7 +102,7 @@ export class CursorTracker {
         );
 
         fileChanges.add(async (relativePath) => {
-            const sessionRevision = this.sessionRevision;
+            const { sessionRevision } = this;
             await this.publishLocalCursors(true);
             const cursors = await this.updateLock.withLock(async () => {
                 if (sessionRevision !== this.sessionRevision) {
@@ -115,7 +115,7 @@ export class CursorTracker {
                             (document) =>
                                 document.relative_path === relativePath ||
                                 this.database.state.actualFileManifest[
-                                document.document_id
+                                    document.document_id
                                 ] === relativePath
                         )
                     ) {
@@ -151,7 +151,7 @@ export class CursorTracker {
     }
 
     private async publishLocalCursors(force: boolean): Promise<void> {
-        const sessionRevision = this.sessionRevision;
+        const { sessionRevision } = this;
         await this.sendLock.withLock(async () => {
             if (sessionRevision !== this.sessionRevision) {
                 return;
@@ -253,8 +253,9 @@ export class CursorTracker {
                     (document) => ({
                         ...document,
                         relative_path:
-                            this.database.state.actualFileManifest[document.document_id] ??
-                            document.relative_path
+                            this.database.state.actualFileManifest[
+                                document.document_id
+                            ] ?? document.relative_path
                     })
                 ),
                 isOutdated:
@@ -295,7 +296,8 @@ export class CursorTracker {
             return DocumentUpToDateness.Prior;
         }
 
-        const path = this.database.state.actualFileManifest[document.document_id];
+        const path =
+            this.database.state.actualFileManifest[document.document_id];
         if (path === undefined) {
             return DocumentUpToDateness.Later;
         }

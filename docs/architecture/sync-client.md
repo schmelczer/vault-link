@@ -1,230 +1,194 @@
 # Sync client architecture
 
-`sync-client` is built around **one serialized reconciliation loop**, coordinated by
-[`Syncer`](../../frontend/sync-client/src/sync-operations/syncer.ts). It combines the
-current files on disk, saved sync state, and newly fetched remote state; applies
-the resulting local changes; then uploads outstanding local differences.
+The client has one serialized reconciliation loop. `SyncClient` wires adapters;
+`Syncer` handles host wakeups and lifecycle; `SyncScheduler` owns attempts and timers;
+`SyncEngine` orders observations, decisions, filesystem application, and commits.
+An editor or host callback can still change files during any awaited operation.
 
-This overview comes from the TypeScript implementation, reviewed on 2026-09-27.
-It covers client syncing and the endpoints it calls.
+## A 30-minute review
 
-[`SyncClient`](../../frontend/sync-client/src/sync-client.ts) is the public entry
-point. It wires everything together using injected filesystem, persistence, HTTP,
-and WebSocket implementations. It also manages startup, settings changes, reset,
-and shutdown.
+Read the named contracts and functions first; follow their tests when checking a
+rule. Paths below link directly to the implementation.
 
-The normal flow looks like this:
+| Time | Read | Check |
+|---|---|---|
+| 0–4 min | [`FileState`, `StoredDatabase`, `DocumentState`, `Database.commit`](../../frontend/sync-client/src/persistence/database.ts), [`PendingRequest`](../../frontend/sync-client/src/persistence/requests.ts) | Distinguish local observations, remote incorporation bases, pending wire requests, and application receipts. |
+| 4–12 min | [`bindLocalEvent` / `applyLocalEvent`](../../frontend/sync-client/src/sync-operations/local-events.ts), [`reconstructLocalFiles`](../../frontend/sync-client/src/sync-operations/local-identities.ts), [`mergeFileManifests`](../../frontend/sync-client/src/sync-operations/file-manifest.ts), [`mergeContent`](../../frontend/sync-client/src/sync-operations/content.ts), [`content-plan.ts`](../../frontend/sync-client/src/sync-operations/content-plan.ts), [`applyUploadReply`](../../frontend/sync-client/src/sync-operations/upload-state.ts) | Inputs determine decisions without disk/network access; path and content bases have separate meanings. |
+| 12–18 min | [`SyncEngine.synchronizePass`, `applyRemoteChanges`, `prepareNextUpload`, `completePendingUpload`](../../frontend/sync-client/src/sync-operations/sync-engine.ts) | Exact pending requests finish before newer remote observations; the engine owns upload and scan commits. |
+| 18–25 min | [`FilePlan`](../../frontend/sync-client/src/file-operations/file-plan.ts), [`FileApplication`](../../frontend/sync-client/src/file-operations/file-application.ts), [`FilePlanExecutor.execute`](../../frontend/sync-client/src/file-operations/file-plan-executor.ts), [`FilePlanSession`](../../frontend/sync-client/src/file-operations/file-plan-session.ts) | Trace a swap, a host event during a move, a failed final save, and the next scan. |
+| 25–30 min | [`local-identities.test.ts`](../../frontend/sync-client/test/sync-operations/local-identities.test.ts), [`upload-state.test.ts`](../../frontend/sync-client/test/sync-operations/upload-state.test.ts), [`file-plan-executor.test.ts`](../../frontend/sync-client/test/file-operations/file-plan-executor.test.ts), [`correctness-regressions.test.ts`](../../frontend/test-support/correctness-regressions.test.ts) | Compare expected identities, bases, visible bytes, and cursors across the boundary cases. |
+
+## State and ownership
+
+| Saved field | Meaning |
+|---|---|
+| `parentFileManifest` | Last incorporated server manifest; base for path reconciliation. |
+| `actualFileManifest` | Local UUID → path map, including remote documents not yet materialized. |
+| `documents[id].base` | Incorporated content version/hash. A null version is a detached old-history hash, used only to classify surviving local edits. |
+| `documents[id].observedHash` | Last disk observation. Absent means unmaterialized; `""` means presence awaiting a scan. |
+| `documents[id].remote` | Remote content head still to incorporate, including deferred downloads. |
+| `documents[id].application` | Hash-only receipt: intended remote base and planned output hash, saved before filesystem writes. |
+| `excluded[id]` | Original server path base retained while protected; null means originally absent. |
+| `lastSeenUpdateId` | Incorporated remote event cursor. Absence requires a fresh snapshot. |
+| `lastAppliedLocalChangeId` | Saved local-event prefix already incorporated into identities. |
+| `pending` | Exact content or manifest request, plus any permanent rejection. Its payload may contain content bytes encoded for transport. |
+
+`FileState` contains file reconciliation metadata; `StoredDatabase` adds vault identity,
+remote cursor, and the pending request. Document metadata and application receipts
+store hashes and version references rather than content copies. Immutable in-memory
+snapshots own bytes and hashes; outgoing wire payloads encode snapshots or diffs.
+
+| Layer | Modules | Owns |
+|---|---|---|
+| Decisions | `local-events`, `local-identities`, `file-manifest`, `content-plan`, `content`, `upload-state`, `history-recovery`, `document-status` | New states, eligibility, merge outcomes, and reply transitions. IDs/policy facts are explicit inputs. |
+| Observation/materialization | `disk-inventory`, `scan`, `remote-changes`, `content-sync`, `upload-queue` | Disk/HTTP reads, complete event pagination, snapshot fetching, exact request creation/sending. |
+| Coordination | `sync-engine` | Commit ordering, rejection persistence, upload acknowledgements, history reporting, and recovery orchestration. |
+| File application | `file-application`, `file-plan-executor`, `file-plan-session`, `file-renamer` | Receipts and metadata commits around filesystem effects; working identities and execution outcomes. |
+| Lifecycle/transport | `sync-client`, `syncer`, `sync-scheduler`, `services/*`, `client-metadata-store` | Adapters, session cancellation, wakeups, timers, HTTP history checkpoints, and serialized shared-store saves. |
+
+`foldRemoteEventBatch` is the pure decision inside `remote-changes`; the surrounding
+reader performs HTTP. Similarly, `LocalFileScanner.scan()` returns an observation;
+the engine commits it before `acknowledgeScan()` consumes journal entries.
+
+## One pass
 
 ```mermaid
 flowchart TD
-    A["Local notifications · WebSocket hints · Poll/retry timer"] --> B["SyncScheduler"]
-    B --> C["Syncer"]
-    C --> D["Resolve any persisted upload"]
-    D --> E["Fetch and fold remote events"]
-    E --> F["Scan current local files"]
-    F --> G["Reconcile paths and content"]
-    G --> H["Apply filesystem changes, then save metadata"]
-    H --> I["Prepare and persist one upload"]
-    I --> J["Send upload and save acknowledgement"]
-    J --> E
+    Wake["Host / WebSocket / timer wake"] --> Schedule["Syncer + SyncScheduler"]
+    Schedule --> Pending["Resolve exact saved upload"]
+    Pending --> Read["Read and fold all remote pages"]
+    Read --> Scan["Scan disk; bind/replay local events; commit observations"]
+    Scan --> Decide["Reconcile paths; materialize content decisions"]
+    Decide --> Apply["Save hash receipts; apply files; commit outcome"]
+    Apply --> Prepare["Canonicalize paths; prepare one exact upload"]
+    Prepare --> Save["Check event revision; persist request"]
+    Save --> Send["Send; apply reply transition; commit"]
+    Send --> Pending
 ```
 
-The loop becomes idle when there is no upload or newly requested pass.
+Initialization fetches a coherent vault snapshot when there is no incorporated
+cursor. Normal passes resolve any saved upload first, then read remote history.
+[`RemoteHistoryReader`](../../frontend/sync-client/src/sync-operations/remote-changes.ts)
+validates contiguous pages and folds final manifest/content heads before applying
+anything to disk. Overlapping old events are ignored; gaps and incomplete pages
+fail. Pagination progress stays in memory, so a failed read restarts from the
+incorporated cursor. Intermediate remote edits already reverted are not applied.
 
-The central state is
-[`StoredDatabase`](../../frontend/sync-client/src/persistence/database.ts):
+A pass scans even with no new remote events. The engine composes pure path and
+content results into a target and writes; `FileApplication` packages their `FilePlan`.
+After application, the engine considers one upload.
+Content has priority over manifests. New membership waits for initial content
+acknowledgement. Sending an upload requests another pass; the loop becomes idle
+when no upload or additional wake remains.
 
-| Field | Meaning |
+## Policy rules
+
+**Identity and paths.** Documents have UUIDs independent of names. Logical events
+are bound to IDs before later reuse of paths; applying a bound event changes only
+metadata because the host operation already happened. A scan infers an unreported
+move only when one missing ID and one new file share a unique nonempty hash;
+otherwise it treats the change as deletion/creation. First contact may adopt an
+unoccupied remote ID at a matching portable path.
+
+For each UUID, including absence as deletion:
+
+```ts
+chosenPath = remotePath === basePath ? localPath : remotePath;
+```
+
+Resolve cross-document collisions afterward: protected occupants stay put;
+retained remote paths take priority; document-ID ordering breaks other ties.
+[`portable-path.ts`](../../frontend/sync-client/src/utils/portable-path.ts) allocates
+deterministic conflict names, including file/ancestor and Unicode/case aliases.
+Filename components fit within 255 UTF-8 bytes. Empty directories and modification
+times are not synchronized. Deletion follows the path decision even with local edits.
+
+**Content.** Equal hashes keep the same bytes. If one side equals the base, keep
+the changed side. Concurrent supported UTF-8 text without NUL bytes uses
+`reconcile-text`; first contact uses an empty ancestor. Concurrent binary or
+unmergeable changes take remote. Editor cursors are repositioned by text merging.
+The incorporated content base remains the remote snapshot even when merged local
+bytes differ and need uploading. Upload acknowledgements use the sent hash/entries,
+not whatever local files contain later. Cached text bases permit diff uploads;
+cache misses or excessive diff operation counts use snapshots.
+
+**Exclusions.** Ignored and oversized local occupants are not moved or overwritten.
+Retaining their original server path bases prevents exclusion from publishing a
+deletion or forgetting a deferred rename. Oversized remote content remains a
+metadata head until eligible. Missing unmaterialized downloads are not deletions.
+
+## Filesystem application and recovery
+
+`FilePlan` carries a target `FileState`, writes, and captured identity-event revision.
+The executor clones inputs into working identities and an execution result. It has
+no database/network dependency. The renamer clears destinations using no-replace
+moves, temporarily relocating eligible blockers to visible conflict names for swaps
+and cycles. Protected blockers remain; empty directories are pruned without recursively
+removing files. Content is reread before replacement; text merges inside the adapter's
+atomic updater against its latest bytes and cursors. Generated writes retain the
+original merge base and raw remote snapshot, so late edits are reconciled directly
+instead of merging an already merged replacement a second time.
+Working identities remain visible to event attribution through the final metadata save.
+
+Before any mutation, a new identity event invalidates the captured revision.
+After mutations begin, events between completed documents update physical working
+identities and the execution result; the input target stays unchanged. The session
+accepts that event batch's revision and continues. An event detected inside an
+operation interrupts execution; remaining events are incorporated into working
+identities and the remaining target is discarded. `FileApplication` saves that
+outcome with the previous remote cursor for rescan/replanning. Content-only hints
+wake scans without changing the identity-event revision.
+
+Before content effects, `FileApplication` saves a per-document application receipt
+containing the intended remote base version/hash and planned replacement hash.
+If effects finish but the final metadata save fails, the next eligible scan can
+recognize that exact output and incorporate its saved base without merging it again.
+The receipt contains no bytes or executable filesystem plan. A mismatch clears the
+receipt and returns to ordinary reconciliation; protected files retain it until
+readable. Post-planning edits, partial writes, or uncertain identities can prevent
+recognition. These cases remain best effort; text merge replay is not assumed to
+be generally idempotent.
+
+Metadata persistence is atomic full-record replacement. A failed save requires
+reloading the stored old/new record before another commit. Files and metadata do
+not form a global transaction: interruption can leave partial effects, visible
+conflict files, or partial content. There is no persisted whole-vault plan, recovery
+payload staging area, or user-file flush protocol. Power loss can lose bytes or
+rename identity. Scans reconcile current disk contents rather than finishing old
+filesystem intentions.
+
+## Invariants to check
+
+| Invariant | Enforcement boundary |
 |---|---|
-| `fileManifest` | Last incorporated server manifest. Serves as the base for comparing path changes. |
-| `local` | Current document ID → path mapping, including files awaiting upload or download. |
-| `documents[id].base` | Content version and hash last incorporated for that document. |
-| `documents[id].observedHash` | Last observed local content hash. Absent means it has not been materialized locally; `""` marks presence awaiting scanning. |
-| `documents[id].remote` | Remote content version still needing incorporation, including deferred downloads. |
-| `lastSeenUpdateId` | Last incorporated event cursor. |
-| `pending` | One exact outgoing request, persisted until its result is handled. |
-| `excluded` | Saved original server paths for excluded documents, preserving reconciliation information while they are ignored or oversized. |
+| Only one attempt runs per client. | `SyncScheduler` owns the active promise and coalesces wakes. |
+| Unknown upload outcomes precede newer bases. | `SyncEngine.synchronizePass()` resolves `pending` before remote reads. |
+| Requests are exact and durable before sending. | `prepareNextUpload()` returns a request; engine checks revision and commits it. |
+| Later local work survives acknowledgements. | `applyUploadReply()` advances bases from the paired sent request. |
+| No partial history is incorporated. | Reader validates/folds all pages before returning. |
+| Identity events cannot silently retarget stale effects. | Revision checks guard scanning, request preparation, and mutations; interrupted outcomes retain the old cursor. |
+| Events are consumed only after identities are durable. | Engine commits scan result before journal acknowledgement. |
+| A known completed output need not merge twice. | Saved application hash plus matching identified disk observation. |
+| Exclusion is not a remote deletion. | Retained path bases, protected occupants, and upload manifest construction. |
 
-There are **two separate three-way comparisons**: paths use the saved manifest as
-their base; content uses each document's saved version/hash. A rename can therefore
-preserve document identity and content history.
+## Failures and changed server history
 
-Here is how the components fit into a sync attempt.
+Transient failures use the retry timer. Authentication, protocol-version, and
+permanent failures block automatic retries. A rejected upload retains its exact
+request and message across restarts; local edits alone do not clear it. Reset or
+settings changes permit retry. `waitUntilFinished()` reports the attempt failure.
+Polling is opt-in (`syncIntervalMs > 0`); WebSocket messages are wake hints only.
 
-1. **Schedule work and bootstrap if necessary.**
+HTTP history checkpoints identify server event incarnations independently of numeric
+versions. On mismatch, the engine scans and saves a history reset before releasing
+the old checkpoint. [`recoverHistoryState`](../../frontend/sync-client/src/sync-operations/history-recovery.ts)
+drops old requests, receipts, and versions. Clean survivors retain detached hashes;
+unsent edits become separate local documents, with conflict names where necessary.
+Protected files defer classification until eligible. Recovery then bootstraps from
+the restored snapshot.
 
-   [`SyncScheduler`](../../frontend/sync-client/src/sync-operations/sync-scheduler.ts)
-   ensures only one attempt runs at a time. Notifications received during a pass
-   request another pass and are coalesced.
-
-   Triggers include local changes, WebSocket `vaultChanged` messages, WebSocket
-   connection changes, and configured polling/retry timers.
-
-   At the beginning, `Syncer` reloads uncertain saved state and obtains cached
-   server configuration. If `lastSeenUpdateId` is absent, it fetches a vault snapshot
-   and reconciles it with local files. Once initialized, it enables the WebSocket
-   connection.
-
-2. **Resolve a pending upload, then gather remote changes.**
-
-   A saved request is completed **before fetching newer events**. Otherwise, an
-   upload that succeeded before a connection failure could be mistaken for a
-   competing remote edit.
-
-   [`RemoteHistoryReader.read()`](../../frontend/sync-client/src/sync-operations/remote-changes.ts)
-   fetches all event pages, validates continuity, and folds them into the latest
-   manifest and latest content head per document. Files are reconciled against
-   that combined result.
-
-3. **Scan disk and reconstruct local state.**
-
-   [`LocalFileScanner.scan()`](../../frontend/sync-client/src/sync-operations/scan.ts) first
-   replays queued logical create/move/delete notifications using
-   [`replayLocalEventIntoState`](../../frontend/sync-client/src/sync-operations/local-events.ts).
-   It then enumerates files, checks exclusions and sizes, reads content, and
-   computes hashes.
-
-   Explicit notifications preserve document identities. Without a notification,
-   the scan infers a rename only when a missing file and a newly discovered file
-   have a unique matching, nonempty content hash.
-
-   Content edit notifications simply wake the loop; the scan reads the actual
-   bytes. Scanning happens even when the remote event batch is empty.
-
-4. **Reconcile paths and plan content writes.**
-
-   [`reconcileFileManifest`](../../frontend/sync-client/src/sync-operations/file-manifest.ts)
-   compares the previous server paths, local paths, and incoming server paths. Its
-   underlying rule per document is:
-
-   ```ts
-   chosenPath = remotePath === basePath ? localPath : remotePath;
-   ```
-
-   So a local rename/deletion survives when the remote path is unchanged; a changed
-   remote path wins otherwise. Path collisions get deterministic conflict names.
-   Exclusion handling preserves protected local occupants and their original
-   comparison bases.
-
-   [`ContentSync.planDownload`](../../frontend/sync-client/src/sync-operations/content-sync.ts)
-   then considers each resulting document. It obtains missing metadata, fetches
-   the required base and remote content versions, reads local content, and prepares
-   any necessary write.
-
-   [`mergeContent`](../../frontend/sync-client/src/sync-operations/content.ts) keeps
-   the changed side when the other matches the base. Concurrent edits to supported
-   text are merged with `reconcile-text`; concurrent unmergeable content takes the
-   remote version. With no shared base, text merging uses an empty parent.
-
-   After reconciliation, the document's `base` describes the remote version. If the
-   merged local content differs from it, that difference remains eligible for
-   upload.
-
-5. **Apply the plan to disk, then save metadata.**
-
-   [`FilePlanExecutor.executeFilePlan`](../../frontend/sync-client/src/file-operations/file-plan-executor.ts)
-   performs deletions, renames, and content writes through the filesystem adapter.
-   [`FileRenamer`](../../frontend/sync-client/src/file-operations/file-renamer.ts)
-   handles occupied destinations, directory collisions, and temporary
-   relocations needed for rename swaps. Destination errors propagate without
-   substituting a recovery filename.
-
-   Callers capture
-   [`LocalEventJournal.revision`](../../frontend/sync-client/src/sync-operations/local-event-journal.ts)
-   before preparing the target metadata and content writes, then pass the journal
-   and captured revision to
-   `executeFilePlan(next, writes, localEvents, planningLocalEventRevision)`.
-   A create/delete/move notification arriving during planning invalidates that
-   revision and rejects the plan. Content-only notifications wake sync without
-   invalidating the check. Plans without content writes pass `{}` for `writes`.
-
-   [`FilePlanSession`](../../frontend/sync-client/src/file-operations/file-plan-session.ts)
-   tracks one `executeFilePlan` call, shared by `FilePlanExecutor` and `FileRenamer`. Its
-   `current` state follows the document identities as files move; `planned` is the
-   metadata to commit after the batch. Both maps remain mutable during the session.
-   The session also carries content writes and affected paths. Its lifecycle is:
-
-   - `abortIfStale()` rejects new identity notifications before mutations begin.
-     The captured revision covers both the preceding planning work and session
-     preparation up to the first mutation.
-   - `beforeFileMutation()` validates immediately before the first file mutation
-     and switches the session to replaying notifications. Call it before every
-     write, delete, rename, or collision removal, including before updating
-     `current` for an imminent move or write. Later calls reject any notifications
-     not yet replayed between documents. Creating
-     empty parent directories alone does not cross this boundary.
-   - `incorporateLocalEvents()` flushes notifications between documents and before the
-     metadata commit. Before mutations begin, new notifications cause a retry;
-     afterward, they are replayed into both maps using captured document identities.
-     A notification detected inside an operation interrupts the batch. The caller
-     saves its completed operations and replayed identities with the previous
-     event cursor, so the next pass replays every unapplied remote event.
-
-   For example, renaming `a.md` to `notes.md` in Obsidian while sync downloads a
-   remote update invalidates the plan before its first mutation. Sync catches
-   `LocalChangesDuringReconciliation` and schedules a fresh pass. If the rename
-   arrives after sync has started a rename swap, the session instead incorporates
-   it into the working maps so the remaining operations retain the right identities.
-
-   In the production adapters, Obsidian logical renames generate identity
-   notifications. Obsidian create/delete/modify events and CLI watcher events only
-   wake a scan. Explicit create/delete API calls also invalidate checkpoints.
-   The same retry exception covers a file disappearing during server-history
-   recovery or an edit invalidating a temporary hash-only base during subsequent
-   download planning.
-
-   Content is reread before replacement. For supported text, the adapter's
-   `atomicUpdateText` merges against the latest bytes, covering edits made after
-   planning.
-
-   Filesystem changes happen before the final metadata commit. An interruption can
-   leave partial filesystem progress; a later scan reconciles what is actually
-   present.
-
-6. **Persist and send the next upload.**
-
-   [`UploadQueue`](../../frontend/sync-client/src/sync-operations/upload-queue.ts)
-   selects **one request at a time**. Changed content takes priority over manifest
-   changes. A newly created document enters the uploaded manifest only after its
-   initial content has been acknowledged.
-
-   The request ID, parent version, and exact payload are persisted before sending.
-   Text can use a diff when the parent content is available in the memory cache;
-   otherwise the payload is a snapshot.
-
-   An accepted response updates the saved base and clears `pending`. A `StaleBase`
-   response goes through reconciliation, clears the old request as part of that
-   application, and allows a new request to be prepared. Sending an upload requests
-   another pass through the loop.
-
-Network calls are centralized in
-[`SyncService`](../../frontend/sync-client/src/services/sync-service.ts), with
-WebSocket setup in
-[`WebSocketManager`](../../frontend/sync-client/src/services/websocket-manager.ts).
-All paths below are relative to **`/vaults/{vaultName}`**:
-
-| Client operation | Endpoint |
-|---|---|
-| Load configuration/check connection | `GET /config` |
-| Bootstrap or recover from changed history | `GET /vault-snapshot` |
-| Fetch remote events, including subsequent pages | `GET /events-since?after={cursor}` |
-| Obtain a missing document head | `GET /documents/{id}/metadata` |
-| Fetch base or remote content | `GET /documents/{id}/versions/{version}/content` |
-| Upload content | `PUT /documents/{id}` |
-| Upload paths/membership | `PUT /file-manifest` |
-| Receive sync wakeups | WebSocket `/ws` |
-
-Persistence and recovery support this loop. `Database` commits complete metadata
-snapshots, while
-[`ClientMetadataStore`](../../frontend/sync-client/src/persistence/client-metadata-store.ts)
-serializes updates to the shared persistence record. The
-[`notification queue`](../../frontend/sync-client/src/sync-operations/local-change-queue.ts)
-is saved separately within that record; `lastAppliedLocalChangeId` prevents
-replaying notifications already incorporated into the database.
-
-Transient failures use the retry timer. Authentication, API compatibility, and
-permanent errors block automatic retries. A permanently rejected upload retains
-its exact request until an explicit reset or settings change retries it. If the
-transport detects changed server history, `Syncer` rebuilds its state, preserves
-local work—including assigning new identities to edited previously synced
-documents—and bootstraps again.
+The [package README](../../frontend/sync-client/README.md) lists validation commands;
+the [shared harness guide](../../frontend/test-support/README.md) maps interruption,
+restart, protocol, and production-adapter suites. Adapters must provide complete
+scans and coherent reads, reject unsafe file types/paths, and suppress logical events
+from engine writes. The client does not coordinate separate vault-writing processes.

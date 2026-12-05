@@ -13,7 +13,7 @@ import {
     type SyncSettings
 } from "./persistence/settings";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
-import { FilePlanExecutor } from "./file-operations/file-plan-executor";
+import { FileApplication } from "./file-operations/file-application";
 import { LocalEventJournal } from "./sync-operations/local-event-journal";
 import { Logger, LogLevel } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
@@ -177,7 +177,7 @@ export class SyncClient {
 
         const notifier = new EventListeners<(path: RelativePath) => unknown>();
 
-        const files = new FilePlanExecutor(
+        const files = new FileApplication(
             fs,
             database,
             serverConfig,
@@ -220,7 +220,7 @@ export class SyncClient {
             settings.getSettings().diffCacheSizeMB * 1024 * 1024
         );
 
-        const syncer: Syncer = new Syncer(
+        const syncer: Syncer = new Syncer({
             logger,
             database,
             settings,
@@ -230,8 +230,8 @@ export class SyncClient {
             serverConfig,
             history,
             contentCache,
-            localEvents
-        );
+            localEvents: localEvents
+        });
 
         const cursors = new CursorTracker(database, websocket, fs, notifier);
 

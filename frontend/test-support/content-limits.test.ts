@@ -85,7 +85,7 @@ test("highly fragmented local edits use a snapshot within the server operation b
         i % 2 ? `changed${i}` : `word${i}`
     ).join(" ");
     f.contentCache.put(1, bytes(original));
-    const request = await f.internals.content.createUploadPayload(
+    const request = await f.engine.content.createUploadPayload(
         "a.md",
         1,
         await toHashedSnapshot({ content: bytes(edited) })

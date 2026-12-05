@@ -1,7 +1,6 @@
 import { SyncEventType } from "../services/protocol-types";
 import type { VaultSnapshot } from "../services/types/VaultSnapshot";
 import type {
-    Database,
     DocumentId,
     ContentHead,
     VaultUpdateId
@@ -10,7 +9,6 @@ import type { SyncService } from "../services/sync-service";
 import type { EventBatch } from "../services/types/EventBatch";
 import type { FileManifest } from "../services/types/FileManifest";
 import { PermanentSyncError } from "../errors/errors";
-import { selectContentHead } from "./content-sync";
 
 export interface RemoteChanges {
     manifest: FileManifest;
@@ -18,87 +16,76 @@ export interface RemoteChanges {
     heads: Record<DocumentId, ContentHead>;
 }
 
-// Fetch and validate the complete event stream before applying any changes.
-export class RemoteHistoryReader {
-    public constructor(
-        private readonly database: Database,
-        private readonly service: Pick<SyncService, "getEvents">
-    ) {}
+/** Validate one page and fold its final remote state without changing either input. */
+export function foldRemoteEventBatch(
+    previous: RemoteChanges,
+    batch: EventBatch
+): RemoteChanges {
+    const next = structuredClone(previous);
+    for (const event of batch.events) {
+        // Repeated events and overlapping pages do not reapply older state.
+        if (event.eventId <= next.cursor) {
+            continue;
+        }
 
-    /** Read from the incorporated cursor, optionally starting with a fetched page. */
-    public async read(firstBatch?: EventBatch): Promise<RemoteChanges> {
-        const database = this.database.state;
-        let cursor = database.lastSeenUpdateId;
-        if (cursor === undefined) {
-            throw new Error(
-                "Cannot fetch events before initializing the vault snapshot"
+        if (event.eventId !== next.cursor + 1) {
+            throw new PermanentSyncError(
+                "Non-contiguous event history; refusing to skip changes"
             );
         }
 
-        let batch = firstBatch ?? (await this.service.getEvents(cursor));
-        let manifest = database.parentFileManifest;
-        const heads: Record<DocumentId, ContentHead> = {};
-        for (const [id, doc] of Object.entries(database.documents)) {
-            if (doc.remote) {
-                heads[id] = doc.remote;
-            }
-        }
-
-        // Fold every page before touching local files. If fetching is interrupted,
-        // discard this work and retry from the last committed cursor.
-        for (;;) {
-            const after = cursor;
-            for (const event of batch.events) {
-                if (event.eventId <= cursor) {
-                    continue;
-                }
-
-                if (event.eventId !== cursor + 1) {
-                    throw new PermanentSyncError(
-                        "Non-contiguous event history; refusing to skip changes"
-                    );
-                }
-
-                cursor = event.eventId;
-                if (event.type === SyncEventType.FileManifest) {
-                    if (
-                        event.fileManifest.fileManifestId >
-                        manifest.fileManifestId
-                    ) {
-                        manifest = event.fileManifest;
-                    }
-                } else {
-                    const previous = heads[event.document.documentId];
-                    if (
-                        previous === undefined ||
-                        previous.vaultUpdateId < event.document.vaultUpdateId
-                    ) {
-                        heads[event.document.documentId] = selectContentHead(
-                            event.document
-                        );
-                    }
-                }
-            }
-
-            const end = batch.endEventId;
+        next.cursor = event.eventId;
+        if (event.type === SyncEventType.FileManifest) {
             if (
-                end !== cursor ||
-                end > batch.headEventId ||
-                (end === after && end < batch.headEventId)
+                event.fileManifest.fileManifestId > next.manifest.fileManifestId
             ) {
-                throw new PermanentSyncError("Incomplete event batch");
+                next.manifest = structuredClone(event.fileManifest);
             }
-
-            if (end === batch.headEventId) {
-                break;
+        } else {
+            const { documentId, vaultUpdateId, contentSize } = event.document;
+            const current = next.heads[documentId];
+            if (
+                current === undefined ||
+                current.vaultUpdateId < vaultUpdateId
+            ) {
+                // Persist only version metadata, never transport content or cursors.
+                next.heads[documentId] = { vaultUpdateId, contentSize };
             }
-
-            batch = await this.service.getEvents(cursor);
         }
+    }
 
-        // Three-way merging compares snapshots. Replaying intermediate remote
-        // edits can discard a local edit even when the remote ends at its base.
-        return { manifest, cursor, heads };
+    if (
+        batch.endEventId !== next.cursor ||
+        batch.endEventId > batch.headEventId ||
+        (next.cursor === previous.cursor && next.cursor < batch.headEventId)
+    ) {
+        throw new PermanentSyncError("Incomplete event batch");
+    }
+
+    return next;
+}
+
+// Fetch all pages before exposing the final state to local reconciliation.
+export class RemoteHistoryReader {
+    public constructor(
+        private readonly service: Pick<SyncService, "getEvents">
+    ) {}
+
+    /** A failed fetch leaves the supplied incorporated snapshot unchanged. */
+    public async read(
+        initial: RemoteChanges,
+        firstBatch?: EventBatch
+    ): Promise<RemoteChanges> {
+        let remote = initial;
+        let batch = firstBatch ?? (await this.service.getEvents(remote.cursor));
+        for (;;) {
+            remote = foldRemoteEventBatch(remote, batch);
+            if (remote.cursor === batch.headEventId) {
+                return remote;
+            }
+
+            batch = await this.service.getEvents(remote.cursor);
+        }
     }
 }
 

@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ClientPersistence } from "./client-persistence";
-import { LocalChangeType, type StoredClient } from "sync-client";
+import { LocalEventType, type StoredClient } from "sync-client";
 
 test("CLI persistence retains the whole record and reports unreadable metadata", async (t) => {
     const directory = await fs.mkdtemp(
@@ -26,7 +26,11 @@ test("CLI persistence retains the whole record and reports unreadable metadata",
             lastSeenUpdateId: 12
         },
         localChanges: [
-            { type: LocalChangeType.Delete, path: "removed.md", changeId: "queued" }
+            {
+                type: LocalEventType.Delete,
+                path: "removed.md",
+                changeId: "queued"
+            }
         ],
         localChangesVaultKey: "vault",
         historyCheckpoint: { vaultKey: "vault", checkpoint: "12:incarnation" }
@@ -58,7 +62,13 @@ for (const afterReplacement of [false, true]) {
         };
         const next: StoredClient = {
             ...old,
-            localChanges: [{ type: LocalChangeType.Delete, path: "note.md", changeId: "new" }]
+            localChanges: [
+                {
+                    type: LocalEventType.Delete,
+                    path: "note.md",
+                    changeId: "new"
+                }
+            ]
         };
         await store.save(old);
         const rename = fs.rename;

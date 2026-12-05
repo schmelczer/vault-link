@@ -3,40 +3,33 @@ import type { FileSystemOperations } from "./filesystem-operations";
 import { FilePlanSession } from "./file-plan-session";
 import type { LocalEventJournal } from "../sync-operations/local-event-journal";
 import type {
-    Database,
     DocumentId,
-    StoredDatabase,
+    FileState,
     RelativePath
 } from "../persistence/database";
-import {
-    toHashedSnapshot,
-    type FileSnapshot,
-    type HashedSnapshot
-} from "../snapshot";
+import { toHashedSnapshot, type FileSnapshot } from "../snapshot";
 import { isInternalPath } from "../utils/portable-path";
 import { FileRenamer } from "./file-renamer";
 import { mergeContent } from "../sync-operations/content";
 import { hash } from "../utils/hash";
 import { createTextMerger } from "../utils/text-merge";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
-import type { ServerConfig } from "../services/server-config";
+import { cloneFileState } from "../persistence/database";
+import type {
+    FilePlan,
+    FileExecutionResult,
+    PlannedContentWrite
+} from "./file-plan";
 
-export interface PlannedContentWrite {
-    // Local content observed during planning, used to merge edits arriving afterward.
-    expected?: HashedSnapshot;
-    // Desired content after reconciliation; it may already include local edits.
-    replacement: HashedSnapshot;
-}
-
-// Apply files first, then save metadata because repeating a content merge is more or less idempotent: reconcile(p, a, a) == a is mostly true
 export class FilePlanExecutor {
     private activeSession?: FilePlanSession;
+    // Keep attribution current while the caller resumes and commits the outcome.
+    private completedFiles?: FileState;
     private readonly renamer: FileRenamer;
 
     public constructor(
         public readonly fs: FileSystemOperations,
-        private readonly database: Database,
-        private readonly serverConfig: ServerConfig,
+        private readonly mergeableExtensions: readonly string[],
 
         private readonly onPathsChanged: (
             paths: readonly RelativePath[]
@@ -50,74 +43,47 @@ export class FilePlanExecutor {
         this.renamer = new FileRenamer(fs, isProtectedFile);
     }
 
-    public async readSnapshot(
-        path: RelativePath
-    ): Promise<HashedSnapshot | undefined> {
-        const snapshot = await this.fs.read(path);
-        return snapshot && toHashedSnapshot(snapshot);
+    public get workingFiles(): FileState | undefined {
+        return this.activeSession?.current ?? this.completedFiles;
     }
 
-    public async listFilesRecursively(): Promise<RelativePath[]> {
-        return (await this.fs.listFilesRecursively()).filter(
-            (path) => !isInternalPath(path)
-        );
-    }
-
-    /** Snapshot identities for host events, including partially executed renames. */
-    public async readWorkingIdentityState(): Promise<StoredDatabase> {
-        if (this.activeSession === undefined) {
-            await this.database.reloadFromSave();
-        }
-
-        return structuredClone(
-            this.activeSession?.current ?? this.database.state
-        );
-    }
-
-    /** Execute a library file plan whose revision was captured before planning. */
-    public async executeFilePlan(
-        planned: StoredDatabase,
-        plannedWrites: Partial<Record<DocumentId, PlannedContentWrite>>,
-        localEvents: LocalEventJournal,
-        planningLocalEventRevision: number
-    ): Promise<void> {
+    public async execute(
+        plan: FilePlan,
+        current: FileState,
+        localEvents: LocalEventJournal
+    ): Promise<FileExecutionResult> {
+        this.completedFiles = undefined;
         await localEvents.flush();
-        const current = structuredClone(this.database.state);
-        const previousCursor = current.lastSeenUpdateId;
-        current.lastSeenUpdateId = planned.lastSeenUpdateId;
         const session = new FilePlanSession(
-            current,
-            planned,
-            plannedWrites,
+            cloneFileState(current),
+            cloneFileState(plan.target),
+            plan.writes,
             localEvents,
-            planningLocalEventRevision,
-            (path): boolean =>
-                isInternalPath(path) || this.isProtectedFile(path, 0)
+            plan.localEventRevision,
+            (path) => isInternalPath(path) || this.isProtectedFile(path, 0)
         );
         session.abortIfStale();
         this.activeSession = session;
-
         try {
             for (const id of new Set([
-                ...Object.keys(current.actualFileManifest),
-                ...Object.keys(planned.actualFileManifest)
+                ...Object.keys(session.current.actualFileManifest),
+                ...Object.keys(plan.target.actualFileManifest)
             ])) {
                 await session.incorporateLocalEvents();
-                await this.executeDocumentPlan(id, session);
+                await this.applyDocument(id, session);
             }
 
             await session.incorporateLocalEvents();
-            await this.database.commit(planned);
+            this.completedFiles = session.result;
+            return { type: "complete", files: session.result };
         } catch (error) {
             if (
                 error instanceof LocalChangesDuringReconciliation &&
                 session.hasMutations
             ) {
-                // Save only the operations that finished, including identities
-                // captured during partial swaps. Replay remote events on retry.
-                await session.incorporateLocalEvents();
-                current.lastSeenUpdateId = previousCursor;
-                await this.database.commit(current);
+                await session.incorporateInterruptedEvents();
+                this.completedFiles = session.current;
+                return { type: "interrupted", files: session.current, error };
             }
 
             throw error;
@@ -127,13 +93,13 @@ export class FilePlanExecutor {
         }
     }
 
-    private async executeDocumentPlan(
+    private async applyDocument(
         id: DocumentId,
         session: FilePlanSession
     ): Promise<void> {
         const {
             current,
-            planned,
+            result,
             plannedWrites,
             affectedPaths: paths
         } = session;
@@ -141,7 +107,7 @@ export class FilePlanExecutor {
             current.documents[id]?.observedHash !== undefined
                 ? current.actualFileManifest[id]
                 : undefined;
-        let to = planned.actualFileManifest[id];
+        let to = result.actualFileManifest[id];
         const plannedWrite = plannedWrites[id];
         if (!plannedWrite && (from === undefined || from === to)) {
             return;
@@ -152,16 +118,16 @@ export class FilePlanExecutor {
             const info = await this.fs.stat(from);
             session.abortIfStale();
             if (info?.kind !== FileKind.File) {
-                Reflect.deleteProperty(planned.actualFileManifest, id);
+                Reflect.deleteProperty(result.actualFileManifest, id);
                 return;
             }
 
             if (this.isProtectedFile(from, info.size)) {
-                planned.actualFileManifest[id] = from;
-                planned.documents[id] = structuredClone(
+                result.actualFileManifest[id] = from;
+                result.documents[id] = structuredClone(
                     current.documents[id] ?? {}
                 );
-                (planned.excluded ??= {})[id] =
+                (result.excluded ??= {})[id] =
                     current.parentFileManifest.entries[id] ?? null;
                 return;
             }
@@ -181,7 +147,7 @@ export class FilePlanExecutor {
 
         if (from !== to) {
             to = await this.renamer.ensureClearPath(session, id, to);
-            planned.actualFileManifest[id] = to;
+            result.actualFileManifest[id] = to;
             from =
                 current.documents[id]?.observedHash !== undefined
                     ? current.actualFileManifest[id]
@@ -200,14 +166,13 @@ export class FilePlanExecutor {
             const snapshot =
                 from === undefined ? undefined : await this.fs.read(to);
             if (from !== undefined && !snapshot) {
-                Reflect.deleteProperty(planned.actualFileManifest, id);
+                Reflect.deleteProperty(result.actualFileManifest, id);
                 return;
             }
 
-            const extensions = (await this.serverConfig.getConfig())
-                .mergeableFileExtensions;
+            const extensions = [...this.mergeableExtensions];
             const destination = to;
-            (planned.documents[id] ??= {}).observedHash =
+            (result.documents[id] ??= {}).observedHash =
                 await this.mergeAndWriteContent(
                     destination,
                     snapshot,
@@ -226,7 +191,7 @@ export class FilePlanExecutor {
 
         paths.add(to);
         current.actualFileManifest[id] = to;
-        current.documents[id] = structuredClone(planned.documents[id] ?? {});
+        current.documents[id] = structuredClone(result.documents[id] ?? {});
     }
 
     private async mergeAndWriteContent(
@@ -236,27 +201,32 @@ export class FilePlanExecutor {
         extensions: string[],
         beforeMutation: () => void
     ): Promise<string> {
-        const { replacement, expected: base } = plannedWrite;
-        const mergeText =
-            current && base
-                ? createTextMerger(path, base, current, replacement, extensions)
-                : undefined;
+        const { replacement, reconciliation } = plannedWrite;
+        const base = reconciliation
+            ? reconciliation.base
+            : plannedWrite.expected;
+        const incoming = reconciliation?.remote ?? replacement;
+        const canReconcile =
+            current !== undefined &&
+            (reconciliation !== undefined || base !== undefined);
+        const mergeText = canReconcile
+            ? createTextMerger(path, base, current, incoming, extensions)
+            : undefined;
         if (mergeText) {
             beforeMutation();
             const text = await this.fs.atomicUpdateText(path, mergeText);
             return hash(new TextEncoder().encode(text));
         }
 
-        const result =
-            current && base
-                ? await mergeContent(
-                    path,
-                    base,
-                    await toHashedSnapshot(current),
-                    replacement,
-                    extensions
-                )
-                : replacement;
+        const result = canReconcile
+            ? await mergeContent(
+                  path,
+                  base,
+                  await toHashedSnapshot(current),
+                  incoming,
+                  extensions
+              )
+            : replacement;
         beforeMutation();
         await this.fs.write(path, {
             content: result.content,

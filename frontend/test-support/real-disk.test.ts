@@ -4,8 +4,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { NodeFileSystemOperations } from "../local-client-cli/src/node-filesystem";
-import { Database, createEmptyDatabase } from "../sync-client/src/persistence/database";
-import { FilePlanExecutor } from "../sync-client/src/file-operations/file-plan-executor";
+import {
+    Database,
+    createEmptyDatabase
+} from "../sync-client/src/persistence/database";
+import { FileApplication } from "../sync-client/src/file-operations/file-application";
 import { LocalEventJournal } from "../sync-client/src/sync-operations/local-event-journal";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
@@ -100,22 +103,21 @@ test(
             }
             const initial = createEmptyDatabase("real");
             initial.actualFileManifest = { a: "a.md", b: "b.md" };
-            for (const [id, relative] of Object.entries(initial.actualFileManifest))
+            for (const [id, relative] of Object.entries(
+                initial.actualFileManifest
+            ))
                 initial.documents[id] = {
-
                     observedHash: (
-                        await toHashedSnapshot(
-                            (await disk.read(relative))!
-                        )
+                        await toHashedSnapshot((await disk.read(relative))!)
                     ).hash
                 };
             const database = new Database(
                 initial,
                 "real",
-                async () => { },
+                async () => {},
                 async () => initial
             );
-            const operations = new FilePlanExecutor(disk, database, {
+            const operations = new FileApplication(disk, database, {
                 getConfig: async () => ({ mergeableFileExtensions: ["md"] })
             } as ServerConfig);
             // This adapter-only test has no watcher producing notifications.
@@ -134,15 +136,11 @@ test(
                 planningLocalEventRevision
             );
             assert.equal(
-                Buffer.from(
-                    (await disk.read("a.md"))!.content
-                ).toString(),
+                Buffer.from((await disk.read("a.md"))!.content).toString(),
                 "B"
             );
             assert.equal(
-                Buffer.from(
-                    (await disk.read("b.md"))!.content
-                ).toString(),
+                Buffer.from((await disk.read("b.md"))!.content).toString(),
                 "A"
             );
         } finally {

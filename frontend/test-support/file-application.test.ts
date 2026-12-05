@@ -1,7 +1,7 @@
 import { FileRenamer } from "../sync-client/src/file-operations/file-renamer";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, bytes } from "./sync-fixture";
+import { fixture, bytes, head } from "./sync-fixture";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import { LocalChangesDuringReconciliation } from "../sync-client/src/errors/errors";
 
@@ -21,7 +21,10 @@ for (const equal of [false, true])
             f.localEvents,
             planningLocalEventRevision
         );
-        assert.deepEqual(f.database.state.actualFileManifest, next.actualFileManifest);
+        assert.deepEqual(
+            f.database.state.actualFileManifest,
+            next.actualFileManifest
+        );
         assert.deepEqual(
             f.disk.userFiles(),
             new Map([
@@ -112,6 +115,43 @@ test("content edited after planning is merged with the incoming snapshot", async
         f.disk.userFiles().get("a.md"),
         bytes("remote\nbase\nlocal\n")
     );
+});
+
+test("first-contact application keeps a live edit on its original local line", async () => {
+    const remote = "REMOTE BOOTSTRAP\n";
+    const f = await fixture(
+        { "a.md": "LOCAL BOOTSTRAP\n" },
+        {
+            getDocumentMetadata: async () => head("a", 2, remote),
+            getDocumentVersionContent: async () => bytes(remote)
+        }
+    );
+    let edited = false;
+    f.disk.boundary = async (label) => {
+        if (label === "before:write:a.md" && !edited) {
+            edited = true;
+            await f.disk.userWrite("a.md", bytes("LOCAL BOOTSTRAP CHANGED\n"));
+        }
+    };
+
+    await f.engine.applyRemoteChanges({
+        fileManifestId: 2,
+        entries: { a: "a.md" }
+    });
+
+    assert(
+        edited,
+        "The user edit must arrive after planning and before the atomic updater"
+    );
+    const expected = await toHashedSnapshot({
+        content: bytes("LOCAL BOOTSTRAP CHANGED\nREMOTE BOOTSTRAP\n")
+    });
+    assert.deepEqual(f.disk.userFiles(), new Map([["a.md", expected.content]]));
+    assert.equal(f.database.state.documents.a?.observedHash, expected.hash);
+    assert.deepEqual(f.database.state.documents.a?.base, {
+        vaultUpdateId: 2,
+        hash: (await toHashedSnapshot({ content: bytes(remote) })).hash
+    });
 });
 
 test("repeated large text replacements reuse WebAssembly memory", async () => {
@@ -270,7 +310,7 @@ for (const when of ["planning", "installed"])
         };
         const next = structuredClone(f.database.state);
         next.actualFileManifest = { a: "b.md", b: "a.md" };
-        if (when === "planning")
+        if (when === "planning") {
             await assert.rejects(
                 f.files.executeFilePlan(
                     next,
@@ -280,15 +320,16 @@ for (const when of ["planning", "installed"])
                 ),
                 LocalChangesDuringReconciliation
             );
-        else
+        } else {
             await f.files.executeFilePlan(
                 next,
                 {},
                 f.localEvents,
                 planningLocalEventRevision
             );
+        }
         assert(changed);
-        await f.internals.refreshLocalFiles();
+        await f.engine.refreshLocalFiles();
         assert.equal(f.database.state.actualFileManifest.a, "editor.md");
         assert.deepEqual(
             f.disk.userFiles().get(f.database.state.actualFileManifest.a),
@@ -331,7 +372,7 @@ for (const action of ["move", "delete"] as const)
             planningLocalEventRevision
         );
         assert(changed);
-        await f.internals.refreshLocalFiles();
+        await f.engine.refreshLocalFiles();
         assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("replacement"));
         assert.equal(f.disk.userFiles().has("remote-b.md"), false);
         assert.equal(
@@ -354,7 +395,10 @@ test("a file and nested directory exchange their exact paths", async () => {
         f.localEvents,
         planningLocalEventRevision
     );
-    assert.deepEqual(f.database.state.actualFileManifest, { [a]: "b", [b]: "a/deep/child" });
+    assert.deepEqual(f.database.state.actualFileManifest, {
+        [a]: "b",
+        [b]: "a/deep/child"
+    });
     assert.deepEqual(
         f.disk.userFiles(),
         new Map([

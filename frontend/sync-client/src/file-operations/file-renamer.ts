@@ -5,7 +5,7 @@ import type { FilePlanSession } from "./file-plan-session";
 import { posix } from "path";
 import type {
     DocumentId,
-    StoredDatabase,
+    FileState,
     RelativePath
 } from "../persistence/database";
 import { allocatePortablePath, isInternalPath } from "../utils/portable-path";
@@ -20,11 +20,7 @@ interface Occupant {
     path: RelativePath;
 }
 
-/**
- * A collision-free target manifest can still collide with files on disk: rename swaps
- * and cycles leave old paths occupied, and files or directories can block a new
- * destination. FileRenamer renames local files while dealing with temporary conflicts.
- */
+// Free destinations without replacing existing occupants; swaps use temporary paths.
 export class FileRenamer {
     public constructor(
         private readonly fs: FileSystemOperations,
@@ -34,18 +30,12 @@ export class FileRenamer {
         ) => boolean
     ) {}
 
-    /**
-     * Returns an unoccupied destination path with its parent directories created.
-     * Relocates movable blockers and updates the session's manifests, removing
-     * blocking directories once empty. If a blocker cannot be moved, allocates
-     * an alternative destination path.
-     */
     public async ensureClearPath(
         session: FilePlanSession,
         id: DocumentId,
         path: RelativePath
     ): Promise<RelativePath> {
-        const { current, planned } = session;
+        const { current, result } = session;
         for (;;) {
             const collision = await this.findCollision(path);
             if (!collision) {
@@ -55,12 +45,12 @@ export class FileRenamer {
             const occupants = await this.findMovableOccupants(
                 collision,
                 current,
-                planned
+                result
             );
 
             if (occupants === undefined) {
                 // path must be occupied by an ignored file which we can't move
-                path = await this.allocateConflictPath(planned, id, path);
+                path = await this.allocateConflictPath(result, id, path);
                 continue;
             }
 
@@ -115,8 +105,8 @@ export class FileRenamer {
 
     private async findMovableOccupants(
         collision: PathCollision,
-        current: StoredDatabase,
-        planned: StoredDatabase
+        current: FileState,
+        result: FileState
     ): Promise<Occupant[] | undefined> {
         const children =
             collision.kind === FileKind.File
@@ -137,7 +127,7 @@ export class FileRenamer {
                 this.isProtectedFile(child, info.size) ||
                 (collision.kind === FileKind.Directory &&
                     (occupant === undefined ||
-                        planned.actualFileManifest[occupant] === child))
+                        result.actualFileManifest[occupant] === child))
             ) {
                 return undefined;
             }
@@ -149,11 +139,11 @@ export class FileRenamer {
     }
 
     private async allocateConflictPath(
-        planned: StoredDatabase,
+        result: FileState,
         id: DocumentId,
         path: RelativePath
     ): Promise<RelativePath> {
-        const occupied = Object.entries(planned.actualFileManifest).flatMap(
+        const occupied = Object.entries(result.actualFileManifest).flatMap(
             ([other, occupiedPath]) => (other === id ? [] : [occupiedPath])
         );
 
@@ -168,10 +158,10 @@ export class FileRenamer {
         occupants: Occupant[],
         session: FilePlanSession
     ): Promise<void> {
-        const { current, planned } = session;
+        const { current, result } = session;
         for (const occupant of occupants) {
             const displaced = await this.allocateConflictPath(
-                planned,
+                result,
                 occupant.id,
                 posix.basename(occupant.path)
             );
@@ -181,13 +171,13 @@ export class FileRenamer {
             current.documents[occupant.id] ??= { observedHash: "" };
             await this.fs.rename(occupant.path, displaced);
 
-            if (!planned.documents[occupant.id]) {
-                planned.documents[occupant.id] = { observedHash: "" };
-                planned.actualFileManifest[occupant.id] = displaced;
+            if (!result.documents[occupant.id]) {
+                result.documents[occupant.id] = { observedHash: "" };
+                result.actualFileManifest[occupant.id] = displaced;
             } else if (
-                planned.actualFileManifest[occupant.id] === occupant.path
+                result.actualFileManifest[occupant.id] === occupant.path
             ) {
-                planned.actualFileManifest[occupant.id] = displaced;
+                result.actualFileManifest[occupant.id] = displaced;
             }
         }
     }

@@ -4,7 +4,7 @@ import {
 } from "../consts";
 import type { DocumentId, RelativePath } from "../persistence/database";
 import type { FileManifestEntries } from "../types/file-manifest-entries";
-import type { PlannedContentWrite } from "../file-operations/file-plan-executor";
+import type { PlannedContentWrite } from "../file-operations/file-plan";
 import type { Logger } from "./logger";
 import { removeFromArray } from "../utils/remove-from-array";
 import { EventListeners } from "../utils/data-structures/event-listeners";

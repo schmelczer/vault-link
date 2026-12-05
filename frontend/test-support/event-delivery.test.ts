@@ -6,7 +6,7 @@ import {
     type StoredDatabase
 } from "../sync-client/src/persistence/database";
 import { Settings } from "../sync-client/src/persistence/settings";
-import { FilePlanExecutor } from "../sync-client/src/file-operations/file-plan-executor";
+import { FileApplication } from "../sync-client/src/file-operations/file-application";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
 import type { SyncService } from "../sync-client/src/services/sync-service";
 import type { WebSocketManager } from "../sync-client/src/services/websocket-manager";
@@ -108,17 +108,17 @@ for (const [count, delivery] of [
                     (batch: EventBatch) => unknown
                 >()
             };
-            const syncer = new Syncer(
-                logger,
-                database,
-                settings,
-                service,
-                websocket as unknown as WebSocketManager,
-                new FilePlanExecutor(disk.session(), database, config),
-                config,
-                new SyncHistory(logger),
-                new FixedSizeDocumentCache(1024)
-            );
+            const syncer = new Syncer({
+                logger: logger,
+                database: database,
+                settings: settings,
+                service: service,
+                websocket: websocket as unknown as WebSocketManager,
+                files: new FileApplication(disk.session(), database, config),
+                serverConfig: config,
+                history: new SyncHistory(logger),
+                contentCache: new FixedSizeDocumentCache(1024)
+            });
             const deliver = async (event: EventRecord) => {
                 await websocket.onRemoteVaultUpdateReceived.triggerAsync({
                     headEventId: event.eventId,
@@ -163,7 +163,10 @@ for (const [count, delivery] of [
                     fetchedAfter,
                     delivery === "before the loop" ? [0] : [0, 1]
                 );
-                assert.equal(database.state.parentFileManifest.fileManifestId, count);
+                assert.equal(
+                    database.state.parentFileManifest.fileManifestId,
+                    count
+                );
                 assert.equal(database.state.pending, undefined);
                 assert.equal(syncer.isBusy, false);
             } finally {

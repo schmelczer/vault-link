@@ -1,11 +1,10 @@
-import { v4 as uuid } from "uuid";
-import type {
-    DocumentId,
-    StoredDatabase,
-    RelativePath
+import {
+    cloneFileState,
+    type DocumentId,
+    type FileState,
+    type RelativePath
 } from "../persistence/database";
 import type { FileManifestEntries } from "../types/file-manifest-entries";
-import type { VaultSnapshot } from "../services/types/VaultSnapshot";
 import { arePathAliases } from "../utils/portable-path";
 
 export enum LocalEventType {
@@ -15,9 +14,7 @@ export enum LocalEventType {
 }
 
 export type LocalEvent = {
-    // Persisted notification ID; retain the storage key for existing clients.
     changeId: string;
-    // Identities are captured when the host reports the event, before paths are reused.
     identities?: FileManifestEntries;
 } & (
     | {
@@ -33,8 +30,17 @@ export type LocalEvent = {
     | { type: LocalEventType.Delete; path: RelativePath }
 );
 
+export type BoundLocalEvent = LocalEvent &
+    (
+        | { type: LocalEventType.Create; documentId: DocumentId }
+        | {
+              type: LocalEventType.Move | LocalEventType.Delete;
+              identities: FileManifestEntries;
+          }
+    );
+
 export function getPendingLocalEvents(
-    state: StoredDatabase,
+    state: Pick<FileState, "lastAppliedLocalChangeId">,
     events: readonly LocalEvent[]
 ): LocalEvent[] {
     const applied = events.findIndex(
@@ -44,57 +50,67 @@ export function getPendingLocalEvents(
     return events.slice(applied + 1);
 }
 
-// Reuse a server identity on the first scan only if it has no local occupant.
-export function findUntrackedRemoteDocument(
-    database: StoredDatabase,
-    path: RelativePath,
-    initial?: VaultSnapshot
-): DocumentId | undefined {
-    if (initial === undefined) {
-        return undefined;
-    }
-
-    return Object.entries(initial.fileManifest.entries).find(
-        ([id, remotePath]) =>
-            database.actualFileManifest[id] === undefined &&
-            arePathAliases(remotePath, path)
-    )?.[0];
-}
-
-/** Replay a host event into identity metadata; the filesystem operation already happened. */
-export function replayLocalEventIntoState(
-    next: StoredDatabase,
+/** Bind once against the identity projection that existed when the host reported the change. */
+export function bindLocalEvent(
+    state: Pick<FileState, "actualFileManifest" | "documents">,
     event: LocalEvent,
-    ignored: (path: RelativePath) => boolean,
-    initial?: VaultSnapshot
-): void {
+    createId: () => DocumentId,
+    initialEntries?: FileManifestEntries
+): BoundLocalEvent {
     if (event.type === LocalEventType.Create) {
-        if (
-            ignored(event.path) ||
-            Object.values(next.actualFileManifest).includes(event.path)
-        ) {
-            return;
-        }
-
-        const id = (event.documentId ??=
-            findUntrackedRemoteDocument(next, event.path, initial) ?? uuid());
-        next.actualFileManifest[id] = event.path;
-        next.documents[id] ??= { observedHash: "" };
-        return;
+        return {
+            ...event,
+            documentId:
+                event.documentId ??
+                findUntrackedRemoteDocument(
+                    state.actualFileManifest,
+                    event.path,
+                    initialEntries
+                ) ??
+                createId()
+        };
     }
 
     const from =
         event.type === LocalEventType.Move ? event.oldPath : event.path;
-    event.identities ??= Object.fromEntries(
-        Object.entries(next.actualFileManifest).filter(
-            ([id, path]) =>
-                next.documents[id]?.observedHash !== undefined &&
-                (path === from || path.startsWith(from + "/"))
-        )
-    );
+    return {
+        ...event,
+        identities: event.identities
+            ? { ...event.identities }
+            : Object.fromEntries(
+                  Object.entries(state.actualFileManifest).filter(
+                      ([id, path]) =>
+                          state.documents[id]?.observedHash !== undefined &&
+                          (path === from || path.startsWith(from + "/"))
+                  )
+              )
+    };
+}
+
+/** Apply an attributed event without reading disk, allocating IDs, or changing the event. */
+export function applyLocalEvent(
+    state: FileState,
+    event: BoundLocalEvent,
+    isIgnored: (path: RelativePath) => boolean
+): FileState {
+    const next = cloneFileState(state);
+    if (event.type === LocalEventType.Create) {
+        if (
+            !isIgnored(event.path) &&
+            !Object.values(next.actualFileManifest).includes(event.path)
+        ) {
+            next.actualFileManifest[event.documentId] = event.path;
+            next.documents[event.documentId] ??= { observedHash: "" };
+        }
+
+        return next;
+    }
+
+    const from =
+        event.type === LocalEventType.Move ? event.oldPath : event.path;
     for (const [id, path] of Object.entries(event.identities)) {
         if (event.type === LocalEventType.Delete) {
-            if (ignored(path)) {
+            if (isIgnored(path)) {
                 next.excluded ??= {};
                 if (next.excluded[id] === undefined) {
                     next.excluded[id] =
@@ -116,4 +132,18 @@ export function replayLocalEventIntoState(
             next.actualFileManifest[id] = to;
         }
     }
+
+    return next;
+}
+
+// Reuse a server identity on first contact only if it has no local occupant.
+export function findUntrackedRemoteDocument(
+    local: FileManifestEntries,
+    path: RelativePath,
+    initialEntries?: FileManifestEntries
+): DocumentId | undefined {
+    return Object.entries(initialEntries ?? {}).find(
+        ([id, remotePath]) =>
+            local[id] === undefined && arePathAliases(remotePath, path)
+    )?.[0];
 }

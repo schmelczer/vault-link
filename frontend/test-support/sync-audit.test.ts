@@ -1,5 +1,4 @@
 import { SyncEventType } from "../sync-client/src/services/protocol-types";
-import { SyncPhase } from "../sync-client/src/sync-operations/sync-scheduler";
 import assert from "node:assert/strict";
 import { SUPPORTED_API_VERSION } from "../sync-client/src/consts";
 import { PermanentSyncError } from "../sync-client/src/errors/errors";
@@ -36,9 +35,8 @@ test("ignored rename must not produce a duplicate submitted path", async () => {
         relativePath: "a.md"
     });
     await f.settings.setSettings({ ignorePatterns: ["ignored.md"] });
-    await f.internals.refreshLocalFiles();
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.refreshLocalFiles();
+    await f.engine.prepareNextUpload();
     const p = f.database.state.pending;
     assert(p?.type === "fileManifest");
     assert.equal(
@@ -55,12 +53,11 @@ test("ignored untracked ancestor must remain in place", async () => {
     await f.disk.userWrite("private", bytes("LOCAL PRIVATE"));
     await f.settings.setSettings({ ignorePatterns: ["private"] });
     (f.database.state.documents.a ??= {}).remote = head("a", 2, "remote");
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 3,
         entries: { a: "private/note.md" }
     });
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.prepareNextUpload();
     assert.deepEqual(await f.disk.read("private"), {
         content: bytes("LOCAL PRIVATE")
     });
@@ -74,7 +71,7 @@ test("oversized untracked file must remain in place", async () => {
     await f.disk.userWrite("a.md", bytes("LOCAL OVERSIZED"));
     await f.settings.setSettings({ maxFileSizeMB: 5 / (1024 * 1024) });
     (f.database.state.documents.a ??= {}).remote = head("a", 2, "R");
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 3,
         entries: { a: "a.md" }
     });
@@ -109,15 +106,14 @@ test("rejected unknown success must use submitted content as merge base", async 
     };
     f.database.state.lastSeenUpdateId = 1;
     await f.disk.userWrite("a.md", bytes("base A"));
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.prepareNextUpload();
     const req = f.database.state.pending!.request.requestId;
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
     await f.disk.userWrite("a.md", bytes("base"));
     reject = false;
     await f.syncer.retryRejectedRequests();
-    await f.internals.uploads.completePendingUpload();
-    await f.internals.applyEventBatch({
+    await f.engine.completePendingUpload();
+    await f.engine.applyEventBatch({
         headEventId: 3,
         endEventId: 3,
         events: [
@@ -152,7 +148,7 @@ test("bootstrap adopts same-path identity even after multiple notifications", as
         fileManifest: { fileManifestId: 2, entries: { remoteA: "a.md" } },
         documents: [head("remoteA", 1, "remote a")]
     };
-    await f.internals.refreshLocalFiles(initial);
+    await f.engine.refreshLocalFiles(initial);
     assert.equal(f.database.state.actualFileManifest.remoteA, "a.md");
 });
 
@@ -178,9 +174,8 @@ test("oversized remote head must not cause identical stale uploads forever", asy
     };
     (f.database.state.documents.a ??= {}).remote = head("a", 2, remoteText);
     await f.settings.setSettings({ maxFileSizeMB: 10 / (1024 * 1024) });
-    f.internals.scheduler.phase = SyncPhase.Idle;
     // Even a small local edit must wait until its required remote base is readable.
-    assert.equal(await f.internals.prepareNextUpload(), false);
+    assert.equal(await f.engine.prepareNextUpload(), false);
     assert.equal(attempts, 0);
     assert.equal(f.database.state.pending, undefined);
 });
@@ -207,12 +202,10 @@ test("local undo of accepted-but-rejected manifest must survive replay", async (
         oldPath: "a.md",
         relativePath: "b.md"
     });
-    await f.internals.refreshLocalFiles();
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.refreshLocalFiles();
+    await f.engine.prepareNextUpload();
     const req = f.database.state.pending!.request.requestId;
-    f.internals.scheduler.phase = SyncPhase.Stopped;
-    await assert.rejects(f.internals.uploads.completePendingUpload(), /413/);
+    await assert.rejects(f.engine.completePendingUpload(), /413/);
     await f.disk.userRename("b.md", "a.md");
     await f.syncer.syncLocallyUpdatedFile({
         oldPath: "b.md",
@@ -220,8 +213,8 @@ test("local undo of accepted-but-rejected manifest must survive replay", async (
     });
     reject = false;
     await f.syncer.retryRejectedRequests();
-    await f.internals.uploads.completePendingUpload();
-    await f.internals.applyEventBatch({
+    await f.engine.completePendingUpload();
+    await f.engine.applyEventBatch({
         headEventId: 2,
         endEventId: 2,
         events: [
@@ -399,7 +392,7 @@ test("oversized files should be filtered before reading complete snapshots", asy
     f.disk.boundary = (label) => {
         if (label === "read:snapshot:huge.bin") reads++;
     };
-    await f.internals.refreshLocalFiles();
+    await f.engine.refreshLocalFiles();
     assert.equal(reads, 0);
 });
 
@@ -525,7 +518,7 @@ for (const interrupted of [false, true]) {
         await f.database.save();
         const saved = f.persistence.snapshot();
         const catchUp = async () =>
-            f.internals.applyEventBatch(
+            f.engine.applyEventBatch(
                 await service.getEvents!(f.database.state.lastSeenUpdateId!)
             );
         if (interrupted) {
@@ -556,13 +549,12 @@ test("an ignored occupant arriving after the scan keeps its path and privacy", a
     );
     await f.settings.setSettings({ ignorePatterns: ["private"] });
     (f.database.state.documents.a ??= {}).remote = head("a", 2, "remote");
-    await f.internals.applyRemoteChanges({
+    await f.engine.applyRemoteChanges({
         fileManifestId: 3,
         entries: { a: "private/note.md" }
     });
     assert.deepEqual((await f.disk.read("private"))?.content, bytes("SECRET"));
-    f.internals.scheduler.phase = SyncPhase.Idle;
-    await f.internals.prepareNextUpload();
+    await f.engine.prepareNextUpload();
     const { pending } = f.database.state;
     assert(
         pending?.type !== "content" ||
@@ -586,7 +578,7 @@ test("content notifications during every snapshot do not starve a complete names
             });
         }
     };
-    await f.internals.refreshLocalFiles();
+    await f.engine.refreshLocalFiles();
     assert.equal(notifications, 2);
     assert.deepEqual(f.database.state.actualFileManifest, {
         a: "a.md",
@@ -622,13 +614,9 @@ for (const boundary of ["before:save", "durable:save"]) {
         };
         f.database.state.lastSeenUpdateId = 1;
         await f.disk.userWrite("a.md", bytes("base A"));
-        f.internals.scheduler.phase = SyncPhase.Idle;
-        await f.internals.prepareNextUpload();
+        await f.engine.prepareNextUpload();
         const { requestId } = f.database.state.pending!.request;
-        await assert.rejects(
-            f.internals.uploads.completePendingUpload(),
-            /413/
-        );
+        await assert.rejects(f.engine.completePendingUpload(), /413/);
         await f.disk.userWrite("a.md", bytes("base"));
         const first = {
             headEventId: 3,
@@ -660,15 +648,15 @@ for (const boundary of ["before:save", "durable:save"]) {
             if (label === boundary) throw new Error("injected crash");
         };
         await assert.rejects(
-            f.internals.uploads.completePendingUpload(),
+            f.engine.completePendingUpload(),
             /injected crash/
         );
         f.persistence.boundary = () => {};
         f.disk.crash(true);
         f = await fixture({}, service, f);
         assert.equal(f.database.state.lastSeenUpdateId, 1);
-        await f.internals.uploads.completePendingUpload();
-        await f.internals.applyEventBatch(first);
+        await f.engine.completePendingUpload();
+        await f.engine.applyEventBatch(first);
         assert.equal(f.database.state.lastSeenUpdateId, 3);
         assert.deepEqual(
             (await f.disk.read("a.md"))?.content,
@@ -774,25 +762,20 @@ for (const retry of [false, true]) {
         };
         f.database.state.lastSeenUpdateId = 1;
         await f.disk.userWrite("a.md", bytes("edited"));
-        f.internals.scheduler.phase = SyncPhase.Idle;
-        await f.internals.prepareNextUpload();
+        await f.engine.prepareNextUpload();
         if (retry)
-            await assert.rejects(
-                f.internals.uploads.completePendingUpload(),
-                /413/
-            );
+            await assert.rejects(f.engine.completePendingUpload(), /413/);
         // Recovery folds queued deletions into the durable namespace before
         // an outstanding request is retried.
-        f.internals.scheduler.phase = SyncPhase.Stopped;
         await f.disk.userDelete("a.md");
         await f.syncer.syncLocallyDeletedFile("a.md");
-        await f.internals.refreshLocalFiles();
+        await f.engine.refreshLocalFiles();
         assert.deepEqual(f.database.state.actualFileManifest, {});
         if (retry) {
             reject = false;
             await f.syncer.retryRejectedRequests();
         }
-        await f.internals.uploads.completePendingUpload();
+        await f.engine.completePendingUpload();
         assert.equal(f.database.state.pending, undefined);
         assert.deepEqual(f.database.state.actualFileManifest, {});
         assert.equal(await f.disk.read("a.md"), undefined);

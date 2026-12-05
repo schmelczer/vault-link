@@ -4,19 +4,15 @@ import { FileKind } from "../file-operations/filesystem-operations";
 import { base64ToBytes, bytesToBase64 } from "byte-base64";
 import { diff, undiff } from "reconcile-text";
 import type {
-    Database,
-    StoredDatabase,
     PendingRequest,
     ContentHead,
+    DocumentState,
     DocumentId,
     RelativePath,
     VaultUpdateId
 } from "../persistence/database";
 import { toHashedSnapshot, type HashedSnapshot } from "../snapshot";
-import type {
-    FilePlanExecutor,
-    PlannedContentWrite
-} from "../file-operations/file-plan-executor";
+import type { FileApplication } from "../file-operations/file-application";
 import type { Settings } from "../persistence/settings";
 import type { SyncService } from "../services/sync-service";
 import type { ServerConfig } from "../services/server-config";
@@ -31,6 +27,21 @@ import {
     PermanentSyncError
 } from "../errors/errors";
 import { mergeContent } from "./content";
+import {
+    completeContentDownload,
+    decideContentDownload,
+    selectMergeBase,
+    type ContentDownloadResult
+} from "./content-plan";
+
+export interface ContentDownloadInput {
+    documentId: DocumentId;
+    path: RelativePath;
+    currentPath: RelativePath | undefined;
+    document?: Readonly<DocumentState>;
+    published: boolean;
+    excluded: boolean;
+}
 
 // Store only the remote version metadata, never response content or cursors.
 export function selectContentHead(version: ContentHead): ContentHead {
@@ -43,12 +54,24 @@ export function selectContentHead(version: ContentHead): ContentHead {
 // Fetch and merge content, and encode uploads using the optional diff cache.
 export class ContentSync {
     public constructor(
-        private readonly database: Database,
-        private readonly settings: Settings,
-        private readonly service: SyncService,
-        private readonly files: FilePlanExecutor,
-        private readonly serverConfig: ServerConfig,
-        private readonly contentCache: FixedSizeDocumentCache
+        private readonly database: {
+            readonly state: {
+                actualFileManifest: Readonly<Record<DocumentId, RelativePath>>;
+            };
+        },
+        private readonly settings: Pick<Settings, "isIgnored" | "isOversized">,
+        private readonly service: Pick<
+            SyncService,
+            "getDocumentMetadata" | "getDocumentVersionContent"
+        >,
+        private readonly files: Pick<FileApplication, "readSnapshot"> & {
+            fs: Pick<FileApplication["fs"], "stat">;
+        },
+        private readonly serverConfig: Pick<ServerConfig, "getConfig">,
+        private readonly contentCache: Pick<
+            FixedSizeDocumentCache,
+            "get" | "put"
+        >
     ) {}
 
     public async createUploadPayload(
@@ -96,36 +119,16 @@ export class ContentSync {
     }
 
     public async planDownload(
-        next: StoredDatabase,
-        id: DocumentId,
-        path: RelativePath
-    ): Promise<PlannedContentWrite | undefined> {
-        const document = (next.documents[id] ??= {});
-        const currentPath = this.database.state.actualFileManifest[id];
-        if (currentPath === undefined) {
-            delete document.observedHash;
-        }
-
-        if (
-            document.observedHash !== undefined &&
-            document.remote &&
-            document.remote.vaultUpdateId <= (document.base?.vaultUpdateId ?? 0)
-        ) {
-            delete document.remote;
-        }
-
-        if (
-            next.excluded?.[id] !== undefined ||
-            this.settings.isIgnored(path) ||
-            (next.parentFileManifest.entries[id] === undefined &&
-                !document.remote) ||
-            (currentPath !== undefined &&
-                currentPath !== "" &&
-                document.base &&
-                document.observedHash !== undefined &&
-                !document.remote)
-        ) {
-            return;
+        input: ContentDownloadInput
+    ): Promise<ContentDownloadResult> {
+        const { documentId: id, path, currentPath } = input;
+        const decision = decideContentDownload({
+            ...input,
+            ignored: this.settings.isIgnored(path)
+        });
+        const { document } = decision;
+        if (decision.type === "skip") {
+            return { document };
         }
 
         const head =
@@ -140,7 +143,7 @@ export class ContentSync {
 
         document.remote = selectContentHead(head);
         if (this.settings.isOversized(head.contentSize)) {
-            return;
+            return { document };
         }
 
         const local =
@@ -154,29 +157,26 @@ export class ContentSync {
             local !== undefined &&
             this.settings.isOversized(local.content.length)
         ) {
-            return undefined;
+            return { document };
         }
 
-        if (
-            document.base?.vaultUpdateId === null &&
-            local &&
-            local.hash !== document.base.hash
-        ) {
+        const requirement = selectMergeBase(document, local);
+        if (requirement.type === "retry") {
             throw new LocalChangesDuringReconciliation();
         }
 
         const base =
-            local && document.base
-                ? document.base.vaultUpdateId === null
-                    ? local
-                    : await this.fetchSnapshot(
-                          {
-                              documentId: id,
-                              vaultUpdateId: document.base.vaultUpdateId
-                          },
-                          path
-                      )
-                : undefined;
+            requirement.type === "version"
+                ? await this.fetchSnapshot(
+                      {
+                          documentId: id,
+                          vaultUpdateId: requirement.vaultUpdateId
+                      },
+                      path
+                  )
+                : requirement.type === "local"
+                  ? requirement.snapshot
+                  : undefined;
         // Cache the new head after the older merge base so it remains the most
         // recently used version and can back the follow-up local diff.
         const remote = await this.fetchSnapshot(
@@ -194,15 +194,14 @@ export class ContentSync {
             );
         }
 
-        document.base = {
-            vaultUpdateId: head.vaultUpdateId,
-            hash: remote.hash
-        };
-        delete document.remote;
-        document.observedHash = result.hash;
-        return local?.hash === result.hash
-            ? undefined
-            : { expected: local, replacement: result };
+        return completeContentDownload(
+            document,
+            head,
+            local,
+            remote,
+            result,
+            base
+        );
     }
 
     public async cacheAcceptedUpload(

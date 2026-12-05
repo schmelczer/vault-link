@@ -8,7 +8,7 @@ import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
 import { LocalEventType } from "../../src/sync-operations/local-events";
 import { hash } from "../../src/utils/hash";
-import { FilePlanExecutor } from "../../src/file-operations/file-plan-executor";
+import { FileApplication } from "../../src/file-operations/file-application";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -207,7 +207,7 @@ test("a destination created after collision checks remains intact without a noti
 async function fixture(contents: Record<string, string>): Promise<{
     disk: MemoryDisk;
     database: Database;
-    files: FilePlanExecutor;
+    files: FileApplication;
     localEvents: LocalEventJournal;
 }> {
     const disk = new MemoryDisk();
@@ -232,7 +232,7 @@ async function fixture(contents: Record<string, string>): Promise<{
     const config = {
         getConfig: async () => ({ mergeableFileExtensions: ["md"] })
     } as ServerConfig;
-    const files = new FilePlanExecutor(disk, database, config);
+    const files = new FileApplication(disk, database, config);
     const localEvents = new LocalEventJournal(
         async () => files.readWorkingIdentityState(),
         () => undefined,

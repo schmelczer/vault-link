@@ -1,7 +1,7 @@
 import {
-    LocalChangeType,
-    type LocalChange
-} from "../sync-client/src/sync-operations/local-changes";
+    LocalEventType,
+    type LocalEvent
+} from "../sync-client/src/sync-operations/local-events";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryDisk, MemoryPersistence } from "./storage";
@@ -10,7 +10,7 @@ import {
     createEmptyDatabase,
     type StoredDatabase
 } from "../sync-client/src/persistence/database";
-import { FilePlanExecutor } from "../sync-client/src/file-operations/file-plan-executor";
+import { FileApplication } from "../sync-client/src/file-operations/file-application";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
 import { mergeFileManifests } from "../sync-client/src/sync-operations/file-manifest";
@@ -48,7 +48,7 @@ async function fixture(
             async (next) => persistence.save({ database: next }),
             async () => (await persistence.load()).database as StoredDatabase
         );
-        const files = new FilePlanExecutor(disk.session(), database, config);
+        const files = new FileApplication(disk.session(), database, config);
         const localEvents = new LocalEventJournal(
             async () => files.readWorkingIdentityState(),
             () => undefined,
@@ -200,7 +200,10 @@ test("a destination failure after a move leaves bytes and identities recoverable
     const runtime = current.restart();
     await scanChanges(runtime, []);
     assert.deepEqual(current.disk.userFiles(), expected);
-    assert.deepEqual(runtime.database.state.actualFileManifest, { a: "good.md", b: "b.md" });
+    assert.deepEqual(runtime.database.state.actualFileManifest, {
+        a: "good.md",
+        b: "b.md"
+    });
 });
 
 for (const [name, create] of [
@@ -263,7 +266,8 @@ for (const [name, create] of [
                         // Moving a file does not authorize losing its bytes. Writes
                         // and explicit deletions have separate replacement policies.
                         const required = Object.entries(
-                            current.persistence.snapshot().database!.actualFileManifest!
+                            current.persistence.snapshot().database!
+                                .actualFileManifest!
                         )
                             .filter(
                                 ([id]) =>
@@ -352,7 +356,9 @@ for (const [name, create] of [
                             observed,
                             "A scan must not replay old filesystem intentions"
                         );
-                        assertManifest(runtime.database.state.actualFileManifest);
+                        assertManifest(
+                            runtime.database.state.actualFileManifest
+                        );
                         preserve();
                         assert.equal(
                             runtime.database.state.actualFileManifest.protected,
@@ -361,7 +367,9 @@ for (const [name, create] of [
                         );
                         assert.deepEqual(
                             new Set(
-                                Object.values(runtime.database.state.actualFileManifest)
+                                Object.values(
+                                    runtime.database.state.actualFileManifest
+                                )
                             ),
                             new Set(observed.keys())
                         );
@@ -491,10 +499,7 @@ test("scan failures cannot masquerade as deletions", async () => {
                 throw new Error("permission denied");
             }
         };
-        await assert.rejects(
-            createScanner(runtime, []).scan(),
-            /permission denied/
-        );
+        await assert.rejects(scanAndCommit(runtime, []), /permission denied/);
         assert(fired);
         assert.deepEqual(runtime.database.state, original);
         assert.deepEqual(current.persistence.snapshot().database, original);
@@ -506,13 +511,13 @@ for (const phase of ["before", "durable"]) {
         const current = await fixture();
         await current.disk.userDelete("a.md");
         await current.disk.userWrite("a.md", bytes("new incarnation"));
-        const changes: LocalChange[] = [
-            { type: LocalChangeType.Delete, path: "a.md", changeId: "delete" },
-            { type: LocalChangeType.Create, path: "a.md", changeId: "recreate" }
+        const changes: LocalEvent[] = [
+            { type: LocalEventType.Delete, path: "a.md", changeId: "delete" },
+            { type: LocalEventType.Create, path: "a.md", changeId: "recreate" }
         ];
         const scan = async () => {
             const runtime = current.restart();
-            await createScanner(runtime, changes).scan();
+            await scanAndCommit(runtime, changes);
             return runtime.database.state;
         };
         current.persistence.boundary = (label) => {
@@ -527,23 +532,38 @@ for (const phase of ["before", "durable"]) {
             "Retry reused the deleted document's UUID"
         );
         assert.equal(
-            Object.values(state.actualFileManifest).filter((path) => path === "a.md").length,
+            Object.values(state.actualFileManifest).filter(
+                (path) => path === "a.md"
+            ).length,
             1
         );
     });
 }
 
 async function scanChanges(
-    runtime: { database: Database; files: FilePlanExecutor },
-    changes: LocalChange[]
+    runtime: { database: Database; files: FileApplication },
+    changes: LocalEvent[]
 ): Promise<void> {
     await runtime.database.reloadFromSave();
-    await createScanner(runtime, changes).scan();
+    await scanAndCommit(runtime, changes);
+}
+
+async function scanAndCommit(
+    runtime: { database: Database; files: FileApplication },
+    changes: LocalEvent[]
+): Promise<void> {
+    const scanner = createScanner(runtime, changes);
+    const result = await scanner.scan();
+    await runtime.database.commit({
+        ...runtime.database.state,
+        ...result.files
+    });
+    scanner.acknowledgeScan(result);
 }
 
 function createScanner(
-    runtime: { database: Database; files: FilePlanExecutor },
-    changes: LocalChange[]
+    runtime: { database: Database; files: FileApplication },
+    changes: LocalEvent[]
 ): LocalFileScanner {
     const localEvents = new LocalEventJournal(
         async () => runtime.files.readWorkingIdentityState(),
@@ -563,9 +583,9 @@ for (const editedContent of ["new bytes", "B"]) {
         const runtime = current.restart();
         await current.disk.userRename("a.md", "moved.md");
         await current.disk.userWrite("moved.md", bytes(editedContent));
-        const changes: LocalChange[] = [
+        const changes: LocalEvent[] = [
             {
-                type: LocalChangeType.Move,
+                type: LocalEventType.Move,
                 oldPath: "a.md",
                 relativePath: "moved.md",
                 changeId: "move"
@@ -596,7 +616,7 @@ for (const equalContent of [false, true]) {
                 b: { path: "b.md", text: equalContent ? "A" : "B" }
             });
             const runtime = current.restart();
-            const changes: LocalChange[] = [];
+            const changes: LocalEvent[] = [];
             for (const [oldPath, relativePath] of [
                 ["a.md", "temporary.md"],
                 ["b.md", "a.md"],
@@ -604,7 +624,7 @@ for (const equalContent of [false, true]) {
             ]) {
                 await current.disk.userRename(oldPath, relativePath);
                 changes.push({
-                    type: LocalChangeType.Move,
+                    type: LocalEventType.Move,
                     oldPath,
                     relativePath,
                     changeId: oldPath
@@ -629,7 +649,9 @@ for (const equalContent of [false, true]) {
             assert(fired, "The requested save failure must be exercised");
             assert.deepEqual(
                 current.persistence.snapshot().database!.actualFileManifest,
-                phase === "durable" ? expected : current.initial.actualFileManifest,
+                phase === "durable"
+                    ? expected
+                    : current.initial.actualFileManifest,
                 "The fault must occur on the intended side of the durable save"
             );
             current.persistence.boundary = () => {};
@@ -644,10 +666,16 @@ for (const equalContent of [false, true]) {
             );
             assert.equal(changes.length, 0);
             await scanChanges(runtime, changes);
-            assert.deepEqual(runtime.database.state.actualFileManifest, expected);
+            assert.deepEqual(
+                runtime.database.state.actualFileManifest,
+                expected
+            );
             const restarted = current.restart();
             await scanChanges(restarted, []);
-            assert.deepEqual(restarted.database.state.actualFileManifest, expected);
+            assert.deepEqual(
+                restarted.database.state.actualFileManifest,
+                expected
+            );
             assert.deepEqual(current.disk.userFiles(), expectedFiles);
         });
     }
@@ -662,7 +690,7 @@ test("normalization-sensitive disk does not lose a distinct decomposed filename"
     next.documents.composed = { observedHash: "" };
     await runtime.database.commit(next);
     await current.disk.userWrite("e\u0301.md", bytes("decomposed"));
-    await createScanner(runtime, []).scan();
+    await scanAndCommit(runtime, []);
     assert.equal(
         Object.keys(runtime.database.state.actualFileManifest).length,
         4,
