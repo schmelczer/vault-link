@@ -199,7 +199,7 @@ server {
 
     # Health check endpoint (use any vault name)
     location /health {
-        proxy_pass http://vaultlink/vaults/test/ping;
+        proxy_pass http://vaultlink/vaults/test/config;
         access_log off;
     }
 }
@@ -331,7 +331,7 @@ services:
     vaultlink-server:
         image: ghcr.io/schmelczer/vault-link-server:latest
         healthcheck:
-            test: ["CMD-SHELL", "curl -f http://localhost:3000/vaults/test/ping || exit 1"]
+            test: ["CMD-SHELL", "curl -f http://localhost:3000/vaults/test/config || exit 1"]
             interval: 10s
             timeout: 5s
             retries: 3
@@ -345,7 +345,7 @@ Monitor health in production:
 # health-monitor.sh
 
 while true; do
-    if ! curl -sf http://localhost:3000/vaults/test/ping > /dev/null; then
+    if ! curl -sf http://localhost:3000/vaults/test/config > /dev/null; then
         echo "Health check failed at $(date)" | mail -s "VaultLink Down" admin@example.com
         # Optionally restart
         # docker restart vaultlink-server

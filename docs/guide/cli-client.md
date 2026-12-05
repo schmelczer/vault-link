@@ -354,7 +354,7 @@ services:
 **Check server accessibility**:
 
 ```bash
-curl https://sync.example.com/vaults/test/ping
+curl https://sync.example.com/vaults/test/config
 ```
 
 **Verify WebSocket protocol**:

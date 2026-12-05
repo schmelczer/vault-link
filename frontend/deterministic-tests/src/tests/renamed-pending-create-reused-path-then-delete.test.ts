@@ -5,8 +5,8 @@ export const renamedPendingCreateReusedPathThenDeleteTest: TestDefinition = {
     description:
         "A queued create is renamed away from file-59.md, a newer local " +
         "file reuses file-59.md before the queued create drains, and the " +
-        "renamed-away generation is deleted. The delete must not erase or " +
-        "orphan the newer file-59.md generation.",
+        "renamed-away file identity is deleted. The delete must not erase or " +
+        "orphan the newer file-59.md file identity.",
     clients: 2,
     steps: [
         { type: "enable-sync", client: 0 },

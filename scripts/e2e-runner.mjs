@@ -228,6 +228,7 @@ async function main() {
     );
     await run("harness-self-tests", "npm", ["run", "test:harness"], frontend);
     await run("crash-and-protocol", "npm", ["run", "test:protocol"], frontend);
+    await run("adversarial-fuzz", "npm", ["run", "test:fuzz-adversarial"], frontend);
 
     await run("deterministic", process.execPath, [
         join(frontend, "deterministic-tests/dist/cli.js"),

@@ -37,7 +37,7 @@ export class StatusBar {
             cls: ["sync-status"]
         });
 
-        if (!this.syncClient.getSettings().isSyncEnabled) {
+        if (!this.syncClient.settings.isSyncEnabled) {
             const button = container.createEl("button", {
                 text: "VaultLink is disabled, click to configure",
                 cls: "initialize-button"

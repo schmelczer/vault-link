@@ -186,7 +186,7 @@ Share specific folders while keeping others private:
 1. **Verify server is running**:
 
     ```bash
-    curl http://your-server:3000/vaults/test/ping
+    curl http://your-server:3000/vaults/test/config
     ```
 
     Should return `pong`

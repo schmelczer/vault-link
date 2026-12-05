@@ -5,7 +5,7 @@ export const renamePendingCreateOntoPendingDeletePathTest: TestDefinition = {
     description:
         "A pending create is renamed onto a path whose old server document " +
         "has a queued delete. The delete must reach the server before the " +
-        "new create so the new generation is not merged into the soon-to-be " +
+        "new create so the new file identity is not merged into the soon-to-be " +
         "deleted document.",
     clients: 2,
     steps: [

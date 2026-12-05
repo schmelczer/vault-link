@@ -7,7 +7,7 @@ export const sameDocIdCollapseAfterRemoteQuickWriteAndPendingRenameTest: TestDef
             "A remote create starts quick-writing at doc.md while a local " +
             "create for the same path is queued and renamed to renamed.md. " +
             "Because the local create was renamed before it reached the " +
-            "server, the two generations should remain separate tracked " +
+            "server, the two file identities should remain separate tracked " +
             "documents.",
         clients: 2,
         steps: [

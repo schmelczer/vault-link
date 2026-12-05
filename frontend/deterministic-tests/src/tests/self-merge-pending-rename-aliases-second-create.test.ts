@@ -4,9 +4,9 @@ import type { TestDefinition } from "../test-definition";
 export const selfMergePendingRenameAliasesSecondCreateTest: TestDefinition = {
     description:
         "Hold the first create before sending it, then create a second file " +
-        "and move both generations through primary.md. Releasing the request " +
+        "and move both file identities through primary.md. Releasing the request " +
         "must preserve distinct documents at moved.md and primary.md, with " +
-        "each generation's exact content and the unrelated remote file intact.",
+        "each file identity's exact content and the unrelated remote file intact.",
     clients: 2,
     steps: [
         { type: "enable-sync", client: 0 },

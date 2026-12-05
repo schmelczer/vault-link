@@ -12,7 +12,10 @@ const common = {
                 use: [
                     {
                         loader: "ts-loader",
-                        options: { onlyCompileBundledFiles: true }
+                        options: {
+                            configFile: "tsconfig.build.json",
+                            onlyCompileBundledFiles: true
+                        }
                     }
                 ]
             },

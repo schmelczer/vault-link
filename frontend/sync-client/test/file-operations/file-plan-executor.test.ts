@@ -14,7 +14,7 @@ const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
 test("an event arriving during planning invalidates a session created afterward", async () => {
     const f = await fixture({ "a.md": "A" });
-    const planningGeneration = f.localEvents.generation;
+    const planningLocalEventRevision = f.localEvents.revision;
     const planned = f.database.cloneState();
     planned.actualFileManifest.a = "remote.md";
     await f.disk.userRename("a.md", "user.md");
@@ -26,7 +26,12 @@ test("an event arriving during planning invalidates a session created afterward"
     });
 
     await assert.rejects(
-        f.files.executeFilePlan(planned, {}, f.localEvents, planningGeneration),
+        f.files.executeFilePlan(
+            planned,
+            {},
+            f.localEvents,
+            planningLocalEventRevision
+        ),
         LocalChangesDuringReconciliation
     );
     assert.deepEqual(f.disk.userFiles(), new Map([["user.md", bytes("A")]]));
@@ -35,7 +40,7 @@ test("an event arriving during planning invalidates a session created afterward"
 
 test("a host rename during source inspection prevents the library rename", async () => {
     const f = await fixture({ "a.md": "A" });
-    const planningGeneration = f.localEvents.generation;
+    const planningLocalEventRevision = f.localEvents.revision;
     const planned = f.database.cloneState();
     planned.actualFileManifest.a = "remote.md";
     let notified = false;
@@ -55,7 +60,12 @@ test("a host rename during source inspection prevents the library rename", async
     };
 
     await assert.rejects(
-        f.files.executeFilePlan(planned, {}, f.localEvents, planningGeneration),
+        f.files.executeFilePlan(
+            planned,
+            {},
+            f.localEvents,
+            planningLocalEventRevision
+        ),
         LocalChangesDuringReconciliation
     );
     assert(notified);
@@ -64,7 +74,7 @@ test("a host rename during source inspection prevents the library rename", async
 
 test("an interrupted swap saves completed moves and replays host events with the old server cursor", async () => {
     const f = await fixture({ "a.md": "A", "b.md": "B" });
-    const planningGeneration = f.localEvents.generation;
+    const planningLocalEventRevision = f.localEvents.revision;
     const planned = f.database.cloneState();
     planned.actualFileManifest = { a: "b.md", b: "a.md" };
     planned.lastSeenUpdateId = 1;
@@ -85,7 +95,12 @@ test("an interrupted swap saves completed moves and replays host events with the
     };
 
     await assert.rejects(
-        f.files.executeFilePlan(planned, {}, f.localEvents, planningGeneration),
+        f.files.executeFilePlan(
+            planned,
+            {},
+            f.localEvents,
+            planningLocalEventRevision
+        ),
         LocalChangesDuringReconciliation
     );
     assert(notified);
@@ -106,7 +121,7 @@ test("an interrupted swap saves completed moves and replays host events with the
 
 test("events between documents advance the checkpoint without repurposing a replacement file", async () => {
     const f = await fixture({ "a.md": "A", "b.md": "B" });
-    const planningGeneration = f.localEvents.generation;
+    const planningLocalEventRevision = f.localEvents.revision;
     const planned = f.database.cloneState();
     planned.actualFileManifest = { a: "remote-a.md", b: "remote-b.md" };
     let notified = false;
@@ -135,7 +150,7 @@ test("events between documents advance the checkpoint without repurposing a repl
         planned,
         {},
         f.localEvents,
-        planningGeneration
+        planningLocalEventRevision
     );
     assert(notified);
     assert.equal(f.database.state.actualFileManifest.b, "user.md");
@@ -156,7 +171,7 @@ test("events between documents advance the checkpoint without repurposing a repl
 
 test("a destination created after collision checks remains intact without a notification", async () => {
     const f = await fixture({ "a.md": "A" });
-    const planningGeneration = f.localEvents.generation;
+    const planningLocalEventRevision = f.localEvents.revision;
     const planned = f.database.cloneState();
     planned.actualFileManifest.a = "b.md";
     let created = false;
@@ -170,7 +185,12 @@ test("a destination created after collision checks remains intact without a noti
     };
 
     await assert.rejects(
-        f.files.executeFilePlan(planned, {}, f.localEvents, planningGeneration),
+        f.files.executeFilePlan(
+            planned,
+            {},
+            f.localEvents,
+            planningLocalEventRevision
+        ),
         /Destination exists/
     );
     assert(created);

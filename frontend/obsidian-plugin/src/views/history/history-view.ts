@@ -138,7 +138,7 @@ export class HistoryView extends ItemView {
         }
 
         // entries are newest first, but we prepend new ones
-        const entries = this.client.getHistoryEntries().toReversed();
+        const entries = this.client.historyEntries.toReversed();
 
         if (this.historyEntryToElement.size === 0 && entries.length > 0) {
             // Clear the "No update has happened yet" message

@@ -45,7 +45,7 @@ services:
             - ./data:/data
         command: ["/app/sync_server", "/data/config.yml"]
         healthcheck:
-            test: ["CMD", "curl", "-f", "http://localhost:3000/vaults/fake/ping"]
+            test: ["CMD", "curl", "-f", "http://localhost:3000/vaults/fake/config"]
             interval: 30s
             timeout: 5s
             retries: 3
@@ -75,20 +75,12 @@ chmod +x sync_server-linux-x86_64
 
 ### Build from Source
 
-Requirements: Rust 1.92.0+, SQLite development headers, SQLx CLI
+Requirements: Rust 1.94.0+, SQLite development headers
 
 ```bash
 # Clone the repository
 git clone https://github.com/schmelczer/vault-link.git
 cd vault-link/sync-server
-
-# Install SQLx CLI
-cargo install sqlx-cli
-
-# Set up the database
-sqlx database create --database-url sqlite://db.sqlite3
-sqlx migrate run --source src/app_state/database/migrations --database-url sqlite://db.sqlite3
-cargo sqlx prepare --workspace
 
 # Build in release mode
 cargo build --release
@@ -277,10 +269,10 @@ Run daily via cron:
 
 #### Health Checks
 
-The server exposes a ping endpoint:
+The server exposes a configuration endpoint:
 
 ```bash
-curl http://localhost:3000/vaults/test/ping
+curl http://localhost:3000/vaults/test/config
 # Returns: {"server_version":"0.10.1","is_authenticated":false}
 ```
 

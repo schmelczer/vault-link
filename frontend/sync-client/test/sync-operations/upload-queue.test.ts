@@ -64,7 +64,7 @@ test("a host rename during upload encoding prevents saving a stale request", asy
     );
 
     await assert.rejects(
-        queue.persistNextUpload(new Set(), localEvents.generation),
+        queue.persistNextUpload(new Set(), localEvents.revision),
         LocalChangesDuringReconciliation
     );
     assert.equal(saves, 0);

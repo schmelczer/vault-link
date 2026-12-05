@@ -1,9 +1,7 @@
 import type { RelativePath } from "../persistence/database";
-import { reconcile } from "reconcile-text";
 import { toHashedSnapshot, type HashedSnapshot } from "../snapshot";
-import { isBinary } from "../utils/is-binary";
-import { isFileTypeMergeable } from "../utils/is-file-type-mergeable";
 import { decodeText } from "../utils/decode-text";
+import { createTextMerger } from "../utils/text-merge";
 
 export async function mergeContent(
     path: RelativePath,
@@ -27,26 +25,17 @@ export async function mergeContent(
         return local;
     }
 
-    const inputs = [
-        base?.content ?? new Uint8Array(),
-        local.content,
-        remote.content
-    ];
+    const mergeText = createTextMerger(path, base, local, remote, extensions);
 
     // Concurrent unmergeable edits keep the server's content.
-    if (!isFileTypeMergeable(path, extensions) || inputs.some(isBinary)) {
+    if (!mergeText) {
         return remote;
     }
 
-    const parentText = decodeText(base?.content ?? new Uint8Array());
-    const localText = decodeText(local.content);
-    const remoteText = decodeText(remote.content);
-
-    const merged = reconcile(
-        parentText,
-        { text: localText, cursors: local.cursors },
-        remoteText
-    );
+    const merged = mergeText({
+        text: decodeText(local.content),
+        cursors: local.cursors
+    });
 
     return toHashedSnapshot({
         content: new TextEncoder().encode(merged.text),

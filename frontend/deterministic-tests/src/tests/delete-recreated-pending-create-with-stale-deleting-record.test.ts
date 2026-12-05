@@ -4,8 +4,8 @@ import type { TestDefinition } from "../test-definition";
 export const deleteRecreatedPendingCreateWithStaleDeletingRecordTest: TestDefinition =
     {
         description:
-            "Delete two successive generations while each create request is " +
-            "held before send. Retrying and acknowledging the old generation " +
+            "Delete two successive file identities while each create request is " +
+            "held before send. Retrying and acknowledging the old file identity " +
             "must not resurrect either file, even with delayed WebSocket hints.",
         clients: 2,
         steps: [

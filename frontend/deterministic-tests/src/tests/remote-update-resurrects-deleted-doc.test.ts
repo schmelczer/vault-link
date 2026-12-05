@@ -2,7 +2,7 @@ import type { TestDefinition } from "../test-definition";
 
 export const remoteUpdateResurrectsDeletedDocTest: TestDefinition = {
     description:
-        "Hold a remote content download while the peer deletes and recreates its path. A local edit to the old generation during this download must not resurrect it or overwrite the new identity.",
+        "Hold a remote content download while the peer deletes and recreates its path. A local edit to the old file identity during this download must not resurrect it or overwrite the new identity.",
     clients: 2,
     steps: [
         { type: "enable-sync", client: 0 },

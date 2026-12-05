@@ -1,0 +1,43 @@
+{
+    "version": 2,
+    "seed": 31,
+    "iterations": 1,
+    "clients": 3,
+    "program": {
+        "clients": 3,
+        "cacheBytes": 0,
+        "initial": [],
+        "filesystem": "node",
+        "runtime": "worker",
+        "epochs": [
+            {
+                "writer": 0,
+                "actions": [],
+                "scenario": {
+                    "writer": 0,
+                    "peer": 1,
+                    "initial": [
+                        {
+                            "type": "create",
+                            "key": "original",
+                            "path": "native/base.md",
+                            "content": [255, 1, 0]
+                        },
+                        {
+                            "type": "create",
+                            "key": "other",
+                            "path": "native/editor.md",
+                            "content": [255, 2, 0]
+                        }
+                    ],
+                    "type": "native-crash",
+                    "point": "native:copied",
+                    "content": [255, 3, 0],
+                    "path": "native/moved.bin",
+                    "recoveryCrashes": 2,
+                    "loadFailures": 2
+                }
+            }
+        ]
+    }
+}

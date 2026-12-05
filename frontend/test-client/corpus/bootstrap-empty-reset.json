@@ -1,0 +1,140 @@
+{
+    "version": 2,
+    "seed": 10001,
+    "iterations": 3,
+    "clients": 3,
+    "program": {
+        "clients": 3,
+        "cacheBytes": 1024,
+        "initial": [
+            {
+                "type": "create",
+                "key": "a",
+                "path": "a.bin",
+                "content": [0, 255, 1]
+            },
+            {
+                "type": "create",
+                "key": "b",
+                "path": "b.bin",
+                "content": [0, 255, 2]
+            }
+        ],
+        "bootstrap": {
+            "locals": [
+                {
+                    "client": 0,
+                    "documents": [
+                        {
+                            "type": "create",
+                            "key": "a",
+                            "path": "a.bin",
+                            "content": [0, 255, 1]
+                        },
+                        {
+                            "type": "create",
+                            "key": "local0",
+                            "path": "local-0.bin",
+                            "content": [0, 255, 10]
+                        }
+                    ]
+                },
+                {
+                    "client": 1,
+                    "documents": [
+                        {
+                            "type": "create",
+                            "key": "a",
+                            "path": "a.bin",
+                            "content": [0, 255, 1]
+                        },
+                        {
+                            "type": "create",
+                            "key": "local1",
+                            "path": "local-1.bin",
+                            "content": [0, 255, 11]
+                        }
+                    ]
+                },
+                {
+                    "client": 2,
+                    "documents": [
+                        {
+                            "type": "create",
+                            "key": "a",
+                            "path": "a.bin",
+                            "content": [0, 255, 1]
+                        },
+                        {
+                            "type": "create",
+                            "key": "local2",
+                            "path": "local-2.bin",
+                            "content": [0, 255, 12]
+                        }
+                    ]
+                }
+            ]
+        },
+        "epochs": [
+            {
+                "writer": 0,
+                "actions": [
+                    {
+                        "type": "delete",
+                        "key": "a"
+                    },
+                    {
+                        "type": "delete",
+                        "key": "b"
+                    },
+                    {
+                        "type": "delete",
+                        "key": "local0"
+                    },
+                    {
+                        "type": "delete",
+                        "key": "local1"
+                    },
+                    {
+                        "type": "delete",
+                        "key": "local2"
+                    }
+                ],
+                "resetClient": "soft",
+                "resetServer": "soft",
+                "resetAfter": true
+            },
+            {
+                "writer": 2,
+                "actions": [
+                    {
+                        "type": "create",
+                        "key": "replacement",
+                        "path": "a.bin",
+                        "content": [0, 255, 20]
+                    },
+                    {
+                        "type": "atomic-write",
+                        "key": "replacement",
+                        "content": [0, 255, 21],
+                        "temporary": "replacement.vault-link-editor-tmp"
+                    }
+                ],
+                "resetClient": "hard",
+                "resetServer": "hard"
+            },
+            {
+                "writer": 1,
+                "actions": [
+                    {
+                        "type": "delete",
+                        "key": "replacement"
+                    }
+                ],
+                "resetClient": "hard",
+                "resetServer": "hard",
+                "resetAfter": true
+            }
+        ]
+    }
+}

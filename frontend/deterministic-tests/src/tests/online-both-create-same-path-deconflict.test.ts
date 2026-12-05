@@ -15,7 +15,8 @@ export const onlineBothCreateSamePathDeconflictTest: TestDefinition = {
         { type: "pause-observation", client: 1 },
         { type: "create", client: 0, path: "A.md", content: " from-client-0 " },
         { type: "update", client: 0, path: "A.md", content: " updated-by-0 " },
-        { type: "sync" },
+        // Only wait for the writer: client 1's catchup is held until resume-observation.
+        { type: "sync", client: 0 },
 
         { type: "create", client: 1, path: "A.md", content: " from-client-1 " },
         { type: "wait-for-observation", client: 1 },

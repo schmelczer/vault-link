@@ -61,7 +61,7 @@ Authentication token for the user. Must be kept secret.
 - Never commit to version control
 - Rotate periodically
 
-**Example token generation**:
+**Example token creation**:
 
 ```bash
 # Generate a secure token
@@ -285,7 +285,7 @@ Connection rejected: Maximum clients reached for vault
 
 ## Security Best Practices
 
-### Token Generation
+### Token Creation
 
 Generate strong tokens:
 

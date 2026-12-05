@@ -37,9 +37,9 @@ export class SyncSettingsTab extends PluginSettingTab {
         this.syncClient = syncClient;
         this.statusDescription = statusDescription;
 
-        this.editedServerUri = this.syncClient.getSettings().remoteUri;
-        this.editedToken = this.syncClient.getSettings().token;
-        this.editedVaultName = this.syncClient.getSettings().vaultName;
+        this.editedServerUri = this.syncClient.settings.remoteUri;
+        this.editedToken = this.syncClient.settings.token;
+        this.editedVaultName = this.syncClient.settings.vaultName;
 
         this.syncClient.onSettingsChanged.add((newSettings, oldSettings) => {
             let hasChanged = false;
@@ -281,9 +281,9 @@ export class SyncSettingsTab extends PluginSettingTab {
 
     private areThereUnsavedChanges(): boolean {
         return (
-            this.editedServerUri !== this.syncClient.getSettings().remoteUri ||
-            this.editedToken !== this.syncClient.getSettings().token ||
-            this.editedVaultName !== this.syncClient.getSettings().vaultName
+            this.editedServerUri !== this.syncClient.settings.remoteUri ||
+            this.editedToken !== this.syncClient.settings.token ||
+            this.editedVaultName !== this.syncClient.settings.vaultName
         );
     }
 
@@ -302,7 +302,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                 toggle
                     .setValue(
                         this.syncEnabledOverride ??
-                            this.syncClient.getSettings().isSyncEnabled
+                            this.syncClient.settings.isSyncEnabled
                     )
                     .setDisabled(this.isApplyingChanges)
                     .setTooltip(
@@ -336,7 +336,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             .addTextArea((text) =>
                 text
                     .setValue(
-                        this.syncClient.getSettings().ignorePatterns.join("\n")
+                        this.syncClient.settings.ignorePatterns.join("\n")
                     )
                     .setPlaceholder("Enter patterns to ignore, one per line")
                     .onChange(async (value) => {
@@ -358,9 +358,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             )
             .addText((input) =>
                 input
-                    .setValue(
-                        this.syncClient.getSettings().maxFileSizeMB.toString()
-                    )
+                    .setValue(this.syncClient.settings.maxFileSizeMB.toString())
                     .onChange(async (value) => {
                         if (value === "") {
                             return;
@@ -368,7 +366,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         let parsedValue = Number.parseFloat(value);
                         if (Number.isNaN(parsedValue) || parsedValue < 0) {
                             parsedValue =
-                                this.syncClient.getSettings().maxFileSizeMB;
+                                this.syncClient.settings.maxFileSizeMB;
                         }
 
                         if (value !== parsedValue.toString()) {
@@ -427,7 +425,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             )
             .addToggle((toggle) =>
                 toggle
-                    .setValue(this.syncClient.getSettings().enableTelemetry)
+                    .setValue(this.syncClient.settings.enableTelemetry)
                     .onChange(async (value) =>
                         this.syncClient.setSetting("enableTelemetry", value)
                     )
@@ -443,9 +441,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             .addText((input) =>
                 input
                     .setValue(
-                        this.syncClient
-                            .getSettings()
-                            .requestTimeoutMs.toString()
+                        this.syncClient.settings.requestTimeoutMs.toString()
                     )
                     .onChange(async (value) => {
                         if (value === "") {
@@ -457,7 +453,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                             parsedValue <= 0
                         ) {
                             parsedValue =
-                                this.syncClient.getSettings().requestTimeoutMs;
+                                this.syncClient.settings.requestTimeoutMs;
                         }
 
                         if (value !== parsedValue.toString()) {
@@ -479,9 +475,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             .addText((input) =>
                 input
                     .setValue(
-                        this.syncClient
-                            .getSettings()
-                            .networkRetryIntervalMs.toString()
+                        this.syncClient.settings.networkRetryIntervalMs.toString()
                     )
                     .onChange(async (value) => {
                         if (value === "") {
@@ -490,8 +484,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         let parsedValue = Number.parseInt(value, 10);
                         if (Number.isNaN(parsedValue) || parsedValue < 0) {
                             parsedValue =
-                                this.syncClient.getSettings()
-                                    .networkRetryIntervalMs;
+                                this.syncClient.settings.networkRetryIntervalMs;
                         }
 
                         if (value !== parsedValue.toString()) {
@@ -514,9 +507,8 @@ export class SyncSettingsTab extends PluginSettingTab {
                 input
                     .setPlaceholder("Disabled")
                     .setValue(
-                        this.syncClient
-                            .getSettings()
-                            .syncIntervalMs?.toString() ?? ""
+                        this.syncClient.settings.syncIntervalMs?.toString() ??
+                            ""
                     )
                     .onChange(async (value) => {
                         if (value === "") {
@@ -532,9 +524,8 @@ export class SyncSettingsTab extends PluginSettingTab {
                             parsedValue <= 0
                         ) {
                             input.setValue(
-                                this.syncClient
-                                    .getSettings()
-                                    .syncIntervalMs?.toString() ?? ""
+                                this.syncClient.settings.syncIntervalMs?.toString() ??
+                                    ""
                             );
                             return;
                         }
@@ -581,7 +572,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             currentValue: SyncSettings[keyof SyncSettings]
         ): void => {
             title.innerText = `${name}${
-                currentValue !== this.syncClient.getSettings()[settingName]
+                currentValue !== this.syncClient.settings[settingName]
                     ? " (unsaved)"
                     : ""
             }`;

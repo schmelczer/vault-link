@@ -49,7 +49,7 @@ docker run -d \
   /app/sync_server /data/config.yml
 ```
 
-Verify: `curl http://localhost:3000/vaults/test/ping` should return server version and auth status
+Verify: `curl http://localhost:3000/vaults/test/config` should return server version and auth status
 
 ## Step 2: Connect Client
 
@@ -114,7 +114,7 @@ users:
 
 **Client can't connect**:
 
-1. Verify server: `curl http://your-server:3000/vaults/test/ping`
+1. Verify server: `curl http://your-server:3000/vaults/test/config`
 2. Check URL: `ws://` for HTTP, `wss://` for HTTPS
 3. Verify token matches config.yml
 

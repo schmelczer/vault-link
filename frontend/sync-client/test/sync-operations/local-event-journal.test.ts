@@ -6,14 +6,14 @@ import { LocalEventType, type LocalEvent } from "../../src/sync-operations/local
 import { LocalEventJournal } from "../../src/sync-operations/local-event-journal";
 import { awaitAll } from "../../src/utils/await-all";
 
-test("a planning generation stays invalid after its events have been consumed by a scan", async () => {
+test("a planning revision stays invalid after its events have been consumed by a scan", async () => {
     const state = createEmptyDatabase("test");
     const journal = new LocalEventJournal(
         async () => structuredClone(state),
         () => undefined,
         { entries: [], save: async (): Promise<void> => undefined }
     );
-    const planningGeneration = journal.generation;
+    const planningLocalEventRevision = journal.revision;
     await journal.record({
         type: LocalEventType.Create,
         path: "user.md",
@@ -22,10 +22,10 @@ test("a planning generation stays invalid after its events have been consumed by
     journal.entries.splice(0);
 
     assert.throws(() => {
-        journal.assertGeneration(planningGeneration);
+        journal.assertRevision(planningLocalEventRevision);
     }, LocalChangesDuringReconciliation);
     assert.doesNotThrow(() => {
-        journal.assertGeneration(journal.generation);
+        journal.assertRevision(journal.revision);
     });
 });
 
@@ -83,7 +83,7 @@ test("flush waits for an event recorded while an earlier event is being saved", 
         ["a", "b"]
     );
     const batch = await journal.readBatchAfter(state);
-    assert.equal(batch.generation, journal.generation);
+    assert.equal(batch.revision, journal.revision);
 });
 
 test("flush retries identity attribution after a failed state reload", async () => {

@@ -13,7 +13,8 @@ import {
     type SyncSettings
 } from "./persistence/settings";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
-import { FileOperations } from "./file-operations/file-operations";
+import { FilePlanExecutor } from "./file-operations/file-plan-executor";
+import { LocalEventJournal } from "./sync-operations/local-event-journal";
 import { Logger, LogLevel } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
 import { SyncService } from "./services/sync-service";
@@ -29,7 +30,7 @@ import type { CursorSpan } from "./services/types/CursorSpan";
 import { isInternalPath } from "./utils/portable-path";
 import { FixedSizeDocumentCache } from "./utils/data-structures/fix-sized-cache";
 import { Lock } from "./utils/data-structures/locks";
-import { getUnappliedChanges } from "./sync-operations/local-changes";
+import { getPendingLocalEvents } from "./sync-operations/local-events";
 
 export class SyncClient {
     private readonly lifecycle = new Lock();
@@ -139,15 +140,15 @@ export class SyncClient {
             async () => metadata.reloadDatabase()
         );
 
-        const localChanges = getUnappliedChanges(
+        const pendingLocalEvents = getPendingLocalEvents(
             database.state,
             stored.localChanges ?? []
         );
 
         if (
-            localChanges.length &&
+            pendingLocalEvents.length &&
             stored.localChangesVaultKey !==
-            SyncClient.getVaultKey(settings.getSettings())
+                SyncClient.getVaultKey(settings.getSettings())
         ) {
             throw new Error(
                 "Offline notifications belong to another vault; use a separate state store"
@@ -158,7 +159,7 @@ export class SyncClient {
         const service = new SyncService(deviceId, settings, fetch, {
             get: (): string | undefined =>
                 metadata.stored.historyCheckpoint?.vaultKey ===
-                    SyncClient.getVaultKey(settings.getSettings())
+                SyncClient.getVaultKey(settings.getSettings())
                     ? metadata.stored.historyCheckpoint.checkpoint
                     : undefined,
             save: async (checkpoint): Promise<void> =>
@@ -176,7 +177,7 @@ export class SyncClient {
 
         const notifier = new EventListeners<(path: RelativePath) => unknown>();
 
-        const files = new FileOperations(
+        const files = new FilePlanExecutor(
             fs,
             database,
             serverConfig,
@@ -185,14 +186,25 @@ export class SyncClient {
                     notifier.trigger(path);
                 }
             },
-            {
-                entries: localChanges,
-                // Invoked after all components have been constructed.
-                // eslint-disable-next-line @typescript-eslint/no-use-before-define
-                flush: async (): Promise<void> => syncer.flushLocalChanges()
-            },
             (path, size) =>
                 settings.isIgnored(path) || settings.isOversized(size)
+        );
+
+        const localEvents = new LocalEventJournal(
+            async () => files.readWorkingIdentityState(),
+            () => {
+                syncer.requestSync();
+            },
+            {
+                entries: pendingLocalEvents,
+                save: async (entries): Promise<void> =>
+                    save({
+                        localChanges: entries,
+                        localChangesVaultKey: SyncClient.getVaultKey(
+                            settings.getSettings()
+                        )
+                    })
+            }
         );
 
         const websocket = new WebSocketManager(
@@ -218,16 +230,7 @@ export class SyncClient {
             serverConfig,
             history,
             contentCache,
-            {
-                entries: localChanges,
-                save: async (entries) =>
-                    save({
-                        localChanges: entries,
-                        localChangesVaultKey: SyncClient.getVaultKey(
-                            settings.getSettings()
-                        )
-                    })
-            }
+            localEvents
         );
 
         const cursors = new CursorTracker(database, websocket, fs, notifier);
@@ -304,7 +307,7 @@ export class SyncClient {
                 (this.phase === ClientPhase.Started ||
                     this.database.state.lastSeenUpdateId !== undefined ||
                     this.database.state.pending ||
-                    this.syncer.hasLocalChanges ||
+                    this.syncer.hasPendingLocalEvents ||
                     Object.keys(this.database.state.actualFileManifest).length)
             ) {
                 throw new Error(
@@ -326,8 +329,8 @@ export class SyncClient {
                 this.serverConfig.reset();
                 this.contentCache.resize(
                     this.settingsStore.getSettings().diffCacheSizeMB *
-                    1024 *
-                    1024
+                        1024 *
+                        1024
                 );
                 this.configureTelemetry();
                 await this.resume().catch((resumeError: unknown) => {
@@ -445,7 +448,7 @@ export class SyncClient {
             try {
                 await this.webSocketManager.stop();
                 await stopped;
-                await this.syncer.flushLocalChanges();
+                await this.syncer.flushLocalEvents();
             } finally {
                 this.cursorTracker.reset();
                 this.unsubscribeLog();

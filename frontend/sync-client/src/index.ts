@@ -27,7 +27,10 @@ export type {
     StoredDatabase,
     VaultUpdateId
 } from "./persistence/database";
-export { FileKind, type FileSystemOperations } from "./file-operations/filesystem-operations";
+export {
+    FileKind,
+    type FileSystemOperations
+} from "./file-operations/filesystem-operations";
 export type { FileSnapshot } from "./snapshot";
 export type {
     MetadataPersistenceProvider as PersistenceProvider,
@@ -67,5 +70,9 @@ export type { PutFileContent } from "./services/types/PutFileContent";
 export type { VaultSnapshot } from "./services/types/VaultSnapshot";
 export type { FileManifestEntries } from "./types/file-manifest-entries";
 
-export { LocalChangeType } from "./sync-operations/local-changes";
+export {
+    LocalEventType,
+    LocalEventType as LocalChangeType,
+    type LocalEvent
+} from "./sync-operations/local-events";
 export { SyncEventType } from "./services/protocol-types";

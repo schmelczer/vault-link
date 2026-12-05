@@ -1,13 +1,11 @@
+import { WebSocketMessageType } from "./protocol-types";
 import type { Logger } from "../tracing/logger";
 import type { Settings } from "../persistence/settings";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
 import type { ClientCursors } from "./types/ClientCursors";
-import { createPromise } from "../utils/create-promise";
-import type { EventBatch } from "./types/EventBatch";
-import { WEBSOCKET_DISCONNECT_TIMEOUT_IN_S } from "../consts";
-import { removeFromArray } from "../utils/remove-from-array";
+import { WEBSOCKET_RECEIVE_TIMEOUT_MS } from "../consts";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { awaitAll } from "../utils/await-all";
 
@@ -17,7 +15,7 @@ export class WebSocketManager {
     >();
 
     public readonly onRemoteVaultUpdateReceived = new EventListeners<
-        (update: EventBatch) => Promise<void>
+        () => Promise<void>
     >();
 
     public readonly onRemoteCursorsUpdateReceived = new EventListeners<
@@ -25,10 +23,10 @@ export class WebSocketManager {
     >();
 
     private isStopped = true;
-    private resolveDisconnectingPromise: null | (() => unknown) = null;
+    private receiveTimeoutId: ReturnType<typeof setTimeout> | undefined;
     private reconnectTimeoutId: ReturnType<typeof setTimeout> | undefined;
 
-    private readonly outstandingPromises: Promise<unknown>[] = [];
+    private readonly outstandingPromises = new Set<Promise<void>>();
 
     private webSocket: WebSocket | undefined;
     private readonly webSocketFactoryImplementation: typeof globalThis.WebSocket;
@@ -41,99 +39,42 @@ export class WebSocketManager {
     ) {
         if (webSocketImplementation) {
             this.webSocketFactoryImplementation = webSocketImplementation;
+        } else if (typeof globalThis.WebSocket !== "undefined") {
+            this.webSocketFactoryImplementation = globalThis.WebSocket;
         } else {
-            if (
-                typeof globalThis !== "undefined" &&
-                typeof globalThis.WebSocket === "undefined"
-            ) {
-                // eslint-disable-next-line
-                this.webSocketFactoryImplementation = require("ws"); // polyfill for WebSocket in Node.js
-            } else {
-                this.webSocketFactoryImplementation = WebSocket;
-            }
+            this.webSocketFactoryImplementation =
+                // eslint-disable-next-line @typescript-eslint/no-require-imports, @typescript-eslint/no-unsafe-type-assertion -- Node versions without WebSocket use ws.
+                require("ws") as typeof globalThis.WebSocket;
         }
     }
 
     public get isWebSocketConnected(): boolean {
         return (
-            this.webSocket?.readyState ===
+            this.webSocket !== undefined &&
+            this.webSocket.readyState ===
             this.webSocketFactoryImplementation.OPEN
         );
     }
 
     public start(): void {
+        if (!this.isStopped) {
+            return;
+        }
+
         this.isStopped = false;
         this.initializeWebSocket();
     }
 
     public async stop(): Promise<void> {
-        const [promise, resolve] = createPromise();
-        this.resolveDisconnectingPromise = resolve;
-
         this.isStopped = true;
-
-        if (this.reconnectTimeoutId !== undefined) {
-            clearTimeout(this.reconnectTimeoutId);
-            this.reconnectTimeoutId = undefined;
-        }
-
-        this.webSocket?.close(1000, "WebSocketManager has been stopped");
-
-        // eslint-disable-next-line @typescript-eslint/init-declarations
-        let timeoutId: ReturnType<typeof setTimeout> | undefined;
-        const timeoutPromise = new Promise<void>((_, reject) => {
-            timeoutId = setTimeout(() => {
-                reject(
-                    new Error(
-                        `Timeout waiting for WebSocket to close after ${WEBSOCKET_DISCONNECT_TIMEOUT_IN_S} seconds`
-                    )
-                );
-            }, WEBSOCKET_DISCONNECT_TIMEOUT_IN_S * 1000);
-        });
-
-        try {
-            while (this.isWebSocketConnected) {
-                await Promise.race([promise, timeoutPromise]);
-            }
-        } catch (error) {
-            this.logger.error(
-                `Error while waiting for WebSocket to close: ${String(error)}`
-            );
-            // Force cleanup even if close didn't work
-            this.resolveDisconnectingPromise();
-            this.resolveDisconnectingPromise = null;
-        } finally {
-            // Clear timeout to prevent unhandled rejection
-            if (timeoutId !== undefined) {
-                clearTimeout(timeoutId);
-            }
-        }
-
+        clearTimeout(this.reconnectTimeoutId);
+        this.reconnectTimeoutId = undefined;
+        this.retireSocket();
         await this.waitUntilFinished();
     }
 
     public async waitUntilFinished(): Promise<void> {
-        await awaitAll(this.outstandingPromises);
-    }
-
-    public sendHandshakeMessage(
-        message: WebSocketClientMessage & { type: "handshake" }
-    ): void {
-        const { webSocket } = this;
-        if (!webSocket) {
-            throw new Error(
-                "WebSocket is not connected, cannot send handshake message"
-            );
-        }
-
-        try {
-            webSocket.send(JSON.stringify(message));
-        } catch (error) {
-            this.logger.error(
-                `Failed to send handshake message: ${String(error)}`
-            );
-            throw error;
-        }
+        await awaitAll([...this.outstandingPromises]);
     }
 
     public updateLocalCursors(cursorPositions: CursorPositionFromClient): void {
@@ -146,7 +87,7 @@ export class WebSocketManager {
         }
 
         const message: WebSocketClientMessage = {
-            type: "cursorPositions",
+            type: WebSocketMessageType.CursorPositions,
             ...cursorPositions
         };
 
@@ -162,22 +103,82 @@ export class WebSocketManager {
         }
     }
 
-    private initializeWebSocket(): void {
-        // Clean up old WebSocket handlers to prevent race conditions
-        if (this.webSocket) {
-            try {
-                // Remove handlers to prevent them from firing after new connection
-                this.webSocket.onopen = null;
-                this.webSocket.onclose = null;
-                this.webSocket.onmessage = null;
-                this.webSocket.onerror = null;
-                this.webSocket.close();
-            } catch (e) {
-                this.logger.error(
-                    `Failed to close previous WebSocket connection: ${e}`
-                );
+    private expectResponse(socket: WebSocket): void {
+        clearTimeout(this.receiveTimeoutId);
+        this.receiveTimeoutId = setTimeout(() => {
+            if (this.webSocket !== socket || this.isStopped) {
+                return;
             }
+
+            this.logger.warn("WebSocket receive deadline expired");
+            this.reconnect(socket);
+        }, WEBSOCKET_RECEIVE_TIMEOUT_MS);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
+        this.receiveTimeoutId.unref?.();
+    }
+
+    private retireSocket(): void {
+        clearTimeout(this.receiveTimeoutId);
+        const socket = this.webSocket;
+        if (!socket) {
+            return;
         }
+
+        this.webSocket = undefined;
+        socket.onopen = null;
+        socket.onclose = null;
+        socket.onmessage = null;
+        socket.onerror = (): void => {
+            /* Retired transports may still emit errors. */
+        };
+
+        this.onWebSocketStatusChanged.trigger(false);
+        try {
+            socket.close(1000, "WebSocket retired");
+        } catch (error) {
+            this.logger.warn(`Failed to close WebSocket: ${String(error)}`);
+        }
+    }
+
+    private reconnect(socket: WebSocket): void {
+        if (this.webSocket !== socket) {
+            return;
+        }
+
+        this.retireSocket();
+        this.scheduleReconnect();
+    }
+
+    private scheduleReconnect(): void {
+        if (this.isStopped) {
+            return;
+        }
+
+        clearTimeout(this.reconnectTimeoutId);
+        this.reconnectTimeoutId = setTimeout(() => {
+            this.reconnectTimeoutId = undefined;
+            this.initializeWebSocket();
+        }, this.settings.getSettings().webSocketRetryIntervalMs);
+    }
+
+    private initializeWebSocket(): void {
+        if (this.isStopped) {
+            return;
+        }
+
+        try {
+            this.openWebSocket();
+        } catch (error) {
+            this.logger.warn(`Cannot initialize WebSocket: ${String(error)}`);
+            this.webSocket = undefined;
+            clearTimeout(this.receiveTimeoutId);
+            this.onWebSocketStatusChanged.trigger(false);
+            this.scheduleReconnect();
+        }
+    }
+
+    private openWebSocket(): void {
+        this.retireSocket();
 
         const { remoteUri, vaultName } = this.settings.getSettings();
         const wsUri = new URL(remoteUri);
@@ -188,27 +189,57 @@ export class WebSocketManager {
 
         this.logger.info(`Connecting to WebSocket at ${wsUri.toString()}`);
 
-        this.webSocket = new this.webSocketFactoryImplementation(wsUri);
+        const socket = new this.webSocketFactoryImplementation(wsUri);
+        this.webSocket = socket;
+        this.expectResponse(socket);
 
-        this.webSocket.onopen = (): void => {
-            // Check if we've been stopped while connecting
-            if (this.isStopped) {
-                this.webSocket?.close(
-                    1000,
-                    "WebSocketManager was stopped during connection"
-                );
-                return;
-            }
-            this.logger.info("WebSocket connection opened");
-            this.onWebSocketStatusChanged.trigger(true);
+        socket.onerror = (): void => {
+            this.logger.warn("WebSocket transport error");
+            this.reconnect(socket);
         };
 
-        this.webSocket.onmessage = (event): void => {
+        socket.onopen = (): void => {
+            if (this.webSocket !== socket || this.isStopped) {
+                return;
+            }
+
+            try {
+                const handshake: WebSocketClientMessage = {
+                    type: WebSocketMessageType.Handshake,
+                    token: this.settings.getSettings().token,
+                    deviceId: this.deviceId
+                };
+                socket.send(JSON.stringify(handshake));
+                this.logger.info("WebSocket connection opened");
+                this.onWebSocketStatusChanged.trigger(true);
+                // An observer may stop or replace the connection during delivery.
+                if (this.webSocket !== socket) {
+                    this.onWebSocketStatusChanged.trigger(false);
+                }
+            } catch (error) {
+                this.logger.warn(
+                    `WebSocket handshake failed: ${String(error)}`
+                );
+                this.reconnect(socket);
+            }
+        };
+
+        socket.onmessage = (event): void => {
+            if (this.webSocket !== socket || this.isStopped) {
+                return;
+            }
+
             try {
                 // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
                 const message = JSON.parse(
                     event.data
                 ) as WebSocketServerMessage;
+
+                if (
+                    ["vaultChanged", "cursorPositions"].includes(message.type)
+                ) {
+                    this.expectResponse(socket);
+                }
 
                 // Track the message handling promise
                 const messageHandlingPromise = this.handleWebSocketMessage(
@@ -220,13 +251,10 @@ export class WebSocketManager {
                         );
                     })
                     .finally(() => {
-                        removeFromArray(
-                            this.outstandingPromises,
-                            messageHandlingPromise
-                        );
+                        this.outstandingPromises.delete(messageHandlingPromise);
                     });
 
-                void this.outstandingPromises.push(messageHandlingPromise); // ignore the returned promise
+                this.outstandingPromises.add(messageHandlingPromise);
             } catch (error) {
                 this.logger.error(
                     `Error parsing WebSocket message: ${String(error)}`
@@ -234,43 +262,34 @@ export class WebSocketManager {
             }
         };
 
-        this.webSocket.onclose = (event): void => {
+        socket.onclose = (event): void => {
             this.logger.warn(
                 `WebSocket closed with code ${event.code} (${event.reason == "" ? "unknown reason" : event.reason})`
             );
-            this.onWebSocketStatusChanged.trigger(false);
-
-            if (this.isStopped) {
-                this.resolveDisconnectingPromise?.();
-                this.resolveDisconnectingPromise = null;
-            } else {
-                this.reconnectTimeoutId = setTimeout(() => {
-                    this.reconnectTimeoutId = undefined;
-                    this.initializeWebSocket();
-                }, this.settings.getSettings().webSocketRetryIntervalMs);
-            }
+            this.reconnect(socket);
         };
     }
 
     private async handleWebSocketMessage(
         message: WebSocketServerMessage
     ): Promise<void> {
-        if (message.type === "vaultEvents") {
-            await this.onRemoteVaultUpdateReceived.triggerAsync(message);
-
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-        } else if (message.type === "cursorPositions") {
-            this.logger.debug(
-                `Received cursor positions for ${JSON.stringify(message.clients)}`
-            );
-
-            await this.onRemoteCursorsUpdateReceived.triggerAsync(
-                message.clients
-            );
-        } else {
-            this.logger.warn(
-                `Received unknown message type: ${JSON.stringify(message)}`
-            );
+        // eslint-disable-next-line @typescript-eslint/switch-exhaustiveness-check -- ts-rs emits literal tags; these enum members cover every generated variant.
+        switch (message.type) {
+            case WebSocketMessageType.VaultChanged:
+                await this.onRemoteVaultUpdateReceived.triggerAsync();
+                break;
+            case WebSocketMessageType.CursorPositions:
+                this.logger.debug(
+                    `Received cursor positions for ${JSON.stringify(message.clients)}`
+                );
+                await this.onRemoteCursorsUpdateReceived.triggerAsync(
+                    message.clients
+                );
+                break;
+            default:
+                this.logger.warn(
+                    `Received unknown message type: ${JSON.stringify(message)}`
+                );
         }
     }
 }

@@ -41,7 +41,7 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         () => undefined,
         { entries: [], save: async (): Promise<void> => undefined }
     );
-    await files.executeFilePlan(next, {}, localEvents, localEvents.generation);
+    await files.executeFilePlan(next, {}, localEvents, localEvents.revision);
 
     assert.deepEqual(renames, [
         "b.md->b (conflict b).md", // Free B without losing its contents.
