@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use axum::{
     extract::{
@@ -21,10 +23,6 @@ use crate::{
         vault_hubs::{
             AuthenticatedSession, CursorPositionFromServer, DocumentWithCursors, VaultConnection,
         },
-    },
-    consts::{
-        CURSOR_TIMEOUT, WEBSOCKET_HANDSHAKE_TIMEOUT, WEBSOCKET_PING_INTERVAL,
-        WEBSOCKET_SEND_TIMEOUT,
     },
     errors::SyncServerError,
     ids::{UserId, VaultId},
@@ -97,13 +95,10 @@ async fn serve_connection(
     vault: VaultId,
     mut connection: VaultConnection,
 ) -> Result<()> {
-    let first_message = tokio::time::timeout(WEBSOCKET_HANDSHAKE_TIMEOUT, socket.recv())
-        .await
-        .map_err(|_| anyhow!("WebSocket handshake deadline expired"))?
-        .transpose()
-        .unwrap_or_default();
-
-    let (handshake, user_name) = authenticate_handshake(&state, &vault, first_message)?;
+    let config = &state.config.server;
+    let send_timeout = config.websocket_send_timeout;
+    let cursor_timeout = state.config.database.cursor_timeout;
+    let (handshake, user_name) = authenticate_handshake(&state, &vault, &mut socket).await?;
     let device_id = handshake.device_id;
     let AuthenticatedSession {
         session,
@@ -122,19 +117,20 @@ async fn serve_connection(
             head_event_id: initial_head,
         },
         &mut socket,
+        send_timeout,
     )
     .await?;
     if !initial_cursors.clients.is_empty() {
-        send_other_clients_cursors(&initial_cursors, &device_id, &mut socket).await?;
+        send_other_clients_cursors(&initial_cursors, &device_id, &mut socket, send_timeout).await?;
     }
 
-    let cursor_expiry = tokio::time::sleep(CURSOR_TIMEOUT);
+    let cursor_expiry = tokio::time::sleep(cursor_timeout);
     tokio::pin!(cursor_expiry);
     let mut has_active_cursors = false;
 
     let mut ping_interval = tokio::time::interval_at(
-        Instant::now() + WEBSOCKET_PING_INTERVAL,
-        WEBSOCKET_PING_INTERVAL,
+        Instant::now() + config.websocket_ping_interval,
+        config.websocket_ping_interval,
     );
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut awaiting_pong = false;
@@ -149,6 +145,7 @@ async fn serve_connection(
                 send_message(
                     &WebSocketServerMessage::VaultChanged { head_event_id },
                     &mut socket,
+                    send_timeout,
                 )
                 .await?;
             }
@@ -158,7 +155,7 @@ async fn serve_connection(
                 }
                 let update = cursors.borrow_and_update().clone();
                 if update.origin_session != Some(session) {
-                    send_other_clients_cursors(&update.positions, &device_id, &mut socket).await?;
+                    send_other_clients_cursors(&update.positions, &device_id, &mut socket, send_timeout).await?;
                 }
             }
             () = &mut cursor_expiry, if has_active_cursors => {
@@ -169,7 +166,7 @@ async fn serve_connection(
                 if awaiting_pong {
                     bail!("WebSocket keepalive ping timed out");
                 }
-                send_raw(Message::Ping(Vec::new()), &mut socket).await?;
+                send_raw(Message::Ping(Vec::new()), &mut socket, send_timeout).await?;
                 awaiting_pong = true;
             }
             incoming = socket.recv() => {
@@ -182,10 +179,11 @@ async fn serve_connection(
                             &device_id,
                             &connection,
                             &mut socket,
+                            send_timeout,
                         )
                         .await?
                         {
-                            cursor_expiry.as_mut().reset(Instant::now() + CURSOR_TIMEOUT);
+                            cursor_expiry.as_mut().reset(Instant::now() + cursor_timeout);
                             has_active_cursors = true;
                         }
                     }
@@ -206,6 +204,7 @@ async fn handle_client_text(
     device_id: &str,
     connection: &VaultConnection,
     socket: &mut WebSocket,
+    send_timeout: Duration,
 ) -> Result<bool> {
     let message: WebSocketClientMessage =
         serde_json::from_str(text).context("Invalid client message")?;
@@ -213,22 +212,30 @@ async fn handle_client_text(
         WebSocketClientMessage::CursorPositions(positions) => {
             let snapshot =
                 connection.update_cursors(user_name.clone(), positions.documents_with_cursors);
-            send_other_clients_cursors(&snapshot, device_id, socket).await?;
+            send_other_clients_cursors(&snapshot, device_id, socket, send_timeout).await?;
             Ok(true)
         }
         WebSocketClientMessage::Ping => {
-            send_message(&WebSocketServerMessage::Pong, socket).await?;
+            send_message(&WebSocketServerMessage::Pong, socket, send_timeout).await?;
             Ok(false)
         }
         WebSocketClientMessage::Handshake(_) => bail!("Unexpected handshake"),
     }
 }
 
-fn authenticate_handshake(
+async fn authenticate_handshake(
     state: &AppState,
     vault_id: &VaultId,
-    message: Option<Message>,
+    socket: &mut WebSocket,
 ) -> Result<(WebSocketHandshake, UserId)> {
+    let message = tokio::time::timeout(
+        state.config.server.websocket_handshake_timeout,
+        socket.recv(),
+    )
+    .await
+    .context("WebSocket handshake deadline expired")?
+    .transpose()?;
+
     let Some(Message::Text(message)) = message else {
         bail!("Failed to authenticate due to invalid message");
     };
@@ -252,6 +259,7 @@ async fn send_other_clients_cursors(
     positions: &CursorPositionFromServer,
     own_device_id: &str,
     socket: &mut WebSocket,
+    send_timeout: Duration,
 ) -> Result<()> {
     let filtered = CursorPositionFromServer {
         clients: positions
@@ -261,16 +269,25 @@ async fn send_other_clients_cursors(
             .cloned()
             .collect(),
     };
-    send_message(&WebSocketServerMessage::CursorPositions(filtered), socket).await
+    send_message(
+        &WebSocketServerMessage::CursorPositions(filtered),
+        socket,
+        send_timeout,
+    )
+    .await
 }
 
-async fn send_message(update: &WebSocketServerMessage, socket: &mut WebSocket) -> Result<()> {
+async fn send_message(
+    update: &WebSocketServerMessage,
+    socket: &mut WebSocket,
+    send_timeout: Duration,
+) -> Result<()> {
     let serialized = serde_json::to_string(update).context("Failed to serialize update")?;
-    send_raw(Message::Text(serialized), socket).await
+    send_raw(Message::Text(serialized), socket, send_timeout).await
 }
 
-async fn send_raw(message: Message, socket: &mut WebSocket) -> Result<()> {
-    tokio::time::timeout(WEBSOCKET_SEND_TIMEOUT, socket.send(message))
+async fn send_raw(message: Message, socket: &mut WebSocket, send_timeout: Duration) -> Result<()> {
+    tokio::time::timeout(send_timeout, socket.send(message))
         .await
         .context("WebSocket send deadline expired")?
         .context("Failed to send message over websocket")

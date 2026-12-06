@@ -4,16 +4,8 @@ use axum::http::HeaderName;
 
 pub const DEFAULT_CONFIG_PATH: &str = "config.yml";
 
-pub const MAX_CONNECTIONS_PER_VAULT: u32 = 12;
 pub const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(60);
-
-pub const CURSOR_TIMEOUT: Duration = Duration::from_secs(60);
-pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(1800);
-
-pub const WEBSOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(10);
-pub const WEBSOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const WEBSOCKET_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_EVENTS_PAGE_SIZE: usize = 64;
 pub const MAX_EVENTS_PAGE_SIZE: usize = 256;

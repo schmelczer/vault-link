@@ -300,6 +300,7 @@ mod tests {
             AppState::try_new(Config {
                 database: DatabaseConfig {
                     databases_directory_path: directory.to_owned(),
+                    ..Default::default()
                 },
                 server: ServerConfig {
                     max_clients_per_vault: 16,

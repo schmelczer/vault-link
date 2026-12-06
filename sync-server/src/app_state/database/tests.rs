@@ -10,6 +10,7 @@ use models::{DocumentId, EventBatch, StoredDocumentVersion};
 fn config(directory: &tempfile::TempDir) -> DatabaseConfig {
     DatabaseConfig {
         databases_directory_path: directory.path().to_owned(),
+        ..Default::default()
     }
 }
 
@@ -238,6 +239,61 @@ async fn replay_rejects_an_event_without_a_payload() {
 }
 
 #[tokio::test]
+async fn oversized_event_gets_its_own_page_without_decoding_the_next_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let mut tx = database
+        .create_write_transaction(&vault("replay"))
+        .await
+        .unwrap();
+    let first = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"manifest")
+        .await
+        .unwrap()
+        .event_id();
+    let directories: BTreeMap<_, _> = (0..5000)
+        .map(|i| (format!("{i}-{}", "d".repeat(205)), true))
+        .collect();
+    assert!(crate::util::json_size(&directories).unwrap() > MAX_EVENTS_PAGE_BYTES);
+    Database::insert_file_manifest_delta(
+        &mut tx,
+        first,
+        0,
+        &BTreeMap::new(),
+        &directories,
+        &UserId::from("user"),
+        "device",
+    )
+    .await
+    .unwrap();
+    let next = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"missing payload")
+        .await
+        .unwrap()
+        .event_id();
+    // Make SQLite itself fail on the second row. Fetching all rows up front
+    // would fail the first page even if the Rust decoder stopped at its budget.
+    sqlx::query(
+        "CREATE TEMP VIEW events AS
+         SELECT event_id, CASE WHEN event_id = 1 THEN request_id ELSE json('invalid') END AS request_id
+         FROM main.events",
+    )
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+
+    let EventsPage::Ready(page) = Database::get_events_after(&mut tx, 0, 64).await.unwrap() else {
+        panic!("expected a replay page");
+    };
+    assert_eq!(
+        (page.events.len(), page.end_event_id, page.head_event_id),
+        (1, first, next)
+    );
+    let error = Database::get_events_after(&mut tx, first, 64)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("malformed JSON"));
+}
+
+#[tokio::test]
 async fn manifest_existence_checks_are_independent_of_payload_decoding() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::try_new(&config(&directory)).await.unwrap();
@@ -379,7 +435,8 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
 #[tokio::test]
 async fn concurrent_vault_opens_share_a_pool_and_cancelled_opens_can_retry() {
     let directory = tempfile::tempdir().unwrap();
-    let config = config(&directory);
+    let mut config = config(&directory);
+    config.max_connections_per_vault = 1;
     let database = Database::try_new(&config).await.unwrap();
     let v = vault("cancelled-opening");
     let external = open_raw_pool(&config, &v).await;
@@ -392,6 +449,8 @@ async fn concurrent_vault_opens_share_a_pool_and_cancelled_opens_can_retry() {
     assert!(!cancelled.is_finished());
     cancelled.abort();
     assert!(cancelled.await.unwrap_err().is_cancelled());
+    Database::evict_drained_pools(&database.pools);
+    assert!(!database.pools.lock().unwrap().contains_key(&v));
     transaction.rollback().await.unwrap();
 
     let mut tasks = tokio::task::JoinSet::new();
@@ -408,6 +467,7 @@ async fn concurrent_vault_opens_share_a_pool_and_cancelled_opens_can_retry() {
         pools.push(pool.unwrap());
     }
 
+    assert_eq!(pools[0].pool.options().get_max_connections(), 1);
     for pool in &pools[1..] {
         assert!(
             Arc::ptr_eq(&pools[0], pool),
@@ -415,6 +475,46 @@ async fn concurrent_vault_opens_share_a_pool_and_cancelled_opens_can_retry() {
         );
     }
     external.close().await;
+}
+
+#[tokio::test]
+async fn eviction_releases_drained_pools_and_preserves_active_vaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let idle = vault("idle");
+    let active = vault("active");
+    let id = uuid::Uuid::new_v4();
+    insert_content(&database, &idle, id, b"saved").await;
+    let active_write = database.create_write_transaction(&active).await.unwrap();
+    let idle_pool = database.get_vault_pool(&idle).await.unwrap();
+    // Drain connections immediately to exercise the state after SQLx's idle timeout.
+    while idle_pool.pool.size() > 0 {
+        idle_pool
+            .pool
+            .acquire()
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+    Database::evict_drained_pools(&database.pools);
+    assert!(
+        database.pools.lock().unwrap().contains_key(&idle),
+        "a caller still holds the pool"
+    );
+    let old = Arc::downgrade(&idle_pool);
+    drop(idle_pool);
+
+    Database::evict_drained_pools(&database.pools);
+    assert!(old.upgrade().is_none());
+    assert!(!database.pools.lock().unwrap().contains_key(&idle));
+    assert!(database.pools.lock().unwrap().contains_key(&active));
+    assert_eq!(
+        latest_content(&database, &idle, &id).await.unwrap(),
+        b"saved"
+    );
+    active_write.commit().await.unwrap();
 }
 
 #[tokio::test]

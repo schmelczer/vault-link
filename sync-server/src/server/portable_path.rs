@@ -7,9 +7,13 @@ use crate::app_state::database::models::FileManifestEntries;
 
 const INTERNAL_DIRECTORY_KEY: &str = ".VAULT-LINK-SYNC";
 
-// Manifest spellings are already NFC. Uppercasing can introduce combining marks.
+// Match the client's comparison key. Lowercase first so both ẞ and ß expand to SS.
 fn get_path_key(path: &str) -> String {
-    path.to_uppercase().nfc().collect()
+    path.nfd()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .nfc()
+        .collect()
 }
 
 /// Validate a single standalone path without checking inter-path conflicts.
@@ -128,6 +132,7 @@ mod tests {
             ("Notes/Café.md", "NOTES/CAFÉ.MD"),
             ("notes/Cafe\u{301}.md", "NOTES/CAFÉ.MD"),
             ("Straße.md", "STRASSE.MD"),
+            ("Maẞe.md", "MASSE.MD"),
             ("σς.md", "ΣΣ.MD"),
             ("ΐ.md", "Ϊ\u{301}.MD"),
         ] {
@@ -236,6 +241,8 @@ mod tests {
             ["notes.md", "notes.md"],
             ["Notes.md", "notes.md"],
             ["Straße.md", "STRASSE.md"],
+            ["Maße.md", "Maẞe.md"],
+            ["Maße/a.md", "Maẞe/b.md"],
             ["ς.md", "σ.md"],
             ["Notes/a.md", "notes/b.md"],
             ["notes", "notes/a.md"],

@@ -3,6 +3,7 @@ use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -42,12 +43,17 @@ impl Default for Config {
 #[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
+    pub max_connections_per_vault: u32,
+    #[serde(with = "humantime_serde")]
+    pub cursor_timeout: Duration,
 }
 
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             databases_directory_path: PathBuf::from("databases"),
+            max_connections_per_vault: 12,
+            cursor_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -102,6 +108,14 @@ pub struct ServerConfig {
     pub port: u16,
     pub max_body_size_mb: usize,
     pub max_clients_per_vault: usize,
+    #[serde(with = "humantime_serde")]
+    pub response_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub websocket_send_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub websocket_handshake_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub websocket_ping_interval: Duration,
     pub cors_allowed_origins: CorsAllowedOrigins,
     pub mergeable_file_extensions: Vec<String>,
 }
@@ -109,10 +123,15 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: "127.0.0.1".to_owned(),
+            host: std::env::var("VAULT_LINK_DEFAULT_HOST")
+                .unwrap_or_else(|_| "127.0.0.1".to_owned()),
             port: 3000,
             max_body_size_mb: 512,
             max_clients_per_vault: 256,
+            response_timeout: Duration::from_secs(30 * 60),
+            websocket_send_timeout: Duration::from_secs(10),
+            websocket_handshake_timeout: Duration::from_secs(5),
+            websocket_ping_interval: Duration::from_secs(30),
             cors_allowed_origins: CorsAllowedOrigins::Any,
             mergeable_file_extensions: vec!["md".to_owned(), "txt".to_owned()],
         }
@@ -154,11 +173,37 @@ impl Config {
     }
 
     pub fn get_user(&self, token: &str) -> Option<&User> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
         self.users.iter().find(|user| user.token == token)
     }
 
     fn parse(contents: &str) -> Result<Self> {
-        serde_yaml::from_str(contents).context("Failed to parse configuration")
+        let config: Self =
+            serde_yaml::from_str(contents).context("Failed to parse configuration")?;
+        ensure!(
+            config.database.max_connections_per_vault > 0,
+            "database.max_connections_per_vault must be at least 1"
+        );
+        ensure!(
+            !config.server.websocket_ping_interval.is_zero(),
+            "server.websocket_ping_interval must be positive"
+        );
+        for (key, duration) in [
+            ("database.cursor_timeout", config.database.cursor_timeout),
+            (
+                "server.websocket_ping_interval",
+                config.server.websocket_ping_interval,
+            ),
+        ] {
+            ensure!(
+                Instant::now().checked_add(duration).is_some(),
+                "{key} is too large"
+            );
+        }
+        Ok(config)
     }
 
     fn initialize_default(path: &Path) -> Result<(Self, bool)> {
@@ -192,6 +237,12 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
     let mut names = HashSet::with_capacity(users.len());
     let mut tokens = HashMap::with_capacity(users.len());
     for user in &users {
+        if user.token.trim().is_empty() {
+            return Err(D::Error::custom(format!(
+                "Token for user `{}` must not be blank",
+                user.name
+            )));
+        }
         if let Some(existing_name) = tokens.insert(user.token.as_str(), &user.name) {
             return Err(D::Error::custom(format!(
                 "Duplicate user token found for users `{existing_name}` and `{}`. User tokens must be unique.",
@@ -290,9 +341,24 @@ mod tests {
         let (reread, created) = Config::load_or_create(&path).unwrap();
         assert!(!created);
         let omitted = Config::parse("users: []").unwrap();
-        let explicit = Config::parse("server: {}\nusers: []").unwrap();
+        let explicit = Config::parse("database: {}\nserver: {}\nusers: []").unwrap();
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
+            assert_eq!(config.database.max_connections_per_vault, 12);
+            assert_eq!(config.database.cursor_timeout, Duration::from_secs(60));
+            assert_eq!(config.server.response_timeout, Duration::from_secs(1800));
+            assert_eq!(
+                config.server.websocket_send_timeout,
+                Duration::from_secs(10)
+            );
+            assert_eq!(
+                config.server.websocket_handshake_timeout,
+                Duration::from_secs(5)
+            );
+            assert_eq!(
+                config.server.websocket_ping_interval,
+                Duration::from_secs(30)
+            );
             assert_eq!(config.server.host, defaults.host);
             assert_eq!(config.server.port, defaults.port);
             assert_eq!(config.server.max_body_size_mb, defaults.max_body_size_mb);
@@ -311,6 +377,47 @@ mod tests {
         }
         assert!(Config::parse("users: []\nunknown_key: true").is_err());
         assert!(Config::parse("server: { unknown: 1 }\nusers: []").is_err());
+    }
+
+    #[test]
+    fn connection_settings_accept_custom_limits_and_durations() {
+        let config = Config::parse(
+            "database: { max_connections_per_vault: 3, cursor_timeout: 2m }\n\
+             server: { response_timeout: 4m, websocket_send_timeout: 250ms,
+                       websocket_handshake_timeout: 2s, websocket_ping_interval: 15s }\n\
+             users: []",
+        )
+        .unwrap();
+        assert_eq!(config.database.max_connections_per_vault, 3);
+        assert_eq!(config.database.cursor_timeout, Duration::from_secs(120));
+        assert_eq!(config.server.response_timeout, Duration::from_secs(240));
+        assert_eq!(
+            config.server.websocket_send_timeout,
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            config.server.websocket_handshake_timeout,
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            config.server.websocket_ping_interval,
+            Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn rejects_unusable_connection_limits_and_intervals() {
+        for settings in [
+            "database: { max_connections_per_vault: 0 }",
+            "server: { websocket_ping_interval: 0s }",
+            "server: { websocket_ping_interval: 18446744073709551615s }",
+            "server: { websocket_send_timeout: tomorrow }",
+        ] {
+            assert!(
+                Config::parse(&format!("{settings}\nusers: []")).is_err(),
+                "accepted {settings}"
+            );
+        }
     }
 
     #[test]
@@ -371,6 +478,17 @@ mod tests {
                 }))
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn rejects_blank_user_tokens() {
+        for token in ["", "  ", "\t", "\u{2003}"] {
+            let error = serde_json::from_value::<Config>(json!({
+                "users": [{ "name": "alice", "token": token }]
+            }))
+            .unwrap_err();
+            assert!(error.to_string().contains("must not be blank"));
         }
     }
 

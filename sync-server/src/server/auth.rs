@@ -85,7 +85,7 @@ pub async fn auth_and_history_middleware(
 
     let user = state
         .config
-        .get_user(token.trim())
+        .get_user(token)
         .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
     let vault_id = req.extract_parts::<VaultId>().await?;
     let user_id = authorize_user(user, &vault_id)?.clone();
@@ -128,7 +128,7 @@ pub fn authenticate_user<'a>(
 ) -> Result<&'a UserId, SyncServerError> {
     let user = state
         .config
-        .get_user(token.trim())
+        .get_user(token)
         .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
 
     authorize_user(user, vault_id)

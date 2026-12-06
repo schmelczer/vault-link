@@ -27,7 +27,7 @@ use tracing::{Level, info};
 use crate::{
     app_state::AppState,
     config::{Config, CorsAllowedOrigins, ServerConfig},
-    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER, RESPONSE_TIMEOUT},
+    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER},
     errors::SyncServerError,
 };
 
@@ -81,7 +81,7 @@ fn build_router(app_state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(
             app_state.config.server.max_body_bytes(),
         ))
-        .layer(TimeoutLayer::new(RESPONSE_TIMEOUT))
+        .layer(TimeoutLayer::new(app_state.config.server.response_timeout))
         .layer(cors)
         .layer(
             TraceLayer::new_for_http()

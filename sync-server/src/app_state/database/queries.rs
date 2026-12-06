@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use futures_util::TryStreamExt;
 use sqlx::{FromRow, Row, sqlite::SqliteRow};
 
 use super::{
@@ -215,7 +216,7 @@ impl Database {
             });
         }
 
-        let rows = sqlx::query(
+        let mut rows = sqlx::query(
             "SELECT e.event_id, e.request_id,
                     d.vault_update_id, d.document_id, d.updated_date, d.user_id, d.device_id,
                     length(d.content) AS content_size,
@@ -230,13 +231,12 @@ impl Database {
         )
         .bind(after)
         .bind(i64::try_from(page_size)?)
-        .fetch_all(&mut **tx)
-        .await?;
+        .fetch(&mut **tx);
 
-        let mut events = Vec::with_capacity(rows.len());
+        let mut events = Vec::new();
         let mut bytes = 0;
         let mut end_event_id = after;
-        for row in rows {
+        while let Some(row) = rows.try_next().await? {
             let event = decode_event_record(&row)?;
             let event_bytes = json_size(&event)?;
             // One manifest is atomic and may exceed this budget. Always allow
@@ -247,6 +247,9 @@ impl Database {
             bytes += event_bytes;
             end_event_id = event.event_id;
             events.push(event);
+            if bytes >= MAX_EVENTS_PAGE_BYTES {
+                break;
+            }
         }
 
         Ok(EventsPage::Ready(EventBatch {

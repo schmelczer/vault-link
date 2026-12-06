@@ -25,7 +25,7 @@ mod tests;
 
 use crate::{
     config::DatabaseConfig,
-    consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT, MAX_CONNECTIONS_PER_VAULT},
+    consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT},
     ids::VaultId,
 };
 
@@ -38,11 +38,12 @@ struct VaultPool {
 }
 
 type PoolSlot = Arc<OnceCell<Arc<VaultPool>>>;
+type VaultPools = Mutex<HashMap<VaultId, PoolSlot>>;
 
 #[derive(Clone, Debug)]
 pub struct Database {
     config: DatabaseConfig,
-    pools: Arc<Mutex<HashMap<VaultId, PoolSlot>>>,
+    pools: Arc<VaultPools>,
 }
 
 pub type Transaction<'a> = sqlx::Transaction<'a, Sqlite>;
@@ -105,10 +106,33 @@ impl Database {
             }
         }
 
+        let pools = Arc::new(VaultPools::default());
+        let registry = Arc::downgrade(&pools);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_CONNECTION_TIMEOUT).await;
+                let Some(pools) = registry.upgrade() else {
+                    break;
+                };
+                Self::evict_drained_pools(&pools);
+            }
+        });
         Ok(Self {
             config: config.clone(),
-            pools: Arc::default(),
+            pools,
         })
+    }
+
+    fn evict_drained_pools(pools: &VaultPools) {
+        pools.lock().unwrap().retain(|_, slot| {
+            // An opener holds the slot, a caller acquiring a connection holds
+            // the VaultPool, and checked-out transactions count toward size().
+            // SQLx drains idle connections down to zero after its idle timeout.
+            Arc::strong_count(slot) > 1
+                || slot
+                    .get()
+                    .is_some_and(|pool| Arc::strong_count(pool) > 1 || pool.pool.size() > 0)
+        });
     }
 
     fn get_database_path(config: &DatabaseConfig, vault: &VaultId) -> PathBuf {
@@ -122,13 +146,15 @@ impl Database {
             .join(format!("{digest:x}.sqlite"))
     }
 
-    async fn open_database(file_name: &Path) -> Result<Pool<Sqlite>> {
+    async fn open_database(&self, file_name: &Path) -> Result<Pool<Sqlite>> {
         let existed = tokio::fs::try_exists(file_name).await?;
 
         let connection_options = SqliteConnectOptions::new()
             .filename(file_name)
             .create_if_missing(true)
             .busy_timeout(BUSY_TIMEOUT)
+            // Keep the SQLite worker from queuing a whole page of large manifest deltas.
+            .row_buffer_size(1)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
             .pragma("fullfsync", "ON")
@@ -136,7 +162,7 @@ impl Database {
 
         let pool = SqlitePoolOptions::new()
             .min_connections(0)
-            .max_connections(MAX_CONNECTIONS_PER_VAULT)
+            .max_connections(self.config.max_connections_per_vault)
             .idle_timeout(Some(IDLE_CONNECTION_TIMEOUT))
             .acquire_slow_threshold(Duration::from_secs(30))
             .test_before_acquire(false)
@@ -216,7 +242,7 @@ impl Database {
         let result = cell
             .get_or_try_init(|| async {
                 let file_name = Self::get_database_path(&self.config, vault);
-                let pool = Self::open_database(&file_name).await?;
+                let pool = self.open_database(&file_name).await?;
                 Ok::<_, anyhow::Error>(Arc::new(VaultPool {
                     pool,
                     write_lock: Arc::default(),
