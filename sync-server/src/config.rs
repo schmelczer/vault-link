@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    fmt, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -11,9 +11,13 @@ use axum::http::{HeaderValue, Uri};
 use jiff::fmt::serde::unsigned_duration::friendly::compact::required as config_duration;
 use rand::distr::{Alphanumeric, SampleString as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::ids::{UserId, VaultId};
+use crate::{
+    consts::MAX_CONFIG_DURATION,
+    ids::{UserId, VaultId},
+};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
@@ -147,13 +151,23 @@ impl ServerConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct User {
     pub name: UserId,
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_vaults: Option<Vec<VaultId>>,
+}
+
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("token", &"[REDACTED]")
+            .field("allowed_vaults", &self.allowed_vaults)
+            .finish()
+    }
 }
 
 impl User {
@@ -175,12 +189,26 @@ impl Config {
         }
     }
 
+    pub fn load(path: &Path) -> Result<Self> {
+        let contents =
+            fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        Self::parse(&contents)
+    }
+
     pub fn get_user(&self, token: &str) -> Option<&User> {
         let token = token.trim();
         if token.is_empty() {
             return None;
         }
-        self.users.iter().find(|user| user.token == token)
+        let candidate = Sha256::digest(token.as_bytes());
+        let mut matched = None;
+        for user in &self.users {
+            let expected = Sha256::digest(user.token.as_bytes());
+            if constant_time_eq(&candidate, &expected) {
+                matched = Some(user);
+            }
+        }
+        matched
     }
 
     fn parse(contents: &str) -> Result<Self> {
@@ -191,8 +219,12 @@ impl Config {
             "database.max_connections_per_vault must be at least 1"
         );
         ensure!(
-            !config.server.websocket_ping_interval.is_zero(),
-            "server.websocket_ping_interval must be positive"
+            config.server.max_body_size_mb > 0,
+            "server.max_body_size_mb must be at least 1"
+        );
+        ensure!(
+            config.server.max_clients_per_vault > 0,
+            "server.max_clients_per_vault must be at least 1"
         );
         ensure!(
             (1..=tokio::sync::Semaphore::MAX_PERMITS)
@@ -201,13 +233,23 @@ impl Config {
         );
         for (key, duration) in [
             ("database.cursor_timeout", config.database.cursor_timeout),
+            ("server.response_timeout", config.server.response_timeout),
+            (
+                "server.websocket_send_timeout",
+                config.server.websocket_send_timeout,
+            ),
+            (
+                "server.websocket_handshake_timeout",
+                config.server.websocket_handshake_timeout,
+            ),
             (
                 "server.websocket_ping_interval",
                 config.server.websocket_ping_interval,
             ),
         ] {
+            ensure!(!duration.is_zero(), "{key} must be positive");
             ensure!(
-                Instant::now().checked_add(duration).is_some(),
+                duration <= MAX_CONFIG_DURATION && Instant::now().checked_add(duration).is_some(),
                 "{key} is too large"
             );
         }
@@ -222,7 +264,9 @@ impl Config {
         let config = Self::default();
 
         // Publish complete credentials before another process can read them.
-        let mut file = NamedTempFile::new_in(directory)?;
+        let mut file = NamedTempFile::new_in(directory).with_context(|| {
+            format!("Cannot create temporary config in {}", directory.display())
+        })?;
         yaml_serde::to_writer(&mut file, &config)?;
         file.as_file().sync_all()?;
 
@@ -234,7 +278,14 @@ impl Config {
         }
 
         #[cfg(unix)]
-        fs::File::open(directory)?.sync_all()?;
+        if let Err(error) = fs::File::open(directory).and_then(|dir| dir.sync_all())
+            && !matches!(
+                error.kind(),
+                ErrorKind::InvalidInput | ErrorKind::Unsupported
+            )
+        {
+            return Err(error).with_context(|| format!("Cannot flush {}", directory.display()));
+        }
         Ok((config, true))
     }
 }
@@ -245,6 +296,12 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
     let mut names = HashSet::with_capacity(users.len());
     let mut tokens = HashMap::with_capacity(users.len());
     for user in &users {
+        let name = user.name.as_ref();
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return Err(D::Error::custom(
+                "User name must not be blank or contain control characters",
+            ));
+        }
         if user.token.trim().is_empty() {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` must not be blank",
@@ -276,22 +333,46 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
 }
 
 fn parse_origin(origin: &str) -> Result<HeaderValue> {
-    // Browsers serialize an origin as a scheme and authority, or the literal "null".
-    if origin != "null" {
-        let uri: Uri = origin.parse()?;
-        let scheme = uri
-            .scheme_str()
-            .context("Expected an origin with a scheme")?;
-        let authority = uri.authority().context("Expected an origin with a host")?;
-        ensure!(
-            !authority.as_str().contains(['@', '*'])
-                && !authority.host().is_empty()
-                && (authority.as_str() == authority.host() || authority.port_u16().is_some())
-                && origin == format!("{scheme}://{authority}"),
-            "Expected a single origin in scheme://host[:port] form"
-        );
+    // Browsers serialize an origin as a lowercase scheme and host with non-default
+    // port, or the literal "null".
+    if origin == "null" {
+        return Ok(HeaderValue::from_static("null"));
     }
-    Ok(origin.parse()?)
+
+    let uri: Uri = origin.parse()?;
+    let scheme = uri
+        .scheme_str()
+        .context("Expected an origin with a scheme")?;
+    let authority = uri.authority().context("Expected an origin with a host")?;
+    ensure!(
+        !authority.as_str().contains(['@', '*'])
+            && !authority.host().is_empty()
+            && (authority.as_str() == authority.host() || authority.port_u16().is_some())
+            && origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}")),
+        "Expected a single origin in scheme://host[:port] form"
+    );
+
+    let scheme = scheme.to_ascii_lowercase();
+    let host = authority.host().to_ascii_lowercase();
+    let port = authority
+        .port_u16()
+        .filter(|&port| !matches!((scheme.as_str(), port), ("http", 80) | ("https", 443)));
+    let normalized = match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    Ok(normalized.parse()?)
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= std::hint::black_box(a ^ b);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 fn random_token() -> String {
@@ -419,7 +500,17 @@ mod tests {
     fn rejects_unusable_connection_limits_and_intervals() {
         for settings in [
             "database: { max_connections_per_vault: 0 }",
+            "database: { cursor_timeout: 0s }",
+            "database: { cursor_timeout: 18446744073709551615s }",
+            "server: { max_body_size_mb: 0 }",
+            "server: { max_clients_per_vault: 0 }",
             "server: { max_concurrent_uploads: 0 }",
+            "server: { response_timeout: 0s }",
+            "server: { response_timeout: 18446744073709551615s }",
+            "server: { websocket_send_timeout: 0s }",
+            "server: { websocket_send_timeout: 18446744073709551615s }",
+            "server: { websocket_handshake_timeout: 0s }",
+            "server: { websocket_handshake_timeout: 18446744073709551615s }",
             "server: { websocket_ping_interval: 0s }",
             "server: { websocket_ping_interval: 18446744073709551615s }",
             "server: { websocket_send_timeout: tomorrow }",
@@ -432,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_cors_origins_fail_deserialization() {
+    fn invalid_cors_origins_fail_deserialization_and_valid_origins_normalize() {
         for origins in [
             vec!["*", "https://example.org"],
             vec!["https://example.org/path"],
@@ -450,17 +541,71 @@ mod tests {
             );
         }
 
-        let roundtrip: Config = serde_json::from_value(json!({
-            "server": { "cors_allowed_origins": ["app://obsidian.md", "null"] },
+        let normalized: Config = serde_json::from_value(json!({
+            "server": {
+                "cors_allowed_origins": [
+                    "HTTPS://Notes.Example.ORG:443",
+                    "HTTP://Example.ORG:80",
+                    "http://[::1]:8080",
+                    "app://obsidian.md",
+                    "null"
+                ]
+            },
             "users": []
         }))
         .unwrap();
-        let serialized = yaml_serde::to_string(&roundtrip).unwrap();
+        assert_eq!(
+            normalized.server.cors_allowed_origins,
+            CorsAllowedOrigins::List(vec![
+                HeaderValue::from_static("https://notes.example.org"),
+                HeaderValue::from_static("http://example.org"),
+                HeaderValue::from_static("http://[::1]:8080"),
+                HeaderValue::from_static("app://obsidian.md"),
+                HeaderValue::from_static("null"),
+            ])
+        );
+        let serialized = yaml_serde::to_string(&normalized).unwrap();
         let reparsed = Config::parse(&serialized).unwrap();
         assert_eq!(
             reparsed.server.cors_allowed_origins,
-            roundtrip.server.cors_allowed_origins
+            normalized.server.cors_allowed_origins
         );
+    }
+
+    #[test]
+    fn rejects_blank_or_control_user_names_and_redacts_tokens_in_debug() {
+        for name in ["", "   ", "alice\nbob", "a\0b", "tab\there"] {
+            assert!(
+                serde_json::from_value::<Config>(json!({
+                    "users": [{ "name": name, "token": "secret-token" }]
+                }))
+                .is_err(),
+                "accepted user name {name:?}"
+            );
+        }
+
+        let config: Config = serde_json::from_value(json!({
+            "users": [
+                { "name": "alice", "token": "super-secret-token-1" },
+                { "name": "bob", "token": "super-secret-token-2" }
+            ]
+        }))
+        .unwrap();
+        let debug_output = format!("{config:?}");
+        assert!(!debug_output.contains("super-secret-token-1"));
+        assert!(!debug_output.contains("super-secret-token-2"));
+        assert!(debug_output.contains("[REDACTED]"));
+
+        assert_eq!(
+            config.get_user("super-secret-token-1").unwrap().name,
+            UserId::from("alice")
+        );
+        assert_eq!(
+            config.get_user("  super-secret-token-2  ").unwrap().name,
+            UserId::from("bob")
+        );
+        assert!(config.get_user("wrong-token").is_none());
+        assert!(config.get_user("   ").is_none());
     }
 
     #[test]

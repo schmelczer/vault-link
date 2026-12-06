@@ -1,15 +1,73 @@
 use std::{collections::BTreeMap, fmt, marker::PhantomData};
 
+use axum::{
+    Json,
+    extract::{FromRequest, FromRequestParts, Path, Request, rejection::JsonRejection},
+    http::{StatusCode, request::Parts},
+};
 use reconcile_text::NumberOrText;
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{Error, MapAccess, Visitor},
+    de::{DeserializeOwned, Error, MapAccess, Visitor},
 };
 
 use crate::{
     app_state::database::models::{DocumentId, VaultUpdateId},
+    errors::SyncServerError,
     ids::{CanonicalUuid, deserialize_uuid},
 };
+
+#[derive(Debug)]
+pub struct ValidatedPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ValidatedPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(value) = Path::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+        Ok(Self(value))
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ValidatedJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = SyncServerError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(JsonRejection::JsonDataError(error)) => {
+                Err(SyncServerError::UnprocessableEntity(error.into()))
+            }
+            Err(JsonRejection::JsonSyntaxError(error)) => {
+                Err(SyncServerError::ClientError(error.into()))
+            }
+            Err(JsonRejection::MissingJsonContentType(error)) => {
+                Err(SyncServerError::UnsupportedMediaType(error.into()))
+            }
+            Err(JsonRejection::BytesRejection(error)) => {
+                if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    Err(SyncServerError::PayloadTooLarge(error.into()))
+                } else {
+                    Err(SyncServerError::ClientError(error.into()))
+                }
+            }
+            Err(error) => Err(SyncServerError::ClientError(error.into())),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]

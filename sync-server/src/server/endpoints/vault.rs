@@ -13,8 +13,8 @@ use crate::{
     app_state::{
         AppState,
         database::{
-            Database, EventsPage,
-            models::{EventBatch, VaultSnapshot, VaultUpdateId},
+            Database, EventsPage, HistoryCheckpoint,
+            models::{EventBatch, FileManifest, VaultSnapshot, VaultUpdateId},
         },
     },
     consts::{DEFAULT_EVENTS_PAGE_SIZE, MAX_EVENTS_PAGE_SIZE, SUPPORTED_API_VERSION},
@@ -52,10 +52,20 @@ pub async fn vault_snapshot(
 ) -> Result<HistoryResponse<Json<VaultSnapshot>>, SyncServerError> {
     debug!("Fetching vault snapshot for vault `{}`", ctx.vault_id);
 
-    let mut tx = state
+    let Some(mut tx) = state
         .database
-        .create_readonly_transaction(&ctx.vault_id)
-        .await?;
+        .create_readonly_transaction_if_exists(&ctx.vault_id)
+        .await?
+    else {
+        return Ok(HistoryResponse::new(
+            HistoryCheckpoint::Empty,
+            Json(VaultSnapshot {
+                head_event_id: 0,
+                file_manifest: FileManifest::default(),
+                documents: Vec::new(),
+            }),
+        ));
+    };
     let snapshot = Database::get_vault_snapshot(&mut tx).await?;
     Ok(HistoryResponse::at(&mut tx, snapshot.head_event_id, Json(snapshot)).await?)
 }
@@ -92,10 +102,26 @@ pub async fn events(
         query.after, ctx.vault_id
     );
 
-    let mut tx = state
+    let Some(mut tx) = state
         .database
-        .create_readonly_transaction(&ctx.vault_id)
-        .await?;
+        .create_readonly_transaction_if_exists(&ctx.vault_id)
+        .await?
+    else {
+        if query.after > 0 {
+            return Err(SyncServerError::ServerHistoryChanged(anyhow!(
+                "The requested event cursor {} is ahead of the vault's latest event 0. Fetch a fresh vault snapshot and reconcile pending local changes before resuming event replay.",
+                query.after
+            )));
+        }
+        return Ok(HistoryResponse::new(
+            HistoryCheckpoint::Empty,
+            Json(EventBatch {
+                head_event_id: 0,
+                end_event_id: 0,
+                events: Vec::new(),
+            }),
+        ));
+    };
 
     match Database::get_events_after(&mut tx, query.after, page_size).await? {
         EventsPage::Ready(batch) => {

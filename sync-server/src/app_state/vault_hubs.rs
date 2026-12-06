@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use crate::{
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DocumentWithCursors {
     // None when the document is locally dirty; clients still render presence
     // and interpolate cursors, while the exact offset is provisional.
@@ -29,7 +29,7 @@ pub struct DocumentWithCursors {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CursorSpan {
     pub start: u64,
     pub end: u64,
@@ -137,7 +137,11 @@ impl VaultConnection {
     pub fn authenticate(&mut self, device_id: DeviceId) -> AuthenticatedSession {
         let session = Uuid::new_v4();
         let (updates, cursors, initial_cursors) = {
-            let mut state = self.hub.state.lock().unwrap();
+            let mut state = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let had_cursors = state
                 .devices
                 .insert(
@@ -180,7 +184,11 @@ impl VaultConnection {
 
         // A reconnect can overlap an old connection's buffered messages and
         // cleanup. Only the most recently authenticated session owns presence.
-        let mut state = self.hub.state.lock().unwrap();
+        let mut state = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let next = ClientCursors {
             user_name,
             device_id: device_id.clone(),
@@ -201,7 +209,11 @@ impl VaultConnection {
             return;
         };
 
-        let mut state = self.hub.state.lock().unwrap();
+        let mut state = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(presence) = state.devices.get_mut(device_id)
             && presence.session == *session
             && presence.cursors.take().is_some()
@@ -213,7 +225,11 @@ impl VaultConnection {
 
 impl Drop for VaultConnection {
     fn drop(&mut self) {
-        let mut state = self.hub.state.lock().unwrap();
+        let mut state = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         state.active_connections = state.active_connections.saturating_sub(1);
 
         if let Some((device_id, session)) = self.session.take()
@@ -245,7 +261,7 @@ impl VaultHubs {
 
     pub fn try_admit(&self, vault: &VaultId) -> Option<VaultConnection> {
         let hub = {
-            let mut hubs = self.hubs.lock().unwrap();
+            let mut hubs = self.hubs.lock().unwrap_or_else(PoisonError::into_inner);
             hubs.retain(|_, weak| weak.strong_count() > 0);
             if let Some(existing) = hubs.get(vault).and_then(Weak::upgrade) {
                 existing
@@ -256,7 +272,7 @@ impl VaultHubs {
             }
         };
 
-        let mut state = hub.state.lock().unwrap();
+        let mut state = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.active_connections >= self.max_clients_per_vault {
             return None;
         }
@@ -268,7 +284,7 @@ impl VaultHubs {
 
     pub fn notify_about_vault_update(&self, vault: &VaultId, head_event_id: VaultUpdateId) {
         let hub = {
-            let mut hubs = self.hubs.lock().unwrap();
+            let mut hubs = self.hubs.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(weak) = hubs.get(vault) else {
                 return;
             };
@@ -280,8 +296,14 @@ impl VaultHubs {
             }
         };
 
-        hub.updates
-            .send_modify(|current| *current = (*current).max(head_event_id));
+        hub.updates.send_if_modified(|current| {
+            if head_event_id > *current {
+                *current = head_event_id;
+                true
+            } else {
+                false
+            }
+        });
     }
 }
 
@@ -481,5 +503,38 @@ mod tests {
             "cursors": [],
         });
         assert!(serde_json::from_value::<DocumentWithCursors>(snake_case).is_err());
+
+        let extra_doc_field = serde_json::json!({
+            "vaultUpdateId": 7,
+            "documentId": document_id,
+            "relativePath": "note.md",
+            "cursors": [],
+            "extra": true,
+        });
+        assert!(serde_json::from_value::<DocumentWithCursors>(extra_doc_field).is_err());
+
+        let extra_span_field = serde_json::json!({
+            "vaultUpdateId": 7,
+            "documentId": document_id,
+            "relativePath": "note.md",
+            "cursors": [{ "start": 1, "end": 2, "extra": 3 }],
+        });
+        assert!(serde_json::from_value::<DocumentWithCursors>(extra_span_field).is_err());
+    }
+
+    #[test]
+    fn non_advancing_vault_update_does_not_wake_subscribers() {
+        let hubs = VaultHubs::new(4);
+        let v = vault("dedup");
+        let mut conn = hubs.try_admit(&v).unwrap();
+        let mut updates = conn.authenticate("dev".to_owned()).updates;
+
+        hubs.notify_about_vault_update(&v, 5);
+        assert!(updates.has_changed().unwrap());
+        assert_eq!(*updates.borrow_and_update(), 5);
+
+        hubs.notify_about_vault_update(&v, 5);
+        hubs.notify_about_vault_update(&v, 3);
+        assert!(!updates.has_changed().unwrap());
     }
 }

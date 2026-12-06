@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use anyhow::anyhow;
+use axum::{extract::FromRequestParts, http::request::Parts};
 use sha2::{Digest, Sha256};
 use tracing::error;
 
@@ -12,6 +15,27 @@ use crate::{
     errors::SyncServerError,
     ids::VaultId,
 };
+
+// This parts extractor runs after authentication and before Axum buffers the JSON body.
+pub struct UploadSlot(pub tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<Arc<AppState>> for UploadSlot {
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(
+        _: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            state
+                .upload_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(anyhow::Error::from)?,
+        ))
+    }
+}
 
 pub(super) async fn find_replayed_request(
     tx: &mut Transaction<'_>,
@@ -53,7 +77,9 @@ pub(super) async fn commit_and_notify(
     head_event_id: VaultUpdateId,
 ) -> Result<(), SyncServerError> {
     let vaults = state.vaults.clone();
+    let task_guard = state.track_task();
     tokio::spawn(async move {
+        let _task_guard = task_guard;
         if let Err(err) = tx.commit().await {
             error!("Failed to commit transaction for vault `{vault}`: {err}");
             return Err(err);

@@ -1,5 +1,7 @@
-target/
-logs/
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!build.rs
+!src/
+src/**/.DS_Store

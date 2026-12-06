@@ -12,25 +12,26 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{HeaderValue, Method, StatusCode, header},
-    middleware,
-    response::{Html, Response},
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderValue, Method, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::{get, put},
     serve::ListenerExt as _,
 };
 use tokio::signal;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
-    timeout::TimeoutLayer,
     trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
-use tracing::{Level, info};
+use tracing::{Level, info, warn};
 
 use crate::{
     app_state::AppState,
-    config::{Config, CorsAllowedOrigins, ServerConfig},
-    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER},
+    config::{Config, CorsAllowedOrigins},
+    consts::{
+        DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER, SHUTDOWN_DRAIN_TIMEOUT,
+    },
     errors::SyncServerError,
 };
 
@@ -40,7 +41,7 @@ pub async fn create_server(config: Config) -> Result<()> {
         .context("Failed to initialise app state")?;
 
     let app = build_router(Arc::clone(&app_state));
-    start_server(app, &app_state.config.server).await
+    start_server(app, app_state).await
 }
 
 fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
@@ -62,6 +63,7 @@ fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
 
 fn build_router(app_state: Arc<AppState>) -> Router {
     let cors = cors_layer(&app_state.config.server.cors_allowed_origins);
+    let response_timeout = app_state.config.server.response_timeout;
     Router::new()
         .merge(create_authenticated_routes(app_state.clone()))
         .route(
@@ -83,9 +85,14 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(
             app_state.config.server.max_body_bytes(),
         ))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            app_state.config.server.response_timeout,
+        .layer(middleware::from_fn(
+            move |req: Request, next: Next| async move {
+                match tokio::time::timeout(response_timeout, next.run(req)).await {
+                    Ok(response) => response,
+                    Err(_) => SyncServerError::RequestTimeout(anyhow!("Request timed out"))
+                        .into_response(),
+                }
+            },
         ))
         .layer(middleware::map_response(
             |mut response: Response| async move {
@@ -145,7 +152,8 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
         ))
 }
 
-async fn start_server(app: Router, config: &ServerConfig) -> Result<()> {
+async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
+    let config = &app_state.config.server;
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
         .await
         .with_context(|| {
@@ -164,13 +172,29 @@ async fn start_server(app: Router, config: &ServerConfig) -> Result<()> {
 
     let listener = listener.tap_io(|socket| {
         if let Err(error) = socket.set_nodelay(true) {
-            tracing::warn!(%error, "Failed to set TCP_NODELAY");
+            warn!(%error, "Failed to set TCP_NODELAY");
         }
     });
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    let shutdown_state = Arc::clone(&app_state);
+    let serve_result = axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown_state.begin_shutdown();
+        })
         .await
-        .context("Failed to start server")
+        .context("Failed to start server");
+
+    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, app_state.drain_background_tasks())
+        .await
+        .is_err()
+    {
+        warn!(
+            "Timed out waiting {}s for active WebSockets and commits to finish",
+            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+        );
+    }
+
+    serve_result
 }
 
 async fn shutdown_signal() {

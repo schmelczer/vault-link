@@ -75,7 +75,7 @@ impl Database {
         };
 
         // Avoid creating an empty vault database file just to reject a stale checkpoint.
-        if !tokio::fs::try_exists(Self::get_database_path(&self.config, vault)).await? {
+        if !self.vault_exists(vault).await? {
             return Ok(false);
         }
 

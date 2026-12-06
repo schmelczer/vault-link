@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Context as _, Result};
@@ -64,6 +64,13 @@ impl WriteTransaction {
         drop(write_guard);
         result
     }
+
+    pub async fn rollback(self) -> Result<(), sqlx::Error> {
+        let Self { tx, write_guard } = self;
+        let result = tx.rollback().await;
+        drop(write_guard);
+        result
+    }
 }
 
 impl Deref for WriteTransaction {
@@ -115,15 +122,18 @@ impl Database {
     }
 
     fn evict_drained_pools(pools: &VaultPools) {
-        pools.lock().unwrap().retain(|_, slot| {
-            // An opener holds the slot, a caller acquiring a connection holds
-            // the VaultPool, and checked-out transactions count toward size().
-            // SQLx drains idle connections down to zero after its idle timeout.
-            Arc::strong_count(slot) > 1
-                || slot
-                    .get()
-                    .is_some_and(|pool| Arc::strong_count(pool) > 1 || pool.pool.size() > 0)
-        });
+        pools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, slot| {
+                // An opener holds the slot, a caller acquiring a connection holds
+                // the VaultPool, and checked-out transactions count toward size().
+                // SQLx drains idle connections down to zero after its idle timeout.
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .get()
+                        .is_some_and(|pool| Arc::strong_count(pool) > 1 || pool.pool.size() > 0)
+            });
     }
 
     fn get_database_path(config: &DatabaseConfig, vault: &VaultId) -> PathBuf {
@@ -153,6 +163,7 @@ impl Database {
             .min_connections(0)
             .max_connections(self.config.max_connections_per_vault)
             .idle_timeout(Some(IDLE_CONNECTION_TIMEOUT))
+            .acquire_timeout(BUSY_TIMEOUT)
             .acquire_slow_threshold(Duration::from_secs(30))
             .test_before_acquire(false)
             .connect_with(connection_options)
@@ -189,39 +200,101 @@ impl Database {
     }
 
     /// A previous startup may have created the entire tree and stopped before
-    /// flushing any of its names. Repeat the child-to-parent flush on every start.
+    /// flushing any of its names. Repeat the child-to-parent flush on every start,
+    /// stopping once we leave the filesystem or hit an unopenable/read-only parent.
     #[cfg(unix)]
     async fn flush_storage_ancestors(target: &Path) -> Result<()> {
-        use std::os::unix::fs::MetadataExt as _;
+        use std::{io::ErrorKind, os::unix::fs::MetadataExt as _};
 
-        let device = tokio::fs::metadata(target).await?.dev();
-        for ancestor in target.ancestors() {
-            let directory = if ancestor.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                ancestor
-            };
-            if tokio::fs::metadata(directory).await?.dev() != device {
-                break;
+        let canonical = tokio::fs::canonicalize(target)
+            .await
+            .with_context(|| format!("Cannot resolve directory {}", target.display()))?;
+        let device = tokio::fs::metadata(&canonical).await?.dev();
+
+        for (depth, ancestor) in canonical.ancestors().enumerate() {
+            if depth > 0 {
+                let metadata = match tokio::fs::metadata(ancestor).await {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => break,
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Cannot stat directory {}", ancestor.display())
+                        });
+                    }
+                };
+                if metadata.dev() != device {
+                    break;
+                }
             }
-            Self::flush_directory(directory).await?;
+
+            match Self::try_flush_directory(ancestor).await {
+                Ok(()) => {}
+                Err(error)
+                    if depth > 0
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::PermissionDenied
+                                | ErrorKind::ReadOnlyFilesystem
+                                | ErrorKind::InvalidInput
+                                | ErrorKind::Unsupported
+                        ) =>
+                {
+                    break;
+                }
+                Err(error)
+                    if depth == 0
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::InvalidInput | ErrorKind::Unsupported
+                        ) =>
+                {
+                    break;
+                }
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Cannot flush directory {}", ancestor.display()));
+                }
+            }
         }
         Ok(())
     }
 
     #[cfg(unix)]
+    async fn try_flush_directory(directory: &Path) -> std::io::Result<()> {
+        tokio::fs::File::open(directory).await?.sync_all().await
+    }
+
+    #[cfg(unix)]
     async fn flush_directory(directory: &Path) -> Result<()> {
-        tokio::fs::File::open(directory)
-            .await
-            .with_context(|| format!("Cannot open directory {}", directory.display()))?
-            .sync_all()
-            .await
-            .with_context(|| format!("Cannot flush directory {}", directory.display()))
+        match Self::try_flush_directory(directory).await {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error)
+                .with_context(|| format!("Cannot flush directory {}", directory.display())),
+        }
+    }
+
+    pub(super) async fn vault_exists(&self, vault: &VaultId) -> Result<bool> {
+        let has_open_pool = {
+            let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+            pools.get(vault).and_then(|slot| slot.get()).is_some()
+        };
+        if has_open_pool {
+            return Ok(true);
+        }
+        Ok(tokio::fs::try_exists(Self::get_database_path(&self.config, vault)).await?)
     }
 
     async fn get_vault_pool(&self, vault: &VaultId) -> Result<Arc<VaultPool>> {
         let cell = {
-            let mut pools = self.pools.lock().unwrap();
+            let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
             pools.entry(vault.clone()).or_default().clone()
         };
 
@@ -240,7 +313,7 @@ impl Database {
             Ok(vault_pool) => Ok(Arc::clone(vault_pool)),
             Err(error) => {
                 // Remove an uninitialized slot if no other caller holds a reference to it.
-                let mut pools = self.pools.lock().unwrap();
+                let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(stored) = pools.get(vault)
                     && Arc::ptr_eq(stored, &cell)
                     && !cell.initialized()
@@ -265,6 +338,18 @@ impl Database {
             .begin()
             .await
             .context("Cannot create transaction")
+    }
+
+    /// Open a read-only transaction if the vault's database file already exists.
+    /// Returns `Ok(None)` without creating an empty database file on disk.
+    pub async fn create_readonly_transaction_if_exists(
+        &self,
+        vault: &VaultId,
+    ) -> Result<Option<Transaction<'static>>> {
+        if !self.vault_exists(vault).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.create_readonly_transaction(vault).await?))
     }
 
     pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<WriteTransaction> {

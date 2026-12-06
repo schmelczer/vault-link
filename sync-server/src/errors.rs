@@ -13,6 +13,11 @@ use crate::consts::HISTORY_MISMATCH_HEADER;
 #[derive(Debug)]
 pub enum SyncServerError {
     ClientError(anyhow::Error),
+    UnprocessableEntity(anyhow::Error),
+    PayloadTooLarge(anyhow::Error),
+    UnsupportedMediaType(anyhow::Error),
+    RequestTimeout(anyhow::Error),
+    TooManyRequests(anyhow::Error),
     ServerError(anyhow::Error),
     ServerHistoryChanged(anyhow::Error),
     NotFound(anyhow::Error),
@@ -53,6 +58,17 @@ impl SyncServerError {
     fn metadata(&self) -> (StatusCode, &'static str, &anyhow::Error) {
         match self {
             Self::ClientError(e) => (StatusCode::BAD_REQUEST, "ClientError", e),
+            Self::UnprocessableEntity(e) => {
+                (StatusCode::UNPROCESSABLE_ENTITY, "UnprocessableEntity", e)
+            }
+            Self::PayloadTooLarge(e) => (StatusCode::PAYLOAD_TOO_LARGE, "PayloadTooLarge", e),
+            Self::UnsupportedMediaType(e) => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UnsupportedMediaType",
+                e,
+            ),
+            Self::RequestTimeout(e) => (StatusCode::REQUEST_TIMEOUT, "RequestTimeout", e),
+            Self::TooManyRequests(e) => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", e),
             Self::ServerError(e) => (StatusCode::INTERNAL_SERVER_ERROR, "ServerError", e),
             Self::ServerHistoryChanged(e) => (StatusCode::CONFLICT, "ServerHistoryChanged", e),
             Self::NotFound(e) => (StatusCode::NOT_FOUND, "NotFound", e),
@@ -64,6 +80,13 @@ impl SyncServerError {
 
     pub fn serialize(&self) -> SerializedError {
         let (_, error_type, error) = self.metadata();
+        if matches!(self, Self::ServerError(_)) {
+            return SerializedError {
+                error_type,
+                message: "Internal server error".to_owned(),
+                causes: Vec::new(),
+            };
+        }
         SerializedError {
             error_type,
             message: error.to_string(),
@@ -102,19 +125,51 @@ mod tests {
     use anyhow::anyhow;
 
     #[test]
-    fn serializes_variant_error_type_status_and_cause_chain() {
+    fn serializes_variant_error_type_status_and_redacts_server_errors() {
         let root = std::io::Error::other("disk offline");
         let wrapped = anyhow::Error::new(root).context("read failed");
         let serialized = SyncServerError::ServerError(wrapped).serialize();
         assert_eq!(serialized.error_type, "ServerError");
-        assert_eq!(serialized.message, "read failed");
-        assert_eq!(serialized.causes, ["disk offline"]);
+        assert_eq!(serialized.message, "Internal server error");
+        assert_eq!(serialized.causes, Vec::<String>::new());
+
+        let client_root = std::io::Error::other("bad byte");
+        let client_wrapped = anyhow::Error::new(client_root).context("invalid input");
+        let client_serialized = SyncServerError::ClientError(client_wrapped).serialize();
+        assert_eq!(client_serialized.error_type, "ClientError");
+        assert_eq!(client_serialized.message, "invalid input");
+        assert_eq!(client_serialized.causes, ["bad byte"]);
 
         for (error, expected_status, expected_type) in [
             (
                 SyncServerError::ClientError(anyhow!("b")),
                 StatusCode::BAD_REQUEST,
                 "ClientError",
+            ),
+            (
+                SyncServerError::UnprocessableEntity(anyhow!("u")),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "UnprocessableEntity",
+            ),
+            (
+                SyncServerError::PayloadTooLarge(anyhow!("p")),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "PayloadTooLarge",
+            ),
+            (
+                SyncServerError::UnsupportedMediaType(anyhow!("m")),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "UnsupportedMediaType",
+            ),
+            (
+                SyncServerError::RequestTimeout(anyhow!("t")),
+                StatusCode::REQUEST_TIMEOUT,
+                "RequestTimeout",
+            ),
+            (
+                SyncServerError::TooManyRequests(anyhow!("r")),
+                StatusCode::TOO_MANY_REQUESTS,
+                "TooManyRequests",
             ),
             (
                 SyncServerError::ServerHistoryChanged(anyhow!("e")),

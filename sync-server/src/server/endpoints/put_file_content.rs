@@ -1,18 +1,14 @@
 use std::sync::Arc;
 
 use anyhow::{anyhow, ensure};
-use axum::{
-    Extension, Json,
-    extract::{FromRequestParts, Path, State},
-    http::request::Parts,
-};
+use axum::{Extension, Json, extract::State};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reconcile_text::apply_diff;
 use tracing::debug;
 
 use super::{
     documents::DocumentParam,
-    utils::{commit_and_notify, find_replayed_request, fingerprint_request},
+    utils::{UploadSlot, commit_and_notify, find_replayed_request, fingerprint_request},
 };
 use crate::{
     app_state::{
@@ -26,31 +22,10 @@ use crate::{
     ids::CanonicalUuid,
     server::{
         auth::{DeviceIdHeader, VaultContext},
-        requests::{PushContent, PutFileContent},
+        requests::{PushContent, PutFileContent, ValidatedJson, ValidatedPath},
         responses::{DocumentUpdateResponse, HistoryResponse},
     },
 };
-
-// This parts extractor runs after authentication and before Axum buffers the JSON body.
-pub struct UploadSlot(tokio::sync::OwnedSemaphorePermit);
-
-impl FromRequestParts<Arc<AppState>> for UploadSlot {
-    type Rejection = SyncServerError;
-
-    async fn from_request_parts(
-        _: &mut Parts,
-        state: &Arc<AppState>,
-    ) -> Result<Self, Self::Rejection> {
-        Ok(Self(
-            state
-                .upload_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(anyhow::Error::from)?,
-        ))
-    }
-}
 
 // SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
 // integer fields and record headers; the two variable-width metadata fields are charged separately.
@@ -65,18 +40,24 @@ fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::R
 #[axum::debug_handler]
 pub async fn put_file_content(
     Extension(ctx): Extension<VaultContext>,
-    Path(DocumentParam {
+    ValidatedPath(DocumentParam {
         document_id: CanonicalUuid(document_id),
-    }): Path<DocumentParam>,
+    }): ValidatedPath<DocumentParam>,
     device: DeviceIdHeader,
     State(state): State<Arc<AppState>>,
     UploadSlot(slot): UploadSlot,
-    Json(push): Json<PutFileContent>,
+    ValidatedJson(push): ValidatedJson<PutFileContent>,
 ) -> Result<HistoryResponse<Json<DocumentUpdateResponse>>, SyncServerError> {
     debug!(
         "Pushing document `{document_id}` in vault `{}`",
         ctx.vault_id
     );
+
+    if push.parent_version_id.is_some_and(|id| id < 0) {
+        return Err(SyncServerError::ClientError(anyhow!(
+            "parentVersionId must be nonnegative"
+        )));
+    }
 
     let (push, fingerprint, slot) = tokio::task::spawn_blocking(move || {
         fingerprint_request(&("content", document_id, &push)).map(|hash| (push, hash, slot))
@@ -85,12 +66,11 @@ pub async fn put_file_content(
 
     let request_id = push.request_id;
     let parent_id = push.parent_version_id;
-    let parent = {
-        let mut tx = state
-            .database
-            .create_readonly_transaction(&ctx.vault_id)
-            .await?;
-
+    let parent = if let Some(mut tx) = state
+        .database
+        .create_readonly_transaction_if_exists(&ctx.vault_id)
+        .await?
+    {
         if let Some(reply) =
             check_content_base(&mut tx, document_id, request_id, parent_id, &fingerprint).await?
         {
@@ -111,6 +91,16 @@ pub async fn put_file_content(
         } else {
             None
         }
+    } else if parent_id.is_some() {
+        return Err(SyncServerError::NotFound(anyhow!(
+            "Document {document_id} does not exist"
+        )));
+    } else if matches!(push.content, PushContent::Diff(_)) {
+        return Err(SyncServerError::ClientError(anyhow!(
+            "Diff requires a parent"
+        )));
+    } else {
+        None
     };
 
     let limit = document_byte_limit(
@@ -131,27 +121,45 @@ pub async fn put_file_content(
         .database
         .create_write_transaction(&ctx.vault_id)
         .await?;
-    if let Some(reply) =
-        check_content_base(&mut tx, document_id, request_id, parent_id, &fingerprint).await?
-    {
-        return Ok(reply);
+    let prepared = async {
+        if let Some(reply) =
+            check_content_base(&mut tx, document_id, request_id, parent_id, &fingerprint).await?
+        {
+            return Ok(Err(reply));
+        }
+
+        let checkpoint = Database::allocate_event(&mut tx, request_id, &fingerprint).await?;
+        let vault_update_id = checkpoint.event_id();
+
+        let version = StoredDocumentVersion {
+            vault_update_id,
+            document_id,
+            content,
+            updated_date: time::OffsetDateTime::now_utc(),
+            user_id: ctx.user_id,
+            device_id: device.0,
+        };
+
+        Database::insert_document_version(&mut tx, &version).await?;
+
+        // Drop the decoded payload buffer before waiting on durable commit/fsync.
+        let response = DocumentUpdateResponse::Accepted(version.into());
+        Ok(Ok((checkpoint, vault_update_id, response)))
     }
+    .await;
 
-    let checkpoint = Database::allocate_event(&mut tx, request_id, &fingerprint).await?;
-    let vault_update_id = checkpoint.event_id();
-
-    let version = StoredDocumentVersion {
-        vault_update_id,
-        document_id,
-        content,
-        updated_date: time::OffsetDateTime::now_utc(),
-        user_id: ctx.user_id,
-        device_id: device.0,
+    let (checkpoint, vault_update_id, response) = match prepared {
+        Ok(Ok(prepared)) => prepared,
+        Ok(Err(reply)) => {
+            tx.rollback().await?;
+            return Ok(reply);
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
     };
 
-    Database::insert_document_version(&mut tx, &version).await?;
-
-    let response = DocumentUpdateResponse::Accepted((&version).into());
     commit_and_notify(tx, &state, ctx.vault_id, vault_update_id).await?;
     Ok(HistoryResponse::new(checkpoint, Json(response)))
 }
@@ -245,13 +253,13 @@ mod tests {
                 vault_id: vault.clone(),
                 user_id,
             }),
-            Path(DocumentParam {
+            ValidatedPath(DocumentParam {
                 document_id: CanonicalUuid(document_id),
             }),
             DeviceIdHeader(device_id),
             State(Arc::clone(state)),
             UploadSlot(state.upload_slots.clone().acquire_owned().await.unwrap()),
-            Json(push),
+            ValidatedJson(push),
         )
         .await
         .map(|reply| reply.body.0)

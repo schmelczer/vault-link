@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use axum::{
     RequestExt as _,
     extract::{FromRequestParts, Path, Request, State},
-    http::{HeaderMap, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, header, request::Parts},
     middleware::Next,
     response::Response,
 };
@@ -42,13 +42,26 @@ impl<S: Send + Sync> FromRequestParts<S> for VaultId {
     }
 }
 
+fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+) -> Result<Option<&'a HeaderValue>, SyncServerError> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(SyncServerError::ClientError(anyhow!(
+            "Multiple {name} headers are not allowed"
+        )));
+    }
+    Ok(first)
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceIdHeader(pub String);
 
 impl DeviceIdHeader {
     fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
-        let value = headers
-            .get(&DEVICE_ID_HEADER_NAME)
+        let value = single_header(headers, &DEVICE_ID_HEADER_NAME)?
             .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
 
         let id = value
@@ -77,7 +90,11 @@ impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
 }
 
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
@@ -100,7 +117,7 @@ pub async fn auth_and_history_middleware(
 
     // A restore happens while the server is stopped. Validate before executing
     // any old request, including retries whose numeric parent IDs were reused.
-    if let Some(checkpoint) = req.headers().get(HISTORY_HEADER) {
+    if let Some(checkpoint) = single_header(req.headers(), &HISTORY_HEADER)? {
         let checkpoint = checkpoint
             .to_str()
             .map_err(|error| SyncServerError::ClientError(error.into()))?;

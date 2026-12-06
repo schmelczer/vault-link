@@ -2,6 +2,7 @@ mod app_state;
 mod config;
 mod consts;
 mod errors;
+mod healthcheck;
 mod ids;
 mod server;
 mod util;
@@ -32,6 +33,10 @@ struct Args {
         value_enum
     )]
     color: ColorWhen,
+
+    /// Probe the configured server's health endpoint and exit 0 if healthy.
+    #[arg(long)]
+    healthcheck: bool,
 }
 
 #[derive(ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
@@ -63,9 +68,16 @@ impl fmt::Display for ColorWhen {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    let args = Args::parse();
+    let result = if args.healthcheck {
+        healthcheck::run(&args.config_path)
+    } else {
+        tokio::runtime::Runtime::new()
+            .context("Failed to start async runtime")
+            .and_then(|runtime| runtime.block_on(run(args)))
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error:#}");
@@ -74,8 +86,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<()> {
-    let args = Args::parse();
+async fn run(args: Args) -> Result<()> {
     set_up_logging(args.color)?;
 
     let (config, created) =

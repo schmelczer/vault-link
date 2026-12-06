@@ -11,12 +11,15 @@ FROM debian:trixie-slim
 
 LABEL org.opencontainers.image.authors="andras@schmelczer.dev"
 
-RUN apt update && \
-    apt install -y \
-    curl \
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
     ca-certificates && \
-    apt clean && \
-    rm -rf /var/lib/apt/lists/*
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system --gid 10001 vaultlink && \
+    useradd --system --uid 10001 --gid vaultlink --home-dir /data --no-create-home --shell /usr/sbin/nologin vaultlink && \
+    mkdir -p /data && \
+    chown vaultlink:vaultlink /data
 
 COPY --from=builder /usr/src/backend/target/release/sync_server /app/sync_server
 
@@ -24,8 +27,9 @@ VOLUME /data
 ENV VAULT_LINK_DEFAULT_HOST=0.0.0.0
 EXPOSE 3000/tcp
 WORKDIR /data
+USER vaultlink
 
 HEALTHCHECK --interval=30s --timeout=5s \
-    CMD curl -f http://localhost:3000/vaults/fake/config || exit 1
+    CMD ["/app/sync_server", "--healthcheck"]
 
 CMD ["/app/sync_server"]

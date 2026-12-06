@@ -633,3 +633,45 @@ async fn document_history_pages_descending_and_isolates_documents() {
         .unwrap();
     assert!(exhausted.is_empty());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_succeeds_under_traverse_only_ancestor_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let restricted = directory.path().join("restricted");
+    let data = restricted.join("databases");
+    std::fs::create_dir_all(&data).unwrap();
+    // Execute-only (traverse-only) permission on ancestor: no read permission.
+    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+    let result = Database::try_new(&DatabaseConfig {
+        databases_directory_path: data.join("..").join("databases"),
+        ..Default::default()
+    })
+    .await;
+
+    std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755)).unwrap();
+    result.expect("startup should tolerate traverse-only ancestor directories");
+}
+
+#[tokio::test]
+async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_writer() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let v = vault("rollback");
+
+    let mut tx = database.create_write_transaction(&v).await.unwrap();
+    Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"aborted")
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+
+    let mut next_tx = database.create_write_transaction(&v).await.unwrap();
+    assert_eq!(
+        Database::get_latest_event_id(&mut next_tx).await.unwrap(),
+        0
+    );
+    next_tx.rollback().await.unwrap();
+}
