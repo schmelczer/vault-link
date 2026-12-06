@@ -35,6 +35,7 @@ pub struct DocumentVersionParam {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     before: Option<VaultUpdateId>,
     page_size: Option<usize>,

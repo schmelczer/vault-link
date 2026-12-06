@@ -17,7 +17,7 @@ impl VaultId {
             !normalized.is_empty()
                 && normalized != "."
                 && normalized != ".."
-                && !normalized
+                && !raw
                     .chars()
                     .any(|c| c.is_control() || matches!(c, '/' | '\\')),
             "Vault names must be nonempty names without path separators, traversal components, or control characters"

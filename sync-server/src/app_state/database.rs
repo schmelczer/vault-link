@@ -86,25 +86,16 @@ impl Database {
             .databases_directory_path
             .join(VAULT_DATABASE_DIRECTORY);
 
-        if !tokio::fs::try_exists(&vault_directory).await? {
-            #[cfg(unix)]
-            let dirs_to_flush = Self::missing_directories_and_parent(&vault_directory).await?;
-
-            tokio::fs::create_dir_all(&vault_directory)
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to create databases directory at `{}`",
-                        config.databases_directory_path.to_string_lossy()
-                    )
-                })?;
-
-            // SQLite flushes its own files, not directories created by this process.
-            #[cfg(unix)]
-            for dir in &dirs_to_flush {
-                Self::flush_directory(dir).await?;
-            }
-        }
+        tokio::fs::create_dir_all(&vault_directory)
+            .await
+            .with_context(|| {
+                format!(
+                    "Cannot create vault directory {}",
+                    vault_directory.display()
+                )
+            })?;
+        #[cfg(unix)]
+        Self::flush_storage_ancestors(&vault_directory).await?;
 
         let pools = Arc::new(VaultPools::default());
         let registry = Arc::downgrade(&pools);
@@ -197,28 +188,25 @@ impl Database {
         Ok(())
     }
 
-    /// Collect missing directories that `create_dir_all` will create, plus the
-    /// immediate existing parent whose directory entry will be modified.
+    /// A previous startup may have created the entire tree and stopped before
+    /// flushing any of its names. Repeat the child-to-parent flush on every start.
     #[cfg(unix)]
-    async fn missing_directories_and_parent(target: &Path) -> Result<Vec<PathBuf>> {
-        let mut dirs = Vec::new();
-        let mut current = target;
-        loop {
-            let path = if current.as_os_str().is_empty() {
+    async fn flush_storage_ancestors(target: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let device = tokio::fs::metadata(target).await?.dev();
+        for ancestor in target.ancestors() {
+            let directory = if ancestor.as_os_str().is_empty() {
                 Path::new(".")
             } else {
-                current
+                ancestor
             };
-            dirs.push(path.to_path_buf());
-            if tokio::fs::try_exists(path).await? {
+            if tokio::fs::metadata(directory).await?.dev() != device {
                 break;
             }
-            let Some(parent) = current.parent() else {
-                break;
-            };
-            current = parent;
+            Self::flush_directory(directory).await?;
         }
-        Ok(dirs)
+        Ok(())
     }
 
     #[cfg(unix)]

@@ -267,6 +267,8 @@ async fn http_rejects_encoded_traversal_with_json_error_and_accepts_normalized_a
         "%2E%2E",
         "%20",
         "a%00b",
+        "%09fresh",
+        "fresh%0A",
     ] {
         let (status, body) = request(
             app.clone(),
@@ -591,6 +593,7 @@ async fn event_queries_have_bounded_pages_and_recovery_errors() {
         "?after=-1",
         "?after=0&page_size=0",
         "?after=0&page_size=257",
+        "?after=0&page_siz=1",
     ] {
         let (status, body) =
             request(router.clone(), &format!("{path}{query}"), "admin", None).await;
@@ -734,6 +737,135 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
 }
 
 #[tokio::test]
+async fn websocket_control_frames_and_initial_watermark() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::time::Duration;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{
+            Message,
+            protocol::{CloseFrame, frame::coding::CloseCode},
+        },
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let state = app_state(&directory).await;
+    let vault = crate::ids::VaultId::parse("test").unwrap();
+    let router = build_router(Arc::clone(&state));
+    for id in 0..2 {
+        let (status, _) = request(
+            router.clone(),
+            "/vaults/test/file-manifest",
+            "admin",
+            Some(json!({
+                "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": id, "changes": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let url = format!("ws://{}/vaults/test/ws", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, router.clone()).into_future());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let close = Message::Close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "done".into(),
+        }));
+        let (mut socket, _) = connect_async(&url).await.unwrap();
+        socket.send(close.clone()).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), close);
+
+        let (mut socket, _) = connect_async(&url).await.unwrap();
+        socket.send(Message::Ping("pre-auth".into())).await.unwrap();
+        assert_eq!(
+            socket.next().await.unwrap().unwrap(),
+            Message::Pong("pre-auth".into())
+        );
+        socket.send(Message::Pong("pre-auth".into())).await.unwrap();
+        socket
+            .send(Message::text(
+                r#"{"type":"handshake","deviceId":"desktop","token":"admin"}"#,
+            ))
+            .await
+            .unwrap();
+        let initial = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&initial).unwrap(),
+            json!({"type": "vaultChanged", "headEventId": 2})
+        );
+
+        // The database read observed commit 2 before the hub delivered commit 1.
+        state.vaults.notify_about_vault_update(&vault, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), socket.next())
+                .await
+                .is_err()
+        );
+        let (status, _) = request(
+            router,
+            "/vaults/test/file-manifest",
+            "admin",
+            Some(json!({
+                "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": 2, "changes": {}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let next = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&next).unwrap(),
+            json!({"type": "vaultChanged", "headEventId": 3})
+        );
+        socket.send(close.clone()).await.unwrap();
+        assert_eq!(socket.next().await.unwrap().unwrap(), close);
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn oversized_manifest_is_a_client_error_and_rolls_back_its_event() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = app_state(&directory).await;
+    let vault = crate::ids::VaultId::parse("test").unwrap();
+    let mut tx = state
+        .database
+        .create_write_transaction(&vault)
+        .await
+        .unwrap();
+    // Exercise SQLite's actual SQLITE_TOOBIG error without allocating a gigabyte.
+    sqlx::query(
+        "CREATE TRIGGER oversized BEFORE INSERT ON file_manifests
+                 WHEN NEW.directory_changes != '{}' BEGIN SELECT zeroblob(1000000001); END",
+    )
+    .execute(&mut **tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let router = build_router(state);
+    let id = uuid::Uuid::new_v4();
+    let mut push = json!({"requestId": id, "parentFileManifestId": 0, "changes": {}, "directoryChanges": {"dir": true} });
+    let (status, body) = request(
+        router.clone(),
+        "/vaults/test/file-manifest",
+        "admin",
+        Some(push.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errorType"], "ClientError");
+    push["directoryChanges"] = json!({});
+    let (status, body) = request(router, "/vaults/test/file-manifest", "admin", Some(push)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["fileManifestId"], 1);
+}
+
+#[tokio::test]
 async fn invalid_directory_removals_are_rejected_even_if_the_path_exists() {
     let directory = tempfile::tempdir().unwrap();
     let state = app_state(&directory).await;
@@ -819,6 +951,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
     for bad_query in [
         "?before=-1",
         "?before=abc",
+        "?befor=1",
         "?page_size=0",
         "?page_size=257",
     ] {

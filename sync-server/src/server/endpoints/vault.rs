@@ -61,6 +61,7 @@ pub async fn vault_snapshot(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EventsQuery {
     pub after: VaultUpdateId,
     pub page_size: Option<usize>,

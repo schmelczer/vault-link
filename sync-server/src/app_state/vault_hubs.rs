@@ -31,8 +31,8 @@ pub struct DocumentWithCursors {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CursorSpan {
-    pub start: usize,
-    pub end: usize,
+    pub start: u64,
+    pub end: u64,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]

@@ -71,10 +71,12 @@ fn validate_component(part: &str) -> Result<()> {
     let stem = part
         .split_once('.')
         .map_or(part, |(stem, _)| stem)
-        .trim_end_matches(' ')
-        .to_uppercase();
+        .trim_end_matches(' ');
 
-    ensure!(!is_reserved_windows_name(&stem), "Reserved filename");
+    ensure!(
+        !is_reserved_windows_name(&get_path_key(stem)),
+        "Reserved filename"
+    );
     Ok(())
 }
 

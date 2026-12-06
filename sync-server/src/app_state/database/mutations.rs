@@ -89,6 +89,10 @@ impl Database {
         user_id: &UserId,
         device_id: &str,
     ) -> Result<(), SyncServerError> {
+        let changes_json = serde_json::to_string(changes).map_err(anyhow::Error::from)?;
+        let directories_json =
+            serde_json::to_string(directory_changes).map_err(anyhow::Error::from)?;
+
         sqlx::query(
             "INSERT INTO file_manifests(
                  file_manifest_id, parent_file_manifest_id, user_id, device_id, changes, directory_changes
@@ -98,8 +102,8 @@ impl Database {
         .bind(parent_file_manifest_id)
         .bind(user_id)
         .bind(device_id)
-        .bind(serde_json::to_string(changes).map_err(anyhow::Error::from)?)
-        .bind(serde_json::to_string(directory_changes).map_err(anyhow::Error::from)?)
+        .bind(changes_json)
+        .bind(directories_json)
         .execute(&mut **tx)
         .await?;
 

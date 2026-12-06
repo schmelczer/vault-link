@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
+use futures_util::SinkExt as _;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, MissedTickBehavior};
 use tracing::{debug, info};
@@ -44,6 +45,31 @@ struct WebSocketHandshake {
 #[serde(rename_all = "camelCase")]
 struct CursorPositionFromClient {
     documents_with_cursors: Vec<DocumentWithCursors>,
+}
+
+impl CursorPositionFromClient {
+    fn validate(&self) -> Result<()> {
+        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        let documents = &self.documents_with_cursors;
+        anyhow::ensure!(
+            documents.len() <= MAX_CURSOR_DOCUMENTS
+                && documents.iter().map(|d| d.cursors.len()).sum::<usize>() <= MAX_CURSOR_SPANS,
+            "Cursor update exceeds the presence limit"
+        );
+        for document in documents {
+            anyhow::ensure!(
+                document
+                    .vault_update_id
+                    .is_none_or(|id| u64::try_from(id).is_ok_and(|id| id <= MAX_SAFE_INTEGER))
+                    && document
+                        .cursors
+                        .iter()
+                        .all(|span| span.start <= MAX_SAFE_INTEGER && span.end <= MAX_SAFE_INTEGER),
+                "Cursor versions and offsets must be nonnegative JavaScript safe integers"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -154,14 +180,7 @@ async fn serve_connection(
         let mut tx = state.database.create_readonly_transaction(&vault).await?;
         Database::get_latest_event_id(&mut tx).await?
     };
-    send_message(
-        &WebSocketServerMessage::VaultChanged {
-            head_event_id: initial_head,
-        },
-        &mut socket,
-        send_timeout,
-    )
-    .await?;
+    send_vault_changed(&mut socket, initial_head, send_timeout).await?;
     if !initial_cursors.clients.is_empty() {
         send_other_clients_cursors(&initial_cursors, &device_id, &mut socket, send_timeout).await?;
     }
@@ -184,12 +203,11 @@ async fn serve_connection(
                     break;
                 }
                 let head_event_id = *updates.borrow_and_update();
-                send_message(
-                    &WebSocketServerMessage::VaultChanged { head_event_id },
-                    &mut socket,
-                    send_timeout,
-                )
-                .await?;
+                // A commit can be visible to the initial read before its notification arrives.
+                if head_event_id <= initial_head {
+                    continue;
+                }
+                send_vault_changed(&mut socket, head_event_id, send_timeout).await?;
             }
             changed = cursors.changed() => {
                 if changed.is_err() {
@@ -230,6 +248,10 @@ async fn serve_connection(
                         }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) => {
+                        flush_control_reply(&mut socket, send_timeout).await?;
+                        break;
+                    }
                     _ => break,
                 }
             }
@@ -252,12 +274,7 @@ async fn handle_client_text(
         serde_json::from_str(text).context("Invalid client message")?;
     match message {
         WebSocketClientMessage::CursorPositions(positions) => {
-            let documents = &positions.documents_with_cursors;
-            anyhow::ensure!(
-                documents.len() <= MAX_CURSOR_DOCUMENTS
-                    && documents.iter().map(|d| d.cursors.len()).sum::<usize>() <= MAX_CURSOR_SPANS,
-                "Cursor update exceeds the presence limit"
-            );
+            positions.validate()?;
             let snapshot =
                 connection.update_cursors(user_name.clone(), positions.documents_with_cursors);
             send_other_clients_cursors(&snapshot, device_id, socket, send_timeout).await?;
@@ -276,17 +293,21 @@ async fn authenticate_handshake(
     vault_id: &VaultId,
     socket: &mut WebSocket,
 ) -> Result<(WebSocketHandshake, UserId)> {
-    let message = tokio::time::timeout(
-        state.config.server.websocket_handshake_timeout,
-        socket.recv(),
-    )
+    let message = tokio::time::timeout(state.config.server.websocket_handshake_timeout, async {
+        loop {
+            match socket.recv().await.transpose()? {
+                Some(Message::Text(text)) => return Ok(text),
+                Some(Message::Ping(_) | Message::Pong(_)) => {}
+                Some(Message::Close(_)) => {
+                    flush_control_reply(socket, state.config.server.websocket_send_timeout).await?;
+                    bail!("WebSocket closed before authentication");
+                }
+                _ => bail!("Expected a text handshake"),
+            }
+        }
+    })
     .await
-    .context("WebSocket handshake deadline expired")?
-    .transpose()?;
-
-    let Some(Message::Text(message)) = message else {
-        bail!("Failed to authenticate due to invalid message");
-    };
+    .context("WebSocket handshake deadline expired")??;
 
     let message: WebSocketClientMessage =
         serde_json::from_str(&message).context("Failed to parse message")?;
@@ -301,6 +322,19 @@ async fn authenticate_handshake(
             bail!("Expected a handshake message")
         }
     }
+}
+
+async fn send_vault_changed(
+    socket: &mut WebSocket,
+    head_event_id: VaultUpdateId,
+    send_timeout: Duration,
+) -> Result<()> {
+    send_message(
+        &WebSocketServerMessage::VaultChanged { head_event_id },
+        socket,
+        send_timeout,
+    )
+    .await
 }
 
 async fn send_other_clients_cursors(
@@ -341,9 +375,39 @@ async fn send_raw(message: Message, socket: &mut WebSocket, send_timeout: Durati
         .context("Failed to send message over websocket")
 }
 
+// Tungstenite queued the reply when it read the peer's close frame.
+async fn flush_control_reply(socket: &mut WebSocket, send_timeout: Duration) -> Result<()> {
+    tokio::time::timeout(send_timeout, socket.flush())
+        .await
+        .context("WebSocket close deadline expired")?
+        .context("Failed to flush WebSocket close reply")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_numbers_must_survive_a_javascript_round_trip() {
+        let max = (1_i64 << 53) - 1;
+        for (version, start, end, valid) in [
+            (None, max, 0, true),
+            (Some(max), 0, max, true),
+            (Some(-1), 0, 0, false),
+            (Some(max + 1), 0, 0, false),
+            (None, max + 1, 0, false),
+            (None, 0, max + 1, false),
+        ] {
+            let update: CursorPositionFromClient = serde_json::from_value(serde_json::json!({
+                "documentsWithCursors": [{
+                    "documentId": uuid::Uuid::nil(), "relativePath": "test.md",
+                    "vaultUpdateId": version, "cursors": [{"start": start, "end": end}]
+                }]
+            }))
+            .unwrap();
+            assert_eq!(update.validate().is_ok(), valid);
+        }
+    }
 
     #[test]
     fn upgrade_applies_the_browser_origin_policy() {

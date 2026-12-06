@@ -73,7 +73,8 @@ pub async fn put_file_manifest(
     }
     let (entries, directories) =
         Database::get_touched_manifest_paths(&mut tx, &push.changes, &push.directory_changes)
-            .await?;
+            .await
+            .map_err(manifest_database_error)?;
     push.changes
         .retain(|id, path| entries.get(id) != path.as_ref());
     let new_doc_ids: Vec<_> = push
@@ -84,7 +85,10 @@ pub async fn put_file_manifest(
         .collect();
     push.directory_changes
         .retain(|path, present| directories.contains(path) != *present);
-    if let Some(missing) = Database::get_missing_document(&mut tx, &new_doc_ids).await? {
+    if let Some(missing) = Database::get_missing_document(&mut tx, &new_doc_ids)
+        .await
+        .map_err(manifest_database_error)?
+    {
         return Err(SyncServerError::ClientError(anyhow!(
             "File manifest references missing content: {missing}"
         )));
@@ -101,11 +105,24 @@ pub async fn put_file_manifest(
         &ctx.user_id,
         &device.0,
     )
-    .await?;
+    .await
+    .map_err(manifest_database_error)?;
 
     let response = FileManifestUpdateResponse::Accepted {
         file_manifest_id: id,
     };
     commit_and_notify(tx, &state, ctx.vault_id, id).await?;
     Ok(HistoryResponse::new(checkpoint, Json(response)))
+}
+
+fn manifest_database_error(error: impl Into<SyncServerError>) -> SyncServerError {
+    const SQLITE_TOOBIG: &str = "18";
+    let error = error.into();
+    if let SyncServerError::ServerError(cause) = &error
+        && let Some(sqlx::Error::Database(database)) = cause.downcast_ref::<sqlx::Error>()
+        && database.code().as_deref() == Some(SQLITE_TOOBIG)
+    {
+        return SyncServerError::ClientError(anyhow!("Manifest exceeds SQLite's size limit"));
+    }
+    error
 }
