@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Result, bail};
 use futures_util::TryStreamExt;
 use sqlx::{FromRow, Row, sqlite::SqliteRow};
@@ -6,7 +8,7 @@ use super::{
     Database, HistoryCheckpoint, Transaction,
     models::{
         DocumentId, DocumentVersionWithoutContent, EventBatch, EventRecord, FileManifest,
-        FileManifestDelta, VaultEvent, VaultSnapshot, VaultUpdateId,
+        FileManifestDelta, FileManifestEntries, VaultEvent, VaultSnapshot, VaultUpdateId,
     },
 };
 use crate::{consts::MAX_EVENTS_PAGE_BYTES, ids::UserId, util::json_size};
@@ -133,6 +135,35 @@ impl Database {
                 .fetch_one(&mut **tx)
                 .await?,
         )
+    }
+
+    pub async fn get_touched_manifest_paths(
+        tx: &mut Transaction<'_>,
+        changes: &BTreeMap<DocumentId, Option<String>>,
+        directory_changes: &BTreeMap<String, bool>,
+    ) -> Result<(FileManifestEntries, BTreeSet<String>)> {
+        let entries = sqlx::query_as::<_, (uuid::fmt::Hyphenated, String)>(
+            "SELECT document_id, path FROM current_manifest_entries
+             WHERE document_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(&changes.keys().collect::<Vec<_>>())?)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .map(|(id, path)| (id.into_uuid(), path))
+        .collect();
+        let directories = sqlx::query_scalar(
+            "SELECT path FROM current_manifest_directories
+             WHERE path IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(
+            &directory_changes.keys().collect::<Vec<_>>(),
+        )?)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect();
+        Ok((entries, directories))
     }
 
     pub async fn get_current_file_manifest(tx: &mut Transaction<'_>) -> Result<FileManifest> {

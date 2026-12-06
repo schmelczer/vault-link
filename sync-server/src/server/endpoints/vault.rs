@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use axum::{
     Extension, Json,
@@ -28,7 +30,7 @@ use crate::{
 pub async fn get_server_config(
     headers: HeaderMap,
     vault_id: VaultId,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Json<ServerConfigResponse>, SyncServerError> {
     debug!("Fetching configuration for vault `{vault_id}`");
 
@@ -46,7 +48,7 @@ pub async fn get_server_config(
 #[axum::debug_handler]
 pub async fn vault_snapshot(
     Extension(ctx): Extension<VaultContext>,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<HistoryResponse<Json<VaultSnapshot>>, SyncServerError> {
     debug!("Fetching vault snapshot for vault `{}`", ctx.vault_id);
 
@@ -68,7 +70,7 @@ pub struct EventsQuery {
 pub async fn events(
     Extension(ctx): Extension<VaultContext>,
     query: Result<Query<EventsQuery>, QueryRejection>,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<HistoryResponse<Json<EventBatch>>, SyncServerError> {
     let Query(query) = query.map_err(|error| SyncServerError::ClientError(error.into()))?;
     if query.after < 0 {

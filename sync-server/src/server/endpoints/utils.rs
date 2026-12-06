@@ -37,10 +37,10 @@ pub(super) async fn find_replayed_request(
 pub(super) fn fingerprint_request(
     payload: &impl serde::Serialize,
 ) -> Result<[u8; 32], SyncServerError> {
-    let mut digest = Sha256::new();
+    let mut digest = digest_io::IoWrapper(Sha256::new());
     serde_json::to_writer(&mut digest, payload)
         .map_err(|error| SyncServerError::ServerError(error.into()))?;
-    Ok(digest.finalize().into())
+    Ok(digest.0.finalize().into())
 }
 
 /// Never advertise a write before its event and data are durably committed.

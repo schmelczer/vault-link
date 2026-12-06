@@ -4,10 +4,6 @@ set -e
 
 cd "$(dirname "$0")/../sync-server"
 
-# Setup database
-sqlx database create --database-url sqlite://db.sqlite3 2>/dev/null || true
-sqlx migrate run --source src/app_state/database/migrations --database-url sqlite://db.sqlite3
-
 targets=${@:-"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu x86_64-pc-windows-gnu"}
 
 mkdir -p artifacts
@@ -29,7 +25,7 @@ for target in $targets; do
 
     rustup target add "$target" 2>/dev/null || true
 
-    cargo build --release --target "$target"
+    cargo build --locked --release --target "$target"
     ext=""
     [[ "$target" == *windows* ]] && ext=".exe"
 

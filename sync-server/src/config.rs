@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use axum::http::{HeaderValue, Uri};
-use rand::{Rng, distributions::Alphanumeric, thread_rng};
+use jiff::fmt::serde::unsigned_duration::friendly::compact::required as config_duration;
+use rand::distr::{Alphanumeric, SampleString as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use tempfile::NamedTempFile;
 
@@ -44,7 +45,7 @@ impl Default for Config {
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
     pub max_connections_per_vault: u32,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "config_duration")]
     pub cursor_timeout: Duration,
 }
 
@@ -53,7 +54,7 @@ impl Default for DatabaseConfig {
         Self {
             databases_directory_path: PathBuf::from("databases"),
             max_connections_per_vault: 12,
-            cursor_timeout: Duration::from_secs(60),
+            cursor_timeout: Duration::from_mins(1),
         }
     }
 }
@@ -107,14 +108,15 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub max_body_size_mb: usize,
+    pub max_concurrent_uploads: usize,
     pub max_clients_per_vault: usize,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "config_duration")]
     pub response_timeout: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "config_duration")]
     pub websocket_send_timeout: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "config_duration")]
     pub websocket_handshake_timeout: Duration,
-    #[serde(with = "humantime_serde")]
+    #[serde(with = "config_duration")]
     pub websocket_ping_interval: Duration,
     pub cors_allowed_origins: CorsAllowedOrigins,
     pub mergeable_file_extensions: Vec<String>,
@@ -127,8 +129,9 @@ impl Default for ServerConfig {
                 .unwrap_or_else(|_| "127.0.0.1".to_owned()),
             port: 3000,
             max_body_size_mb: 512,
+            max_concurrent_uploads: 4,
             max_clients_per_vault: 256,
-            response_timeout: Duration::from_secs(30 * 60),
+            response_timeout: Duration::from_mins(30),
             websocket_send_timeout: Duration::from_secs(10),
             websocket_handshake_timeout: Duration::from_secs(5),
             websocket_ping_interval: Duration::from_secs(30),
@@ -182,7 +185,7 @@ impl Config {
 
     fn parse(contents: &str) -> Result<Self> {
         let config: Self =
-            serde_yaml::from_str(contents).context("Failed to parse configuration")?;
+            yaml_serde::from_str(contents).context("Failed to parse configuration")?;
         ensure!(
             config.database.max_connections_per_vault > 0,
             "database.max_connections_per_vault must be at least 1"
@@ -190,6 +193,11 @@ impl Config {
         ensure!(
             !config.server.websocket_ping_interval.is_zero(),
             "server.websocket_ping_interval must be positive"
+        );
+        ensure!(
+            (1..=tokio::sync::Semaphore::MAX_PERMITS)
+                .contains(&config.server.max_concurrent_uploads),
+            "server.max_concurrent_uploads is out of range"
         );
         for (key, duration) in [
             ("database.cursor_timeout", config.database.cursor_timeout),
@@ -215,7 +223,7 @@ impl Config {
 
         // Publish complete credentials before another process can read them.
         let mut file = NamedTempFile::new_in(directory)?;
-        serde_yaml::to_writer(&mut file, &config)?;
+        yaml_serde::to_writer(&mut file, &config)?;
         file.as_file().sync_all()?;
 
         if let Err(error) = file.persist_noclobber(path) {
@@ -240,6 +248,12 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
         if user.token.trim().is_empty() {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` must not be blank",
+                user.name
+            )));
+        }
+        if user.token != user.token.trim() {
+            return Err(D::Error::custom(format!(
+                "Token for user `{}` has surrounding whitespace",
                 user.name
             )));
         }
@@ -281,11 +295,7 @@ fn parse_origin(origin: &str) -> Result<HeaderValue> {
 }
 
 fn random_token() -> String {
-    thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(64)
-        .map(char::from)
-        .collect()
+    Alphanumeric.sample_string(&mut rand::rng(), 64)
 }
 
 #[cfg(test)]
@@ -345,8 +355,8 @@ mod tests {
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 12);
-            assert_eq!(config.database.cursor_timeout, Duration::from_secs(60));
-            assert_eq!(config.server.response_timeout, Duration::from_secs(1800));
+            assert_eq!(config.database.cursor_timeout, Duration::from_mins(1));
+            assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(
                 config.server.websocket_send_timeout,
                 Duration::from_secs(10)
@@ -389,8 +399,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.database.max_connections_per_vault, 3);
-        assert_eq!(config.database.cursor_timeout, Duration::from_secs(120));
-        assert_eq!(config.server.response_timeout, Duration::from_secs(240));
+        assert_eq!(config.database.cursor_timeout, Duration::from_mins(2));
+        assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(
             config.server.websocket_send_timeout,
             Duration::from_millis(250)
@@ -409,6 +419,7 @@ mod tests {
     fn rejects_unusable_connection_limits_and_intervals() {
         for settings in [
             "database: { max_connections_per_vault: 0 }",
+            "server: { max_concurrent_uploads: 0 }",
             "server: { websocket_ping_interval: 0s }",
             "server: { websocket_ping_interval: 18446744073709551615s }",
             "server: { websocket_send_timeout: tomorrow }",
@@ -444,7 +455,7 @@ mod tests {
             "users": []
         }))
         .unwrap();
-        let serialized = serde_yaml::to_string(&roundtrip).unwrap();
+        let serialized = yaml_serde::to_string(&roundtrip).unwrap();
         let reparsed = Config::parse(&serialized).unwrap();
         assert_eq!(
             reparsed.server.cors_allowed_origins,
@@ -489,6 +500,19 @@ mod tests {
             }))
             .unwrap_err();
             assert!(error.to_string().contains("must not be blank"));
+        }
+    }
+
+    #[test]
+    fn rejects_padded_credentials_before_lookup() {
+        for token in [" key", "key ", "\u{2003}key"] {
+            let config = json!({"users": [{"name": "one", "token": "key"}, {"name": "two", "token": token}]});
+            assert!(
+                serde_json::from_value::<Config>(config)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("surrounding whitespace")
+            );
         }
     }
 

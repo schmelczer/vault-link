@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use axum::{
-    RequestExt as _, async_trait,
+    RequestExt as _,
     extract::{FromRequestParts, Path, Request, State},
     http::{HeaderMap, header, request::Parts},
     middleware::Next,
@@ -28,7 +30,6 @@ struct RawVaultParam {
     vault_id: String,
 }
 
-#[async_trait]
 impl<S: Send + Sync> FromRequestParts<S> for VaultId {
     type Rejection = SyncServerError;
 
@@ -44,13 +45,9 @@ impl<S: Send + Sync> FromRequestParts<S> for VaultId {
 #[derive(Debug, Clone)]
 pub struct DeviceIdHeader(pub String);
 
-#[async_trait]
-impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
-    type Rejection = SyncServerError;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let value = parts
-            .headers
+impl DeviceIdHeader {
+    fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
+        let value = headers
             .get(&DEVICE_ID_HEADER_NAME)
             .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
 
@@ -68,6 +65,17 @@ impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
     }
 }
 
+impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
+    type Rejection = SyncServerError;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Self::parse(&parts.headers))
+    }
+}
+
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
@@ -75,7 +83,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 pub async fn auth_and_history_middleware(
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, SyncServerError> {

@@ -71,12 +71,10 @@ pub enum DocumentUpdateResponse {
 pub enum FileManifestUpdateResponse {
     Accepted {
         #[serde(rename = "fileManifestId")]
-        #[cfg_attr(test, ts(as = "f64"))]
         file_manifest_id: VaultUpdateId,
     },
     StaleBase {
         #[serde(rename = "fileManifestId")]
-        #[cfg_attr(test, ts(as = "f64"))]
         file_manifest_id: VaultUpdateId,
     },
 }

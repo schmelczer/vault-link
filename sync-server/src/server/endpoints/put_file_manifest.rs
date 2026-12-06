@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use axum::{Extension, Json, extract::State};
@@ -6,39 +6,30 @@ use tracing::debug;
 
 use super::utils::{commit_and_notify, find_replayed_request, fingerprint_request};
 use crate::{
-    app_state::{
-        AppState,
-        database::{
-            Database,
-            models::{DocumentId, FileManifest},
-        },
-    },
+    app_state::{AppState, database::Database},
     errors::SyncServerError,
     server::{
         auth::{DeviceIdHeader, VaultContext},
-        portable_path::{validate_manifest_paths, validate_path},
+        portable_path::validate_path,
         requests::PushFileManifest,
         responses::{FileManifestUpdateResponse, HistoryResponse},
     },
 };
 
-type ManifestDelta = (
-    BTreeMap<DocumentId, Option<String>>,
-    BTreeMap<String, bool>,
-    Vec<DocumentId>,
-);
-
 #[axum::debug_handler]
 pub async fn put_file_manifest(
     Extension(ctx): Extension<VaultContext>,
     device: DeviceIdHeader,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
     Json(push): Json<PushFileManifest>,
 ) -> Result<HistoryResponse<Json<FileManifestUpdateResponse>>, SyncServerError> {
     debug!("Pushing file manifest for vault `{}`", ctx.vault_id);
 
     // BTreeMap canonicalizes file manifest entries for request fingerprinting.
-    let fingerprint = fingerprint_request(&("file_manifest", &push))?;
+    let (mut push, fingerprint) = tokio::task::spawn_blocking(move || {
+        fingerprint_request(&("file_manifest", &push)).map(|hash| (push, hash))
+    })
+    .await??;
 
     let mut tx = state
         .database
@@ -72,8 +63,27 @@ pub async fn put_file_manifest(
         .await?);
     }
 
-    let latest = Database::get_current_file_manifest(&mut tx).await?;
-    let (changes, directory_changes, new_doc_ids) = prepare_delta(latest, &push)?;
+    for path in push
+        .changes
+        .values()
+        .flatten()
+        .chain(push.directory_changes.keys())
+    {
+        validate_path(path).map_err(SyncServerError::ClientError)?;
+    }
+    let (entries, directories) =
+        Database::get_touched_manifest_paths(&mut tx, &push.changes, &push.directory_changes)
+            .await?;
+    push.changes
+        .retain(|id, path| entries.get(id) != path.as_ref());
+    let new_doc_ids: Vec<_> = push
+        .changes
+        .iter()
+        .filter(|(id, path)| path.is_some() && !entries.contains_key(id))
+        .map(|(id, _)| *id)
+        .collect();
+    push.directory_changes
+        .retain(|path, present| directories.contains(path) != *present);
     if let Some(missing) = Database::get_missing_document(&mut tx, &new_doc_ids).await? {
         return Err(SyncServerError::ClientError(anyhow!(
             "File manifest references missing content: {missing}"
@@ -86,8 +96,8 @@ pub async fn put_file_manifest(
         &mut tx,
         id,
         push.parent_file_manifest_id,
-        &changes,
-        &directory_changes,
+        &push.changes,
+        &push.directory_changes,
         &ctx.user_id,
         &device.0,
     )
@@ -98,49 +108,4 @@ pub async fn put_file_manifest(
     };
     commit_and_notify(tx, &state, ctx.vault_id, id).await?;
     Ok(HistoryResponse::new(checkpoint, Json(response)))
-}
-
-fn prepare_delta(
-    latest: FileManifest,
-    push: &PushFileManifest,
-) -> Result<ManifestDelta, SyncServerError> {
-    let mut entries = latest.entries;
-    let mut normalized_changes = BTreeMap::new();
-    let mut new_doc_ids = Vec::new();
-
-    for (&id, next_path) in &push.changes {
-        let current = entries.get(&id);
-        if current == next_path.as_ref() {
-            continue;
-        }
-        if let Some(path) = next_path {
-            if current.is_none() {
-                new_doc_ids.push(id);
-            }
-            entries.insert(id, path.clone());
-            normalized_changes.insert(id, Some(path.clone()));
-        } else {
-            entries.remove(&id);
-            normalized_changes.insert(id, None);
-        }
-    }
-
-    let mut directories = latest.directories;
-    let mut normalized_directories = BTreeMap::new();
-    for (path, &present) in &push.directory_changes {
-        if present {
-            if directories.insert(path.clone()) {
-                normalized_directories.insert(path.clone(), true);
-            }
-        } else {
-            validate_path(path).map_err(SyncServerError::ClientError)?;
-            if directories.remove(path) {
-                normalized_directories.insert(path.clone(), false);
-            }
-        }
-    }
-
-    validate_manifest_paths(&entries, &directories).map_err(SyncServerError::ClientError)?;
-
-    Ok((normalized_changes, normalized_directories, new_doc_ids))
 }

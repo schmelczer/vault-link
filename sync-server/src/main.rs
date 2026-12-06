@@ -28,6 +28,7 @@ struct Args {
         value_name = "WHEN",
         default_value_t = ColorWhen::Auto,
         default_missing_value = "always",
+        num_args = 0..=1,
         value_enum
     )]
     color: ColorWhen,

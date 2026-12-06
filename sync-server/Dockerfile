@@ -1,18 +1,11 @@
-FROM rust:1.94-slim-trixie AS builder
+FROM rust:1.100.1-slim-trixie AS builder
 
 WORKDIR /usr/src/backend
 
-RUN apt update && \
-    apt install -y \
-    libssl-dev \
-    pkg-config && \
-    cargo install sqlx-cli
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
+COPY src/ src/
 
-COPY . .
-
-RUN sqlx database create --database-url sqlite://db.sqlite3 && \
-    sqlx migrate run --source src/app_state/database/migrations --database-url sqlite://db.sqlite3 && \
-    cargo build --release
+RUN cargo build --locked --release
 
 FROM debian:trixie-slim
 
@@ -21,7 +14,6 @@ LABEL org.opencontainers.image.authors="andras@schmelczer.dev"
 RUN apt update && \
     apt install -y \
     curl \
-    procps \
     ca-certificates && \
     apt clean && \
     rm -rf /var/lib/apt/lists/*
@@ -29,11 +21,11 @@ RUN apt update && \
 COPY --from=builder /usr/src/backend/target/release/sync_server /app/sync_server
 
 VOLUME /data
+ENV VAULT_LINK_DEFAULT_HOST=0.0.0.0
 EXPOSE 3000/tcp
 WORKDIR /data
 
 HEALTHCHECK --interval=30s --timeout=5s \
     CMD curl -f http://localhost:3000/vaults/fake/config || exit 1
 
-ENTRYPOINT ["/bin/bash", "-c"]
 CMD ["/app/sync_server"]

@@ -1,20 +1,23 @@
 pub mod auth;
 mod endpoints;
-mod portable_path;
+pub(crate) mod portable_path;
 mod requests;
 pub(crate) mod responses;
 
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::{Method, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware,
-    response::Html,
+    response::{Html, Response},
     routing::{get, put},
+    serve::ListenerExt as _,
 };
 use tokio::signal;
 use tower_http::{
@@ -36,9 +39,8 @@ pub async fn create_server(config: Config) -> Result<()> {
         .await
         .context("Failed to initialise app state")?;
 
-    let server_config = app_state.config.server.clone();
-    let app = build_router(app_state);
-    start_server(app, &server_config).await
+    let app = build_router(Arc::clone(&app_state));
+    start_server(app, &app_state.config.server).await
 }
 
 fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
@@ -58,20 +60,20 @@ fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
         .expose_headers([HISTORY_HEADER, HISTORY_MISMATCH_HEADER])
 }
 
-fn build_router(app_state: AppState) -> Router {
+fn build_router(app_state: Arc<AppState>) -> Router {
     let cors = cors_layer(&app_state.config.server.cors_allowed_origins);
     Router::new()
-        .nest("/", create_authenticated_routes(app_state.clone()))
+        .merge(create_authenticated_routes(app_state.clone()))
         .route(
             "/",
             get(|| async { Html(include_str!("server/assets/index.html")) }),
         )
         .route(
-            "/vaults/:vault_id/config",
+            "/vaults/{vault_id}/config",
             get(endpoints::vault::get_server_config),
         )
         .route(
-            "/vaults/:vault_id/ws",
+            "/vaults/{vault_id}/ws",
             get(endpoints::websocket::websocket_handler),
         )
         .fallback(|| async { SyncServerError::NotFound(anyhow!("Page not found")) })
@@ -81,7 +83,22 @@ fn build_router(app_state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(
             app_state.config.server.max_body_bytes(),
         ))
-        .layer(TimeoutLayer::new(app_state.config.server.response_timeout))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            app_state.config.server.response_timeout,
+        ))
+        .layer(middleware::map_response(
+            |mut response: Response| async move {
+                response
+                    .headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response.headers_mut().append(
+                    header::VARY,
+                    HeaderValue::from_static("authorization, x-vault-link-history"),
+                );
+                response
+            },
+        ))
         .layer(cors)
         .layer(
             TraceLayer::new_for_http()
@@ -92,34 +109,34 @@ fn build_router(app_state: AppState) -> Router {
         .with_state(app_state)
 }
 
-fn create_authenticated_routes(app_state: AppState) -> Router<AppState> {
+fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/vaults/:vault_id/file-manifest",
+            "/vaults/{vault_id}/file-manifest",
             put(endpoints::put_file_manifest::put_file_manifest),
         )
         .route(
-            "/vaults/:vault_id/vault-snapshot",
+            "/vaults/{vault_id}/vault-snapshot",
             get(endpoints::vault::vault_snapshot),
         )
         .route(
-            "/vaults/:vault_id/events-since",
+            "/vaults/{vault_id}/events-since",
             get(endpoints::vault::events),
         )
         .route(
-            "/vaults/:vault_id/documents/:document_id",
+            "/vaults/{vault_id}/documents/{document_id}",
             put(endpoints::put_file_content::put_file_content),
         )
         .route(
-            "/vaults/:vault_id/documents/:document_id/metadata",
+            "/vaults/{vault_id}/documents/{document_id}/metadata",
             get(endpoints::documents::fetch_latest_document_metadata),
         )
         .route(
-            "/vaults/:vault_id/documents/:document_id/history",
+            "/vaults/{vault_id}/documents/{document_id}/history",
             get(endpoints::documents::document_history),
         )
         .route(
-            "/vaults/:vault_id/documents/:document_id/versions/:vault_update_id/content",
+            "/vaults/{vault_id}/documents/{document_id}/versions/{vault_update_id}/content",
             get(endpoints::documents::fetch_document_version_content),
         )
         .layer(middleware::from_fn_with_state(
@@ -129,10 +146,14 @@ fn create_authenticated_routes(app_state: AppState) -> Router<AppState> {
 }
 
 async fn start_server(app: Router, config: &ServerConfig) -> Result<()> {
-    let address = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(&address)
+    let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
         .await
-        .with_context(|| format!("Failed to bind to address: {address}"))?;
+        .with_context(|| {
+            format!(
+                "Failed to bind to host {} on port {}",
+                config.host, config.port
+            )
+        })?;
 
     info!(
         "Listening on http://{}",
@@ -141,9 +162,13 @@ async fn start_server(app: Router, config: &ServerConfig) -> Result<()> {
             .context("Failed to get local address")?
     );
 
+    let listener = listener.tap_io(|socket| {
+        if let Err(error) = socket.set_nodelay(true) {
+            tracing::warn!(%error, "Failed to set TCP_NODELAY");
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
-        .tcp_nodelay(true)
         .await
         .context("Failed to start server")
 }

@@ -1,9 +1,5 @@
-use std::collections::{BTreeSet, HashMap, hash_map::Entry};
-
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use unicode_normalization::{UnicodeNormalization, is_nfc};
-
-use crate::app_state::database::models::FileManifestEntries;
 
 const INTERNAL_DIRECTORY_KEY: &str = ".VAULT-LINK-SYNC";
 
@@ -31,55 +27,38 @@ pub fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn validate_manifest_paths(
-    entries: &FileManifestEntries,
-    directories: &BTreeSet<String>,
-) -> Result<()> {
-    // Trie keyed by (parent_node_id, uppercase_nfc_segment) -> (node_id, exact_spelling, is_file).
-    let mut nodes: HashMap<(usize, String), (usize, &str, bool)> = HashMap::new();
-    let mut next_id = 1usize;
+// The separator sorts before every permitted component character. Sorting these
+// keys groups an entire directory subtree immediately after its directory.
+pub fn manifest_sort_key(path: &str) -> String {
+    get_path_key(path).replace('/', "\x01")
+}
 
-    let files = entries.values().map(|path| (path.as_str(), true));
-    let folders = directories.iter().map(|path| (path.as_str(), false));
-
-    for (path, leaf_is_file) in files.chain(folders) {
-        ensure!(is_nfc(path), "Paths must be NFC normalized");
-
-        let mut parent = 0usize;
-        let mut parts = path.split('/').peekable();
-        while let Some(part) = parts.next() {
-            validate_component(part)?;
-            let is_file = parts.peek().is_none() && leaf_is_file;
-            let key = get_path_key(part);
-
-            if parent == 0 {
-                ensure!(key != INTERNAL_DIRECTORY_KEY, "Reserved sync directory");
+// All paths sharing a portable prefix are contiguous in the namespace index.
+// In a valid namespace, either immediate neighbor witnesses a conflicting prefix.
+pub fn validate_neighbor(path: &str, file: bool, other: &str, other_file: bool) -> Result<()> {
+    let mut parts = path.split('/');
+    let mut others = other.split('/');
+    loop {
+        match (parts.next(), others.next()) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                ensure!(
+                    get_path_key(a) != get_path_key(b),
+                    "Conflicting path: {path}"
+                );
+                return Ok(());
             }
-
-            match nodes.entry((parent, key)) {
-                Entry::Occupied(entry) => {
-                    let &(node_id, spelling, existing_is_file) = entry.get();
-                    if spelling != part || existing_is_file || is_file {
-                        bail!("Conflicting path: {path}");
-                    }
-                    parent = node_id;
-                }
-                Entry::Vacant(entry) => {
-                    let node_id = next_id;
-                    next_id += 1;
-                    entry.insert((node_id, part, is_file));
-                    parent = node_id;
-                }
-            }
+            (None, Some(_)) if !file => return Ok(()),
+            (Some(_), None) if !other_file => return Ok(()),
+            _ => anyhow::bail!("Conflicting path: {path}"),
         }
     }
-
-    Ok(())
 }
 
 /// Validate one filename independently of the manifest's path relationships.
 fn validate_component(part: &str) -> Result<()> {
     ensure!(!part.is_empty(), "Invalid path component");
+    ensure!(part.len() <= 255, "Path component exceeds 255 UTF-8 bytes");
     // Also rejects "." and "..".
     ensure!(!part.ends_with(['.', ' ']), "Trailing dot or space in path");
     ensure!(
@@ -110,9 +89,29 @@ fn is_reserved_windows_name(stem: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{FileManifestEntries, get_path_key, validate_manifest_paths};
+    use super::{get_path_key, manifest_sort_key, validate_neighbor, validate_path};
+    use crate::app_state::database::models::FileManifestEntries;
     use std::collections::BTreeSet;
     use uuid::Uuid;
+
+    fn validate_manifest_paths(
+        entries: &FileManifestEntries,
+        directories: &BTreeSet<String>,
+    ) -> anyhow::Result<()> {
+        let mut paths: Vec<_> = entries
+            .values()
+            .map(|p| (p, true))
+            .chain(directories.iter().map(|p| (p, false)))
+            .collect();
+        paths.sort_by_cached_key(|(path, _)| manifest_sort_key(path));
+        for (path, _) in &paths {
+            validate_path(path)?;
+        }
+        for pair in paths.windows(2) {
+            validate_neighbor(pair[0].0, pair[0].1, pair[1].0, pair[1].1)?;
+        }
+        Ok(())
+    }
 
     fn validate_file_manifest(entries: &FileManifestEntries) -> anyhow::Result<()> {
         validate_manifest_paths(entries, &BTreeSet::new())
@@ -133,6 +132,7 @@ mod tests {
             ("notes/Cafe\u{301}.md", "NOTES/CAFÉ.MD"),
             ("Straße.md", "STRASSE.MD"),
             ("Maẞe.md", "MASSE.MD"),
+            ("\u{0277}.md", "\u{A7DD}.MD"),
             ("σς.md", "ΣΣ.MD"),
             ("ΐ.md", "Ϊ\u{301}.MD"),
         ] {
@@ -177,8 +177,10 @@ mod tests {
 
     #[test]
     fn does_not_impose_a_cross_platform_total_path_limit() {
-        for path in ["a".repeat(300), "é".repeat(200)] {
-            validate_file_manifest(&manifest(&[&path])).unwrap();
+        let path = format!("{}/{}", "a".repeat(255), "é".repeat(127));
+        validate_file_manifest(&manifest(&[&path])).unwrap();
+        for part in ["a".repeat(256), "é".repeat(128)] {
+            assert!(validate_file_manifest(&manifest(&[&part])).is_err());
         }
     }
 

@@ -6,7 +6,11 @@ use super::{
     Database, HistoryCheckpoint, Transaction,
     models::{DocumentId, StoredDocumentVersion, VaultUpdateId},
 };
-use crate::ids::UserId;
+use crate::{
+    errors::SyncServerError,
+    ids::UserId,
+    server::portable_path::{manifest_sort_key, validate_neighbor},
+};
 
 impl Database {
     pub async fn allocate_event(
@@ -48,6 +52,34 @@ impl Database {
         Ok(())
     }
 
+    async fn checked_manifest_key(
+        tx: &mut Transaction<'_>,
+        path: &str,
+        is_file: bool,
+    ) -> Result<String, SyncServerError> {
+        let key = manifest_sort_key(path);
+        let neighbors: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT path, 1 FROM (SELECT path FROM current_manifest_entries
+                WHERE path_key < ?1 ORDER BY path_key DESC LIMIT 1)
+             UNION ALL SELECT path, 1 FROM (SELECT path FROM current_manifest_entries
+                WHERE path_key >= ?1 ORDER BY path_key LIMIT 1)
+             UNION ALL SELECT path, 0 FROM (SELECT path FROM current_manifest_directories
+                WHERE path_key < ?1 ORDER BY path_key DESC LIMIT 1)
+             UNION ALL SELECT path, 0 FROM (SELECT path FROM current_manifest_directories
+                WHERE path_key >= ?1 ORDER BY path_key LIMIT 1)",
+        )
+        .bind(&key)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        for (neighbor, neighbor_file) in neighbors {
+            validate_neighbor(path, is_file, &neighbor, neighbor_file)
+                .map_err(SyncServerError::ClientError)?;
+        }
+
+        Ok(key)
+    }
+
     pub async fn insert_file_manifest_delta(
         tx: &mut Transaction<'_>,
         file_manifest_id: VaultUpdateId,
@@ -56,7 +88,7 @@ impl Database {
         directory_changes: &BTreeMap<String, bool>,
         user_id: &UserId,
         device_id: &str,
-    ) -> Result<()> {
+    ) -> Result<(), SyncServerError> {
         sqlx::query(
             "INSERT INTO file_manifests(
                  file_manifest_id, parent_file_manifest_id, user_id, device_id, changes, directory_changes
@@ -66,8 +98,8 @@ impl Database {
         .bind(parent_file_manifest_id)
         .bind(user_id)
         .bind(device_id)
-        .bind(serde_json::to_string(changes)?)
-        .bind(serde_json::to_string(directory_changes)?)
+        .bind(serde_json::to_string(changes).map_err(anyhow::Error::from)?)
+        .bind(serde_json::to_string(directory_changes).map_err(anyhow::Error::from)?)
         .execute(&mut **tx)
         .await?;
 
@@ -79,29 +111,32 @@ impl Database {
                 .execute(&mut **tx)
                 .await?;
         }
-        for (document_id, path) in changes {
-            if let Some(path) = path {
-                sqlx::query(
-                    "INSERT INTO current_manifest_entries(document_id, path) VALUES (?, ?)",
-                )
-                .bind(document_id.hyphenated())
-                .bind(path)
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
-
         for (path, present) in directory_changes {
-            if *present {
-                sqlx::query("INSERT OR IGNORE INTO current_manifest_directories(path) VALUES (?)")
-                    .bind(path)
-                    .execute(&mut **tx)
-                    .await?;
-            } else {
+            if !present {
                 sqlx::query("DELETE FROM current_manifest_directories WHERE path = ?")
                     .bind(path)
                     .execute(&mut **tx)
                     .await?;
+            }
+        }
+
+        for (document_id, path) in changes {
+            if let Some(path) = path {
+                let key = Self::checked_manifest_key(tx, path, true).await?;
+                sqlx::query("INSERT INTO current_manifest_entries(document_id, path, path_key) VALUES (?, ?, ?)")
+                    .bind(document_id.hyphenated()).bind(path).bind(key).execute(&mut **tx).await?;
+            }
+        }
+        for (path, present) in directory_changes {
+            if *present {
+                let key = Self::checked_manifest_key(tx, path, false).await?;
+                sqlx::query(
+                    "INSERT INTO current_manifest_directories(path, path_key) VALUES (?, ?)",
+                )
+                .bind(path)
+                .bind(key)
+                .execute(&mut **tx)
+                .await?;
             }
         }
 

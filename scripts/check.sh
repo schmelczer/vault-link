@@ -14,17 +14,13 @@ echo "Running checks in sync-server"
 
 (
     cd sync-server
-    which sqlx || cargo install sqlx-cli
-    sqlx database create --database-url sqlite://db.sqlite3
-    sqlx migrate run --source src/app_state/database/migrations --database-url sqlite://db.sqlite3
-
-    cargo test --verbose
+    cargo test --locked --verbose
 
     if [[ "$FIX_MODE" == true ]]; then
-        cargo clippy --all-targets --all-features --fix --allow-dirty --allow-staged
+        cargo clippy --locked --all-targets --all-features --fix --allow-dirty --allow-staged
         cargo fmt --all
     else
-        cargo clippy --all-targets --all-features
+        cargo clippy --locked --all-targets --all-features
         cargo fmt --all -- --check
     fi
 

@@ -48,7 +48,7 @@ pub struct ClientCursors {
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CursorPositionFromServer {
-    pub clients: Vec<ClientCursors>,
+    pub clients: Vec<Arc<ClientCursors>>,
 }
 
 #[derive(Debug, Clone)]
@@ -68,7 +68,7 @@ pub struct AuthenticatedSession {
 #[derive(Debug)]
 struct DevicePresence {
     session: Uuid,
-    cursors: Option<ClientCursors>,
+    cursors: Option<Arc<ClientCursors>>,
 }
 
 #[derive(Debug, Default)]
@@ -116,7 +116,7 @@ impl VaultHub {
         origin_session: Option<Uuid>,
         positions: Arc<CursorPositionFromServer>,
     ) {
-        let _ = self.cursors.send(CursorBroadcast {
+        self.cursors.send_replace(CursorBroadcast {
             origin_session,
             positions,
         });
@@ -150,15 +150,14 @@ impl VaultConnection {
                 .and_then(|previous| previous.cursors)
                 .is_some();
 
-            let initial_cursors = state.snapshot();
             if had_cursors {
                 // Publish while holding `state` so broadcasts follow mutation order.
-                self.hub.publish_cursors(None, Arc::clone(&initial_cursors));
+                self.hub.publish_cursors(None, state.snapshot());
             }
             (
                 self.hub.updates.subscribe(),
                 self.hub.cursors.subscribe(),
-                initial_cursors,
+                Arc::clone(&self.hub.cursors.borrow().positions),
             )
         };
         self.session = Some((device_id, session));
@@ -187,21 +186,14 @@ impl VaultConnection {
             device_id: device_id.clone(),
             documents_with_cursors,
         };
-        let should_broadcast = match state.devices.get_mut(device_id) {
-            Some(presence) if presence.session == *session => {
-                let changed = presence.cursors.as_ref() != Some(&next);
-                presence.cursors = Some(next);
-                changed
-            }
-            _ => false,
-        };
-
-        let positions = state.snapshot();
-        if should_broadcast {
-            self.hub
-                .publish_cursors(Some(*session), Arc::clone(&positions));
+        if let Some(presence) = state.devices.get_mut(device_id)
+            && presence.session == *session
+            && presence.cursors.as_deref() != Some(&next)
+        {
+            presence.cursors = Some(Arc::new(next));
+            self.hub.publish_cursors(Some(*session), state.snapshot());
         }
-        positions
+        Arc::clone(&self.hub.cursors.borrow().positions)
     }
 
     pub fn expire_cursors(&self) {
@@ -361,7 +353,7 @@ mod tests {
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.origin_session, None);
-        assert!(update.positions.clients.is_empty());
+        assert_eq!(update.positions.clients, []);
         assert!(!other_rx.has_changed().unwrap());
     }
 
@@ -381,7 +373,8 @@ mod tests {
         assert!(!auth.cursors.has_changed().unwrap());
 
         // Identical heartbeat does not trigger redundant peer broadcasts.
-        active.update_cursors(UserId::from("alice"), vec![]);
+        let unchanged = active.update_cursors(UserId::from("alice"), vec![]);
+        assert!(Arc::ptr_eq(&unchanged, &auth.initial_cursors));
         assert!(!auth.cursors.has_changed().unwrap());
     }
 
@@ -413,7 +406,7 @@ mod tests {
         two.expire_cursors();
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert!(update.positions.clients.is_empty());
+        assert_eq!(update.positions.clients, []);
     }
 
     #[test]
@@ -454,7 +447,7 @@ mod tests {
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.origin_session, None);
-        assert!(update.positions.clients.is_empty());
+        assert_eq!(update.positions.clients, []);
     }
 
     #[test]

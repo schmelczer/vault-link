@@ -50,6 +50,12 @@ impl<'de> Deserialize<'de> for VaultId {
 #[sqlx(transparent)]
 pub struct UserId(String);
 
+impl AsRef<str> for UserId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
 impl From<&str> for UserId {
     fn from(name: &str) -> Self {
         Self(name.to_owned())

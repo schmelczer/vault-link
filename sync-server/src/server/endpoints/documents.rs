@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use anyhow::anyhow;
 use axum::{
     Extension, Json,
@@ -44,7 +46,7 @@ pub async fn fetch_latest_document_metadata(
     Path(DocumentParam {
         document_id: CanonicalUuid(document_id),
     }): Path<DocumentParam>,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<HistoryResponse<Json<DocumentVersionWithoutContent>>, SyncServerError> {
     debug!(
         "Fetching latest document metadata for document `{document_id}` in vault `{}`",
@@ -70,7 +72,7 @@ pub async fn document_history(
         document_id: CanonicalUuid(document_id),
     }): Path<DocumentParam>,
     query: Result<Query<HistoryQuery>, QueryRejection>,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<HistoryResponse<Json<Vec<DocumentVersionWithoutContent>>>, SyncServerError> {
     let Query(query) = query.map_err(|error| SyncServerError::ClientError(error.into()))?;
     if query.before.is_some_and(|id| id < 0) {
@@ -124,7 +126,7 @@ pub async fn fetch_document_version_content(
         document_id: CanonicalUuid(document_id),
         vault_update_id,
     }): Path<DocumentVersionParam>,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<HistoryResponse<Bytes>, SyncServerError> {
     debug!(
         "Fetching document version `{vault_update_id}` for document `{document_id}` in vault `{}`",

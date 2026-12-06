@@ -8,7 +8,7 @@ rm -f frontend/sync-client/src/services/types/*.ts
 
 (
     cd sync-server
-    cargo test export_bindings
+    cargo test --locked export_bindings
 )
 
 (

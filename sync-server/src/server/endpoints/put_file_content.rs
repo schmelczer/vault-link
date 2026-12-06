@@ -1,7 +1,10 @@
+use std::sync::Arc;
+
 use anyhow::{anyhow, ensure};
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{FromRequestParts, Path, State},
+    http::request::Parts,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reconcile_text::apply_diff;
@@ -28,6 +31,37 @@ use crate::{
     },
 };
 
+// This parts extractor runs after authentication and before Axum buffers the JSON body.
+pub struct UploadSlot(tokio::sync::OwnedSemaphorePermit);
+
+impl FromRequestParts<Arc<AppState>> for UploadSlot {
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(
+        _: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self(
+            state
+                .upload_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(anyhow::Error::from)?,
+        ))
+    }
+}
+
+// SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
+// integer fields and record headers; the two variable-width metadata fields are charged separately.
+fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::Result<usize> {
+    let available = (1_000_000_000usize - 128)
+        .checked_sub(user.len())
+        .and_then(|size| size.checked_sub(device.len()))
+        .ok_or_else(|| anyhow!("Document metadata exceeds SQLite's row limit"))?;
+    Ok(configured.min(available))
+}
+
 #[axum::debug_handler]
 pub async fn put_file_content(
     Extension(ctx): Extension<VaultContext>,
@@ -35,7 +69,8 @@ pub async fn put_file_content(
         document_id: CanonicalUuid(document_id),
     }): Path<DocumentParam>,
     device: DeviceIdHeader,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
+    UploadSlot(slot): UploadSlot,
     Json(push): Json<PutFileContent>,
 ) -> Result<HistoryResponse<Json<DocumentUpdateResponse>>, SyncServerError> {
     debug!(
@@ -43,8 +78,8 @@ pub async fn put_file_content(
         ctx.vault_id
     );
 
-    let (push, fingerprint) = tokio::task::spawn_blocking(move || {
-        fingerprint_request(&("content", document_id, &push)).map(|hash| (push, hash))
+    let (push, fingerprint, slot) = tokio::task::spawn_blocking(move || {
+        fingerprint_request(&("content", document_id, &push)).map(|hash| (push, hash, slot))
     })
     .await??;
 
@@ -78,11 +113,18 @@ pub async fn put_file_content(
         }
     };
 
-    let limit = state.config.server.max_body_bytes();
-    let content =
-        tokio::task::spawn_blocking(move || decode_content(parent.as_deref(), push.content, limit))
-            .await?
-            .map_err(SyncServerError::ClientError)?;
+    let limit = document_byte_limit(
+        state.config.server.max_body_bytes(),
+        ctx.user_id.as_ref(),
+        &device.0,
+    )
+    .map_err(SyncServerError::ClientError)?;
+    // A detached blocking task keeps its slot even if the HTTP request is cancelled.
+    let (content, _slot) = tokio::task::spawn_blocking(move || {
+        decode_content(parent.as_deref(), push.content, limit).map(|bytes| (bytes, slot))
+    })
+    .await?
+    .map_err(SyncServerError::ClientError)?;
 
     // A competing write or an identical retry may have committed during decoding.
     let mut tx = state
@@ -102,7 +144,7 @@ pub async fn put_file_content(
         vault_update_id,
         document_id,
         content,
-        updated_date: chrono::Utc::now(),
+        updated_date: time::OffsetDateTime::now_utc(),
         user_id: ctx.user_id,
         device_id: device.0,
     };
@@ -191,7 +233,7 @@ mod tests {
     };
 
     async fn send_document(
-        state: &AppState,
+        state: &Arc<AppState>,
         vault: &VaultId,
         document_id: DocumentId,
         user_id: UserId,
@@ -207,7 +249,8 @@ mod tests {
                 document_id: CanonicalUuid(document_id),
             }),
             DeviceIdHeader(device_id),
-            State(state.clone()),
+            State(Arc::clone(state)),
+            UploadSlot(state.upload_slots.clone().acquire_owned().await.unwrap()),
             Json(push),
         )
         .await
@@ -226,7 +269,7 @@ mod tests {
     impl Push {
         async fn send(
             self,
-            state: &AppState,
+            state: &Arc<AppState>,
             vault: &VaultId,
         ) -> Result<DocumentUpdateResponse, SyncServerError> {
             send_document(
@@ -247,7 +290,7 @@ mod tests {
 
     struct TestVault {
         directory: tempfile::TempDir,
-        state: AppState,
+        state: Arc<AppState>,
         vault: VaultId,
     }
 
@@ -262,7 +305,7 @@ mod tests {
             }
         }
 
-        async fn open(directory: &std::path::Path) -> AppState {
+        async fn open(directory: &std::path::Path) -> Arc<AppState> {
             AppState::try_new(Config {
                 database: DatabaseConfig {
                     databases_directory_path: directory.to_owned(),
@@ -349,6 +392,16 @@ mod tests {
     }
 
     #[test]
+    fn storage_budget_includes_variable_length_metadata() {
+        let large = usize::MAX;
+        assert_eq!(document_byte_limit(8, "alice", "phone").unwrap(), 8);
+        assert_eq!(
+            document_byte_limit(large, "é", "phone").unwrap(),
+            1_000_000_000 - 128 - 7
+        );
+    }
+
+    #[test]
     fn decoding_respects_byte_boundaries_and_character_counts() {
         let snapshot = || PushContent::Snapshot(STANDARD.encode([0xff, 0, 1, 2]));
         assert_eq!(
@@ -386,7 +439,11 @@ mod tests {
     #[tokio::test]
     async fn large_diffs_can_commit_after_a_byte_limit_rejection() {
         let mut vault = TestVault::new().await;
-        vault.state.config.server.max_body_size_mb = 1;
+        Arc::get_mut(&mut vault.state)
+            .unwrap()
+            .config
+            .server
+            .max_body_size_mb = 1;
         let document = uuid::Uuid::new_v4();
         let base = accepted(vault.send(snapshot(document, None, "x")).await);
         let mut edit = snapshot(document, Some(base.vault_update_id), "");

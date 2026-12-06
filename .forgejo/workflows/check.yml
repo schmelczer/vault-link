@@ -28,8 +28,14 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: "1.94.0"
+          toolchain: "1.100.1"
           components: clippy, rustfmt
+
+      - name: Audit Rust dependencies
+        working-directory: sync-server
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit
 
       - name: Lint & test
         run: scripts/check.sh

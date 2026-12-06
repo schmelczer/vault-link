@@ -143,12 +143,10 @@ impl Database {
         config
             .databases_directory_path
             .join(VAULT_DATABASE_DIRECTORY)
-            .join(format!("{digest:x}.sqlite"))
+            .join(format!("{}.sqlite", hex::encode(digest)))
     }
 
     async fn open_database(&self, file_name: &Path) -> Result<Pool<Sqlite>> {
-        let existed = tokio::fs::try_exists(file_name).await?;
-
         let connection_options = SqliteConnectOptions::new()
             .filename(file_name)
             .create_if_missing(true)
@@ -177,8 +175,8 @@ impl Database {
         }
 
         #[cfg(unix)]
-        if !existed
-            && let Some(directory) = file_name.parent()
+        // A previous opener may have created the file and failed before syncing its name.
+        if let Some(directory) = file_name.parent()
             && let Err(error) = Self::flush_directory(directory).await
         {
             pool.close().await;
@@ -193,7 +191,7 @@ impl Database {
         // check and pending migrations across processes opening the same vault.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::migrate!("src/app_state/database/migrations")
-            .run_direct(&mut *tx)
+            .run_direct(None, &mut *tx, false)
             .await?;
         tx.commit().await?;
         Ok(())

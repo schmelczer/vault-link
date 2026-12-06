@@ -33,7 +33,7 @@ async fn insert_content(
     let version = StoredDocumentVersion {
         vault_update_id,
         document_id,
-        updated_date: chrono::Utc::now(),
+        updated_date: time::OffsetDateTime::now_utc(),
         content: content.to_vec(),
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),

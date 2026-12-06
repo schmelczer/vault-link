@@ -18,7 +18,6 @@ use crate::{
 pub struct PutFileContent {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
-    #[cfg_attr(test, ts(as = "Option<f64>"))]
     pub parent_version_id: Option<VaultUpdateId>,
     pub content: PushContent,
 }
@@ -40,7 +39,6 @@ pub struct PushFileManifest {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
 
-    #[cfg_attr(test, ts(as = "f64"))]
     pub parent_file_manifest_id: VaultUpdateId,
 
     #[serde(deserialize_with = "deserialize_document_map")]

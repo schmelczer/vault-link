@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use time::OffsetDateTime;
 
 use crate::ids::UserId;
 
@@ -14,7 +14,7 @@ pub struct StoredDocumentVersion {
     pub vault_update_id: VaultUpdateId,
     #[sqlx(try_from = "uuid::fmt::Hyphenated")]
     pub document_id: DocumentId,
-    pub updated_date: DateTime<Utc>,
+    pub updated_date: OffsetDateTime,
     pub user_id: UserId,
     pub device_id: DeviceId,
     pub content: Vec<u8>,
@@ -24,11 +24,12 @@ pub struct StoredDocumentVersion {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentVersionWithoutContent {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub vault_update_id: VaultUpdateId,
     #[sqlx(try_from = "uuid::fmt::Hyphenated")]
     pub document_id: DocumentId,
-    pub updated_date: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    #[cfg_attr(test, ts(type = "string"))]
+    pub updated_date: OffsetDateTime,
     pub user_id: UserId,
     pub device_id: DeviceId,
     #[sqlx(try_from = "i64")]
@@ -58,7 +59,6 @@ impl From<StoredDocumentVersion> for DocumentVersionWithoutContent {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct FileManifest {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub file_manifest_id: VaultUpdateId,
     #[cfg_attr(test, ts(type = "Record<string, string>"))]
     pub entries: FileManifestEntries,
@@ -77,9 +77,7 @@ pub struct FileManifest {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct FileManifestDelta {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub file_manifest_id: VaultUpdateId,
-    #[cfg_attr(test, ts(as = "f64"))]
     pub parent_file_manifest_id: VaultUpdateId,
     #[cfg_attr(test, ts(type = "Record<string, string | null>"))]
     pub changes: BTreeMap<DocumentId, Option<String>>,
@@ -108,7 +106,6 @@ pub enum VaultEvent {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct EventRecord {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub event_id: VaultUpdateId,
     pub request_id: uuid::Uuid,
     #[serde(flatten)]
@@ -119,7 +116,6 @@ pub struct EventRecord {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshot {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub head_event_id: VaultUpdateId,
     pub file_manifest: FileManifest,
     pub documents: Vec<DocumentVersionWithoutContent>,
@@ -129,11 +125,9 @@ pub struct VaultSnapshot {
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 pub struct EventBatch {
-    #[cfg_attr(test, ts(as = "f64"))]
     pub head_event_id: VaultUpdateId,
 
     /// Last event in this page; `head_event_id` is the vault's current head.
-    #[cfg_attr(test, ts(as = "f64"))]
     pub end_event_id: VaultUpdateId,
 
     pub events: Vec<EventRecord>,

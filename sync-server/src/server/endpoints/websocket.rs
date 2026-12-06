@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use axum::{
@@ -6,7 +6,7 @@ use axum::{
         State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ use crate::{
             AuthenticatedSession, CursorPositionFromServer, DocumentWithCursors, VaultConnection,
         },
     },
+    config::CorsAllowedOrigins,
+    consts::{MAX_CURSOR_DOCUMENTS, MAX_CURSOR_SPANS, MAX_SOCKET_MESSAGE_BYTES},
     errors::SyncServerError,
     ids::{UserId, VaultId},
     server::auth::authenticate_user,
@@ -59,20 +61,57 @@ enum WebSocketClientMessage {
 enum WebSocketServerMessage {
     VaultChanged {
         #[serde(rename = "headEventId")]
-        #[cfg_attr(test, ts(as = "f64"))]
         head_event_id: VaultUpdateId,
     },
     CursorPositions(CursorPositionFromServer),
     Pong,
 }
 
+fn allows_origin(policy: &CorsAllowedOrigins, headers: &HeaderMap, uri: &Uri) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return true; // Native clients need no browser origin.
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    if matches!(policy, CorsAllowedOrigins::Any)
+        || matches!(policy, CorsAllowedOrigins::List(allowed) if allowed.contains(origin))
+    {
+        return true;
+    }
+
+    // Same-origin browsers may connect even when cross-origin access is disabled.
+    let scheme = uri.scheme_str().unwrap_or("http");
+    let Some(authority) = uri
+        .authority()
+        .map(axum::http::uri::Authority::as_str)
+        .or_else(|| headers.get(header::HOST)?.to_str().ok())
+    else {
+        return false;
+    };
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+    origin
+        .as_bytes()
+        .eq_ignore_ascii_case(format!("{scheme}://{authority}").as_bytes())
+}
+
 #[axum::debug_handler]
 pub async fn websocket_handler(
     ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    uri: Uri,
     vault_id: VaultId,
-    State(state): State<AppState>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
     debug!("Upgrading WebSocket connection for vault `{vault_id}`");
+
+    if !allows_origin(&state.config.server.cors_allowed_origins, &headers, &uri) {
+        return Err(SyncServerError::PermissionDeniedError(anyhow!(
+            "WebSocket origin is not allowed"
+        )));
+    }
 
     let Some(connection) = state.vaults.try_admit(&vault_id) else {
         return Ok((
@@ -82,15 +121,18 @@ pub async fn websocket_handler(
             .into_response());
     };
 
-    Ok(ws.on_upgrade(move |socket| async move {
-        if let Err(error) = serve_connection(state, socket, vault_id, connection).await {
-            debug!("WebSocket disconnected: {error}");
-        }
-    }))
+    Ok(ws
+        .max_frame_size(MAX_SOCKET_MESSAGE_BYTES)
+        .max_message_size(MAX_SOCKET_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            if let Err(error) = serve_connection(state, socket, vault_id, connection).await {
+                debug!("WebSocket disconnected: {error}");
+            }
+        }))
 }
 
 async fn serve_connection(
-    state: AppState,
+    state: Arc<AppState>,
     mut socket: WebSocket,
     vault: VaultId,
     mut connection: VaultConnection,
@@ -166,7 +208,7 @@ async fn serve_connection(
                 if awaiting_pong {
                     bail!("WebSocket keepalive ping timed out");
                 }
-                send_raw(Message::Ping(Vec::new()), &mut socket, send_timeout).await?;
+                send_raw(Message::Ping(axum::body::Bytes::new()), &mut socket, send_timeout).await?;
                 awaiting_pong = true;
             }
             incoming = socket.recv() => {
@@ -210,6 +252,12 @@ async fn handle_client_text(
         serde_json::from_str(text).context("Invalid client message")?;
     match message {
         WebSocketClientMessage::CursorPositions(positions) => {
+            let documents = &positions.documents_with_cursors;
+            anyhow::ensure!(
+                documents.len() <= MAX_CURSOR_DOCUMENTS
+                    && documents.iter().map(|d| d.cursors.len()).sum::<usize>() <= MAX_CURSOR_SPANS,
+                "Cursor update exceeds the presence limit"
+            );
             let snapshot =
                 connection.update_cursors(user_name.clone(), positions.documents_with_cursors);
             send_other_clients_cursors(&snapshot, device_id, socket, send_timeout).await?;
@@ -283,7 +331,7 @@ async fn send_message(
     send_timeout: Duration,
 ) -> Result<()> {
     let serialized = serde_json::to_string(update).context("Failed to serialize update")?;
-    send_raw(Message::Text(serialized), socket, send_timeout).await
+    send_raw(Message::Text(serialized.into()), socket, send_timeout).await
 }
 
 async fn send_raw(message: Message, socket: &mut WebSocket, send_timeout: Duration) -> Result<()> {
@@ -291,4 +339,27 @@ async fn send_raw(message: Message, socket: &mut WebSocket, send_timeout: Durati
         .await
         .context("WebSocket send deadline expired")?
         .context("Failed to send message over websocket")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_applies_the_browser_origin_policy() {
+        let uri = Uri::from_static("/vaults/test/ws");
+        let allowed = CorsAllowedOrigins::List(vec!["https://notes.example".parse().unwrap()]);
+        let none = CorsAllowedOrigins::List(vec![]);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "example:80".parse().unwrap());
+        assert!(allows_origin(&none, &headers, &uri));
+        headers.insert(header::ORIGIN, "http://example".parse().unwrap());
+        assert!(allows_origin(&none, &headers, &uri));
+        headers.insert(header::ORIGIN, "https://notes.example".parse().unwrap());
+        assert!(allows_origin(&allowed, &headers, &uri));
+        assert!(!allows_origin(&none, &headers, &uri));
+        headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
+        assert!(!allows_origin(&allowed, &headers, &uri));
+        assert!(allows_origin(&CorsAllowedOrigins::Any, &headers, &uri));
+    }
 }

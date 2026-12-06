@@ -35,9 +35,15 @@ CREATE TABLE file_manifests (
 
 CREATE TABLE current_manifest_entries (
     document_id TEXT PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE
+    path TEXT NOT NULL UNIQUE,
+    path_key TEXT NOT NULL
 );
 
+CREATE INDEX manifest_files_by_key ON current_manifest_entries(path_key);
+
 CREATE TABLE current_manifest_directories (
-    path TEXT PRIMARY KEY
+    path TEXT PRIMARY KEY,
+    path_key TEXT NOT NULL
 );
+
+CREATE INDEX manifest_directories_by_key ON current_manifest_directories(path_key);
