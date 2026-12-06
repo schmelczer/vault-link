@@ -1,161 +1,154 @@
-use std::fmt::Display;
+use std::fmt;
 
 use axum::{
     Json,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use log::debug;
 use serde::Serialize;
-use thiserror::Error;
-use ts_rs::TS;
+use tracing::{debug, error};
 
-#[derive(Error, Debug)]
+use crate::consts::HISTORY_MISMATCH_HEADER;
+
+#[derive(Debug)]
 pub enum SyncServerError {
-    #[error("Initialisation error: {0}")]
-    InitError(#[source] anyhow::Error),
-
-    #[error("Client error: {0:?}")]
-    ClientError(#[source] anyhow::Error),
-
-    #[error("Server error: {0:?}")]
-    ServerError(#[source] anyhow::Error),
-
-    #[error("Not found: {0}")]
-    NotFound(#[source] anyhow::Error),
-
-    #[error("Unauthorized: {0}")]
-    Unauthenticated(#[source] anyhow::Error),
-
-    #[error("Permission denied error: {0}")]
-    PermissionDeniedError(#[source] anyhow::Error),
+    ClientError(anyhow::Error),
+    ServerError(anyhow::Error),
+    ServerHistoryChanged(anyhow::Error),
+    NotFound(anyhow::Error),
+    MethodNotAllowed(anyhow::Error),
+    Unauthenticated(anyhow::Error),
+    PermissionDeniedError(anyhow::Error),
 }
 
 // Infrastructure failures are server errors. Request validation and missing
 // resources opt into their HTTP status explicitly at the point of validation.
 impl From<anyhow::Error> for SyncServerError {
     fn from(error: anyhow::Error) -> Self {
-        server_error(error)
+        Self::ServerError(error)
     }
 }
 
 impl From<sqlx::Error> for SyncServerError {
     fn from(error: sqlx::Error) -> Self {
-        server_error(error.into())
+        Self::ServerError(error.into())
     }
 }
 
 impl From<tokio::task::JoinError> for SyncServerError {
     fn from(error: tokio::task::JoinError) -> Self {
-        server_error(error.into())
+        Self::ServerError(error.into())
     }
 }
 
-impl SyncServerError {
-    pub fn serialize(&self) -> SerializedError {
-        match self {
-            Self::InitError(error)
-            | Self::ClientError(error)
-            | Self::ServerError(error)
-            | Self::NotFound(error)
-            | Self::Unauthenticated(error)
-            | Self::PermissionDeniedError(error) => error.into(),
-        }
-    }
-}
-
-#[derive(TS, Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct SerializedError {
     pub error_type: &'static str,
     pub message: String,
     pub causes: Vec<String>,
 }
 
-impl Display for SerializedError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.error_type, self.message)?;
-        if !self.causes.is_empty() {
-            write!(f, "\nCauses:\n")?;
-            for cause in &self.causes {
-                write!(f, "{}", &format!("- {cause}\n"))?;
-            }
+impl SyncServerError {
+    fn metadata(&self) -> (StatusCode, &'static str, &anyhow::Error) {
+        match self {
+            Self::ClientError(e) => (StatusCode::BAD_REQUEST, "ClientError", e),
+            Self::ServerError(e) => (StatusCode::INTERNAL_SERVER_ERROR, "ServerError", e),
+            Self::ServerHistoryChanged(e) => (StatusCode::CONFLICT, "ServerHistoryChanged", e),
+            Self::NotFound(e) => (StatusCode::NOT_FOUND, "NotFound", e),
+            Self::MethodNotAllowed(e) => (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", e),
+            Self::Unauthenticated(e) => (StatusCode::UNAUTHORIZED, "Unauthenticated", e),
+            Self::PermissionDeniedError(e) => (StatusCode::FORBIDDEN, "PermissionDeniedError", e),
         }
+    }
 
-        Ok(())
+    pub fn serialize(&self) -> SerializedError {
+        let (_, error_type, error) = self.metadata();
+        SerializedError {
+            error_type,
+            message: error.to_string(),
+            causes: error.chain().skip(1).map(ToString::to_string).collect(),
+        }
+    }
+}
+
+impl fmt::Display for SyncServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.metadata().2)
     }
 }
 
 impl IntoResponse for SyncServerError {
     fn into_response(self) -> Response {
+        let (status, _, _) = self.metadata();
+        if status.is_server_error() {
+            error!("{self:?}");
+        } else {
+            debug!("{self:?}");
+        }
+
         let body = Json(self.serialize());
-
-        match self {
-            Self::InitError(_) | Self::ServerError(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
-            }
-            Self::ClientError(_) => (StatusCode::BAD_REQUEST, body).into_response(),
-            Self::NotFound(_) => (StatusCode::NOT_FOUND, body).into_response(),
-            Self::Unauthenticated(_) => (StatusCode::UNAUTHORIZED, body).into_response(),
-            Self::PermissionDeniedError(_) => (StatusCode::FORBIDDEN, body).into_response(),
+        if matches!(self, Self::ServerHistoryChanged(_)) {
+            (status, [(HISTORY_MISMATCH_HEADER, "1")], body).into_response()
+        } else {
+            (status, body).into_response()
         }
     }
 }
 
-impl From<&anyhow::Error> for SerializedError {
-    fn from(error: &anyhow::Error) -> SerializedError {
-        let mut causes = vec![];
-        let mut current_error = error.source();
-        while let Some(error) = current_error {
-            causes.push(error.to_string());
-            current_error = error.source();
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
 
-        SerializedError {
-            error_type: error.downcast_ref::<SyncServerError>().map_or(
-                "UnknownError",
-                |e| match e {
-                    SyncServerError::InitError(_) => "InitError",
-                    SyncServerError::ClientError(_) => "ClientError",
-                    SyncServerError::ServerError(_) => "ServerError",
-                    SyncServerError::NotFound(_) => "NotFound",
-                    SyncServerError::Unauthenticated(_) => "Unauthenticated",
-                    SyncServerError::PermissionDeniedError(_) => "PermissionDeniedError",
-                },
+    #[test]
+    fn serializes_variant_error_type_status_and_cause_chain() {
+        let root = std::io::Error::other("disk offline");
+        let wrapped = anyhow::Error::new(root).context("read failed");
+        let serialized = SyncServerError::ServerError(wrapped).serialize();
+        assert_eq!(serialized.error_type, "ServerError");
+        assert_eq!(serialized.message, "read failed");
+        assert_eq!(serialized.causes, ["disk offline"]);
+
+        for (error, expected_status, expected_type) in [
+            (
+                SyncServerError::ClientError(anyhow!("b")),
+                StatusCode::BAD_REQUEST,
+                "ClientError",
             ),
-            message: error.to_string(),
-            causes,
+            (
+                SyncServerError::ServerHistoryChanged(anyhow!("e")),
+                StatusCode::CONFLICT,
+                "ServerHistoryChanged",
+            ),
+            (
+                SyncServerError::ServerError(anyhow!("f")),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ServerError",
+            ),
+            (
+                SyncServerError::NotFound(anyhow!("g")),
+                StatusCode::NOT_FOUND,
+                "NotFound",
+            ),
+            (
+                SyncServerError::MethodNotAllowed(anyhow!("h")),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "MethodNotAllowed",
+            ),
+            (
+                SyncServerError::Unauthenticated(anyhow!("i")),
+                StatusCode::UNAUTHORIZED,
+                "Unauthenticated",
+            ),
+            (
+                SyncServerError::PermissionDeniedError(anyhow!("j")),
+                StatusCode::FORBIDDEN,
+                "PermissionDeniedError",
+            ),
+        ] {
+            assert_eq!(error.serialize().error_type, expected_type);
+            assert_eq!(error.into_response().status(), expected_status);
         }
     }
-}
-
-pub fn init_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Initialization error: {error:?}");
-    SyncServerError::InitError(error)
-}
-
-pub fn server_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Server error: {error:?}");
-    SyncServerError::ServerError(error)
-}
-
-pub fn client_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Client error: {error:?}");
-    SyncServerError::ClientError(error)
-}
-
-pub fn not_found_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Not found: {error:?}");
-    SyncServerError::NotFound(error)
-}
-
-pub fn unauthenticated_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Unauthenticated user: {error:?}");
-    SyncServerError::Unauthenticated(error)
-}
-
-pub fn permission_denied_error(error: anyhow::Error) -> SyncServerError {
-    debug!("Permission denied: {error:?}");
-    SyncServerError::PermissionDeniedError(error)
 }

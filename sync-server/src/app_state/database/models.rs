@@ -1,13 +1,11 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use ts_rs::TS;
+use std::collections::{BTreeMap, BTreeSet};
 
-pub type VaultId = String;
+use crate::ids::UserId;
+
 pub type VaultUpdateId = i64;
 pub type DocumentId = uuid::Uuid;
-pub type UserId = String;
 pub type DeviceId = String;
 pub type FileManifestEntries = BTreeMap<DocumentId, String>;
 
@@ -17,16 +15,16 @@ pub struct StoredDocumentVersion {
     #[sqlx(try_from = "uuid::fmt::Hyphenated")]
     pub document_id: DocumentId,
     pub updated_date: DateTime<Utc>,
-    pub content: Vec<u8>,
     pub user_id: UserId,
     pub device_id: DeviceId,
+    pub content: Vec<u8>,
 }
 
-#[derive(TS, Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct DocumentVersionWithoutContent {
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub vault_update_id: VaultUpdateId,
     #[sqlx(try_from = "uuid::fmt::Hyphenated")]
     pub document_id: DocumentId,
@@ -49,83 +47,93 @@ impl From<&StoredDocumentVersion> for DocumentVersionWithoutContent {
         }
     }
 }
+
 impl From<StoredDocumentVersion> for DocumentVersionWithoutContent {
     fn from(v: StoredDocumentVersion) -> Self {
         Self::from(&v)
     }
 }
 
-#[derive(TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct DocumentVersion {
-    #[serde(flatten)]
-    pub metadata: DocumentVersionWithoutContent,
-    pub content_base64: String,
-}
-impl From<StoredDocumentVersion> for DocumentVersion {
-    fn from(v: StoredDocumentVersion) -> Self {
-        Self {
-            metadata: (&v).into(),
-            content_base64: STANDARD.encode(&v.content),
-        }
-    }
-}
-
-#[derive(TS, Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct FileManifest {
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub file_manifest_id: VaultUpdateId,
-    #[ts(type = "Record<string, string>")]
+    #[cfg_attr(test, ts(type = "Record<string, string>"))]
     pub entries: FileManifestEntries,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<BTreeSet<String>>"))]
+    pub directories: BTreeSet<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub user_id: Option<UserId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub device_id: Option<DeviceId>,
 }
 
-#[derive(TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct FileManifestDelta {
+    #[cfg_attr(test, ts(as = "f64"))]
+    pub file_manifest_id: VaultUpdateId,
+    #[cfg_attr(test, ts(as = "f64"))]
+    pub parent_file_manifest_id: VaultUpdateId,
+    #[cfg_attr(test, ts(type = "Record<string, string | null>"))]
+    pub changes: BTreeMap<DocumentId, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(optional, as = "Option<BTreeMap<String, bool>>"))]
+    pub directory_changes: BTreeMap<String, bool>,
+    pub user_id: UserId,
+    pub device_id: DeviceId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all = "camelCase")]
-#[ts(export)]
 pub enum VaultEvent {
     Content {
         document: DocumentVersionWithoutContent,
     },
     FileManifest {
         #[serde(rename = "fileManifest")]
-        #[ts(rename = "fileManifest")]
-        file_manifest: FileManifest,
+        #[cfg_attr(test, ts(rename = "fileManifest"))]
+        file_manifest: FileManifestDelta,
     },
 }
 
-#[derive(TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct EventRecord {
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub event_id: VaultUpdateId,
     pub request_id: uuid::Uuid,
     #[serde(flatten)]
     pub event: VaultEvent,
 }
 
-#[derive(TS, Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct VaultSnapshot {
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub head_event_id: VaultUpdateId,
     pub file_manifest: FileManifest,
     pub documents: Vec<DocumentVersionWithoutContent>,
 }
 
-#[derive(TS, Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct EventBatch {
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub head_event_id: VaultUpdateId,
 
     /// Last event in this page; `head_event_id` is the vault's current head.
-    #[ts(as = "f64")]
+    #[cfg_attr(test, ts(as = "f64"))]
     pub end_event_id: VaultUpdateId,
 
     pub events: Vec<EventRecord>,

@@ -1,168 +1,251 @@
+use anyhow::{Context, anyhow, ensure};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use reconcile_text::{EditedText, NumberOrText, Token};
+use tracing::debug;
+
 use super::{
-    VaultPath,
-    utils::{commit_and_notify, find_already_processed_event, fingerprint_request},
+    documents::DocumentParam,
+    utils::{commit_and_notify, find_replayed_request, fingerprint_request},
 };
 use crate::{
     app_state::{
         AppState,
         database::{
-            Database,
-            models::{DocumentId, StoredDocumentVersion, VaultEvent},
+            Database, Transaction,
+            models::{DocumentId, StoredDocumentVersion, VaultUpdateId},
         },
     },
-    config::user_config::User,
-    errors::{SyncServerError, client_error, not_found_error, server_error},
+    errors::SyncServerError,
+    ids::CanonicalUuid,
     server::{
-        device_id_header::DeviceIdHeader,
+        auth::{DeviceIdHeader, VaultContext},
         requests::{PushContent, PutFileContent},
-        responses::DocumentUpdateResponse,
+        responses::{DocumentUpdateResponse, HistoryResponse},
     },
 };
-use anyhow::anyhow;
-use axum::{
-    Extension, Json,
-    extract::{Path, State},
-};
-use axum_extra::TypedHeader;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use log::debug;
-use reconcile_text::{BuiltinTokenizer, EditedText, NumberOrText};
 
 #[axum::debug_handler]
 pub async fn put_file_content(
-    Path((VaultPath(vault_id), document_id)): Path<(VaultPath, DocumentId)>,
-    Extension(user): Extension<User>,
-    TypedHeader(device): TypedHeader<DeviceIdHeader>,
+    Extension(ctx): Extension<VaultContext>,
+    Path(DocumentParam {
+        document_id: CanonicalUuid(document_id),
+    }): Path<DocumentParam>,
+    device: DeviceIdHeader,
     State(state): State<AppState>,
     Json(push): Json<PutFileContent>,
-) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
-    debug!("Pushing document `{document_id}` in vault `{vault_id}`");
+) -> Result<HistoryResponse<Json<DocumentUpdateResponse>>, SyncServerError> {
+    debug!(
+        "Pushing document `{document_id}` in vault `{}`",
+        ctx.vault_id
+    );
 
-    let fingerprint = fingerprint_request(&("content", document_id, &push))?;
-
-    let mut tx = state.database.create_write_transaction(&vault_id).await?;
-
-    if let Some(event) =
-        find_already_processed_event(&mut tx, push.request_id, &fingerprint).await?
-    {
-        return match event {
-            VaultEvent::Content { document } => {
-                Ok(Json(DocumentUpdateResponse::Accepted(document)))
-            }
-            VaultEvent::FileManifest { .. } => Err(server_error(anyhow!(
-                "Stored event does not match content request"
-            ))),
-        };
-    }
-
-    let parent = state
-        .database
-        .get_latest_document_version(&vault_id, &document_id, Some(&mut tx))
-        .await?;
-
-    if let Some(parent) = &parent {
-        if Some(parent.vault_update_id) != push.parent_version_id {
-            return Ok(Json(DocumentUpdateResponse::StaleBase(
-                parent.clone().into(),
-            )));
-        }
-    } else if push.parent_version_id.is_some() {
-        return Err(not_found_error(anyhow!(
-            "Document {document_id} does not exist"
-        )));
-    }
-
-    let (tx, content) = tokio::task::spawn_blocking(move || {
-        let content = decode_content(parent, push.content);
-        (tx, content)
+    let (push, fingerprint) = tokio::task::spawn_blocking(move || {
+        fingerprint_request(&("content", document_id, &push)).map(|hash| (push, hash))
     })
-    .await?;
+    .await??;
 
-    let mut tx = tx;
-    let content = content.map_err(client_error)?;
+    let request_id = push.request_id;
+    let parent_id = push.parent_version_id;
+    let parent = {
+        let mut tx = state
+            .database
+            .create_readonly_transaction(&ctx.vault_id)
+            .await?;
+
+        if let Some(reply) =
+            check_content_base(&mut tx, document_id, request_id, parent_id, &fingerprint).await?
+        {
+            return Ok(reply);
+        }
+
+        if let PushContent::Diff(_) = &push.content {
+            let id = parent_id
+                .ok_or_else(|| SyncServerError::ClientError(anyhow!("Diff requires a parent")))?;
+
+            Some(
+                Database::get_document_content(&mut tx, &document_id, id)
+                    .await?
+                    .ok_or_else(|| {
+                        SyncServerError::ServerError(anyhow!("Validated parent version is missing"))
+                    })?,
+            )
+        } else {
+            None
+        }
+    };
+
+    let limit = state.config.server.max_body_bytes();
+    let content =
+        tokio::task::spawn_blocking(move || decode_content(parent.as_deref(), push.content, limit))
+            .await?
+            .map_err(SyncServerError::ClientError)?;
+
+    // A competing write or an identical retry may have committed during decoding.
+    let mut tx = state
+        .database
+        .create_write_transaction(&ctx.vault_id)
+        .await?;
+    if let Some(reply) =
+        check_content_base(&mut tx, document_id, request_id, parent_id, &fingerprint).await?
+    {
+        return Ok(reply);
+    }
+
+    let checkpoint = Database::allocate_event(&mut tx, request_id, &fingerprint).await?;
+    let vault_update_id = checkpoint.event_id();
 
     let version = StoredDocumentVersion {
-        vault_update_id: Database::allocate_event(&mut tx, push.request_id, &fingerprint).await?,
+        vault_update_id,
         document_id,
         content,
         updated_date: chrono::Utc::now(),
-        user_id: user.name,
+        user_id: ctx.user_id,
         device_id: device.0,
     };
 
     Database::insert_document_version(&mut tx, &version).await?;
 
     let response = DocumentUpdateResponse::Accepted((&version).into());
+    commit_and_notify(tx, &state, ctx.vault_id, vault_update_id).await?;
+    Ok(HistoryResponse::new(checkpoint, Json(response)))
+}
 
-    commit_and_notify(tx, &state, vault_id).await?;
+async fn check_content_base(
+    tx: &mut Transaction<'_>,
+    document_id: DocumentId,
+    request_id: uuid::Uuid,
+    parent_id: Option<VaultUpdateId>,
+    fingerprint: &[u8],
+) -> Result<Option<HistoryResponse<Json<DocumentUpdateResponse>>>, SyncServerError> {
+    if let Some(checkpoint) = find_replayed_request(tx, request_id, fingerprint).await? {
+        let document = Database::get_document_metadata_by_version(tx, checkpoint.event_id())
+            .await?
+            .ok_or_else(|| {
+                SyncServerError::ServerError(anyhow!("Stored event does not match content request"))
+            })?;
 
-    Ok(Json(response))
+        return Ok(Some(HistoryResponse::new(
+            checkpoint,
+            Json(DocumentUpdateResponse::Accepted(document)),
+        )));
+    }
+    match Database::get_latest_document_metadata(tx, &document_id).await? {
+        Some(head) if Some(head.vault_update_id) != parent_id => {
+            let head_id = head.vault_update_id;
+            Ok(Some(
+                HistoryResponse::at(tx, head_id, Json(DocumentUpdateResponse::StaleBase(head)))
+                    .await?,
+            ))
+        }
+        None if parent_id.is_some() => Err(SyncServerError::NotFound(anyhow!(
+            "Document {document_id} does not exist"
+        ))),
+        _ => Ok(None),
+    }
 }
 
 fn decode_content(
-    parent: Option<StoredDocumentVersion>,
+    parent: Option<&[u8]>,
     content: PushContent,
+    limit: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let bytes = match content {
-        PushContent::Snapshot(encoded) => STANDARD.decode(encoded)?,
-        PushContent::Diff(diff) => {
-            let parent = parent.ok_or_else(|| anyhow!("Diff requires a parent"))?;
-            let text = str::from_utf8(&parent.content)?;
-            anyhow::ensure!(
-                !diff
-                    .iter()
-                    .any(|item| matches!(item, NumberOrText::Number(i64::MIN))),
-                "Diff contains an out-of-range length"
+    match content {
+        PushContent::Snapshot(encoded) => {
+            // For standard padded base64, a valid input of this length decodes
+            // to at most two bytes more than the limit. Check the exact result too.
+            ensure!(
+                encoded.len() <= base64::encoded_len(limit, true).unwrap_or(usize::MAX),
+                "Snapshot exceeds decoded byte limit"
             );
-            let edited = EditedText::from_diff(text, diff, &*BuiltinTokenizer::Character)?;
-            edited.apply().text().into_bytes()
+            let decoded = STANDARD.decode(encoded)?;
+            ensure!(
+                decoded.len() <= limit,
+                "Snapshot exceeds decoded byte limit"
+            );
+            Ok(decoded)
         }
-    };
+        PushContent::Diff(diff) => {
+            let text = str::from_utf8(parent.ok_or_else(|| anyhow!("Diff requires a parent"))?)?;
+            apply_diff(text, diff, limit)
+        }
+    }
+}
 
-    Ok(bytes)
+fn apply_diff(
+    parent: &str,
+    diff: Vec<NumberOrText>,
+    mut byte_budget: usize,
+) -> anyhow::Result<Vec<u8>> {
+    // Check the exact UTF-8 size before reconcile-text allocates the result.
+    let mut chars = parent.char_indices();
+    for op in &diff {
+        let bytes = match op {
+            NumberOrText::Text(text) => text.len(),
+            NumberOrText::Number(0) => continue,
+            NumberOrText::Number(length) => {
+                let count = usize::try_from(length.unsigned_abs())?;
+                let start = chars.offset();
+                ensure!(
+                    count <= chars.as_str().len() && chars.nth(count - 1).is_some(),
+                    "Diff length exceeds parent"
+                );
+                if *length < 0 {
+                    continue;
+                }
+                chars.offset() - start
+            }
+        };
+        byte_budget = byte_budget
+            .checked_sub(bytes)
+            .context("Diff exceeds reconstructed byte limit")?;
+    }
+
+    // Each wire operation already identifies a complete span. Keep it as one token.
+    let edited = EditedText::from_diff(&parent[..chars.offset()], diff, &|span| {
+        vec![Token::new((), span.to_owned(), false, false)]
+    })?;
+    Ok(edited.apply().text().into_bytes())
 }
 
 #[cfg(test)]
 mod tests {
-    use reconcile_text::EditedText;
-    use std::path::PathBuf;
-
     use super::*;
     use crate::{
         app_state::database::{
-            Database,
-            models::{
-                DocumentVersionWithoutContent, StoredDocumentVersion, VaultId, VaultUpdateId,
-            },
+            Database, EventsPage,
+            models::{DocumentVersionWithoutContent, EventBatch, VaultUpdateId},
         },
-        config::{
-            Config, database_config::DatabaseConfig, server_config::ServerConfig,
-            user_config::VaultAccess,
-        },
+        config::{Config, DatabaseConfig, ServerConfig},
         consts::DEFAULT_EVENTS_PAGE_SIZE,
+        ids::{UserId, VaultId},
     };
 
     async fn send_document(
         state: &AppState,
         vault: &VaultId,
         document_id: DocumentId,
-        user_id: String,
+        user_id: UserId,
         device_id: String,
         push: PutFileContent,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         put_file_content(
-            Path((VaultPath(vault.clone()), document_id)),
-            Extension(User {
-                name: user_id,
-                token: String::new(),
-                vault_access: VaultAccess::default(),
+            Extension(VaultContext {
+                vault_id: vault.clone(),
+                user_id,
             }),
-            TypedHeader(DeviceIdHeader(device_id)),
+            Path(DocumentParam {
+                document_id: CanonicalUuid(document_id),
+            }),
+            DeviceIdHeader(device_id),
             State(state.clone()),
             Json(push),
         )
         .await
-        .map(|Json(response)| response)
+        .map(|reply| reply.body.0)
     }
 
     struct Push {
@@ -170,7 +253,7 @@ mod tests {
         request_id: uuid::Uuid,
         parent_version_id: Option<VaultUpdateId>,
         content: PushContent,
-        user_id: String,
+        user_id: UserId,
         device_id: String,
     }
 
@@ -197,20 +280,19 @@ mod tests {
     }
 
     struct TestVault {
-        directory: PathBuf,
+        directory: tempfile::TempDir,
         state: AppState,
         vault: VaultId,
     }
 
     impl TestVault {
         async fn new() -> Self {
-            let directory =
-                std::env::temp_dir().join(format!("vaultlink-cas-{}", uuid::Uuid::new_v4()));
-            let state = Self::open(&directory).await;
+            let directory = tempfile::tempdir().unwrap();
+            let state = Self::open(directory.path()).await;
             Self {
                 directory,
                 state,
-                vault: "test".to_owned(),
+                vault: VaultId::parse("test").unwrap(),
             }
         }
 
@@ -218,7 +300,6 @@ mod tests {
             AppState::try_new(Config {
                 database: DatabaseConfig {
                     databases_directory_path: directory.to_owned(),
-                    ..Default::default()
                 },
                 server: ServerConfig {
                     max_clients_per_vault: 16,
@@ -234,19 +315,49 @@ mod tests {
             push.send(&self.state, &self.vault).await.unwrap()
         }
 
-        async fn latest(&self, document: DocumentId) -> StoredDocumentVersion {
-            self.state
+        async fn latest_meta(&self, document: DocumentId) -> Option<DocumentVersionWithoutContent> {
+            let mut tx = self
+                .state
                 .database
-                .get_latest_document_version(&self.vault, &document, None)
+                .create_readonly_transaction(&self.vault)
+                .await
+                .unwrap();
+            Database::get_latest_document_metadata(&mut tx, &document)
+                .await
+                .unwrap()
+        }
+
+        async fn latest_content(&self, document: DocumentId) -> Vec<u8> {
+            let mut tx = self
+                .state
+                .database
+                .create_readonly_transaction(&self.vault)
+                .await
+                .unwrap();
+            let meta = Database::get_latest_document_metadata(&mut tx, &document)
+                .await
+                .unwrap()
+                .unwrap();
+            Database::get_document_content(&mut tx, &document, meta.vault_update_id)
                 .await
                 .unwrap()
                 .unwrap()
         }
-    }
 
-    impl Drop for TestVault {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.directory);
+        async fn events(state: &AppState, vault: &VaultId) -> EventBatch {
+            let mut tx = state
+                .database
+                .create_readonly_transaction(vault)
+                .await
+                .unwrap();
+            let EventsPage::Ready(events) =
+                Database::get_events_after(&mut tx, 0, DEFAULT_EVENTS_PAGE_SIZE)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected ready events page");
+            };
+            events
         }
     }
 
@@ -256,7 +367,7 @@ mod tests {
             request_id: uuid::Uuid::new_v4(),
             parent_version_id: parent,
             content: PushContent::Snapshot(STANDARD.encode(text)),
-            user_id: "user".to_owned(),
+            user_id: UserId::from("user"),
             device_id: "device".to_owned(),
         }
     }
@@ -268,6 +379,70 @@ mod tests {
                 panic!("Expected Accepted, got {response:?}")
             }
         }
+    }
+
+    #[test]
+    fn decoding_respects_byte_boundaries_and_character_counts() {
+        let snapshot = || PushContent::Snapshot(STANDARD.encode([0xff, 0, 1, 2]));
+        assert_eq!(
+            decode_content(None, snapshot(), 4).unwrap(),
+            [0xff, 0, 1, 2]
+        );
+        assert!(decode_content(None, snapshot(), 3).is_err());
+        assert!(
+            decode_content(None, PushContent::Snapshot(STANDARD.encode([0, 1, 2])), 2).is_err()
+        );
+        let diff = || {
+            PushContent::Diff(vec![
+                NumberOrText::Number(1),
+                NumberOrText::Number(-1),
+                NumberOrText::Text("é".to_owned()),
+            ])
+        };
+        let parent = Some("🌍abc".as_bytes());
+        assert_eq!(decode_content(parent, diff(), 6).unwrap(), "🌍é".as_bytes());
+        assert!(decode_content(parent, diff(), 5).is_err());
+        assert!(
+            decode_content(
+                Some("é".as_bytes()),
+                PushContent::Diff(vec![NumberOrText::Number(2)]),
+                4
+            )
+            .is_err()
+        );
+        assert_eq!(
+            decode_content(parent, PushContent::Diff(vec![]), 0).unwrap(),
+            b""
+        );
+    }
+
+    #[tokio::test]
+    async fn large_diffs_can_commit_after_a_byte_limit_rejection() {
+        let mut vault = TestVault::new().await;
+        vault.state.config.server.max_body_size_mb = 1;
+        let document = uuid::Uuid::new_v4();
+        let base = accepted(vault.send(snapshot(document, None, "x")).await);
+        let mut edit = snapshot(document, Some(base.vault_update_id), "");
+        let request_id = edit.request_id;
+        edit.content = PushContent::Diff(vec![
+            NumberOrText::Number(1),
+            NumberOrText::Text("x".repeat(1024 * 1024)),
+        ]);
+        assert!(matches!(
+            edit.send(&vault.state, &vault.vault).await,
+            Err(SyncServerError::ClientError(_))
+        ));
+        let mut edit = snapshot(document, Some(base.vault_update_id), "");
+        edit.request_id = request_id;
+        let value = vec!["x"; 10_001];
+        edit.content =
+            serde_json::from_value(serde_json::json!({"type": "Diff", "value": value})).unwrap();
+        let head = accepted(vault.send(edit).await);
+        assert_eq!(head.vault_update_id, base.vault_update_id + 1);
+        assert_eq!(
+            vault.latest_content(document).await,
+            b"x".repeat(value.len())
+        );
     }
 
     #[tokio::test]
@@ -286,14 +461,14 @@ mod tests {
                 &vault.state,
                 &vault.vault,
                 document,
-                "user".to_owned(),
+                UserId::from("user"),
                 "device".to_owned(),
                 request,
             )
             .await
             .unwrap(),
         );
-        assert_eq!(vault.latest(document).await.content, content);
+        assert_eq!(vault.latest_content(document).await, content);
         let mut tx = vault
             .state
             .database
@@ -321,7 +496,7 @@ mod tests {
                 &vault.state,
                 &vault.vault,
                 document,
-                "user".to_owned(),
+                UserId::from("user"),
                 "device".to_owned(),
                 invalid,
             )
@@ -329,9 +504,46 @@ mod tests {
             Err(SyncServerError::ClientError(_))
         ));
         assert_eq!(
-            vault.latest(document).await.vault_update_id,
+            vault.latest_meta(document).await.unwrap().vault_update_id,
             base.vault_update_id
         );
+    }
+
+    #[tokio::test]
+    async fn receipts_stale_bases_and_decoding_do_not_wait_for_the_writer() {
+        let vault = TestVault::new().await;
+        let document = uuid::Uuid::new_v4();
+        let create = snapshot(document, None, "base");
+        let request_id = create.request_id;
+        let base = accepted(vault.send(create).await);
+        let writer = vault
+            .state
+            .database
+            .create_write_transaction(&vault.vault)
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut retry = snapshot(document, None, "base");
+            retry.request_id = request_id;
+            assert_eq!(
+                accepted(vault.send(retry).await).vault_update_id,
+                base.vault_update_id
+            );
+            assert!(matches!(
+                vault.send(snapshot(document, None, "stale")).await,
+                DocumentUpdateResponse::StaleBase(_)
+            ));
+            let mut invalid = snapshot(document, Some(base.vault_update_id), "");
+            invalid.content = PushContent::Snapshot("invalid base64".to_owned());
+            assert!(matches!(
+                invalid.send(&vault.state, &vault.vault).await,
+                Err(SyncServerError::ClientError(_))
+            ));
+        })
+        .await
+        .expect("read checks and decoding should complete with another writer active");
+        drop(writer);
     }
 
     #[tokio::test]
@@ -354,30 +566,23 @@ mod tests {
             ) => (winner, rejected),
             outcomes => panic!("Expected one accepted push and one stale base: {outcomes:?}"),
         };
-        let latest = vault.latest(document).await;
+        let latest = vault.latest_content(document).await;
         assert_eq!(winner.vault_update_id, rejected.vault_update_id);
-        assert_eq!(rejected.content_size, latest.content.len());
-        assert!(latest.content == b"left" || latest.content == b"right");
-        let original = vault
-            .state
-            .database
-            .get_document_version(&vault.vault, base.vault_update_id, None)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(original.content, b"base");
-        let mut transaction = vault
+        assert_eq!(rejected.content_size, latest.len());
+        assert!(latest == b"left" || latest == b"right");
+
+        let mut tx = vault
             .state
             .database
             .create_readonly_transaction(&vault.vault)
             .await
             .unwrap();
-        assert_eq!(
-            Database::get_latest_event_id(&mut transaction)
-                .await
-                .unwrap(),
-            2
-        );
+        let original = Database::get_document_content(&mut tx, &document, base.vault_update_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original, b"base");
+        assert_eq!(Database::get_latest_event_id(&mut tx).await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -396,7 +601,7 @@ mod tests {
                 .await,
         );
 
-        let reopened = TestVault::open(&vault.directory).await;
+        let reopened = TestVault::open(vault.directory.path()).await;
         for (request_id, parent, text, original) in [
             (create_id, None, "created", base),
             (update_id, Some(1), "updated", updated),
@@ -411,7 +616,7 @@ mod tests {
             );
         }
         assert_eq!(
-            vault.latest(document).await.vault_update_id,
+            vault.latest_meta(document).await.unwrap().vault_update_id,
             latest.vault_update_id
         );
 
@@ -435,11 +640,8 @@ mod tests {
                 Err(SyncServerError::ClientError(_))
             ));
         }
-        let events = reopened
-            .database
-            .get_events_after(&vault.vault, 0, DEFAULT_EVENTS_PAGE_SIZE)
-            .await
-            .unwrap();
+
+        let events = TestVault::events(&reopened, &vault.vault).await;
         assert_eq!(events.head_event_id, latest.vault_update_id);
         assert_eq!(events.events.len(), 3);
         assert_eq!(events.events[0].request_id, create_id);
@@ -461,12 +663,7 @@ mod tests {
             serde_json::to_value(accepted(left)).unwrap(),
             serde_json::to_value(accepted(right)).unwrap()
         );
-        let events = vault
-            .state
-            .database
-            .get_events_after(&vault.vault, 0, DEFAULT_EVENTS_PAGE_SIZE)
-            .await
-            .unwrap();
+        let events = TestVault::events(&vault.state, &vault.vault).await;
         assert_eq!(events.head_event_id, 1);
         assert_eq!(events.events.len(), 1);
         assert_eq!(events.events[0].request_id, request_id);
@@ -482,28 +679,18 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("CREATE TRIGGER reject_event BEFORE INSERT ON documents BEGIN SELECT RAISE(ABORT, 'simulated event write failure'); END")
-            .execute(&mut *tx).await.unwrap();
+            .execute(&mut **tx)
+            .await
+            .unwrap();
         tx.commit().await.unwrap();
 
         let document = uuid::Uuid::new_v4();
         let request = snapshot(document, None, "created");
         let request_id = request.request_id;
         assert!(request.send(&vault.state, &vault.vault).await.is_err());
-        assert!(
-            vault
-                .state
-                .database
-                .get_latest_document_version(&vault.vault, &document, None)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        let events = vault
-            .state
-            .database
-            .get_events_after(&vault.vault, 0, DEFAULT_EVENTS_PAGE_SIZE)
-            .await
-            .unwrap();
+        assert!(vault.latest_meta(document).await.is_none());
+
+        let events = TestVault::events(&vault.state, &vault.vault).await;
         assert_eq!(events.head_event_id, 0);
         assert!(events.events.is_empty());
 
@@ -514,20 +701,16 @@ mod tests {
             .await
             .unwrap();
         sqlx::query("DROP TRIGGER reject_event")
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .unwrap();
         tx.commit().await.unwrap();
+
         let mut retry = snapshot(document, None, "created");
         retry.request_id = request_id;
         let version = accepted(vault.send(retry).await);
         assert_eq!(version.vault_update_id, 1);
-        let events = vault
-            .state
-            .database
-            .get_events_after(&vault.vault, 0, DEFAULT_EVENTS_PAGE_SIZE)
-            .await
-            .unwrap();
+        let events = TestVault::events(&vault.state, &vault.vault).await;
         assert_eq!(events.events.len(), 1);
         assert_eq!(events.events[0].request_id, request_id);
     }
@@ -546,7 +729,7 @@ mod tests {
                 .unwrap(),
         );
         let updated = accepted(vault.send(update).await);
-        assert_eq!(vault.latest(document).await.content, desired.as_bytes());
+        assert_eq!(vault.latest_content(document).await, desired.as_bytes());
 
         for invalid_length in [i64::MIN, i64::MAX] {
             let mut malformed = snapshot(document, Some(updated.vault_update_id), "");
@@ -557,7 +740,7 @@ mod tests {
             ));
         }
         assert_eq!(
-            vault.latest(document).await.vault_update_id,
+            vault.latest_meta(document).await.unwrap().vault_update_id,
             updated.vault_update_id
         );
 
@@ -585,7 +768,11 @@ mod tests {
             Err(SyncServerError::ClientError(_))
         ));
         assert_eq!(
-            vault.latest(binary_document).await.vault_update_id,
+            vault
+                .latest_meta(binary_document)
+                .await
+                .unwrap()
+                .vault_update_id,
             binary_base.vault_update_id
         );
     }

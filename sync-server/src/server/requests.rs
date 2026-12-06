@@ -1,147 +1,192 @@
-use crate::{
-    app_state::database::models::{DocumentId, FileManifestEntries, VaultUpdateId},
-    utils::portable_path::validate_file_manifest,
-};
+use std::{collections::BTreeMap, fmt, marker::PhantomData};
+
 use reconcile_text::NumberOrText;
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{Error, MapAccess, Visitor},
 };
-use std::{collections::BTreeMap, fmt};
-use ts_rs::TS;
 
-#[derive(TS, Debug, Deserialize, Serialize)]
+use crate::{
+    app_state::database::models::{DocumentId, VaultUpdateId},
+    ids::{CanonicalUuid, deserialize_uuid},
+};
+
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[ts(export)]
 pub struct PutFileContent {
+    #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
-    #[ts(as = "Option<f64>")]
+    #[cfg_attr(test, ts(as = "Option<f64>"))]
     pub parent_version_id: Option<VaultUpdateId>,
     pub content: PushContent,
 }
 
-#[derive(TS, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", content = "value")]
 #[serde(deny_unknown_fields)]
 pub enum PushContent {
     Snapshot(String),
-    Diff(#[ts(type = "Array<number | string>")] Vec<NumberOrText>),
+    Diff(#[cfg_attr(test, ts(type = "Array<number | string>"))] Vec<NumberOrText>),
 }
 
-#[derive(TS, Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-#[ts(export)]
 pub struct PushFileManifest {
+    #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
-    #[ts(as = "f64")]
+
+    #[cfg_attr(test, ts(as = "f64"))]
     pub parent_file_manifest_id: VaultUpdateId,
-    #[serde(deserialize_with = "deserialize_file_manifest_entries")]
-    #[ts(type = "Record<string, string>")]
-    pub entries: FileManifestEntries,
+
+    #[serde(deserialize_with = "deserialize_document_map")]
+    #[cfg_attr(test, ts(type = "Record<string, string | null>"))]
+    pub changes: BTreeMap<DocumentId, Option<String>>,
+
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_directory_changes"
+    )]
+    #[cfg_attr(test, ts(optional, as = "Option<BTreeMap<String, bool>>"))]
+    pub directory_changes: BTreeMap<String, bool>,
 }
 
-// A normal JSON map decoder silently overwrites duplicate keys. UUID parsing also
-// catches differently spelled keys that denote the same identity.
-fn deserialize_file_manifest_entries<'de, D: Deserializer<'de>>(
+fn deserialize_document_map<'de, D: Deserializer<'de>>(
     d: D,
-) -> Result<FileManifestEntries, D::Error> {
-    struct Entries;
+) -> Result<BTreeMap<DocumentId, Option<String>>, D::Error> {
+    deserialize_unique_map::<_, CanonicalUuid, _, _>(d, "Duplicate document ID")
+}
 
-    impl<'de> Visitor<'de> for Entries {
-        type Value = FileManifestEntries;
+fn deserialize_directory_changes<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, bool>, D::Error> {
+    deserialize_unique_map::<_, String, _, _>(d, "Duplicate directory path")
+}
+
+// A normal JSON map decoder silently overwrites duplicate keys.
+fn deserialize_unique_map<'de, D, K, I, V>(
+    d: D,
+    duplicate: &'static str,
+) -> Result<BTreeMap<I, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Into<I>,
+    I: Ord,
+    V: Deserialize<'de>,
+{
+    struct UniqueMap<K, I, V>(&'static str, PhantomData<(K, I, V)>);
+    impl<'de, K: Deserialize<'de> + Into<I>, I: Ord, V: Deserialize<'de>> Visitor<'de>
+        for UniqueMap<K, I, V>
+    {
+        type Value = BTreeMap<I, V>;
 
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("unique document IDs mapped to paths")
+            f.write_str("a map with unique keys")
         }
 
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
             let mut entries = BTreeMap::new();
-
-            while let Some((id, path)) = map.next_entry::<DocumentId, String>()? {
-                if entries.insert(id, path).is_some() {
-                    return Err(M::Error::custom("Duplicate document ID"));
+            while let Some((key, value)) = map.next_entry::<K, V>()? {
+                if entries.insert(key.into(), value).is_some() {
+                    return Err(M::Error::custom(self.0));
                 }
             }
-
             Ok(entries)
         }
     }
-
-    let entries = d.deserialize_map(Entries)?;
-
-    validate_file_manifest(&entries).map_err(D::Error::custom)?;
-
-    Ok(entries)
+    d.deserialize_map(UniqueMap::<K, I, V>(duplicate, PhantomData))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::PushFileManifest;
+    use super::{PushContent, PushFileManifest};
 
-    fn deserialize_manifest(entries: &str) -> serde_json::Result<PushFileManifest> {
+    #[test]
+    fn content_values_must_match_their_tags() {
+        for invalid in [
+            r#"{"type":"Snapshot","value":[]}"#,
+            r#"{"value":"text","type":"Diff"}"#,
+            r#"{"type":"Diff","value":[true]}"#,
+            r#"{"type":"Delete","value":""}"#,
+            r#"{"value":[],"value":[],"type":"Diff"}"#,
+        ] {
+            assert!(serde_json::from_str::<PushContent>(invalid).is_err());
+        }
+    }
+
+    fn deserialize_manifest(changes: &str) -> serde_json::Result<PushFileManifest> {
         serde_json::from_str(&format!(
             r#"{{
                 "requestId": "00000000-0000-0000-0000-000000000001",
                 "parentFileManifestId": 0,
-                "entries": {entries}
+                "changes": {changes}
             }}"#
         ))
     }
 
     #[test]
-    fn deserializes_empty_and_valid_file_manifests() {
-        assert!(deserialize_manifest("{}").unwrap().entries.is_empty());
-
+    fn deserializes_file_additions_and_removals() {
         let push = deserialize_manifest(
             r#"{
                 "00000000-0000-0000-0000-000000000001": "Notes/Café.md",
-                "00000000-0000-0000-0000-000000000002": "Notes/日記.md"
+                "00000000-0000-0000-0000-000000000002": null
             }"#,
         )
         .unwrap();
-
         assert_eq!(
-            push.entries
+            push.changes
                 .values()
-                .map(String::as_str)
+                .map(Option::as_deref)
                 .collect::<Vec<_>>(),
-            ["Notes/Café.md", "Notes/日記.md"]
+            [Some("Notes/Café.md"), None]
         );
     }
 
     #[test]
-    fn deserialization_rejects_invalid_paths_and_manifest_conflicts() {
-        for (entries, expected_error) in [
-            (
-                r#"{"00000000-0000-0000-0000-000000000001": "../notes.md"}"#,
-                "Invalid path component",
-            ),
-            (
-                r#"{
-                    "00000000-0000-0000-0000-000000000001": "Notes/a.md",
-                    "00000000-0000-0000-0000-000000000002": "notes/b.md"
-                }"#,
-                "Conflicting path",
-            ),
+    fn manifest_request_requires_changes_and_unique_keys() {
+        for fields in [
+            r#""entries": {}"#,
+            r#""entries": {}, "changes": {}"#,
+            r#""changes": {}, "changes": {}"#,
+            r#""directoryChanges": {}"#,
+            r#""changes": {"00000000-0000-0000-0000-00000000000a": null, "00000000-0000-0000-0000-00000000000a": "a.md"}"#,
+            r#""changes": {"00000000-0000-0000-0000-00000000000A": null}"#,
+            r#""changes": {}, "directoryChanges": {"a": true, "a": false}"#,
         ] {
-            let error = deserialize_manifest(entries).unwrap_err();
-
-            assert!(error.to_string().contains(expected_error), "{error}");
+            let payload = format!(
+                r#"{{"requestId":"00000000-0000-0000-0000-000000000001","parentFileManifestId":0,{fields}}}"#
+            );
+            assert!(
+                serde_json::from_str::<PushFileManifest>(&payload).is_err(),
+                "accepted {payload}"
+            );
         }
     }
 
     #[test]
-    fn deserialization_rejects_duplicate_document_ids_including_uuid_aliases() {
+    fn deserialization_requires_unique_lowercase_hyphenated_document_ids() {
         let id = "00000000-0000-0000-0000-000000000abc";
+        let duplicate = format!(r#"{{"{id}": "a.md", "{id}": "b.md"}}"#);
+        let error = deserialize_manifest(&duplicate).unwrap_err();
+        assert!(
+            error.to_string().contains("Duplicate document ID"),
+            "{error}"
+        );
 
-        for duplicate in [id.to_owned(), id.to_uppercase()] {
-            let entries = format!(r#"{{"{id}": "a.md", "{duplicate}": "b.md"}}"#);
-            let error = deserialize_manifest(&entries).unwrap_err();
-
+        for alias in [
+            id.to_uppercase(),
+            id.replace('-', ""),
+            format!("{{{id}}}"),
+            format!("urn:uuid:{id}"),
+        ] {
+            let error = deserialize_manifest(&format!(r#"{{"{alias}": "a.md"}}"#)).unwrap_err();
             assert!(
-                error.to_string().contains("Duplicate document ID"),
+                error.to_string().contains("lowercase hyphenated UUID"),
                 "{error}"
             );
         }

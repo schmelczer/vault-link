@@ -1,74 +1,71 @@
-use crate::app_state::database::models::FileManifestEntries;
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+
 use anyhow::{Result, bail, ensure};
-use std::collections::BTreeMap;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
-pub const INTERNAL_DIRECTORY: &str = ".vault-link-sync";
+use crate::app_state::database::models::FileManifestEntries;
 
-// Use the same locale-independent Unicode upper-case mapping in the client.
-// NFC -> uppercase -> NFC also catches ß/SS and final/ordinary sigma aliases.
-pub fn get_path_key(path: &str) -> String {
-    path.nfc()
-        .collect::<String>()
-        .to_uppercase()
-        .nfc()
-        .collect()
+const INTERNAL_DIRECTORY_KEY: &str = ".VAULT-LINK-SYNC";
+
+// Manifest spellings are already NFC. Uppercasing can introduce combining marks.
+fn get_path_key(path: &str) -> String {
+    path.to_uppercase().nfc().collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PathKind {
-    File,
-    Directory,
+/// Validate a single standalone path without checking inter-path conflicts.
+pub fn validate_path(path: &str) -> Result<()> {
+    ensure!(is_nfc(path), "Paths must be NFC normalized");
+    for (index, part) in path.split('/').enumerate() {
+        validate_component(part)?;
+        if index == 0 {
+            ensure!(
+                get_path_key(part) != INTERNAL_DIRECTORY_KEY,
+                "Reserved sync directory"
+            );
+        }
+    }
+    Ok(())
 }
 
-struct PathNode {
-    spelling: String,
-    kind: PathKind,
-}
+pub fn validate_manifest_paths(
+    entries: &FileManifestEntries,
+    directories: &BTreeSet<String>,
+) -> Result<()> {
+    // Trie keyed by (parent_node_id, uppercase_nfc_segment) -> (node_id, exact_spelling, is_file).
+    let mut nodes: HashMap<(usize, String), (usize, &str, bool)> = HashMap::new();
+    let mut next_id = 1usize;
 
-pub fn validate_file_manifest(entries: &FileManifestEntries) -> Result<()> {
-    let mut nodes: BTreeMap<String, PathNode> = BTreeMap::new();
+    let files = entries.values().map(|path| (path.as_str(), true));
+    let folders = directories.iter().map(|path| (path.as_str(), false));
 
-    for path in entries.values() {
-        ensure!(!path.is_empty(), "Path must not be empty");
+    for (path, leaf_is_file) in files.chain(folders) {
+        ensure!(is_nfc(path), "Paths must be NFC normalized");
 
-        ensure!(
-            path.nfc().collect::<String>() == *path,
-            "Paths must be NFC normalized"
-        );
-
-        let parts: Vec<_> = path.split('/').collect();
-
-        ensure!(
-            get_path_key(parts[0]) != get_path_key(INTERNAL_DIRECTORY),
-            "Reserved sync directory"
-        );
-
-        for (index, part) in parts.iter().enumerate() {
+        let mut parent = 0usize;
+        let mut parts = path.split('/').peekable();
+        while let Some(part) = parts.next() {
             validate_component(part)?;
+            let is_file = parts.peek().is_none() && leaf_is_file;
+            let key = get_path_key(part);
 
-            let prefix = parts[..=index].join("/");
-            let kind = if index == parts.len() - 1 {
-                PathKind::File
-            } else {
-                PathKind::Directory
-            };
+            if parent == 0 {
+                ensure!(key != INTERNAL_DIRECTORY_KEY, "Reserved sync directory");
+            }
 
-            if let Some(previous) = nodes.get(&get_path_key(&prefix)) {
-                if previous.spelling != prefix
-                    || previous.kind == PathKind::File
-                    || kind == PathKind::File
-                {
-                    bail!("Conflicting path: {path}");
+            match nodes.entry((parent, key)) {
+                Entry::Occupied(entry) => {
+                    let &(node_id, spelling, existing_is_file) = entry.get();
+                    if spelling != part || existing_is_file || is_file {
+                        bail!("Conflicting path: {path}");
+                    }
+                    parent = node_id;
                 }
-            } else {
-                nodes.insert(
-                    get_path_key(&prefix),
-                    PathNode {
-                        spelling: prefix,
-                        kind,
-                    },
-                );
+                Entry::Vacant(entry) => {
+                    let node_id = next_id;
+                    next_id += 1;
+                    entry.insert((node_id, part, is_file));
+                    parent = node_id;
+                }
             }
         }
     }
@@ -78,13 +75,9 @@ pub fn validate_file_manifest(entries: &FileManifestEntries) -> Result<()> {
 
 /// Validate one filename independently of the manifest's path relationships.
 fn validate_component(part: &str) -> Result<()> {
-    ensure!(
-        !part.is_empty() && part != "." && part != "..",
-        "Invalid path component"
-    );
-
+    ensure!(!part.is_empty(), "Invalid path component");
+    // Also rejects "." and "..".
     ensure!(!part.ends_with(['.', ' ']), "Trailing dot or space in path");
-
     ensure!(
         !part
             .chars()
@@ -93,37 +86,33 @@ fn validate_component(part: &str) -> Result<()> {
     );
 
     let stem = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
+        .split_once('.')
+        .map_or(part, |(stem, _)| stem)
         .trim_end_matches(' ')
         .to_uppercase();
 
-    ensure!(
-        !matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ),
-        "Reserved filename"
-    );
+    ensure!(!is_reserved_windows_name(&stem), "Reserved filename");
+    Ok(())
+}
 
-    if stem.starts_with("COM") || stem.starts_with("LPT") {
-        ensure!(
-            !matches!(
+fn is_reserved_windows_name(stem: &str) -> bool {
+    matches!(stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(
                 &stem[3..],
                 "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            ),
-            "Reserved filename"
-        );
-    }
-
-    Ok(())
+            ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FileManifestEntries, get_path_key, validate_file_manifest};
+    use super::{FileManifestEntries, get_path_key, validate_manifest_paths};
+    use std::collections::BTreeSet;
     use uuid::Uuid;
+
+    fn validate_file_manifest(entries: &FileManifestEntries) -> anyhow::Result<()> {
+        validate_manifest_paths(entries, &BTreeSet::new())
+    }
 
     fn manifest(paths: &[&str]) -> FileManifestEntries {
         paths
@@ -140,6 +129,7 @@ mod tests {
             ("notes/Cafe\u{301}.md", "NOTES/CAFÉ.MD"),
             ("Straße.md", "STRASSE.MD"),
             ("σς.md", "ΣΣ.MD"),
+            ("ΐ.md", "Ϊ\u{301}.MD"),
         ] {
             assert_eq!(get_path_key(path), expected, "path: {path:?}");
         }
@@ -161,6 +151,23 @@ mod tests {
         ]);
 
         validate_file_manifest(&entries).unwrap();
+    }
+
+    #[test]
+    fn explicit_directories_share_the_portable_file_namespace() {
+        let entries = manifest(&["Library/note.md"]);
+        let paths = |values: &[&str]| values.iter().map(|path| (*path).to_owned()).collect();
+        validate_manifest_paths(&entries, &paths(&["Library", "Library/Empty"])).unwrap();
+        for invalid in [
+            "library/Empty",
+            "Library/note.md",
+            "Library/note.md/Child",
+            "Library/../Other",
+            ".vault-link-sync/Child",
+            "Archive/COM1",
+        ] {
+            assert!(validate_manifest_paths(&entries, &paths(&[invalid])).is_err());
+        }
     }
 
     #[test]

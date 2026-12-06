@@ -1,12 +1,9 @@
-pub mod cursors;
 pub mod database;
-pub mod weak_slots;
-pub mod websocket;
+pub mod vault_hubs;
 
 use anyhow::Result;
-use cursors::Cursors;
 use database::Database;
-use websocket::broadcasts::Broadcasts;
+use vault_hubs::VaultHubs;
 
 use crate::config::Config;
 
@@ -14,23 +11,18 @@ use crate::config::Config;
 pub struct AppState {
     pub config: Config,
     pub database: Database,
-    pub cursors: Cursors,
-    pub broadcasts: Broadcasts,
+    pub vaults: VaultHubs,
 }
 
 impl AppState {
     pub async fn try_new(config: Config) -> Result<Self> {
-        let broadcasts = Broadcasts::new(&config.server);
+        let vaults = VaultHubs::new(config.server.max_clients_per_vault);
         let database = Database::try_new(&config.database).await?;
-        let cursors: Cursors = Cursors::new(&config.database, &broadcasts);
-
-        Cursors::start_cursor_expiration_task(cursors.clone());
 
         Ok(Self {
             config,
             database,
-            cursors,
-            broadcasts,
+            vaults,
         })
     }
 }

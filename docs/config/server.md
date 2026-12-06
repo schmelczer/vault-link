@@ -171,12 +171,10 @@ server:
 
 ### `max_body_size_mb`
 
-**Type**: Integer
-**Required**: Yes
-**Default**: None
-**Recommended**: 512
+Optional integer. Defaults to 512 MiB.
 
-Maximum size of HTTP request body in megabytes.
+Limits both the encoded HTTP request and the reconstructed document. A base64
+snapshot needs roughly one third more space on the wire than its original bytes.
 
 ```yaml
 server:

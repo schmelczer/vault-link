@@ -1,74 +1,152 @@
-use std::collections::HashMap;
-
+use anyhow::anyhow;
 use axum::{
-    extract::{Path, Request, State},
+    RequestExt as _, async_trait,
+    extract::{FromRequestParts, Path, Request, State},
+    http::{HeaderMap, header, request::Parts},
     middleware::Next,
     response::Response,
 };
-use axum_extra::{
-    TypedHeader,
-    headers::{Authorization, authorization::Bearer},
-};
-use log::info;
+use serde::Deserialize;
+use tracing::{debug, info};
 
 use crate::{
-    app_state::{AppState, database::models::VaultId},
-    config::user_config::{AllowListedVaults, User, VaultAccess},
-    errors::{SyncServerError, client_error, permission_denied_error, unauthenticated_error},
-    utils::normalize_vault_id::{normalize_string, validate_vault_id},
+    app_state::{AppState, database::HistoryCheckpoint},
+    config::User,
+    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER},
+    errors::SyncServerError,
+    ids::{UserId, VaultId},
 };
 
-pub async fn auth_middleware(
+#[derive(Debug, Clone)]
+pub struct VaultContext {
+    pub vault_id: VaultId,
+    pub user_id: UserId,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVaultParam {
+    vault_id: String,
+}
+
+#[async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for VaultId {
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state)
+            .await
+            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+
+        Self::parse(&raw.vault_id).map_err(SyncServerError::ClientError)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceIdHeader(pub String);
+
+#[async_trait]
+impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let value = parts
+            .headers
+            .get(&DEVICE_ID_HEADER_NAME)
+            .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
+
+        let id = value
+            .to_str()
+            .map_err(|_| SyncServerError::ClientError(anyhow!("Invalid Device-Id header")))?;
+
+        if id.trim().is_empty() {
+            return Err(SyncServerError::ClientError(anyhow!(
+                "Device-Id header must not be empty"
+            )));
+        }
+
+        Ok(Self(id.to_owned()))
+    }
+}
+
+pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
+}
+
+pub async fn auth_and_history_middleware(
     State(state): State<AppState>,
-    Path(path_params): Path<HashMap<String, String>>,
-    TypedHeader(auth_header): TypedHeader<Authorization<Bearer>>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, SyncServerError> {
-    let token = auth_header.token().trim();
-    let vault_id = normalize_string(
-        path_params
-            .get("vault_id")
-            .ok_or_else(|| unauthenticated_error(anyhow::anyhow!("Missing vault_id")))?,
-    );
+    let token = extract_bearer_token(req.headers()).ok_or_else(|| {
+        SyncServerError::Unauthenticated(anyhow!("Missing or invalid Authorization header"))
+    })?;
 
-    let user = authenticate_user(&state, token, &vault_id)?;
+    let user = state
+        .config
+        .get_user(token.trim())
+        .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
+    let vault_id = req.extract_parts::<VaultId>().await?;
+    let user_id = authorize_user(user, &vault_id)?.clone();
 
-    req.extensions_mut().insert(user);
+    // A restore happens while the server is stopped. Validate before executing
+    // any old request, including retries whose numeric parent IDs were reused.
+    if let Some(checkpoint) = req.headers().get(HISTORY_HEADER) {
+        let checkpoint = checkpoint
+            .to_str()
+            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+
+        let exists = match HistoryCheckpoint::parse(checkpoint) {
+            Some(checkpoint) => {
+                state
+                    .database
+                    .contains_checkpoint(&vault_id, &checkpoint)
+                    .await?
+            }
+            None => false,
+        };
+        if !exists {
+            return Err(SyncServerError::ServerHistoryChanged(anyhow!(
+                "The server could not find your saved checkpoint in this vault's history. \
+                 This can happen after restoring a backup. Fetch a fresh vault snapshot and \
+                 reconcile pending local changes before retrying."
+            )));
+        }
+    }
+
+    req.extensions_mut()
+        .insert(VaultContext { vault_id, user_id });
 
     Ok(next.run(req).await)
 }
 
-pub fn authenticate_user(
-    state: &AppState,
+pub fn authenticate_user<'a>(
+    state: &'a AppState,
     token: &str,
     vault_id: &VaultId,
-) -> Result<User, SyncServerError> {
-    validate_vault_id(vault_id).map_err(client_error)?;
+) -> Result<&'a UserId, SyncServerError> {
     let user = state
         .config
-        .users
-        .get_user(token)
-        .cloned()
-        .ok_or_else(|| unauthenticated_error(anyhow::anyhow!("Invalid token")))?;
+        .get_user(token.trim())
+        .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
 
-    if match user.vault_access {
-        VaultAccess::AllowAccessToAll => true,
-        VaultAccess::AllowList(AllowListedVaults { ref allowed }) => allowed.contains(vault_id),
-    } {
-        info!(
-            "User `{}` is authenticated and is authorised to access to vault `{vault_id}`",
+    authorize_user(user, vault_id)
+}
+
+fn authorize_user<'a>(user: &'a User, vault_id: &VaultId) -> Result<&'a UserId, SyncServerError> {
+    if user.can_access(vault_id) {
+        debug!(
+            "User `{}` is authenticated and authorised to access vault `{vault_id}`",
             user.name
         );
-
-        Ok(user)
+        Ok(&user.name)
     } else {
         info!(
             "User `{}` is authenticated but is not authorised to access vault `{vault_id}`",
             user.name
         );
-
-        Err(permission_denied_error(anyhow::anyhow!(
+        Err(SyncServerError::PermissionDeniedError(anyhow!(
             "Permission denied for vault `{vault_id}`"
         )))
     }

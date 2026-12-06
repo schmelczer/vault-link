@@ -1,18 +1,15 @@
 use core::time::Duration;
 use std::{
     collections::HashMap,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context as _, Result};
-use log::info;
-use models::VaultId;
 use sha2::{Digest, Sha256};
-use sqlx::{ConnectOptions, sqlite::SqliteConnectOptions};
-use sqlx::{Pool, Sqlite, sqlite::SqlitePoolOptions};
-use tokio::sync::Mutex;
-use tokio::time::Instant;
+use sqlx::{Pool, Sqlite, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions};
+use tokio::sync::{OnceCell, OwnedMutexGuard};
 
 pub mod models;
 
@@ -20,173 +17,228 @@ mod history;
 mod mutations;
 mod queries;
 
+pub use history::HistoryCheckpoint;
+pub use queries::EventsPage;
+
 #[cfg(test)]
 mod tests;
 
 use crate::{
-    app_state::weak_slots::get_or_create,
-    config::database_config::DatabaseConfig,
-    utils::normalize_vault_id::{normalize_string, validate_vault_id},
+    config::DatabaseConfig,
+    consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT, MAX_CONNECTIONS_PER_VAULT},
+    ids::VaultId,
 };
 
 const VAULT_DATABASE_DIRECTORY: &str = "vaults";
 
-#[derive(Clone)]
-struct PoolWithTimestamp {
+#[derive(Debug)]
+struct VaultPool {
     pool: Pool<Sqlite>,
-    last_accessed: Instant,
+    write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
-impl std::fmt::Debug for PoolWithTimestamp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PoolWithTimestamp")
-            .field("pool", &"Pool<Sqlite>")
-            .field("last_accessed", &self.last_accessed)
-            .finish()
-    }
-}
+type PoolSlot = Arc<OnceCell<Arc<VaultPool>>>;
 
 #[derive(Clone, Debug)]
 pub struct Database {
     config: DatabaseConfig,
-    connection_pools: Arc<Mutex<HashMap<VaultId, PoolWithTimestamp>>>,
-    opening_pools: Arc<Mutex<HashMap<VaultId, Weak<Mutex<()>>>>>,
+    pools: Arc<Mutex<HashMap<VaultId, PoolSlot>>>,
 }
 
 pub type Transaction<'a> = sqlx::Transaction<'a, Sqlite>;
+
+/// Write transaction paired with an in-process per-vault write lock so
+/// concurrent writers queue in Tokio instead of exhausting `SQLite` pool slots
+/// needed by concurrent WAL readers.
+#[derive(Debug)]
+pub struct WriteTransaction {
+    tx: Transaction<'static>,
+    write_guard: OwnedMutexGuard<()>,
+}
+
+impl WriteTransaction {
+    pub async fn commit(self) -> Result<(), sqlx::Error> {
+        let Self { tx, write_guard } = self;
+        let result = tx.commit().await;
+        drop(write_guard);
+        result
+    }
+}
+
+impl Deref for WriteTransaction {
+    type Target = Transaction<'static>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl DerefMut for WriteTransaction {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
+}
 
 impl Database {
     pub async fn try_new(config: &DatabaseConfig) -> Result<Self> {
         let vault_directory = config
             .databases_directory_path
             .join(VAULT_DATABASE_DIRECTORY);
-        tokio::fs::create_dir_all(&vault_directory)
-            .await
-            .with_context(|| {
-                format!(
-                    "Failed to create databases directory at `{}`",
-                    config.databases_directory_path.to_string_lossy()
-                )
-            })?;
 
-        // SQLite flushes its own files, not ancestors created by this process
-        Self::flush_directory_ancestors(&vault_directory).await?;
+        if !tokio::fs::try_exists(&vault_directory).await? {
+            #[cfg(unix)]
+            let dirs_to_flush = Self::missing_directories_and_parent(&vault_directory).await?;
 
-        let database = Self {
+            tokio::fs::create_dir_all(&vault_directory)
+                .await
+                .with_context(|| {
+                    format!(
+                        "Failed to create databases directory at `{}`",
+                        config.databases_directory_path.to_string_lossy()
+                    )
+                })?;
+
+            // SQLite flushes its own files, not directories created by this process.
+            #[cfg(unix)]
+            for dir in &dirs_to_flush {
+                Self::flush_directory(dir).await?;
+            }
+        }
+
+        Ok(Self {
             config: config.clone(),
-            connection_pools: Arc::default(),
-            opening_pools: Arc::default(),
-        };
-
-        // Start background task to cleanup idle connection pools
-        database.start_idle_pool_cleanup();
-
-        Ok(database)
+            pools: Arc::default(),
+        })
     }
 
-    fn get_database_path(config: &DatabaseConfig, vault: &str) -> PathBuf {
+    fn get_database_path(config: &DatabaseConfig, vault: &VaultId) -> PathBuf {
         // Hash the normalized vault name into a fixed-length ASCII filename so
         // filesystem case/Unicode aliasing (e.g. composed vs. decomposed é on
         // macOS) cannot make separately authorized vaults share a database.
-        // This is only a storage filename; the user-facing vault name is unchanged.
-        let digest = Sha256::digest(vault.as_bytes());
+        let digest = Sha256::digest(vault.as_str().as_bytes());
         config
             .databases_directory_path
             .join(VAULT_DATABASE_DIRECTORY)
             .join(format!("{digest:x}.sqlite"))
     }
 
-    async fn open_database(config: &DatabaseConfig, file_name: &Path) -> Result<Pool<Sqlite>> {
+    async fn open_database(file_name: &Path) -> Result<Pool<Sqlite>> {
+        let existed = tokio::fs::try_exists(file_name).await?;
+
         let connection_options = SqliteConnectOptions::new()
             .filename(file_name)
             .create_if_missing(true)
-            .auto_vacuum(sqlx::sqlite::SqliteAutoVacuum::Full)
-            .busy_timeout(Duration::from_secs(3600))
+            .busy_timeout(BUSY_TIMEOUT)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
             .pragma("fullfsync", "ON")
-            .foreign_keys(true)
-            .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
+            .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()
-            .max_connections(config.max_connections_per_vault)
+            .min_connections(0)
+            .max_connections(MAX_CONNECTIONS_PER_VAULT)
+            .idle_timeout(Some(IDLE_CONNECTION_TIMEOUT))
             .acquire_slow_threshold(Duration::from_secs(30))
-            .test_before_acquire(true)
+            .test_before_acquire(false)
             .connect_with(connection_options)
             .await
             .with_context(|| format!("Cannot open database at `{}`", file_name.display()))?;
 
-        Self::run_migrations(&pool).await?;
+        if let Err(error) = Self::run_migrations(&pool).await {
+            pool.close().await;
+            return Err(error)
+                .with_context(|| format!("Cannot migrate vault at `{}`", file_name.display()));
+        }
 
-        if let Some(directory) = file_name.parent() {
-            #[cfg(unix)]
-            Self::flush_directory_ancestors(directory).await?;
+        #[cfg(unix)]
+        if !existed
+            && let Some(directory) = file_name.parent()
+            && let Err(error) = Self::flush_directory(directory).await
+        {
+            pool.close().await;
+            return Err(error);
         }
 
         Ok(pool)
-    }
-
-    async fn flush_directory_ancestors(directory: &Path) -> Result<()> {
-        let directory = tokio::fs::canonicalize(directory).await?;
-        for ancestor in directory.ancestors() {
-            tokio::fs::File::open(ancestor)
-                .await?
-                .sync_all()
-                .await
-                .with_context(|| format!("Cannot flush directory {}", ancestor.display()))?;
-        }
-
-        Ok(())
     }
 
     async fn run_migrations(pool: &Pool<Sqlite>) -> Result<()> {
+        // SQLx's SQLite migrator has no lock of its own. Serialize the history
+        // check and pending migrations across processes opening the same vault.
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::migrate!("src/app_state/database/migrations")
-            .run(pool)
-            .await
-            .context("Cannot check for pending migrations")
+            .run_direct(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
-    async fn get_connection_pool(&self, vault: &VaultId) -> Result<Pool<Sqlite>> {
-        let vault = normalize_string(vault);
-        validate_vault_id(&vault)?;
-
-        if let Some(pool) = self.find_cached_pool(&vault).await {
-            return Ok(pool);
+    /// Collect missing directories that `create_dir_all` will create, plus the
+    /// immediate existing parent whose directory entry will be modified.
+    #[cfg(unix)]
+    async fn missing_directories_and_parent(target: &Path) -> Result<Vec<PathBuf>> {
+        let mut dirs = Vec::new();
+        let mut current = target;
+        loop {
+            let path = if current.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                current
+            };
+            dirs.push(path.to_path_buf());
+            if tokio::fs::try_exists(path).await? {
+                break;
+            }
+            let Some(parent) = current.parent() else {
+                break;
+            };
+            current = parent;
         }
-
-        let opening = get_or_create(self.opening_pools.lock(), vault.clone(), || {
-            Arc::new(Mutex::new(()))
-        })
-        .await;
-
-        let _opening = opening.lock().await;
-
-        if let Some(pool) = self.find_cached_pool(&vault).await {
-            return Ok(pool);
-        }
-
-        let file_name = Self::get_database_path(&self.config, &vault);
-        let pool = Self::open_database(&self.config, &file_name).await?;
-
-        self.connection_pools.lock().await.insert(
-            vault,
-            PoolWithTimestamp {
-                pool: pool.clone(),
-                last_accessed: Instant::now(),
-            },
-        );
-        Ok(pool)
+        Ok(dirs)
     }
 
-    async fn find_cached_pool(&self, vault: &VaultId) -> Option<Pool<Sqlite>> {
-        self.connection_pools
-            .lock()
+    #[cfg(unix)]
+    async fn flush_directory(directory: &Path) -> Result<()> {
+        tokio::fs::File::open(directory)
             .await
-            .get_mut(vault)
-            .map(|entry| {
-                entry.last_accessed = Instant::now();
-                entry.pool.clone()
+            .with_context(|| format!("Cannot open directory {}", directory.display()))?
+            .sync_all()
+            .await
+            .with_context(|| format!("Cannot flush directory {}", directory.display()))
+    }
+
+    async fn get_vault_pool(&self, vault: &VaultId) -> Result<Arc<VaultPool>> {
+        let cell = {
+            let mut pools = self.pools.lock().unwrap();
+            pools.entry(vault.clone()).or_default().clone()
+        };
+
+        let result = cell
+            .get_or_try_init(|| async {
+                let file_name = Self::get_database_path(&self.config, vault);
+                let pool = Self::open_database(&file_name).await?;
+                Ok::<_, anyhow::Error>(Arc::new(VaultPool {
+                    pool,
+                    write_lock: Arc::default(),
+                }))
             })
+            .await;
+
+        match result {
+            Ok(vault_pool) => Ok(Arc::clone(vault_pool)),
+            Err(error) => {
+                // Remove an uninitialized slot if no other caller holds a reference to it.
+                let mut pools = self.pools.lock().unwrap();
+                if let Some(stored) = pools.get(vault)
+                    && Arc::ptr_eq(stored, &cell)
+                    && !cell.initialized()
+                    && Arc::strong_count(&cell) == 2
+                {
+                    pools.remove(vault);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Attempting to write from this transaction might result in a
@@ -195,65 +247,22 @@ impl Database {
         &self,
         vault: &VaultId,
     ) -> Result<Transaction<'static>> {
-        self.get_connection_pool(vault)
+        self.get_vault_pool(vault)
             .await?
+            .pool
             .begin()
             .await
             .context("Cannot create transaction")
     }
 
-    pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<Transaction<'static>> {
-        self.get_connection_pool(vault)
-            .await?
+    pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<WriteTransaction> {
+        let vault_pool = self.get_vault_pool(vault).await?;
+        let write_guard = Arc::clone(&vault_pool.write_lock).lock_owned().await;
+        let tx = vault_pool
+            .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
-            .context("Cannot create write transaction")
-    }
-
-    /// Cleanup idle connection pools that haven't been accessed in more than 5 minutes
-    async fn cleanup_idle_pools(&self) {
-        let mut pools = self.connection_pools.lock().await;
-        let now = Instant::now();
-        let idle_timeout = Duration::from_secs(5 * 60); // 5 minutes
-
-        // Collect vaults to remove
-        let vaults_to_remove: Vec<VaultId> = pools
-            .iter()
-            .filter(|(_, pool_with_timestamp)| {
-                now.duration_since(pool_with_timestamp.last_accessed) > idle_timeout
-                    && pool_with_timestamp.pool.num_idle()
-                        == pool_with_timestamp.pool.size() as usize
-            })
-            .map(|(vault_id, _)| vault_id.clone())
-            .collect();
-
-        let closing: Vec<_> = vaults_to_remove
-            .into_iter()
-            .filter_map(|vault| pools.remove(&vault).map(|entry| (vault, entry.pool)))
-            .collect();
-
-        // Don't hold the pools mutex while closing the removed vaults
-        drop(pools);
-
-        // A checkout racing cleanup can delay close. It must never retain the
-        // mutex used to access every other vault in the process.
-        for (vault, pool) in closing {
-            info!("Closing idle database connection pool for vault `{vault}`");
-            pool.close().await;
-        }
-    }
-
-    /// Start a background task that periodically cleans up idle connection pools
-    fn start_idle_pool_cleanup(&self) {
-        let database = self.clone();
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60)); // Check every minute
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            loop {
-                interval.tick().await;
-                database.cleanup_idle_pools().await;
-            }
-        });
+            .context("Cannot create write transaction")?;
+        Ok(WriteTransaction { tx, write_guard })
     }
 }

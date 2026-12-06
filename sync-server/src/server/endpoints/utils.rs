@@ -1,53 +1,67 @@
 use anyhow::anyhow;
+use sha2::{Digest, Sha256};
+use tracing::error;
 
 use crate::{
     app_state::{
         AppState,
         database::{
-            Database, Transaction,
-            models::{VaultEvent, VaultId},
+            Database, HistoryCheckpoint, Transaction, WriteTransaction, models::VaultUpdateId,
         },
     },
-    errors::{SyncServerError, client_error, server_error},
+    errors::SyncServerError,
+    ids::VaultId,
 };
-use sha2::{Digest, Sha256};
 
-pub(super) async fn find_already_processed_event(
+pub(super) async fn find_replayed_request(
     tx: &mut Transaction<'_>,
     request_id: uuid::Uuid,
     fingerprint: &[u8],
-) -> Result<Option<VaultEvent>, SyncServerError> {
-    let Some((stored_fingerprint, event)) = Database::get_request_event(tx, request_id).await?
+) -> Result<Option<HistoryCheckpoint>, SyncServerError> {
+    let Some((checkpoint, stored_fingerprint)) =
+        Database::find_event_by_request_id(tx, request_id).await?
     else {
         return Ok(None);
     };
 
     if stored_fingerprint != fingerprint {
-        return Err(client_error(anyhow!(
+        return Err(SyncServerError::ClientError(anyhow!(
             "Request ID was reused with a different payload"
         )));
     }
 
-    Ok(Some(event))
+    Ok(Some(checkpoint))
 }
 
 /// Hash the canonical wire payload, including the operation and document ID.
 pub(super) fn fingerprint_request(
     payload: &impl serde::Serialize,
 ) -> Result<[u8; 32], SyncServerError> {
-    let encoded = serde_json::to_vec(payload).map_err(|error| server_error(error.into()))?;
-    Ok(Sha256::digest(encoded).into())
+    let mut digest = Sha256::new();
+    serde_json::to_writer(&mut digest, payload)
+        .map_err(|error| SyncServerError::ServerError(error.into()))?;
+    Ok(digest.finalize().into())
 }
 
 /// Never advertise a write before its event and data are durably committed.
+/// Run in a spawned task so an HTTP client disconnect mid-commit cannot drop
+/// the post-commit wakeup notification.
 pub(super) async fn commit_and_notify(
-    tx: Transaction<'_>,
+    tx: WriteTransaction,
     state: &AppState,
     vault: VaultId,
+    head_event_id: VaultUpdateId,
 ) -> Result<(), SyncServerError> {
-    tx.commit().await?;
-
-    state.broadcasts.notify_about_vault_update(vault).await;
+    let vaults = state.vaults.clone();
+    tokio::spawn(async move {
+        if let Err(err) = tx.commit().await {
+            error!("Failed to commit transaction for vault `{vault}`: {err}");
+            return Err(err);
+        }
+        vaults.notify_about_vault_update(&vault, head_event_id);
+        Ok(())
+    })
+    .await??;
 
     Ok(())
 }

@@ -1,33 +1,19 @@
 database:
   databases_directory_path: databases
-  max_connections_per_vault: 12
-  cursor_timeout: 1m
 server:
   host: 0.0.0.0
   port: 3000
   max_body_size_mb: 512
   max_clients_per_vault: 256
-  response_timeout: 30m
   mergeable_file_extensions:
   - md
   - txt
 users:
-  user_configs:
-  - name: admin
-    token: test-token-change-me
-    vault_access:
-      type: allow_access_to_all
-  - name: other-admin
-    token: test-token-change-me2
-    vault_access:
-      type: allow_access_to_all
-  - name: test
-    token: other-test-token
-    vault_access:
-      type: allow_list
-      allowed:
-      - default
-logging:
-  log_directory: logs
-  log_rotation: 7days
-  log_level: info
+- name: admin
+  token: test-token-change-me
+- name: other-admin
+  token: test-token-change-me2
+- name: test
+  token: other-test-token
+  allowed_vaults:
+  - default

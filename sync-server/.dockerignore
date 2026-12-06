@@ -1,5 +1,5 @@
-target
-Dockerfile
-.dockerignore
-databases
-*.yml
+target/
+logs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

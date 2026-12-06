@@ -27,8 +27,11 @@ package. The Rust protocol models generate the client's `services/types/` files.
 
 The server is a compare-and-swap store. Content versions do not contain paths or
 deletions. A separately versioned file manifest owns the namespace and membership.
-All routes below are under `/vaults/:vault_id` and require bearer authentication
-(except the WebSocket, which authenticates its first message).
+The routes below are under `/vaults/:vault_id`. Data routes require bearer
+authentication. The public `GET /config` reports the server version, API version,
+mergeable extensions and whether the token can access the vault. The WebSocket
+authenticates its first message. Browser clients can preflight GET and PUT with
+`Authorization`, `Content-Type`, `Device-Id` and `X-Vault-Link-History`.
 
 | Endpoint                                                   | Purpose                                                                                 |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------- |
@@ -39,7 +42,7 @@ All routes below are under `/vaults/:vault_id` and require bearer authentication
 | `GET /file-manifest`                                       | Current file manifest.                                                                  |
 | `PUT /file-manifest`                                       | CAS the complete file manifest.                                                         |
 | `GET /vault-snapshot`                                      | File manifest, referenced content heads, and event watermark from one read transaction. |
-| `GET /events-since?after=N`                                | Every event after N, in order, with the current watermark.                              |
+| `GET /events-since?after=N`                                | One ordered page after N, with the page end and vault head.                              |
 | `GET /ws`                                                  | Vault-change hints and ephemeral cursor positions.                                  |
 
 A content push includes a `Device-Id` header and this JSON body:
@@ -109,15 +112,30 @@ content/file-manifest version IDs are the event IDs that created them. Rejected
 requests and retries of accepted requests append no events. Timestamps never
 determine event ordering.
 
-WebSocket messages are `{type: "vaultChanged"}` hints. Clients fetch ordered
-history through HTTP from their last incorporated event ID. The server compares
-its current history checkpoint after broadcasts and periodically, so missed wakes
-and requests interrupted after commit still trigger catchup. Reconnecting sends a
-fresh hint without replaying events over the socket. Cursor messages are unchanged.
+WebSocket messages are `{type: "vaultChanged"}` hints. Authenticated sockets for
+one vault share a checkpoint watcher. It reads the durable head on subscription,
+after commit notifications, and every two seconds while subscribers remain. Each
+connection receives an initial hint. The last disconnect releases the watcher.
+
+Fetch `/events-since?after=N&page_size=S` from the last incorporated event ID.
+The default page contains up to 64 events. Valid page sizes are 1 through 256.
+The combined serialized event records have a 1 MiB budget, with the first
+event always included when available, even for a larger manifest. Apply each
+page and resume at `endEventId` until it equals that page's `headEventId`.
+At the head the server returns an empty page with `endEventId == after`.
+
+Invalid event parameters return HTTP 400 with `errorType: "InvalidEventQuery"`.
+A cursor ahead of the vault head returns HTTP 409 with `errorType: "EventCursorAhead"`
+and `X-Vault-Link-History-Mismatch: 1`. Rebootstrap from a snapshot and reconcile
+pending local work. Application errors expose a stable `errorType`, a human-readable
+`message`, and a `causes` array.
+
 A fresh client reads `/vault-snapshot`, applies it durably, then replays after its
-watermark. Successful HTTP responses include `X-Vault-Link-History`, containing
+watermark. Successful protected HTTP responses include `X-Vault-Link-History`, containing
 an event ID and a random event-incarnation token. Clients persist and echo this
-checkpoint on later HTTP requests. The server returns HTTP 409 with
+checkpoint on later HTTP requests. This response header samples the head after the
+handler finishes. Advance the replay cursor using the page or snapshot body.
+The server returns HTTP 409 with `errorType: "ServerHistoryChanged"` and
 `X-Vault-Link-History-Mismatch: 1` before executing a request whose checkpoint is
 absent from the current database. Restored backups retain their original prefix;
 new events get new tokens even when numeric IDs or request UUIDs are reused.
@@ -147,21 +165,43 @@ flushes database directory entries; the filesystem must support those durability
 operations. Content, file manifests, and events (including request fingerprints)
 are retained indefinitely.
 
-Deploy API v5 clients and server together. Only the current database schema is
-supported; there are no schema migrations. Empty vault databases are initialized
-from `src/app_state/database/schema.sql` on first access. Existing databases are
-opened without conversion. Use fresh database and client state directories when
-changing formats. Each vault opens independently, so one corrupt vault does not
-prevent healthy vaults from serving requests.
+The server advertises API version 4. Each vault runs the embedded SQLx migrations
+from `src/app_state/database/migrations/` when its pool opens. This release ships
+one bootstrap migration. Each vault opens independently, so a corrupt vault
+can fail while healthy vaults continue serving requests.
+
+### Backing up and restoring a vault
+
+For a whole-server backup, stop the server and copy the complete configured
+database directory, including the `vaults/` subdirectory and any SQLite sidecar
+files. Keep the configuration file separately with the same protection as the
+original credentials. For an online backup of an individual vault, use SQLite's
+backup API to produce a standalone database image.
+
+Before restoring, stop every server process using the affected database. Keep
+a copy of the current directory. Restore a whole-directory backup into an empty
+directory, or install a standalone vault image at its original hashed filename
+with the previous database and its WAL/SHM sidecars moved aside together. Start
+the server and check the vault through an authenticated snapshot request. Clients
+with checkpoints on the retained prefix can continue. Clients with a checkpoint
+on the discarded branch receive the recovery response described above.
+
+## Upload limits
 
 Diffs are limited to 10,000 items and reconstructed in one pass over Unicode
 scalars on a blocking worker, before taking the SQLite writer transaction. The
 transaction rechecks request identity and the parent version before committing.
 Clients send a snapshot when an edit exceeds the diff-operation budget. Decoded
-content is bounded by `max_body_size_mb` as well as the encoded request limit.
+content and the encoded HTTP request are each bounded by `server.max_body_size_mb`.
+The default is 512 MiB. Existing explicit limits continue to apply. A diff counts
+Unicode scalars in its parent and UTF-8 bytes in its result. Any unconsumed tail
+of the parent is omitted. Base64 increases snapshot body size by about one third.
 
-A missing configuration file is initialized with durably stored credentials.
-Existing configurations must explicitly supply `users.user_configs`; omitted
-credentials are rejected instead of generating an unpersisted token at startup.
-Base64 increases snapshot body size by about one third; request limits apply to
-the encoded JSON body.
+## Configuration files
+
+On first start, the server writes generated admin credentials to a private
+temporary file, syncs it, and publishes it atomically without replacing a
+concurrently created config. On Unix it also syncs the containing directory.
+Existing YAML is read in place, preserving comments and permissions. Existing
+configurations must explicitly supply `users.user_configs`; an empty list
+disables authenticated access.

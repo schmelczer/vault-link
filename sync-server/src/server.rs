@@ -1,42 +1,34 @@
-use crate::consts::{HISTORY_HEADER, HISTORY_MISMATCH_HEADER};
 pub mod auth;
-mod device_id_header;
 mod endpoints;
-pub(crate) mod history;
+mod portable_path;
 mod requests;
 pub(crate) mod responses;
 
 #[cfg(test)]
 mod tests;
 
-use anyhow::{Context as _, Result};
-use auth::auth_middleware;
+use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Request},
-    http::{self, HeaderValue, Method},
+    extract::DefaultBodyLimit,
+    http::{Method, header},
     middleware,
-    routing::{IntoMakeService, get},
+    response::Html,
+    routing::{get, put},
 };
-use device_id_header::DEVICE_ID_HEADER_NAME;
-use history::history_middleware;
-use log::info;
 use tokio::signal;
 use tower_http::{
-    LatencyUnit,
-    cors::CorsLayer,
-    limit::RequestBodyLimitLayer,
+    cors::{AllowOrigin, CorsLayer},
     timeout::TimeoutLayer,
-    trace::{
-        DefaultOnBodyChunk, DefaultOnEos, DefaultOnFailure, DefaultOnRequest, DefaultOnResponse,
-        TraceLayer,
-    },
+    trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
 };
-use tracing::{Level, info_span};
+use tracing::{Level, info};
 
 use crate::{
     app_state::AppState,
-    config::{Config, server_config::ServerConfig},
+    config::{Config, CorsAllowedOrigins, ServerConfig},
+    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER, RESPONSE_TIMEOUT},
+    errors::SyncServerError,
 };
 
 pub async fn create_server(config: Config) -> Result<()> {
@@ -45,100 +37,100 @@ pub async fn create_server(config: Config) -> Result<()> {
         .context("Failed to initialise app state")?;
 
     let server_config = app_state.config.server.clone();
+    let app = build_router(app_state);
+    start_server(app, &server_config).await
+}
 
-    let app = Router::new()
+fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
+    let allow_origin = match origins {
+        CorsAllowedOrigins::Any => AllowOrigin::any(),
+        CorsAllowedOrigins::List(list) => AllowOrigin::list(list.clone()),
+    };
+    CorsLayer::new()
+        .allow_origin(allow_origin)
+        .allow_methods([Method::GET, Method::PUT])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            DEVICE_ID_HEADER_NAME,
+            HISTORY_HEADER,
+        ])
+        .expose_headers([HISTORY_HEADER, HISTORY_MISMATCH_HEADER])
+}
+
+fn build_router(app_state: AppState) -> Router {
+    let cors = cors_layer(&app_state.config.server.cors_allowed_origins);
+    Router::new()
         .nest("/", create_authenticated_routes(app_state.clone()))
-        .route("/", get(endpoints::index::index))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("server/assets/index.html")) }),
+        )
         .route(
             "/vaults/:vault_id/config",
-            get(endpoints::get_server_config::get_server_config),
+            get(endpoints::vault::get_server_config),
         )
         .route(
             "/vaults/:vault_id/ws",
             get(endpoints::websocket::websocket_handler),
         )
-        .layer(DefaultBodyLimit::disable())
-        .layer(RequestBodyLimitLayer::new(
-            app_state.config.server.max_body_size_mb * 1024 * 1024,
+        .fallback(|| async { SyncServerError::NotFound(anyhow!("Page not found")) })
+        .method_not_allowed_fallback(|| async {
+            SyncServerError::MethodNotAllowed(anyhow!("Method not allowed"))
+        })
+        .layer(DefaultBodyLimit::max(
+            app_state.config.server.max_body_bytes(),
         ))
-        .layer(TimeoutLayer::new(server_config.response_timeout))
-        .layer(
-            CorsLayer::new()
-                .allow_origin("*".parse::<HeaderValue>().expect("Failed to parse origin"))
-                .allow_headers([
-                    http::header::CONTENT_TYPE,
-                    http::header::AUTHORIZATION,
-                    DEVICE_ID_HEADER_NAME.clone(),
-                    HISTORY_HEADER,
-                ])
-                .expose_headers([HISTORY_HEADER, HISTORY_MISMATCH_HEADER])
-                .allow_methods([Method::GET, Method::PUT]),
-        )
+        .layer(TimeoutLayer::new(RESPONSE_TIMEOUT))
+        .layer(cors)
         .layer(
             TraceLayer::new_for_http()
-                .make_span_with(|request: &Request<_>| {
-                    info_span!(
-                        "http",
-                        method = ?request.method(),
-                        uri = ?request.uri(),
-                    )
-                })
+                .make_span_with(DefaultMakeSpan::new().level(Level::INFO))
                 .on_request(DefaultOnRequest::new().level(Level::INFO))
-                .on_response(
-                    DefaultOnResponse::new()
-                        .level(Level::INFO)
-                        .latency_unit(LatencyUnit::Millis),
-                )
-                .on_body_chunk(DefaultOnBodyChunk::new())
-                .on_eos(DefaultOnEos::new())
-                .on_failure(DefaultOnFailure::new().level(Level::ERROR)),
+                .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .with_state(app_state)
-        .fallback(endpoints::not_found::not_found)
-        .method_not_allowed_fallback(endpoints::method_not_allowed::method_not_allowed)
-        .into_make_service();
-
-    start_server(app, &server_config).await
 }
 
 fn create_authenticated_routes(app_state: AppState) -> Router<AppState> {
     Router::new()
         .route(
             "/vaults/:vault_id/file-manifest",
-            get(endpoints::get_file_manifest::get_file_manifest)
-                .put(endpoints::put_file_manifest::put_file_manifest),
+            put(endpoints::put_file_manifest::put_file_manifest),
         )
         .route(
             "/vaults/:vault_id/vault-snapshot",
-            get(endpoints::vault_snapshot::vault_snapshot),
+            get(endpoints::vault::vault_snapshot),
         )
         .route(
             "/vaults/:vault_id/events-since",
-            get(endpoints::events::events),
+            get(endpoints::vault::events),
         )
         .route(
             "/vaults/:vault_id/documents/:document_id",
-            get(endpoints::fetch_latest_document_version::fetch_latest_document_version)
-                .put(endpoints::put_file_content::put_file_content),
+            put(endpoints::put_file_content::put_file_content),
         )
         .route(
             "/vaults/:vault_id/documents/:document_id/metadata",
-            get(endpoints::fetch_latest_document_metadata::fetch_latest_document_metadata),
+            get(endpoints::documents::fetch_latest_document_metadata),
+        )
+        .route(
+            "/vaults/:vault_id/documents/:document_id/history",
+            get(endpoints::documents::document_history),
         )
         .route(
             "/vaults/:vault_id/documents/:document_id/versions/:vault_update_id/content",
-            get(endpoints::fetch_document_version_content::fetch_document_version_content),
+            get(endpoints::documents::fetch_document_version_content),
         )
         .layer(middleware::from_fn_with_state(
-            app_state.clone(),
-            history_middleware,
+            app_state,
+            auth::auth_and_history_middleware,
         ))
-        .layer(middleware::from_fn_with_state(app_state, auth_middleware))
 }
 
-async fn start_server(app: IntoMakeService<axum::Router>, config: &ServerConfig) -> Result<()> {
+async fn start_server(app: Router, config: &ServerConfig) -> Result<()> {
     let address = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(address.clone())
+    let listener = tokio::net::TcpListener::bind(&address)
         .await
         .with_context(|| format!("Failed to bind to address: {address}"))?;
 

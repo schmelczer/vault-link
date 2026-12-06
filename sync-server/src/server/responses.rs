@@ -1,14 +1,42 @@
-use serde::{self, Deserialize, Serialize};
-use ts_rs::TS;
+use anyhow::Result;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
 
-use crate::app_state::database::models::{
-    DocumentVersionWithoutContent, FileManifest, VaultUpdateId,
+use crate::{
+    app_state::database::{
+        Database, HistoryCheckpoint, Transaction,
+        models::{DocumentVersionWithoutContent, VaultUpdateId},
+    },
+    consts::HISTORY_HEADER,
 };
 
+#[derive(Debug)]
+pub struct HistoryResponse<T> {
+    pub body: T,
+    checkpoint: HistoryCheckpoint,
+}
+
+impl<T> HistoryResponse<T> {
+    pub fn new(checkpoint: HistoryCheckpoint, body: T) -> Self {
+        Self { body, checkpoint }
+    }
+
+    pub async fn at(tx: &mut Transaction<'_>, event_id: VaultUpdateId, body: T) -> Result<Self> {
+        let checkpoint = Database::checkpoint_at(tx, event_id).await?;
+        Ok(Self { body, checkpoint })
+    }
+}
+
+impl<T: IntoResponse> IntoResponse for HistoryResponse<T> {
+    fn into_response(self) -> Response {
+        ([(HISTORY_HEADER, self.checkpoint.to_string())], self.body).into_response()
+    }
+}
+
 /// Server configuration and authentication status.
-#[derive(TS, Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-#[ts(export)]
 pub struct ServerConfigResponse {
     /// Semantic version of the server.
     pub server_version: String,
@@ -26,9 +54,9 @@ pub struct ServerConfigResponse {
 }
 
 /// Response to an update document request.
-#[derive(TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(tag = "type")]
-#[ts(export)]
 pub enum DocumentUpdateResponse {
     /// The exact snapshot was committed, or this is its original acknowledgement.
     Accepted(DocumentVersionWithoutContent),
@@ -37,14 +65,18 @@ pub enum DocumentUpdateResponse {
     StaleBase(DocumentVersionWithoutContent),
 }
 
-#[derive(TS, Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(tag = "type")]
-#[ts(export)]
 pub enum FileManifestUpdateResponse {
     Accepted {
         #[serde(rename = "fileManifestId")]
-        #[ts(as = "f64")]
+        #[cfg_attr(test, ts(as = "f64"))]
         file_manifest_id: VaultUpdateId,
     },
-    StaleBase(FileManifest),
+    StaleBase {
+        #[serde(rename = "fileManifestId")]
+        #[cfg_attr(test, ts(as = "f64"))]
+        file_manifest_id: VaultUpdateId,
+    },
 }

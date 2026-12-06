@@ -8,43 +8,35 @@ repository = "https://github.com/schmelczer/vault-link"
 version = "0.14.0"
 
 [dependencies]
-serde = { version = "1.0.219", default-features = false, features = ["derive"] }
-thiserror = { version = "2.0.12", default-features = false  }
-tokio = { version = "1.48.0", features = ["full"]}
-uuid = { version = "1.16.0", features = ["v4", "serde"] }
-log = { version = "0.4.28" }
-anyhow =  { version = "1.0.100", features = ["backtrace"] }
-axum = { version = "0.7.4", features = ["ws", "macros", "tracing", "multipart"]}
-axum-extra = { version = "0.9.6", features = ["typed-header"] }
-axum_typed_multipart = "0.11.0"
-tower-http = { version = "0.6.1", features = ["cors", "trace", "limit", "timeout"] }
-tracing = "0.1.41"
-tracing-subscriber = { version = "0.3.20", features = ["fmt", "env-filter"]}
-humantime-serde = "1.1.1"
-sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio", "uuid", "chrono", "macros", "migrate"] }
-chrono = { version = "0.4.41", features = ["serde"] }
-rand = "0.9.0"
-regex = "1.12.2"
-clap = { version = "4.5.38", features = ["derive"] }
-futures = "0.3.31"
-serde_yaml = "0.9.34"
-serde_json = "1.0.140"
-bimap = "0.6.3"
-sha2 = "0.10"
-unicode-normalization = "0.1"
-ts-rs =  { version = "10.1", features = ["uuid-impl", "chrono-impl", "no-serde-warnings"] }
+anyhow = "1.0.100"
+axum = { version = "0.7.4", features = ["ws", "macros", "tracing"] }
 base64 = "0.22.1"
+chrono = { version = "0.4.41", features = ["serde"] }
+clap = { version = "4.5.38", features = ["derive"] }
+rand = "0.8.5"
 reconcile-text = { version = "0.13.2", features = ["serde"] }
+serde = { version = "1.0.219", default-features = false, features = ["derive"] }
+serde_json = "1.0.140"
+serde_yaml = "0.9.34"
+sha2 = "0.10"
+sqlx = { version = "0.8.6", default-features = false, features = ["sqlite", "runtime-tokio", "uuid", "chrono", "macros", "migrate"] }
+tempfile = "3"
+tokio = { version = "1.48.0", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
+tower-http = { version = "0.6.1", features = ["cors", "trace", "timeout"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.20", features = ["fmt", "env-filter"] }
+unicode-normalization = "0.1"
+uuid = { version = "1.16.0", features = ["v4", "serde"] }
 
 [dev-dependencies]
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+ts-rs = { version = "10.1", features = ["uuid-impl", "chrono-impl", "no-serde-warnings"] }
 
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
-strip="debuginfo"  # Keep some info for better panics
+strip = "debuginfo"  # Keep some info for better panics
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -52,45 +44,16 @@ rust_2018_idioms = { level = "warn", priority = -1 }
 missing_debug_implementations = "warn"
 
 [lints.clippy]
-await_holding_lock = "warn"
 dbg_macro = "warn"
-empty_enums = "warn"
-enum_glob_use = "warn"
 exit = "warn"
-filter_map_next = "warn"
-fn_params_excessive_bools = "warn"
-if_let_mutex = "warn"
-imprecise_flops = "warn"
-inefficient_to_string = "warn"
-linkedlist = "warn"
-lossy_float_literal = "warn"
-macro_use_imports = "warn"
-match_wildcard_for_single_variants = "warn"
 mem_forget = "warn"
-needless_borrow = "warn"
-needless_continue = "warn"
-option_option = "warn"
 rest_pat_in_fully_bound_structs = "warn"
 str_to_string = "warn"
-suboptimal_flops = "warn"
 todo = "warn"
-uninlined_format_args = "warn"
-unnested_or_patterns = "warn"
-unused_self = "warn"
 verbose_file_reads = "warn"
 
 large_stack_arrays = { level = "allow", priority = 1 } # https://github.com/rust-lang/rust-clippy/issues/13774
-
-# Silly lints
-implicit_return = { level = "allow", priority = 1 }
-question_mark_used =  { level = "allow", priority = 1 }
 struct_field_names = { level = "allow", priority = 1 }
-single_char_lifetime_names = { level = "allow", priority = 1 }
-single_call_fn = { level = "allow", priority = 1 }
 similar_names = { level = "allow", priority = 1 }
-missing_docs_in_private_items = { level = "allow", priority = 1 }
 
 pedantic = { level = "warn", priority = 0 }
-
-[package.metadata.cargo-machete]
-ignored = ["humantime-serde"]  # only used in serde macro
