@@ -28,7 +28,6 @@ export class DeterministicAgent {
     private readonly pendingNotifications = new Set<Promise<void>>();
     private wsFactory = new ManagedWebSocketFactory();
     private crashed = false;
-    private interruptedRequest?: import("../../test-support/network").RequestRecord;
     private saveFailure?: {
         fired: boolean;
         reached: Promise<void>;
@@ -132,7 +131,7 @@ export class DeterministicAgent {
     }
 
     public database() {
-        return this.persistence.snapshot().database;
+        return this.persistence.snapshot().sync;
     }
     public files(): Map<string, Uint8Array> {
         return this.disk.userFiles();
@@ -151,9 +150,9 @@ export class DeterministicAgent {
         return snapshot.content;
     }
     public async write(path: string, content: Uint8Array): Promise<void> {
-        const created = !(await this.disk.exists(path));
+        const created = (await this.disk.stat(path)) === undefined;
         await this.disk.userWrite(path, content);
-        this.notify(() =>
+        this.notify(async () =>
             created
                 ? this.client!.syncLocallyCreatedFile(path)
                 : this.client!.syncLocallyUpdatedFile({ relativePath: path })
@@ -165,32 +164,32 @@ export class DeterministicAgent {
         content: Uint8Array
     ): Promise<void> {
         assert(
-            !(await this.disk.exists(temporary)),
+            (await this.disk.stat(temporary)) === undefined,
             "Editor temporary path is occupied"
         );
         await this.disk.userWrite(temporary, content);
-        this.notify(() =>
+        this.notify(async () =>
             this.client!.syncLocallyUpdatedFile({ relativePath: temporary })
         );
         await this.disk.userRename(temporary, path);
         // Raw watcher events wake a scan; a replacement is not a notified
         // identity-preserving rename of the editor's temporary file.
-        this.notify(() =>
+        this.notify(async () =>
             this.client!.syncLocallyUpdatedFile({ relativePath: path })
         );
-        this.notify(() =>
+        this.notify(async () =>
             this.client!.syncLocallyUpdatedFile({ relativePath: temporary })
         );
     }
     public async rename(oldPath: string, relativePath: string): Promise<void> {
         await this.disk.userRename(oldPath, relativePath);
-        this.notify(() =>
+        this.notify(async () =>
             this.client!.syncLocallyUpdatedFile({ oldPath, relativePath })
         );
     }
     public async delete(path: string): Promise<void> {
         await this.disk.userDelete(path);
-        this.notify(() => this.client!.syncLocallyDeletedFile(path));
+        this.notify(async () => this.client!.syncLocallyDeletedFile(path));
     }
     public delayNotifications(): void {
         this.delayedNotifications = true;
@@ -313,7 +312,9 @@ export class DeterministicAgent {
     public async enableSync(wait = true): Promise<void> {
         // setSetting waits for a sync attempt in v4. Track it, but don't block
         // the script from resuming a paused server or releasing a checkpoint.
-        this.enqueue(() => this.client!.setSetting("isSyncEnabled", true));
+        this.enqueue(async () =>
+            this.client!.setSetting("isSyncEnabled", true)
+        );
         const deadline = Date.now() + WEBSOCKET_CONNECT_TIMEOUT_MS;
         while (
             !this.persistence.snapshot().settings?.isSyncEnabled &&
@@ -372,7 +373,9 @@ export class DeterministicAgent {
         const fault = {
             fired: false,
             reached: reached.promise,
-            resolve: () => reached.resolve(),
+            resolve: () => {
+                reached.resolve();
+            },
             message: `Injected ${point} persistence failure`
         };
         this.saveFailure = fault;
@@ -388,7 +391,7 @@ export class DeterministicAgent {
     public async waitForSaveFailure(): Promise<void> {
         assert(this.saveFailure !== undefined, "Save fault not armed");
         await withTimeout(
-            this.saveFailure!.reached,
+            this.saveFailure.reached,
             WAIT_TIMEOUT_MS,
             "Save fault never fired"
         );
@@ -425,9 +428,6 @@ export class DeterministicAgent {
             type: "crash",
             detail: { at, powerLoss, boundary: snapshot.boundary }
         });
-        this.interruptedRequest = snapshot.stored.database?.pending
-            ? snapshot.requests.at(-1)
-            : undefined;
         this.client = undefined;
         this.crashed = true;
     }
@@ -437,21 +437,6 @@ export class DeterministicAgent {
         this.crashed = false;
         await this.init();
         await this.waitForSync();
-        if (this.interruptedRequest) {
-            const request = this.interruptedRequest;
-            const retries = this.network.requests.filter(
-                (r) => r.body.requestId === request.body.requestId
-            );
-            assert(retries.length >= 2, "Crashed CAS was never retried");
-            for (const retry of retries)
-                assert(
-                    JSON.stringify(retry.body) ===
-                        JSON.stringify(request.body) &&
-                        retry.url === request.url,
-                    "Crash retry changed request identity, payload or target"
-                );
-        }
-        this.interruptedRequest = undefined;
     }
     public async crashRecovery(
         at: Pick<CrashWorkerInput, "stopAt" | "stopAtBoundary">,

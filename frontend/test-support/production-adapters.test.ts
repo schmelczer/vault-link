@@ -111,8 +111,8 @@ test(
                 path.join(vault, ".vaultlink/sync-data.json"),
                 {}
             );
-        const original = (await persistence(a).load()).database!;
-        const [documentId] = Object.keys(original.actualFileManifest!);
+        const original = (await persistence(a).load()).sync!;
+        const [documentId] = Object.keys(original.docs);
         assert(documentId);
 
         const settings = {
@@ -120,7 +120,6 @@ test(
             token,
             vaultName: "production",
             isSyncEnabled: true,
-            enableTelemetry: false,
             ignorePatterns: [".vaultlink/**"],
             syncIntervalMs: 0
         };
@@ -154,7 +153,7 @@ test(
             "Editor replacement did not converge"
         );
         assert.equal(
-            (await persistence(a).load()).database!.actualFileManifest![documentId],
+            (await persistence(a).load()).sync!.docs[documentId]?.path,
             "note.md"
         );
         await fs.rename(path.join(b, "note.md"), path.join(b, "renamed.md"));
@@ -167,13 +166,13 @@ test(
         );
         await until(
             async () =>
-                (await persistence(a).load()).database!.actualFileManifest![documentId] ===
+                (await persistence(a).load()).sync!.docs[documentId]?.path ===
                 "renamed.md",
             "Rename changed document identity"
         );
         const saved = await persistence(a).load();
         assert(
-            saved.historyCheckpoint?.checkpoint,
+            saved.sync?.historyCheckpoint,
             "CLI dropped the history checkpoint"
         );
         await stop(first, "SIGKILL");
@@ -205,3 +204,95 @@ test(
         assert.equal(first.exitCode, 0, "CLI shutdown failed");
     }
 );
+
+test("empty directory creation, moves, deletion and last-file removal sync across replicas", async (t) => {
+    const directory = await fs.mkdtemp(
+        path.join(tmpdir(), "vaultlink-directories-")
+    );
+    const server = new ServerControl(
+        path.join(root, "sync-server/target/release/sync_server"),
+        path.join(root, "sync-server/config-e2e.yml"),
+        new Logger()
+    );
+    const clients: SyncClient[] = [];
+    t.after(async () => {
+        await Promise.all(clients.map((client) => client.destroy()));
+        await server.stop();
+        await fs.rm(directory, { recursive: true, force: true });
+    });
+    await server.start();
+    const vaultName = "empty-directories";
+    async function open(name: string) {
+        const vault = path.join(directory, name);
+        await fs.mkdir(vault);
+        const client = await SyncClient.create({
+            fs: new NodeFileSystemOperations(vault),
+            persistence: new ClientPersistence(
+                path.join(directory, name + ".json"),
+                {
+                    remoteUri: server.remoteUri,
+                    token,
+                    vaultName,
+                    isSyncEnabled: true,
+                    syncIntervalMs: 0,
+                    ignorePatterns: ["private/**"]
+                }
+            )
+        });
+        clients.push(client);
+        return { client, vault };
+    }
+    const a = await open("a");
+    const b = await open("b");
+    await fs.mkdir(path.join(a.vault, "Notes/Empty"), { recursive: true });
+    await fs.mkdir(path.join(a.vault, "private/local"), { recursive: true });
+    await a.client.start();
+    await b.client.start();
+    const manifest = async () =>
+        (
+            await getJson<{
+                fileManifest: {
+                    fileManifestId: number;
+                    directories?: string[];
+                };
+            }>(
+                server.remoteUri + "/vaults/" + vaultName + "/vault-snapshot",
+                token
+            )
+        ).fileManifest;
+    assert.deepEqual((await manifest()).directories, ["Notes/Empty"]);
+    assert.deepEqual(await fs.readdir(path.join(b.vault, "Notes/Empty")), []);
+    assert.deepEqual(await fs.readdir(b.vault), ["Notes"]);
+
+    await fs.rename(path.join(a.vault, "Notes"), path.join(a.vault, "Archive"));
+    await a.client.syncLocallyUpdatedFile({
+        oldPath: "Notes",
+        relativePath: "Archive"
+    });
+    await a.client.waitUntilFinished();
+    await b.client.reset();
+    assert.deepEqual(await fs.readdir(b.vault), ["Archive"]);
+    assert.deepEqual(await fs.readdir(path.join(b.vault, "Archive")), [
+        "Empty"
+    ]);
+
+    const note = "Archive/Empty/note.md";
+    await fs.writeFile(path.join(b.vault, note), "note");
+    await b.client.syncLocallyUpdatedFile({ relativePath: note });
+    await b.client.waitUntilFinished();
+    assert.deepEqual((await manifest()).directories ?? [], []);
+    await a.client.reset();
+    await fs.unlink(path.join(b.vault, note));
+    await b.client.syncLocallyUpdatedFile({ relativePath: note });
+    await b.client.waitUntilFinished();
+    await a.client.reset();
+    assert.deepEqual((await manifest()).directories, ["Archive/Empty"]);
+    assert.deepEqual(await fs.readdir(path.join(a.vault, "Archive/Empty")), []);
+
+    await fs.rm(path.join(b.vault, "Archive"), { recursive: true });
+    await b.client.syncLocallyUpdatedFile({ relativePath: "Archive" });
+    await b.client.waitUntilFinished();
+    await a.client.reset();
+    assert.deepEqual(await fs.readdir(a.vault), ["private"]);
+    assert.deepEqual((await manifest()).directories ?? [], []);
+});

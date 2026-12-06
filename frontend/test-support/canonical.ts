@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { StoredDatabase } from "sync-client";
+import type { SyncState } from "sync-client";
 import { assertQuiescent, assertSameFiles } from "./oracles";
 
 export interface CanonicalSnapshot {
@@ -10,7 +10,7 @@ export interface CanonicalSnapshot {
 }
 export interface InspectableClient {
     files(): Map<string, Uint8Array>;
-    database(): Partial<StoredDatabase> | undefined;
+    database(): Partial<SyncState> | undefined;
 }
 
 export async function getJson<T>(url: string, token: string): Promise<T> {
@@ -68,10 +68,10 @@ export async function assertCanonical(
         "Snapshot heads differ from membership"
     );
     for (const [i, state] of states.entries()) {
-        assert(state?.lastSeenUpdateId !== undefined, `Client ${i} never initialized`);
+        assert(state?.cursor !== undefined, `Client ${i} never initialized`);
         assertQuiescent(state, entries, snapshot.headEventId);
         assert.equal(
-            state.parentFileManifest?.fileManifestId,
+            state.remoteManifest?.fileManifestId,
             snapshot.fileManifest.fileManifestId,
             "Wrong manifest CAS parent"
         );
@@ -82,24 +82,25 @@ export async function assertCanonical(
         );
         for (const id of Object.keys(entries)) {
             assert(
-                state.documents?.[id]?.observedHash !== undefined,
+                state.docs?.[id]?.observedHash !== undefined,
                 `Unmaterialized document: ${id}`
             );
             assert.equal(
-                state.documents?.[id]?.base?.vaultUpdateId,
+                state.docs?.[id]?.baseContent?.version,
                 heads[id]?.vaultUpdateId,
                 `Wrong content CAS parent: ${id}`
             );
         }
     }
     for (const [id, path] of Object.entries(entries)) {
-        const doc = await getJson<{ contentBase64: string }>(
-            `${vaultUrl}/documents/${id}`,
-            token
+        const versionId = heads[id]?.vaultUpdateId;
+        assert(versionId !== undefined, `Missing head metadata for ${id}`);
+        const response = await fetch(
+            `${vaultUrl}/documents/${id}/versions/${versionId}/content`,
+            { headers: { Authorization: `Bearer ${token}` } }
         );
-        const serverBytes = new Uint8Array(
-            Buffer.from(doc.contentBase64, "base64")
-        );
+        assert(response.ok, `GET content failed: ${response.status}`);
+        const serverBytes = new Uint8Array(await response.arrayBuffer());
         assert.deepEqual(
             files[0].get(path),
             serverBytes,
@@ -108,12 +109,12 @@ export async function assertCanonical(
         const hash = createHash("sha256").update(serverBytes).digest("hex");
         for (const [i, state] of states.entries()) {
             assert.equal(
-                state!.documents?.[id]?.base?.hash,
+                state!.docs?.[id]?.baseContent?.hash,
                 hash,
                 `Wrong base hash: client ${i}, ${id}`
             );
             assert.equal(
-                state!.documents?.[id]?.observedHash,
+                state!.docs?.[id]?.observedHash,
                 hash,
                 `Wrong observed hash: client ${i}, ${id}`
             );

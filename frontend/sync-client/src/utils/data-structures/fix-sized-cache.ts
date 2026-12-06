@@ -1,4 +1,4 @@
-import type { VaultUpdateId } from "../../persistence/database";
+import type { VaultUpdateId } from "../../persistence/store";
 
 // Map insertion order tracks the least recently used document first.
 export class FixedSizeDocumentCache {

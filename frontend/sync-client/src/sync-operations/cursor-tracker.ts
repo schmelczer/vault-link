@@ -1,9 +1,9 @@
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import type {
-    Database,
+    ClientStore,
     DocumentId,
     RelativePath
-} from "../persistence/database";
+} from "../persistence/store";
 import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
 import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
@@ -15,7 +15,8 @@ import { Lock } from "../utils/data-structures/locks";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { CURSOR_HEARTBEAT_INTERVAL_MS } from "../consts";
 
-// Retain each device's last usable cursors and latest update awaiting content.
+// Lazy collaborative cursor tracker: stays completely idle (zero disk hashes,
+// zero heartbeats) when no local cursors are active and no remote listeners exist.
 export class CursorTracker {
     public readonly onRemoteCursorsUpdated = new EventListeners<
         (cursors: MaybeOutdatedClientCursors[]) => unknown
@@ -36,9 +37,9 @@ export class CursorTracker {
     private readonly sendLock = new Lock();
 
     public constructor(
-        private readonly database: Database,
+        private readonly store: Pick<ClientStore, "state" | "findDocumentId">,
         private readonly webSocketManager: WebSocketManager,
-        private readonly fs: FileSystemOperations,
+        private readonly fs: Pick<FileSystemOperations, "read">,
         fileChanges: EventListeners<(path: RelativePath) => unknown>
     ) {
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
@@ -48,31 +49,23 @@ export class CursorTracker {
             }
 
             this.resetSession();
-            const refresh = (): void => {
-                void this.publishLocalCursors(true).catch(() => {
-                    // A concurrent move/deletion can invalidate an editor view;
-                    // the next notification or heartbeat retries the snapshot.
-                });
-            };
-
-            refresh();
-            this.cursorTimer = setInterval(
-                refresh,
-                CURSOR_HEARTBEAT_INTERVAL_MS
-            );
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
-            this.cursorTimer.unref?.();
+            if (this.hasLocalCursors()) {
+                this.startHeartbeat();
+            }
         });
+
         this.webSocketManager.onRemoteCursorsUpdateReceived.add(
             async (clientCursors) => {
+                if (this.onRemoteCursorsUpdated.count === 0) {
+                    return;
+                }
+
                 const { sessionRevision } = this;
                 await this.updateLock.withLock(async () => {
                     if (sessionRevision !== this.sessionRevision) {
                         return;
                     }
 
-                    // The latest message will contain all active clients, so we can delete the ones
-                    // from the local list which are no longer active.
                     const allIds = new Set(
                         clientCursors.map((c) => c.deviceId)
                     );
@@ -102,8 +95,22 @@ export class CursorTracker {
         );
 
         fileChanges.add(async (relativePath) => {
+            if (
+                !this.hasLocalCursors() &&
+                this.onRemoteCursorsUpdated.count === 0
+            ) {
+                return;
+            }
+
             const { sessionRevision } = this;
-            await this.publishLocalCursors(true);
+            if (this.hasLocalCursors()) {
+                await this.publishLocalCursors(true);
+            }
+
+            if (this.onRemoteCursorsUpdated.count === 0) {
+                return;
+            }
+
             const cursors = await this.updateLock.withLock(async () => {
                 if (sessionRevision !== this.sessionRevision) {
                     return [];
@@ -113,10 +120,9 @@ export class CursorTracker {
                     if (
                         clientCursor.documentsWithCursors.some(
                             (document) =>
-                                document.relative_path === relativePath ||
-                                this.database.state.actualFileManifest[
-                                    document.document_id
-                                ] === relativePath
+                                document.relativePath === relativePath ||
+                                this.store.state.docs[document.documentId]
+                                    ?.path === relativePath
                         )
                     ) {
                         clientCursor.upToDateness =
@@ -135,12 +141,24 @@ export class CursorTracker {
         });
     }
 
-    // Publish changed editor selections; heartbeats also refresh unchanged ones.
+    // Publish changed editor selections; heartbeats refresh active selections only.
     public async sendLocalCursorsToServer(
         documentToCursors: Record<RelativePath, CursorSpan[]>
     ): Promise<void> {
         this.localCursors = structuredClone(documentToCursors);
         this.localCursorDocuments = {};
+        if (this.hasLocalCursors()) {
+            if (
+                this.webSocketManager.isWebSocketConnected &&
+                this.cursorTimer === undefined
+            ) {
+                this.startHeartbeat(false);
+            }
+        } else {
+            clearInterval(this.cursorTimer);
+            this.cursorTimer = undefined;
+        }
+
         await this.publishLocalCursors(false);
     }
 
@@ -148,6 +166,34 @@ export class CursorTracker {
         this.resetSession();
         this.knownRemoteCursors = [];
         this.onRemoteCursorsUpdated.trigger([]);
+    }
+
+    private hasLocalCursors(): boolean {
+        return Object.keys(this.localCursors).length > 0;
+    }
+
+    private startHeartbeat(publishImmediately = true): void {
+        clearInterval(this.cursorTimer);
+        const refresh = (): void => {
+            if (!this.hasLocalCursors()) {
+                clearInterval(this.cursorTimer);
+                this.cursorTimer = undefined;
+                return;
+            }
+
+            void this.publishLocalCursors(true).catch(() => {
+                // A concurrent move/deletion can invalidate an editor view;
+                // the next notification or heartbeat retries the snapshot.
+            });
+        };
+
+        if (publishImmediately) {
+            refresh();
+        }
+
+        this.cursorTimer = setInterval(refresh, CURSOR_HEARTBEAT_INTERVAL_MS);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
+        this.cursorTimer.unref?.();
     }
 
     private async publishLocalCursors(force: boolean): Promise<void> {
@@ -164,27 +210,27 @@ export class CursorTracker {
             )) {
                 const id =
                     this.localCursorDocuments[editorPath] ??
-                    this.database.findDocumentId(editorPath);
+                    this.store.findDocumentId(editorPath);
                 if (id === undefined) {
                     continue;
                 }
 
                 this.localCursorDocuments[editorPath] = id;
-                const relativePath = this.database.state.actualFileManifest[id];
-                const base = this.database.state.documents[id]?.base;
-                // Wait until the document has a path and an acknowledged version.
-                if (relativePath === undefined || base?.vaultUpdateId == null) {
+                const doc = this.store.state.docs[id];
+                const relativePath = doc?.path;
+                const base = doc?.baseContent;
+                if (relativePath === undefined || base === undefined) {
                     continue;
                 }
 
                 documentsWithCursors.push({
-                    relative_path: relativePath,
-                    document_id: id,
-                    vault_update_id: base.vaultUpdateId,
+                    relativePath,
+                    documentId: id,
+                    vaultUpdateId: base.version,
                     cursors: cursors.map(({ start, end }) => ({
                         start: Math.min(start, end),
                         end: Math.max(start, end)
-                    })) // the client might send directional selections
+                    }))
                 });
             }
 
@@ -197,7 +243,7 @@ export class CursorTracker {
 
             for (const doc of documentsWithCursors) {
                 if (!(await this.matchesLocalVersion(doc))) {
-                    doc.vault_update_id = null;
+                    doc.vaultUpdateId = null;
                 }
             }
 
@@ -219,10 +265,9 @@ export class CursorTracker {
     private resetSession(): void {
         this.sessionRevision++;
         clearInterval(this.cursorTimer);
+        this.cursorTimer = undefined;
         this.lastCursorInput = "[]";
         this.lastCursorMessage = "[]";
-        // Keep serialization intact while old reads drain. A session revision check
-        // discards both active and queued work from the retired connection.
     }
 
     private getRelevantAndPruneKnownClientCursors(): MaybeOutdatedClientCursors[] {
@@ -233,8 +278,6 @@ export class CursorTracker {
         const retainedFuture = new Set<string>();
         for (const clientCursors of [...this.knownRemoteCursors].reverse()) {
             if (clientCursors.upToDateness === DocumentUpToDateness.Later) {
-                // Retain the latest future position so it can become relevant
-                // after the corresponding content or manifest is applied.
                 if (!retainedFuture.has(clientCursors.deviceId)) {
                     retainedCursors.unshift(clientCursors);
                     retainedFuture.add(clientCursors.deviceId);
@@ -252,10 +295,9 @@ export class CursorTracker {
                 documentsWithCursors: clientCursors.documentsWithCursors.map(
                     (document) => ({
                         ...document,
-                        relative_path:
-                            this.database.state.actualFileManifest[
-                                document.document_id
-                            ] ?? document.relative_path
+                        relativePath:
+                            this.store.state.docs[document.documentId]?.path ??
+                            document.relativePath
                     })
                 ),
                 isOutdated:
@@ -263,11 +305,10 @@ export class CursorTracker {
             });
 
             included.add(clientCursors.deviceId);
-            retainedCursors.unshift(clientCursors); // to reverse order back to normal
+            retainedCursors.unshift(clientCursors);
         }
 
         this.knownRemoteCursors = retainedCursors;
-
         return result;
     }
 
@@ -292,55 +333,50 @@ export class CursorTracker {
     private async getDocumentUpToDateness(
         document: DocumentWithCursors
     ): Promise<DocumentUpToDateness> {
-        if (document.vault_update_id === null) {
+        if (document.vaultUpdateId === null) {
             return DocumentUpToDateness.Prior;
         }
 
-        const path =
-            this.database.state.actualFileManifest[document.document_id];
-        if (path === undefined) {
+        const doc = this.store.state.docs[document.documentId];
+        if (doc?.path === undefined) {
             return DocumentUpToDateness.Later;
         }
 
-        const version =
-            this.database.state.documents[document.document_id]?.base
-                ?.vaultUpdateId ?? 0;
-        if (version < document.vault_update_id) {
+        const version = doc.baseContent?.version ?? 0;
+        if (version < document.vaultUpdateId) {
             return DocumentUpToDateness.Later;
         }
 
-        if (version > document.vault_update_id) {
+        if (version > document.vaultUpdateId) {
             return DocumentUpToDateness.Prior;
         }
 
         return (await this.matchesLocalVersion({
             ...document,
-            relative_path: path
+            relativePath: doc.path
         }))
             ? DocumentUpToDateness.UpToDate
             : DocumentUpToDateness.Prior;
     }
 
-    // Hash a coherent read and verify that its identity, path and base still match.
     private async matchesLocalVersion({
-        document_id,
-        relative_path,
-        vault_update_id
+        documentId,
+        relativePath,
+        vaultUpdateId
     }: DocumentWithCursors): Promise<boolean> {
         const snapshot = await this.fs
-            .read(relative_path)
+            .read(relativePath)
             .catch(() => undefined);
         if (!snapshot) {
             return false;
         }
 
         const digest = await hash(snapshot.content);
-        const { actualFileManifest: local, documents } = this.database.state;
-        const base = documents[document_id]?.base;
+        const doc = this.store.state.docs[documentId];
         return (
-            base?.vaultUpdateId === vault_update_id &&
-            local[document_id] === relative_path &&
-            base.hash === digest
+            doc?.baseContent?.version === vaultUpdateId &&
+            doc.path === relativePath &&
+            doc.baseContent.hash === digest
         );
     }
 }

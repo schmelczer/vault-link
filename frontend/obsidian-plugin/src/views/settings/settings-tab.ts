@@ -413,24 +413,6 @@ export class SyncSettingsTab extends PluginSettingTab {
     }
 
     private renderMiscSettings(containerEl: HTMLElement): void {
-        containerEl.createEl("h3", { text: "Other" });
-
-        new Setting(containerEl)
-            .setName("Enable telemetry")
-            .setDesc(
-                "Allow sending anonymous usage data & error reports to help improve the plugin. The data collected is never shared with third parties."
-            )
-            .setTooltip(
-                "Allow sending anonymous usage data & error reports to help improve the plugin. The data collected is never shared with third parties."
-            )
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(this.syncClient.settings.enableTelemetry)
-                    .onChange(async (value) =>
-                        this.syncClient.setSetting("enableTelemetry", value)
-                    )
-            );
-
         containerEl.createEl("h3", { text: "Advanced" });
 
         new Setting(containerEl)

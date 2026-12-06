@@ -10,7 +10,7 @@ test("stale manifest reconciliation must not fetch excluded remote content", asy
         const m = await f.put("/file-manifest", {
             requestId: randomUUID(),
             parentFileManifestId: 0,
-            entries: { [id]: "a.md" }
+            changes: { [id]: "a.md" }
         });
         await f.client.setSetting("maxFileSizeMB", 100 / (1024 * 1024));
         await f.client.start();
@@ -34,7 +34,7 @@ test("stale manifest reconciliation must not fetch excluded remote content", asy
                 await f.put("/file-manifest", {
                     requestId: randomUUID(),
                     parentFileManifestId: m.fileManifestId,
-                    entries: { [id]: "a.md", [big]: "big.bin" }
+                    changes: { [big]: "big.bin" }
                 });
             }
             const response = await fetch(input, init);
@@ -73,7 +73,7 @@ test("stale content acknowledgements contain metadata without the excluded paylo
     }
 });
 
-test("highly fragmented local edits use a snapshot within the server operation budget", async () => {
+test("highly fragmented local edits use a diff against the cached parent", async () => {
     const { fixture } = await import("./sync-fixture");
     const { toHashedSnapshot } = await import("../sync-client/src/snapshot");
     const f = await fixture({});
@@ -85,10 +85,11 @@ test("highly fragmented local edits use a snapshot within the server operation b
         i % 2 ? `changed${i}` : `word${i}`
     ).join(" ");
     f.contentCache.put(1, bytes(original));
-    const request = await f.engine.content.createUploadPayload(
+    const request = await f.loop.content.createUploadPayload(
         "a.md",
         1,
         await toHashedSnapshot({ content: bytes(edited) })
     );
-    assert.equal(request.type, "Snapshot");
+    assert.equal(request.type, "Diff");
+    assert(request.value.length > 10_000);
 });

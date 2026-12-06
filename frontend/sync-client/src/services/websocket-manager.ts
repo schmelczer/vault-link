@@ -5,7 +5,10 @@ import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
 import type { ClientCursors } from "./types/ClientCursors";
-import { WEBSOCKET_RECEIVE_TIMEOUT_MS } from "../consts";
+import {
+    WEBSOCKET_PING_INTERVAL_MS,
+    WEBSOCKET_RECEIVE_TIMEOUT_MS
+} from "../consts";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { awaitAll } from "../utils/await-all";
 
@@ -15,7 +18,7 @@ export class WebSocketManager {
     >();
 
     public readonly onRemoteVaultUpdateReceived = new EventListeners<
-        () => Promise<void>
+        (headEventId: number) => Promise<void>
     >();
 
     public readonly onRemoteCursorsUpdateReceived = new EventListeners<
@@ -24,6 +27,7 @@ export class WebSocketManager {
 
     private isStopped = true;
     private receiveTimeoutId: ReturnType<typeof setTimeout> | undefined;
+    private pingIntervalId: ReturnType<typeof setInterval> | undefined;
     private reconnectTimeoutId: ReturnType<typeof setTimeout> | undefined;
 
     private readonly outstandingPromises = new Set<Promise<void>>();
@@ -52,7 +56,7 @@ export class WebSocketManager {
         return (
             this.webSocket !== undefined &&
             this.webSocket.readyState ===
-            this.webSocketFactoryImplementation.OPEN
+                this.webSocketFactoryImplementation.OPEN
         );
     }
 
@@ -79,7 +83,6 @@ export class WebSocketManager {
 
     public updateLocalCursors(cursorPositions: CursorPositionFromClient): void {
         if (!this.isWebSocketConnected || !this.webSocket) {
-            // A missing cursor update is fine, we can just skip it if needed
             this.logger.warn(
                 "WebSocket is not connected, cannot send cursor positions"
             );
@@ -117,8 +120,37 @@ export class WebSocketManager {
         this.receiveTimeoutId.unref?.();
     }
 
+    private startPing(socket: WebSocket): void {
+        clearInterval(this.pingIntervalId);
+        this.pingIntervalId = setInterval(() => {
+            if (this.webSocket !== socket || this.isStopped) {
+                return;
+            }
+
+            if (
+                socket.readyState !== this.webSocketFactoryImplementation.OPEN
+            ) {
+                return;
+            }
+
+            const ping: WebSocketClientMessage = {
+                type: WebSocketMessageType.Ping
+            };
+            try {
+                socket.send(JSON.stringify(ping));
+            } catch (error) {
+                this.logger.warn(`WebSocket ping failed: ${String(error)}`);
+                this.reconnect(socket);
+            }
+        }, WEBSOCKET_PING_INTERVAL_MS);
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
+        this.pingIntervalId.unref?.();
+    }
+
     private retireSocket(): void {
         clearTimeout(this.receiveTimeoutId);
+        clearInterval(this.pingIntervalId);
+        this.pingIntervalId = undefined;
         const socket = this.webSocket;
         if (!socket) {
             return;
@@ -172,6 +204,8 @@ export class WebSocketManager {
             this.logger.warn(`Cannot initialize WebSocket: ${String(error)}`);
             this.webSocket = undefined;
             clearTimeout(this.receiveTimeoutId);
+            clearInterval(this.pingIntervalId);
+            this.pingIntervalId = undefined;
             this.onWebSocketStatusChanged.trigger(false);
             this.scheduleReconnect();
         }
@@ -210,6 +244,7 @@ export class WebSocketManager {
                     deviceId: this.deviceId
                 };
                 socket.send(JSON.stringify(handshake));
+                this.startPing(socket);
                 this.logger.info("WebSocket connection opened");
                 this.onWebSocketStatusChanged.trigger(true);
                 // An observer may stop or replace the connection during delivery.
@@ -236,7 +271,9 @@ export class WebSocketManager {
                 ) as WebSocketServerMessage;
 
                 if (
-                    ["vaultChanged", "cursorPositions"].includes(message.type)
+                    ["vaultChanged", "cursorPositions", "pong"].includes(
+                        message.type
+                    )
                 ) {
                     this.expectResponse(socket);
                 }
@@ -264,7 +301,7 @@ export class WebSocketManager {
 
         socket.onclose = (event): void => {
             this.logger.warn(
-                `WebSocket closed with code ${event.code} (${event.reason == "" ? "unknown reason" : event.reason})`
+                `WebSocket closed with code ${event.code} (${event.reason === "" ? "unknown reason" : event.reason})`
             );
             this.reconnect(socket);
         };
@@ -276,7 +313,9 @@ export class WebSocketManager {
         // eslint-disable-next-line @typescript-eslint/switch-exhaustiveness-check -- ts-rs emits literal tags; these enum members cover every generated variant.
         switch (message.type) {
             case WebSocketMessageType.VaultChanged:
-                await this.onRemoteVaultUpdateReceived.triggerAsync();
+                await this.onRemoteVaultUpdateReceived.triggerAsync(
+                    message.headEventId
+                );
                 break;
             case WebSocketMessageType.CursorPositions:
                 this.logger.debug(
@@ -285,6 +324,8 @@ export class WebSocketManager {
                 await this.onRemoteCursorsUpdateReceived.triggerAsync(
                     message.clients
                 );
+                break;
+            case WebSocketMessageType.Pong:
                 break;
             default:
                 this.logger.warn(

@@ -103,9 +103,9 @@ test(
             await server.start();
             ws = new WebSocket(
                 server.remoteUri.replace("http:", "ws:") +
-                "/vaults/" +
-                randomUUID() +
-                "/ws"
+                    "/vaults/" +
+                    randomUUID() +
+                    "/ws"
             );
             const socket = ws;
             const closed = await new Promise<boolean>((resolve) => {
@@ -114,7 +114,7 @@ test(
                     clearTimeout(timer);
                     resolve(true);
                 };
-                socket.onerror = () => { };
+                socket.onerror = () => {};
             });
             assert(closed, "handshake deadline must release idle sockets");
         } finally {
@@ -143,7 +143,7 @@ test(
             await put(url + "/file-manifest", {
                 requestId: randomUUID(),
                 parentFileManifestId: 0,
-                entries: { [id]: "a.md" }
+                changes: { [id]: "a.md" }
             });
             const disk = new MemoryDisk();
             const store = new MemoryPersistence({
@@ -171,7 +171,7 @@ test(
 );
 
 test(
-    "local undo survives a lost accepted reply followed by a rejected retry",
+    "local undo survives a lost accepted reply via /events-since requestId recovery",
     { timeout: 15000 },
     async () => {
         const server = new ServerControl(
@@ -192,7 +192,7 @@ test(
             constructor(_url: string | URL) {
                 queueMicrotask(() => this.onopen?.({}));
             }
-            send(_data: string) { }
+            send(_data: string) {}
             close() {
                 this.readyState = 3;
                 this.onclose?.({ code: 1000, reason: "" });
@@ -207,7 +207,7 @@ test(
             await put(url + "/file-manifest", {
                 requestId: randomUUID(),
                 parentFileManifestId: 0,
-                entries: { [id]: "a.md" }
+                changes: { [id]: "a.md" }
             });
             const disk = new MemoryDisk();
             const store = new MemoryPersistence({
@@ -220,22 +220,19 @@ test(
                     networkRetryIntervalMs: 0
                 }
             });
-            let mode: "normal" | "lose-reply" | "reject-retry" = "normal";
+            let mode: "normal" | "lose-reply" | "forbid-duplicate" = "normal";
             let lostId: string | undefined;
             client = await SyncClient.create({
                 fs: disk,
                 persistence: store,
                 webSocket: SilentWebSocket as unknown as typeof WebSocket,
                 fetch: async (input, init) => {
-                    if (init?.method === "PUT" && mode === "reject-retry") {
-                        assert.equal(
+                    if (init?.method === "PUT" && mode === "forbid-duplicate") {
+                        assert.notEqual(
                             JSON.parse(String(init.body)).requestId,
-                            lostId
+                            lostId,
+                            "Already-committed PUT must resolve via /events-since without resending"
                         );
-                        mode = "normal";
-                        return new Response("proxy body limit changed", {
-                            status: 413
-                        });
                     }
                     const response = await fetch(input, init);
                     if (init?.method === "PUT" && mode === "lose-reply") {
@@ -256,18 +253,16 @@ test(
             await client.syncLocallyUpdatedFile({ relativePath: "a.md" });
             await assert.rejects(client.waitUntilFinished(), /lost accepted/);
             const original = await (
-                await fetch(url + "/documents/" + id, { headers })
+                await fetch(url + "/documents/" + id + "/metadata", { headers })
             ).json();
             await put(url + "/documents/" + id, {
                 ...content("base A REMOTE"),
                 parentVersionId: original.vaultUpdateId
             });
-            mode = "reject-retry";
+            mode = "forbid-duplicate";
             await disk.userWrite("a.md", bytes("base"));
             await client.syncLocallyUpdatedFile({ relativePath: "a.md" });
-            await assert.rejects(client.waitUntilFinished(), /413/);
-            assert.deepEqual((await disk.read("a.md"))?.content, bytes("base"));
-            await client.reset();
+            await client.waitUntilFinished();
             const result = Buffer.from(
                 (await disk.read("a.md"))!.content
             ).toString();
@@ -319,9 +314,9 @@ test(
                         type: "cursorPositions",
                         documentsWithCursors: [
                             {
-                                document_id: id,
-                                relative_path: "note.md",
-                                vault_update_id: 1,
+                                documentId: id,
+                                relativePath: "note.md",
+                                vaultUpdateId: 1,
                                 cursors: [{ start, end: start }]
                             }
                         ]

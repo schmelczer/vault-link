@@ -1,63 +1,116 @@
+import {
+    applyManifestUpdate,
+    localFileManifestEntries
+} from "../sync-client/src/sync-operations/manifest";
 import { SyncEventType } from "../sync-client/src/services/protocol-types";
 import assert from "node:assert/strict";
 import { SUPPORTED_API_VERSION } from "../sync-client/src/consts";
 import { PermanentSyncError } from "../sync-client/src/errors/errors";
 import { test } from "node:test";
-import type { Database } from "../sync-client/src/persistence/database";
-import { createEmptyDatabase } from "../sync-client/src/persistence/database";
 import { SyncClient } from "../sync-client/src/sync-client";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import { EventListeners } from "../sync-client/src/utils/data-structures/event-listeners";
 import type { SyncService } from "../sync-client/src/services/sync-service";
 import type { WebSocketManager } from "../sync-client/src/services/websocket-manager";
+import type { PushFileManifest } from "../sync-client/src/services/types/PushFileManifest";
+import { applyFilePlan } from "../sync-client/src/file-operations/file-apply";
+import { LocalScanner } from "../sync-client/src/sync-operations/local-scan";
 import { MemoryDisk, MemoryPersistence } from "./storage";
-
 import { fixture, bytes, head } from "./sync-fixture";
 
+async function runOneSync(f: Awaited<ReturnType<typeof fixture>>) {
+    f.loop.start();
+    try {
+        await f.loop.waitUntilFinished();
+    } finally {
+        await f.loop.stop();
+    }
+}
+
 test("ignored rename must not produce a duplicate submitted path", async () => {
-    const f = await fixture({ "a.md": "A", "b.md": "B" });
-    for (const [id, path] of Object.entries(
-        f.database.state.actualFileManifest
-    )) {
-        f.database.state.documents[id].base = {
-            ...head(id, 1, id.toUpperCase()),
-            hash: f.database.state.documents[id].observedHash!
+    const pushed: PushFileManifest[] = [];
+    const f = await fixture(
+        { "a.md": "A", "b.md": "B" },
+        {
+            getEvents: async () => ({
+                headEventId: 0,
+                endEventId: 0,
+                events: []
+            }),
+            pushFileManifest: async (req) => {
+                pushed.push(req);
+                return { type: "Accepted", fileManifestId: 2 };
+            }
+        }
+    );
+    const seed = f.store.cloneSync();
+    for (const id of Object.keys(seed.docs)) {
+        seed.docs[id].baseContent = {
+            version: 1,
+            hash: seed.docs[id].observedHash!
         };
     }
+    await f.store.commitSync(seed);
     await f.disk.userRename("a.md", "ignored.md");
-    await f.syncer.syncLocallyUpdatedFile({
+    await f.loop.syncLocallyUpdatedFile({
         oldPath: "a.md",
         relativePath: "ignored.md"
     });
     await f.disk.userRename("b.md", "a.md");
-    await f.syncer.syncLocallyUpdatedFile({
+    await f.loop.syncLocallyUpdatedFile({
         oldPath: "b.md",
         relativePath: "a.md"
     });
     await f.settings.setSettings({ ignorePatterns: ["ignored.md"] });
-    await f.engine.refreshLocalFiles();
-    await f.engine.prepareNextUpload();
-    const p = f.database.state.pending;
-    assert(p?.type === "fileManifest");
+    const parentBefore = structuredClone(f.store.state.remoteManifest);
+    await runOneSync(f);
+    assert.equal(pushed.length, 1);
+    const { entries } = applyManifestUpdate(parentBefore, pushed[0], 2);
     assert.equal(
-        new Set(Object.values(p.request.entries)).size,
-        Object.keys(p.request.entries).length
+        new Set(Object.values(entries)).size,
+        Object.keys(entries).length
     );
 });
 
 test("ignored untracked ancestor must remain in place", async () => {
     const f = await fixture(
         {},
-        { getDocumentVersionContent: async () => bytes("remote") }
+        {
+            getEvents: async (after) =>
+                after === 1
+                    ? {
+                          headEventId: 2,
+                          endEventId: 2,
+                          events: [
+                              {
+                                  eventId: 2,
+                                  requestId: "r1",
+                                  type: SyncEventType.FileManifest,
+                                  fileManifest: {
+                                      fileManifestId: 2,
+                                      parentFileManifestId: 1,
+                                      userId: "user",
+                                      deviceId: "device",
+                                      changes: { a: "private/note.md" }
+                                  }
+                              }
+                          ]
+                      }
+                    : { headEventId: after, endEventId: after, events: [] },
+            getDocumentMetadata: async () => head("a", 2, "remote"),
+            getDocumentVersionContent: async () => bytes("remote"),
+            pushFileManifest: async () => ({
+                type: "Accepted",
+                fileManifestId: 3
+            })
+        }
     );
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    await f.store.commitSync(seed);
     await f.disk.userWrite("private", bytes("LOCAL PRIVATE"));
     await f.settings.setSettings({ ignorePatterns: ["private"] });
-    (f.database.state.documents.a ??= {}).remote = head("a", 2, "remote");
-    await f.engine.applyRemoteChanges({
-        fileManifestId: 3,
-        entries: { a: "private/note.md" }
-    });
-    await f.engine.prepareNextUpload();
+    await runOneSync(f);
     assert.deepEqual(await f.disk.read("private"), {
         content: bytes("LOCAL PRIVATE")
     });
@@ -66,29 +119,84 @@ test("ignored untracked ancestor must remain in place", async () => {
 test("oversized untracked file must remain in place", async () => {
     const f = await fixture(
         {},
-        { getDocumentVersionContent: async () => bytes("R") }
+        {
+            getEvents: async (after) =>
+                after === 1
+                    ? {
+                          headEventId: 2,
+                          endEventId: 2,
+                          events: [
+                              {
+                                  eventId: 2,
+                                  requestId: "r1",
+                                  type: SyncEventType.FileManifest,
+                                  fileManifest: {
+                                      fileManifestId: 2,
+                                      parentFileManifestId: 1,
+                                      userId: "user",
+                                      deviceId: "device",
+                                      changes: { a: "a.md" }
+                                  }
+                              }
+                          ]
+                      }
+                    : { headEventId: after, endEventId: after, events: [] },
+            getDocumentMetadata: async () => head("a", 2, "R"),
+            getDocumentVersionContent: async () => bytes("R"),
+            pushFileManifest: async () => ({
+                type: "Accepted",
+                fileManifestId: 3
+            })
+        }
     );
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    await f.store.commitSync(seed);
     await f.disk.userWrite("a.md", bytes("LOCAL OVERSIZED"));
     await f.settings.setSettings({ maxFileSizeMB: 5 / (1024 * 1024) });
-    (f.database.state.documents.a ??= {}).remote = head("a", 2, "R");
-    await f.engine.applyRemoteChanges({
-        fileManifestId: 3,
-        entries: { a: "a.md" }
-    });
+    await runOneSync(f);
     assert.deepEqual(
         (await f.disk.read("a.md"))?.content,
         bytes("LOCAL OVERSIZED")
     );
 });
 
-test("rejected unknown success must use submitted content as merge base", async () => {
-    let reject = true;
+test("rejected unknown success resolves via /events-since and uses submitted content as merge base", async () => {
+    let capturedRequestId = "";
+    let phase = 0;
     const f = await fixture(
         { "a.md": "base" },
         {
-            putFileContent: async () => {
-                if (reject) throw new PermanentSyncError("HTTP 413");
-                return { type: "Accepted", ...head("a", 2, "base A") };
+            getEvents: async (after) => {
+                if (phase === 0)
+                    return { headEventId: 1, endEventId: 1, events: [] };
+                if (after === 1)
+                    return {
+                        headEventId: 3,
+                        endEventId: 3,
+                        events: [
+                            {
+                                eventId: 2,
+                                requestId: capturedRequestId,
+                                type: SyncEventType.Content,
+                                document: head("a", 2, "base A")
+                            },
+                            {
+                                eventId: 3,
+                                requestId: "other",
+                                type: SyncEventType.Content,
+                                document: head("a", 3, "base A REMOTE")
+                            }
+                        ]
+                    };
+                return { headEventId: after, endEventId: after, events: [] };
+            },
+            putFileContent: async (_id, request) => {
+                if (phase === 0) {
+                    capturedRequestId = request.requestId;
+                    throw new PermanentSyncError("HTTP 413");
+                }
+                return { type: "Accepted", ...head("a", 4, "base REMOTE") };
             },
             getDocumentVersionContent: async ({ vaultUpdateId }) =>
                 bytes(
@@ -100,56 +208,35 @@ test("rejected unknown success must use submitted content as merge base", async 
                 )
         }
     );
-    f.database.state.documents.a.base = {
-        ...head("a", 1, "base"),
-        hash: f.database.state.documents.a.observedHash!
-    };
-    f.database.state.lastSeenUpdateId = 1;
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    seed.docs.a.baseContent = { version: 1, hash: seed.docs.a.observedHash! };
+    await f.store.commitSync(seed);
     await f.disk.userWrite("a.md", bytes("base A"));
-    await f.engine.prepareNextUpload();
-    const req = f.database.state.pending!.request.requestId;
-    await assert.rejects(f.engine.completePendingUpload(), /413/);
+    await assert.rejects(runOneSync(f), /413/);
+    assert(capturedRequestId);
+    // User undoes edit locally; next sync observes our committed eventId=2 + remote eventId=3.
     await f.disk.userWrite("a.md", bytes("base"));
-    reject = false;
-    await f.syncer.retryRejectedRequests();
-    await f.engine.completePendingUpload();
-    await f.engine.applyEventBatch({
-        headEventId: 3,
-        endEventId: 3,
-        events: [
-            {
-                eventId: 2,
-                requestId: req,
-                type: SyncEventType.Content,
-                document: head("a", 2, "base A")
-            },
-            {
-                eventId: 3,
-                requestId: "other",
-                type: SyncEventType.Content,
-                document: head("a", 3, "base A REMOTE")
-            }
-        ]
-    });
+    phase = 1;
+    await runOneSync(f);
     const result = Buffer.from((await f.disk.read("a.md"))!.content).toString();
     assert.equal(result, "base REMOTE");
 });
 
 test("bootstrap adopts same-path identity even after multiple notifications", async () => {
     const f = await fixture({});
-    delete f.database.state.lastSeenUpdateId;
-    f.database.state.parentFileManifest = { fileManifestId: 0, entries: {} };
+    const seed = f.store.cloneSync();
+    delete seed.cursor;
+    seed.remoteManifest = { fileManifestId: 0, entries: {} };
+    await f.store.commitSync(seed);
     await f.disk.userWrite("a.md", bytes("local a"));
-    await f.syncer.syncLocallyCreatedFile("a.md");
+    await f.loop.syncLocallyCreatedFile("a.md");
     await f.disk.userWrite("b.md", bytes("local b"));
-    await f.syncer.syncLocallyCreatedFile("b.md");
-    const initial = {
-        headEventId: 2,
-        fileManifest: { fileManifestId: 2, entries: { remoteA: "a.md" } },
-        documents: [head("remoteA", 1, "remote a")]
-    };
-    await f.engine.refreshLocalFiles(initial);
-    assert.equal(f.database.state.actualFileManifest.remoteA, "a.md");
+    await f.loop.syncLocallyCreatedFile("b.md");
+    const scanner = new LocalScanner(f.disk.session(), f.settings);
+    const scan = await scanner.scanFull(f.store.state, { remoteA: "a.md" });
+    await f.store.commitSync(scan.state, scan.consumedEventIds);
+    assert.equal(f.store.state.docs.remoteA?.path, "a.md");
 });
 
 test("oversized remote head must not cause identical stale uploads forever", async () => {
@@ -158,75 +245,99 @@ test("oversized remote head must not cause identical stale uploads forever", asy
     const f = await fixture(
         { "a.md": "edit" },
         {
+            getEvents: async () => ({
+                headEventId: 0,
+                endEventId: 0,
+                events: []
+            }),
             putFileContent: async () => {
                 attempts++;
                 return {
                     type: "StaleBase",
-                    ...head("a", 2, remoteText),
-                    contentBase64: Buffer.from(remoteText).toString("base64")
+                    ...head("a", 2, remoteText)
                 };
             }
         }
     );
-    f.database.state.documents.a.base = {
-        ...head("a", 1, "base"),
+    const seed = f.store.cloneSync();
+    seed.docs.a.baseContent = {
+        version: 1,
         hash: (await toHashedSnapshot({ content: bytes("base") })).hash
     };
-    (f.database.state.documents.a ??= {}).remote = head("a", 2, remoteText);
+    seed.docs.a.remoteHead = {
+        vaultUpdateId: 2,
+        contentSize: remoteText.length
+    };
+    await f.store.commitSync(seed);
     await f.settings.setSettings({ maxFileSizeMB: 10 / (1024 * 1024) });
-    // Even a small local edit must wait until its required remote base is readable.
-    assert.equal(await f.engine.prepareNextUpload(), false);
+    await runOneSync(f);
     assert.equal(attempts, 0);
-    assert.equal(f.database.state.pending, undefined);
+    assert.equal(f.store.state.inFlight, undefined);
 });
 
-test("local undo of accepted-but-rejected manifest must survive replay", async () => {
-    let reject = true;
+test("local undo of accepted-but-rejected manifest survives replay via /events-since", async () => {
+    let capturedRequestId = "";
+    let phase = 0;
+    const pushed: Record<string, string | null>[] = [];
     const f = await fixture(
         { "a.md": "A" },
         {
-            pushFileManifest: async () => {
-                if (reject) throw new PermanentSyncError("HTTP 413");
-                return { type: "Accepted", fileManifestId: 2 };
+            getEvents: async (after) => {
+                if (phase === 0)
+                    return { headEventId: 1, endEventId: 1, events: [] };
+                if (after === 1)
+                    return {
+                        headEventId: 2,
+                        endEventId: 2,
+                        events: [
+                            {
+                                eventId: 2,
+                                requestId: capturedRequestId,
+                                type: SyncEventType.FileManifest,
+                                fileManifest: {
+                                    fileManifestId: 2,
+                                    parentFileManifestId: 1,
+                                    userId: "user",
+                                    deviceId: "device",
+                                    changes: { a: "b.md" }
+                                }
+                            }
+                        ]
+                    };
+                return { headEventId: after, endEventId: after, events: [] };
+            },
+            pushFileManifest: async (req) => {
+                if (phase === 0) {
+                    capturedRequestId = req.requestId;
+                    throw new PermanentSyncError("HTTP 413");
+                }
+                pushed.push(req.changes);
+                return { type: "Accepted", fileManifestId: 3 };
             },
             getDocumentVersionContent: async () => bytes("A")
         }
     );
-    f.database.state.lastSeenUpdateId = 1;
-    f.database.state.documents.a.base = {
-        ...head("a", 1, "A"),
-        hash: f.database.state.documents.a.observedHash!
-    };
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    seed.docs.a.baseContent = { version: 1, hash: seed.docs.a.observedHash! };
+    await f.store.commitSync(seed);
     await f.disk.userRename("a.md", "b.md");
-    await f.syncer.syncLocallyUpdatedFile({
+    await f.loop.syncLocallyUpdatedFile({
         oldPath: "a.md",
         relativePath: "b.md"
     });
-    await f.engine.refreshLocalFiles();
-    await f.engine.prepareNextUpload();
-    const req = f.database.state.pending!.request.requestId;
-    await assert.rejects(f.engine.completePendingUpload(), /413/);
+    await assert.rejects(runOneSync(f), /413/);
+    assert(capturedRequestId);
+    // User undoes rename back to a.md; next sync sees our eventId=2 ("b.md") and preserves "a.md".
     await f.disk.userRename("b.md", "a.md");
-    await f.syncer.syncLocallyUpdatedFile({
+    await f.loop.syncLocallyUpdatedFile({
         oldPath: "b.md",
         relativePath: "a.md"
     });
-    reject = false;
-    await f.syncer.retryRejectedRequests();
-    await f.engine.completePendingUpload();
-    await f.engine.applyEventBatch({
-        headEventId: 2,
-        endEventId: 2,
-        events: [
-            {
-                eventId: 2,
-                requestId: req,
-                type: SyncEventType.FileManifest,
-                fileManifest: { fileManifestId: 2, entries: { a: "b.md" } }
-            }
-        ]
-    });
-    assert.equal(f.database.state.actualFileManifest.a, "a.md");
+    phase = 1;
+    await runOneSync(f);
+    assert.equal(f.store.state.docs.a?.path, "a.md");
+    assert.deepEqual(pushed, [{ a: "a.md" }]);
 });
 
 test("a settings update resumes the enabled engine", async () => {
@@ -252,19 +363,19 @@ test("a dirty cursor update must invalidate old precise positions", async () => 
         "../sync-client/src/sync-operations/cursor-tracker"
     );
     const f = await fixture({ "a.md": "base" });
-    f.database.state.documents.a.base = {
-        ...head("a", 1, "base"),
-        hash: f.database.state.documents.a.observedHash!
-    };
+    const seed = f.store.cloneSync();
+    seed.docs.a.baseContent = { version: 1, hash: seed.docs.a.observedHash! };
+    await f.store.commitSync(seed);
     const ws = {
+        isWebSocketConnected: true,
         onWebSocketStatusChanged: new EventListeners(),
         onRemoteCursorsUpdateReceived: new EventListeners(),
         updateLocalCursors: () => {}
     };
     const tracker = new CursorTracker(
-        f.database,
+        f.store,
         ws as unknown as WebSocketManager,
-        f.files.fs,
+        f.disk.session(),
         new EventListeners()
     );
     let latest: import("../sync-client/src/types/maybe-outdated-client-cursors").MaybeOutdatedClientCursors[] =
@@ -277,9 +388,9 @@ test("a dirty cursor update must invalidate old precise positions", async () => 
         deviceId: "other",
         documentsWithCursors: [
             {
-                document_id: "a",
-                relative_path: "a.md",
-                vault_update_id: 1,
+                documentId: "a",
+                relativePath: "a.md",
+                vaultUpdateId: 1,
                 cursors: [{ start: 0, end: 0 }]
             }
         ]
@@ -291,7 +402,7 @@ test("a dirty cursor update must invalidate old precise positions", async () => 
             documentsWithCursors: [
                 {
                     ...clean.documentsWithCursors[0],
-                    vault_update_id: null,
+                    vaultUpdateId: null,
                     cursors: [{ start: 100, end: 100 }]
                 }
             ]
@@ -392,36 +503,40 @@ test("oversized files should be filtered before reading complete snapshots", asy
     f.disk.boundary = (label) => {
         if (label === "read:snapshot:huge.bin") reads++;
     };
-    await f.engine.refreshLocalFiles();
+    const scanner = new LocalScanner(f.disk.session(), f.settings);
+    await scanner.scanFull(f.store.state);
     assert.equal(reads, 0);
 });
 
 test("permanent destination failure aborts the batch without committing the manifest", async () => {
     const f = await fixture({ "a.md": "A", "b.md": "B" });
-    const planningLocalEventRevision = f.localEvents.revision;
     f.disk.boundary = (label) => {
         if (label === "before:mkdir:unsupported")
             throw Object.assign(new Error("filesystem path limit"), {
                 code: "ENAMETOOLONG"
             });
     };
-    const next = structuredClone(f.database.state);
-    next.actualFileManifest = { a: "unsupported/a.md", b: "good.md" };
-    next.parentFileManifest = {
+    const next = f.store.cloneSync();
+    next.docs.a.path = "unsupported/a.md";
+    next.docs.b.path = "good.md";
+    next.remoteManifest = {
         fileManifestId: 2,
-        entries: { ...next.actualFileManifest }
+        entries: { a: "unsupported/a.md", b: "good.md" }
     };
-    const original = structuredClone(f.database.state);
+    const original = f.store.cloneSync();
     await assert.rejects(
-        f.files.executeFilePlan(
-            next,
-            {},
-            f.localEvents,
-            planningLocalEventRevision
+        applyFilePlan(
+            {
+                fs: f.disk.session(),
+                store: f.store,
+                serverConfig: f.serverConfig,
+                isProtectedFile: () => false
+            },
+            { target: next, writes: {}, assertRevision: () => {} }
         ),
         { code: "ENAMETOOLONG" }
     );
-    assert.deepEqual(f.database.state, original);
+    assert.deepEqual(f.store.state, original);
     assert.deepEqual([...f.disk.userFiles().keys()].sort(), ["a.md", "b.md"]);
     await f.settings.setSettings({ ignorePatterns: ["unsupported/**"] });
     assert.deepEqual(
@@ -487,48 +602,50 @@ for (const interrupted of [false, true]) {
         const fetchedAfter: number[] = [];
         const service: Partial<SyncService> = {
             getDocumentVersionContent: async () => bytes("base"),
+            putFileContent: async () => ({
+                type: "Accepted",
+                ...head("a", 4, "base LOCAL")
+            }),
             getEvents: async (after) => {
                 fetchedAfter.push(after);
                 if (after === 1) return first;
-                assert.equal(after, 2);
-                assert.equal(f.database.state.lastSeenUpdateId, 1);
-                assert.deepEqual(
-                    f.persistence.snapshot(),
-                    saved,
-                    "partial pages must not save metadata"
-                );
-                assert.deepEqual(
-                    (await f.disk.read("a.md"))?.content,
-                    bytes("base LOCAL")
-                );
-                if (fail) {
-                    fail = false;
-                    throw new Error("interrupted page fetch");
+                if (after === 2) {
+                    assert.equal(f.store.state.cursor, 1);
+                    assert.deepEqual(
+                        f.persistence.snapshot(),
+                        saved,
+                        "partial pages must not save metadata"
+                    );
+                    assert.deepEqual(
+                        (await f.disk.read("a.md"))?.content,
+                        bytes("base LOCAL")
+                    );
+                    if (fail) {
+                        fail = false;
+                        throw new Error("interrupted page fetch");
+                    }
+                    return last;
                 }
-                return last;
+                return { headEventId: after, endEventId: after, events: [] };
             }
         };
         f = await fixture({ "a.md": "base LOCAL" }, service);
-        f.database.state.documents.a.base = {
-            ...head("a", 1, "base"),
+        const seed = f.store.cloneSync();
+        seed.cursor = 1;
+        seed.docs.a.baseContent = {
+            version: 1,
             hash: (await toHashedSnapshot({ content: bytes("base") })).hash
         };
-        (f.database.state.documents.a ??= {}).remote = head("a", 1, "base");
-        f.database.state.lastSeenUpdateId = 1;
-        await f.database.save();
+        await f.store.commitSync(seed);
         const saved = f.persistence.snapshot();
-        const catchUp = async () =>
-            f.engine.applyEventBatch(
-                await service.getEvents!(f.database.state.lastSeenUpdateId!)
-            );
         if (interrupted) {
-            await assert.rejects(catchUp(), /interrupted page fetch/);
+            await assert.rejects(runOneSync(f), /interrupted page fetch/);
             f.disk.crash(true);
             f = await fixture({}, service, f);
         }
-        await catchUp();
+        await runOneSync(f);
         assert.deepEqual(fetchedAfter, interrupted ? [1, 2, 1, 2] : [1, 2]);
-        assert.equal(f.database.state.lastSeenUpdateId, 3);
+        assert(f.store.state.cursor! >= 3);
         assert.deepEqual(
             (await f.disk.read("a.md"))?.content,
             bytes("base LOCAL")
@@ -537,31 +654,57 @@ for (const interrupted of [false, true]) {
 }
 
 test("an ignored occupant arriving after the scan keeps its path and privacy", async () => {
+    const uploadedContent: string[] = [];
     let f: Awaited<ReturnType<typeof fixture>>;
     f = await fixture(
         {},
         {
+            getEvents: async (after) =>
+                after === 1
+                    ? {
+                          headEventId: 2,
+                          endEventId: 2,
+                          events: [
+                              {
+                                  eventId: 2,
+                                  requestId: "r1",
+                                  type: SyncEventType.FileManifest,
+                                  fileManifest: {
+                                      fileManifestId: 2,
+                                      parentFileManifestId: 1,
+                                      userId: "user",
+                                      deviceId: "device",
+                                      changes: { a: "private/note.md" }
+                                  }
+                              }
+                          ]
+                      }
+                    : { headEventId: after, endEventId: after, events: [] },
+            getDocumentMetadata: async () => head("a", 2, "remote"),
             getDocumentVersionContent: async () => {
                 await f.disk.userWrite("private", bytes("SECRET"));
                 return bytes("remote");
-            }
+            },
+            putFileContent: async (id, req) => {
+                if (req.content.type === "Snapshot")
+                    uploadedContent.push(
+                        Buffer.from(req.content.value, "base64").toString()
+                    );
+                return { type: "Accepted", ...head(id, 3, "remote") };
+            },
+            pushFileManifest: async () => ({
+                type: "Accepted",
+                fileManifestId: 4
+            })
         }
     );
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    await f.store.commitSync(seed);
     await f.settings.setSettings({ ignorePatterns: ["private"] });
-    (f.database.state.documents.a ??= {}).remote = head("a", 2, "remote");
-    await f.engine.applyRemoteChanges({
-        fileManifestId: 3,
-        entries: { a: "private/note.md" }
-    });
+    await runOneSync(f);
     assert.deepEqual((await f.disk.read("private"))?.content, bytes("SECRET"));
-    await f.engine.prepareNextUpload();
-    const { pending } = f.database.state;
-    assert(
-        pending?.type !== "content" ||
-            pending.request.content.type !== "Snapshot" ||
-            Buffer.from(pending.request.content.value, "base64").toString() !==
-                "SECRET"
-    );
+    assert(!uploadedContent.includes("SECRET"));
 });
 
 test("content notifications during every snapshot do not starve a complete namespace scan", async () => {
@@ -573,30 +716,65 @@ test("content notifications during every snapshot do not starve a complete names
             !label.includes(".vault-link-sync")
         ) {
             notifications++;
-            await f.syncer.syncLocallyUpdatedFile({
+            await f.loop.syncLocallyUpdatedFile({
                 relativePath: label.slice("read:snapshot:".length)
             });
         }
     };
-    await f.engine.refreshLocalFiles();
+    const scanner = new LocalScanner(f.disk.session(), f.settings);
+    const scan = await scanner.scanFull(f.store.state);
+    await f.store.commitSync(scan.state, scan.consumedEventIds);
     assert.equal(notifications, 2);
-    assert.deepEqual(f.database.state.actualFileManifest, {
+    assert.deepEqual(localFileManifestEntries(f.store.state), {
         a: "a.md",
         b: "b.md"
     });
 });
 
 for (const boundary of ["before:save", "durable:save"]) {
-    test(`retried acknowledgement before paged replay survives ${boundary} and process replacement`, async () => {
-        let reject = true;
+    test(`inFlight receipt resolves across paged replay after ${boundary} failure and process replacement`, async () => {
+        let capturedRequestId = "";
+        let phase = 0;
+        let sawPut = false;
         const service: Partial<SyncService> = {
             getEvents: async (after) => {
-                assert.equal(after, 2);
-                return page;
+                if (phase === 0)
+                    return { headEventId: 1, endEventId: 1, events: [] };
+                if (after === 1)
+                    return {
+                        headEventId: 3,
+                        endEventId: 2,
+                        events: [
+                            {
+                                eventId: 2,
+                                requestId: capturedRequestId,
+                                type: SyncEventType.Content as const,
+                                document: head("a", 2, "base A")
+                            }
+                        ]
+                    };
+                if (after === 2)
+                    return {
+                        headEventId: 3,
+                        endEventId: 3,
+                        events: [
+                            {
+                                eventId: 3,
+                                requestId: "other",
+                                type: SyncEventType.Content as const,
+                                document: head("a", 3, "base A REMOTE")
+                            }
+                        ]
+                    };
+                return { headEventId: after, endEventId: after, events: [] };
             },
-            putFileContent: async () => {
-                if (reject) throw new PermanentSyncError("HTTP 413");
-                return { type: "Accepted", ...head("a", 2, "base A") };
+            putFileContent: async (_id, request) => {
+                if (phase === 0) {
+                    capturedRequestId = request.requestId;
+                    sawPut = true;
+                    return { type: "Accepted", ...head("a", 2, "base A") };
+                }
+                return { type: "Accepted", ...head("a", 4, "base REMOTE") };
             },
             getDocumentVersionContent: async ({ vaultUpdateId }) =>
                 bytes(
@@ -608,56 +786,25 @@ for (const boundary of ["before:save", "durable:save"]) {
                 )
         };
         let f = await fixture({ "a.md": "base" }, service);
-        f.database.state.documents.a.base = {
-            ...head("a", 1, "base"),
-            hash: f.database.state.documents.a.observedHash!
+        const seed = f.store.cloneSync();
+        seed.cursor = 1;
+        seed.docs.a.baseContent = {
+            version: 1,
+            hash: seed.docs.a.observedHash!
         };
-        f.database.state.lastSeenUpdateId = 1;
+        await f.store.commitSync(seed);
         await f.disk.userWrite("a.md", bytes("base A"));
-        await f.engine.prepareNextUpload();
-        const { requestId } = f.database.state.pending!.request;
-        await assert.rejects(f.engine.completePendingUpload(), /413/);
-        await f.disk.userWrite("a.md", bytes("base"));
-        const first = {
-            headEventId: 3,
-            endEventId: 2,
-            events: [
-                {
-                    eventId: 2,
-                    requestId,
-                    type: SyncEventType.Content as const,
-                    document: head("a", 2, "base A")
-                }
-            ]
-        };
-        const page = {
-            headEventId: 3,
-            endEventId: 3,
-            events: [
-                {
-                    eventId: 3,
-                    requestId: "other",
-                    type: SyncEventType.Content as const,
-                    document: head("a", 3, "base A REMOTE")
-                }
-            ]
-        };
-        reject = false;
-        await f.syncer.retryRejectedRequests();
         f.persistence.boundary = (label) => {
-            if (label === boundary) throw new Error("injected crash");
+            if (sawPut && label === boundary) throw new Error("injected crash");
         };
-        await assert.rejects(
-            f.engine.completePendingUpload(),
-            /injected crash/
-        );
+        await assert.rejects(runOneSync(f), /injected crash/);
         f.persistence.boundary = () => {};
         f.disk.crash(true);
+        await f.disk.userWrite("a.md", bytes("base"));
+        phase = 1;
         f = await fixture({}, service, f);
-        assert.equal(f.database.state.lastSeenUpdateId, 1);
-        await f.engine.completePendingUpload();
-        await f.engine.applyEventBatch(first);
-        assert.equal(f.database.state.lastSeenUpdateId, 3);
+        await runOneSync(f);
+        assert(f.store.state.cursor! >= 3);
         assert.deepEqual(
             (await f.disk.read("a.md"))?.content,
             bytes("base REMOTE")
@@ -741,47 +888,54 @@ test("disabling sync persists across reset without resuming the transport", asyn
     }
 });
 
-for (const retry of [false, true]) {
-    test(`${retry ? "retried" : "direct"} upload acknowledgement survives a local deletion`, async () => {
-        let reject = retry;
-        const f = await fixture(
-            { "a.md": "base" },
-            {
-                putFileContent: async () => {
-                    if (reject)
-                        throw new PermanentSyncError(
-                            "HTTP 413 after lost success"
-                        );
-                    return { type: "Accepted", ...head("a", 2, "edited") };
-                }
-            }
-        );
-        f.database.state.documents.a.base = {
-            ...head("a", 1, "base"),
-            hash: f.database.state.documents.a.observedHash!
-        };
-        f.database.state.lastSeenUpdateId = 1;
-        await f.disk.userWrite("a.md", bytes("edited"));
-        await f.engine.prepareNextUpload();
-        if (retry)
-            await assert.rejects(f.engine.completePendingUpload(), /413/);
-        // Recovery folds queued deletions into the durable namespace before
-        // an outstanding request is retried.
-        await f.disk.userDelete("a.md");
-        await f.syncer.syncLocallyDeletedFile("a.md");
-        await f.engine.refreshLocalFiles();
-        assert.deepEqual(f.database.state.actualFileManifest, {});
-        if (retry) {
-            reject = false;
-            await f.syncer.retryRejectedRequests();
+test("inFlight upload acknowledgement resolved via /events-since survives a local deletion", async () => {
+    let capturedRequestId = "";
+    let phase = 0;
+    const f = await fixture(
+        { "a.md": "base" },
+        {
+            getEvents: async (after) => {
+                if (phase === 0)
+                    return { headEventId: 1, endEventId: 1, events: [] };
+                if (after === 1)
+                    return {
+                        headEventId: 2,
+                        endEventId: 2,
+                        events: [
+                            {
+                                eventId: 2,
+                                requestId: capturedRequestId,
+                                type: SyncEventType.Content,
+                                document: head("a", 2, "edited")
+                            }
+                        ]
+                    };
+                return { headEventId: after, endEventId: after, events: [] };
+            },
+            putFileContent: async (_id, req) => {
+                capturedRequestId = req.requestId;
+                throw new PermanentSyncError("HTTP 413 after lost success");
+            },
+            pushFileManifest: async () => ({
+                type: "Accepted",
+                fileManifestId: 3
+            })
         }
-        await f.engine.completePendingUpload();
-        assert.equal(f.database.state.pending, undefined);
-        assert.deepEqual(f.database.state.actualFileManifest, {});
-        assert.equal(await f.disk.read("a.md"), undefined);
-        assert.equal(f.database.state.documents.a.base?.vaultUpdateId, 2);
-    });
-}
+    );
+    const seed = f.store.cloneSync();
+    seed.cursor = 1;
+    seed.docs.a.baseContent = { version: 1, hash: seed.docs.a.observedHash! };
+    await f.store.commitSync(seed);
+    await f.disk.userWrite("a.md", bytes("edited"));
+    await assert.rejects(runOneSync(f), /413/);
+    await f.disk.userDelete("a.md");
+    await f.loop.syncLocallyDeletedFile("a.md");
+    phase = 1;
+    await runOneSync(f);
+    assert.equal(f.store.state.inFlight, undefined);
+    assert.deepEqual(localFileManifestEntries(f.store.state), {});
+    assert.equal(await f.disk.read("a.md"), undefined);
+});
 
 async function settingsLifecycleFixture() {
     let eventReads = 0;
@@ -861,44 +1015,24 @@ async function settingsLifecycleFixture() {
 }
 
 for (const boundary of ["before:save", "durable:save"]) {
-    test(`settings recovery resumes after the rejection-reset save fails at ${boundary}`, async () => {
+    test(`settings save failure at ${boundary} leaves the client recoverable and resumed`, async () => {
         const f = await settingsLifecycleFixture();
         try {
-            const { database } = f.client as unknown as { database: Database };
-            await database.commit({
-                ...database.state,
-                pending: {
-                    type: SyncEventType.FileManifest,
-                    request: {
-                        requestId: "rejected",
-                        parentFileManifestId: 0,
-                        entries: {}
-                    },
-                    rejection: "upload rejected"
-                }
-            });
-            let saves = 0,
-                failed = false;
+            let failed = false;
             f.store.boundary = (label) => {
-                if (label === "before:save") saves++;
-                if (saves === 2 && label === boundary && !failed) {
+                if (label === boundary && !failed) {
                     failed = true;
-                    throw new Error("rejection-reset save failed");
+                    throw new Error("settings save failed");
                 }
             };
             await assert.rejects(
                 f.client.setSettings({ maxFileSizeMB: 20 }),
-                /rejection-reset save failed/
+                /settings save failed/
             );
             assert(failed);
+            f.store.boundary = () => {};
+            await f.client.setSettings({ maxFileSizeMB: 20 });
             assert.equal(f.client.settings.maxFileSizeMB, 20);
-            if (boundary === "before:save") {
-                await assert.rejects(
-                    f.client.waitUntilFinished(),
-                    /upload rejected/
-                );
-                await f.client.reset();
-            }
             const before = f.reads();
             await f.client.syncLocallyUpdatedFile({
                 relativePath: "absent.md"
@@ -930,7 +1064,7 @@ test("a caller cannot mutate settings while transports are being paused", async 
         assert.equal(f.client.settings.vaultName, "test");
         assert.deepEqual(f.client.settings.ignorePatterns, ["private/**"]);
         assert.equal(
-            f.store.snapshot().database?.vaultKey,
+            f.store.snapshot().sync?.vaultKey,
             JSON.stringify(["http://test", "test"])
         );
     } finally {

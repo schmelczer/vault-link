@@ -13,7 +13,9 @@ import {
 } from "../../src/utils/portable-path";
 
 test("a small deeply nested manifest fits within a bounded validation heap", () => {
-    const source = pathToFileURL(resolve(__dirname, "../../src/utils/portable-path.ts")).href;
+    const source = pathToFileURL(
+        resolve(__dirname, "../../src/utils/portable-path.ts")
+    ).href;
     const result = spawnSync(
         process.execPath,
         [
@@ -64,6 +66,11 @@ test("conflict allocation renames the first colliding component deterministicall
             wanted: "Straße/a.md",
             occupied: ["STRASSE/b.md"],
             expected: "Straße (conflict new)/a.md"
+        },
+        {
+            wanted: "Maẞe.md",
+            occupied: ["Maße.md"],
+            expected: "Maẞe (conflict new).md"
         }
     ];
     for (const { wanted, occupied, expected } of cases) {
@@ -77,11 +84,19 @@ test("conflict allocation renames the first colliding component deterministicall
     }
 });
 
+test("allocation accounts for canonically reordered disk spellings", () => {
+    assert.equal(
+        allocatePortablePath("ΆΙ/a.md", "new", ["α\u0345\u0301/b.md"]),
+        "ΆΙ (conflict new)/a.md"
+    );
+});
+
 test("shared directories remain distinct from aliases and file ancestors", () => {
     validatePortablePaths(["Notes/one.md", "Notes/two.md", "Other/one.md"]);
     for (const paths of [
         ["Notes/one.md", "notes/two.md"],
         ["Straße/one.md", "STRASSE/two.md"],
+        ["Maße/one.md", "Maẞe/two.md"],
         ["Notes", "Notes/one.md"],
         ["Notes/one.md", "Notes"],
         ["Notes/one.md", "Notes/one.md"]
@@ -96,7 +111,9 @@ for (const [left, right, aliases] of [
     ["café.md", "cafe\u0301.md", true],
     ["Notes/File.md", "notes/file.MD", true],
     ["Straße.md", "STRASSE.md", true],
+    ["Maße.md", "Maẞe.md", true],
     ["σ.md", "ς.md", true],
+    ["ΐ.md", "Ϊ\u0301.md", true],
     ["İ.md", "i.md", false],
     ["a.md", "b.md", false]
 ] as const) {

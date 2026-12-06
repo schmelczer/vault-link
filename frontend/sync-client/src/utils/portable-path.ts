@@ -1,5 +1,5 @@
 import { ConflictingPathError } from "../errors/errors";
-import type { DocumentId, RelativePath } from "../persistence/database";
+import type { DocumentId, RelativePath } from "../persistence/store";
 
 export const INTERNAL_DIRECTORY = ".vault-link-sync";
 const MAX_COMPONENT_BYTES = 255;
@@ -35,19 +35,22 @@ export function findPathWithSameSpelling(
 export const isInternalPath = (path: RelativePath): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
 
-export function validatePortablePaths(paths: Iterable<RelativePath>): void {
+export function validatePortablePaths(
+    paths: Iterable<RelativePath>,
+    directories: Iterable<RelativePath> = []
+): void {
     const nodes = new Map<
         string,
         { id: number; spelling: string; file: boolean }
     >();
-    for (const path of paths) {
+    const insert = (path: string, isFile: boolean): void => {
         validatePath(path);
 
         const parts = path.split("/");
         let parent = 0;
 
         parts.forEach((spelling, index) => {
-            const file = index === parts.length - 1;
+            const file = isFile && index === parts.length - 1;
             const key = `${parent}/${getPathKey(spelling)}`;
             const previous = nodes.get(key);
             if (
@@ -61,6 +64,14 @@ export function validatePortablePaths(paths: Iterable<RelativePath>): void {
             nodes.set(key, node);
             parent = node.id;
         });
+    };
+
+    for (const path of paths) {
+        insert(path, true);
+    }
+
+    for (const path of directories) {
+        insert(path, false);
     }
 }
 
@@ -81,10 +92,10 @@ export function allocatePortablePath(
 
         return getByteLength(portable) > MAX_COMPONENT_BYTES
             ? fitName(
-                portable,
-                ` (conflict ${id})`,
-                index === originals.length - 1
-            )
+                  portable,
+                  ` (conflict ${id})`,
+                  index === originals.length - 1
+              )
             : portable;
     });
 
@@ -93,7 +104,12 @@ export function allocatePortablePath(
     }
 
     const current = [...parts];
-    const occupiedParts = occupied.map((path) => path.split("/"));
+    const occupiedParts = occupied.map((path) =>
+        path.split("/").map((spelling) => ({
+            spelling,
+            key: getPathKey(spelling)
+        }))
+    );
     const suffix = ` (conflict ${id})`;
     const limit = (occupied.length + 1) * (parts.length + 1);
 
@@ -126,9 +142,9 @@ export function allocatePortablePath(
 
 const getByteLength = (value: string): number => encoder.encode(value).length;
 
-// NFC -> uppercase -> NFC matches the server's locale-independent alias rules.
+// Match the server's comparison key. Lowercase first so both ẞ and ß expand to SS.
 const getPathKey = (path: RelativePath): string =>
-    path.normalize("NFC").toUpperCase().normalize("NFC");
+    path.normalize("NFD").toLowerCase().toUpperCase().normalize("NFC");
 
 function validatePath(path: RelativePath): void {
     if (!path || path !== path.normalize("NFC") || isInternalPath(path)) {
@@ -153,15 +169,15 @@ function validatePath(path: RelativePath): void {
 // First aliased component, or the file occupying a shared path prefix.
 function findConflictIndex(
     left: readonly string[],
-    right: readonly string[]
+    right: readonly { spelling: string; key: string }[]
 ): number | undefined {
     const shared = Math.min(left.length, right.length);
     for (let i = 0; i < shared; i++) {
-        if (!arePathAliases(left[i] ?? "", right[i] ?? "")) {
+        if (getPathKey(left[i] ?? "") !== right[i]?.key) {
             return;
         }
 
-        if (left[i] !== right[i]) {
+        if (left[i] !== right[i]?.spelling) {
             return i;
         }
     }

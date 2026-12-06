@@ -10,7 +10,7 @@ test("CLI persistence retains the whole record and reports unreadable metadata",
     const directory = await fs.mkdtemp(
         path.join(tmpdir(), "vaultlink-metadata-")
     );
-    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    t.after(async () => fs.rm(directory, { recursive: true, force: true }));
     const file = path.join(directory, "state.json");
     const store = new ClientPersistence(file, { token: "current-token" });
     assert.deepEqual(await store.load(), {
@@ -18,22 +18,21 @@ test("CLI persistence retains the whole record and reports unreadable metadata",
     });
     const record: StoredClient = {
         settings: { token: "old-token", vaultName: "vault" },
-        database: {
+        sync: {
             vaultKey: "vault",
-            parentFileManifest: { fileManifestId: 0, entries: {} },
-            actualFileManifest: {},
-            documents: {},
-            lastSeenUpdateId: 12
-        },
-        localChanges: [
-            {
-                type: LocalEventType.Delete,
-                path: "removed.md",
-                changeId: "queued"
-            }
-        ],
-        localChangesVaultKey: "vault",
-        historyCheckpoint: { vaultKey: "vault", checkpoint: "12:incarnation" }
+            cursor: 12,
+            historyCheckpoint: "12:incarnation",
+            remoteManifest: { fileManifestId: 0, entries: {} },
+            directories: [],
+            docs: {},
+            pendingEvents: [
+                {
+                    type: LocalEventType.Delete,
+                    path: "removed.md",
+                    changeId: "queued"
+                }
+            ]
+        }
     };
     await store.save(record);
     assert.deepEqual(await store.load(), {
@@ -52,26 +51,38 @@ for (const afterReplacement of [false, true]) {
         const directory = await fs.mkdtemp(
             path.join(tmpdir(), "vaultlink-save-")
         );
-        t.after(() => fs.rm(directory, { recursive: true, force: true }));
+        t.after(async () => fs.rm(directory, { recursive: true, force: true }));
         const store = new ClientPersistence(
             path.join(directory, "state.json"),
             {}
         );
         const old: StoredClient = {
-            historyCheckpoint: { vaultKey: "v", checkpoint: "1:old" }
+            sync: {
+                vaultKey: "v",
+                historyCheckpoint: "1:old",
+                remoteManifest: { fileManifestId: 0, entries: {} },
+                directories: [],
+                docs: {}
+            }
         };
         const next: StoredClient = {
-            ...old,
-            localChanges: [
-                {
-                    type: LocalEventType.Delete,
-                    path: "note.md",
-                    changeId: "new"
-                }
-            ]
+            sync: {
+                vaultKey: "v",
+                historyCheckpoint: "1:old",
+                remoteManifest: { fileManifestId: 0, entries: {} },
+                directories: [],
+                docs: {},
+                pendingEvents: [
+                    {
+                        type: LocalEventType.Delete,
+                        path: "note.md",
+                        changeId: "new"
+                    }
+                ]
+            }
         };
         await store.save(old);
-        const rename = fs.rename;
+        const { rename } = fs;
         t.mock.method(
             fs,
             "rename",

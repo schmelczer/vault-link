@@ -1,9 +1,12 @@
-import { HISTORY_HEADER } from "../../src/consts";
+import { HISTORY_HEADER, HISTORY_MISMATCH_HEADER } from "../../src/consts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Settings } from "../../src/persistence/settings";
 import { Logger } from "../../src/tracing/logger";
-import { SyncResetError } from "../../src/errors/errors";
+import {
+    ServerHistoryChangedError,
+    SyncResetError
+} from "../../src/errors/errors";
 import { SyncService } from "../../src/services/sync-service";
 
 const settings = (): Settings =>
@@ -29,10 +32,7 @@ test("paused sync sends no requests, while connection checks still work", async 
                 { headers: { [HISTORY_HEADER]: "0:empty" } }
             );
         },
-        {
-            get: (): undefined => undefined,
-            save: async (): Promise<void> => undefined
-        }
+        () => undefined
     );
     await assert.rejects(service.getEvents(0), SyncResetError);
     assert.equal(requests, 0);
@@ -46,7 +46,6 @@ test("paused sync sends no requests, while connection checks still work", async 
 test("pause aborts requests and fences late responses from an injected fetch", async (): Promise<void> => {
     const response = Promise.withResolvers<Response>();
     const signals: AbortSignal[] = [];
-    const saved: (string | undefined)[] = [];
     const service = new SyncService(
         "device",
         settings(),
@@ -60,12 +59,7 @@ test("pause aborts requests and fences late responses from an injected fetch", a
                       { headers: { [HISTORY_HEADER]: "0:empty" } }
                   );
         },
-        {
-            get: (): undefined => undefined,
-            save: async (value): Promise<void> => {
-                saved.push(value);
-            }
-        }
+        () => undefined
     );
     service.resume();
     const first = service.getEvents(0);
@@ -79,12 +73,11 @@ test("pause aborts requests and fences late responses from an injected fetch", a
         Response.json({}, { headers: { [HISTORY_HEADER]: "99:abandoned" } })
     );
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(saved, ["0:empty"]);
+    assert.equal(service.historyCheckpoint, "0:empty");
 });
 
 for (const binary of [false, true]) {
     test(`pause interrupts a stalled ${binary ? "binary" : "JSON"} response body`, async (): Promise<void> => {
-        const headersSaved = Promise.withResolvers<undefined>();
         const bodyReady =
             Promise.withResolvers<
                 ReadableStreamDefaultController<Uint8Array>
@@ -101,12 +94,7 @@ for (const binary of [false, true]) {
                     }),
                     { headers: { [HISTORY_HEADER]: "1:head" } }
                 ),
-            {
-                get: (): undefined => undefined,
-                save: async (): Promise<void> => {
-                    headersSaved.resolve(undefined);
-                }
-            }
+            () => undefined
         );
         service.resume();
         const request = binary
@@ -115,57 +103,17 @@ for (const binary of [false, true]) {
                   vaultUpdateId: 1
               })
             : service.getEvents(0);
-        await headersSaved.promise;
+        const body = await bodyReady.promise;
         await new Promise((resolve) => setImmediate(resolve));
         service.pause();
         await assert.rejects(request, SyncResetError);
-        const body = await bodyReady.promise;
         body.enqueue(new TextEncoder().encode("{}"));
         body.close();
     });
 }
 
-test("pause waits for a checkpoint save already in progress", async (): Promise<void> => {
-    const saving = Promise.withResolvers<undefined>();
-    const release = Promise.withResolvers<undefined>();
-    let settled = false;
-    let checkpoint: string | undefined = undefined;
-    const service = new SyncService(
-        "device",
-        settings(),
-        async () =>
-            Response.json(
-                {},
-                {
-                    headers: { [HISTORY_HEADER]: "1:head" }
-                }
-            ),
-        {
-            get: (): string | undefined => checkpoint,
-            save: async (value): Promise<void> => {
-                saving.resolve(undefined);
-                await release.promise;
-                checkpoint = value;
-            }
-        }
-    );
-    service.resume();
-    const request = service.getEvents(0).finally(() => {
-        settled = true;
-    });
-    await saving.promise;
-    service.pause();
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(settled, false);
-    release.resolve(undefined);
-    await assert.rejects(request, SyncResetError);
-    assert.equal(checkpoint, "1:head");
-});
-
-test("history saves only new checkpoints, including a changed token at the same event ID", async (): Promise<void> => {
-    let checkpoint: string | undefined = undefined;
+test("history tracks the newest checkpoint, including a changed token at the same event ID", async (): Promise<void> => {
     let responseCheckpoint = "1:first";
-    const saved: (string | undefined)[] = [];
     const service = new SyncService(
         "device",
         settings(),
@@ -174,15 +122,10 @@ test("history saves only new checkpoints, including a changed token at the same 
                 {},
                 { headers: { [HISTORY_HEADER]: responseCheckpoint } }
             ),
-        {
-            get: (): string | undefined => checkpoint,
-            save: async (value): Promise<void> => {
-                checkpoint = value;
-                saved.push(value);
-            }
-        }
+        () => undefined
     );
     service.resume();
+    const seen: (string | undefined)[] = [];
     for (const value of [
         "1:first",
         "1:first",
@@ -193,9 +136,17 @@ test("history saves only new checkpoints, including a changed token at the same 
     ]) {
         responseCheckpoint = value;
         await service.getEvents(0);
+        seen.push(service.historyCheckpoint);
     }
 
-    assert.deepEqual(saved, ["1:first", "2:next", "2:replacement"]);
+    assert.deepEqual(seen, [
+        "1:first",
+        "1:first",
+        "2:next",
+        "2:next",
+        "2:replacement",
+        "2:replacement"
+    ]);
 });
 
 for (const checkpoint of [undefined, ""]) {
@@ -213,20 +164,44 @@ for (const checkpoint of [undefined, ""]) {
                                 : { [HISTORY_HEADER]: checkpoint }
                     }
                 ),
-            {
-                get: (): undefined => undefined,
-                save: async (): Promise<void> => {
-                    assert.fail("must not save a missing checkpoint");
-                }
-            }
+            () => undefined
         );
         service.resume();
         await assert.rejects(
             service.getEvents(0),
             /Missing server history checkpoint/
         );
+        assert.equal(service.historyCheckpoint, undefined);
     });
 }
+
+test("history recovery retains the server's reason and handles a missing error body", async () => {
+    let body: string | undefined = JSON.stringify({
+        errorType: "ServerHistoryChanged",
+        message:
+            "The requested event cursor 9 is ahead of the vault's latest event 2."
+    });
+    const service = new SyncService(
+        "device",
+        settings(),
+        async () =>
+            new Response(body, {
+                status: 409,
+                headers: { [HISTORY_MISMATCH_HEADER]: "1" }
+            }),
+        () => undefined
+    );
+    service.resume();
+    await assert.rejects(service.getEvents(9), {
+        constructor: ServerHistoryChangedError,
+        message: /cursor 9.*latest event 2/
+    });
+    body = undefined;
+    await assert.rejects(service.getEvents(9), {
+        constructor: ServerHistoryChangedError,
+        message: /fresh vault snapshot/
+    });
+});
 
 test("server configuration uses GET /config even when synchronization is paused", async () => {
     const config = {
@@ -245,12 +220,8 @@ test("server configuration uses GET /config even when synchronization is paused"
             assert.equal(new Headers(init.headers).has(HISTORY_HEADER), false);
             return Response.json(config);
         },
-        {
-            get: (): string => "10:old-history",
-            save: async (): Promise<void> => {
-                assert.fail("Config must not update the sync checkpoint");
-            }
-        }
+        () => "10:old-history"
     );
     assert.deepEqual(await service.getServerConfig(), config);
+    assert.equal(service.historyCheckpoint, "10:old-history");
 });

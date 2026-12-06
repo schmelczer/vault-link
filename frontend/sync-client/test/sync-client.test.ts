@@ -49,7 +49,6 @@ test("destroy during startup metadata work cannot restart the client", async () 
             load: async () => ({
                 settings: {
                     isSyncEnabled: true,
-                    enableTelemetry: false,
                     remoteUri: "http://test"
                 }
             }),

@@ -8,10 +8,9 @@ import {
     copyFileSync,
     openSync,
     readFileSync,
-    rmdirSync,
     unlinkSync,
     writeFileSync,
-    type Stats
+    type BigIntStats
 } from "node:fs";
 import type {
     FileSystemOperations,
@@ -48,15 +47,17 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         relative: string
     ): ReturnType<FileSystemOperations["stat"]> {
         const info = await this.info(await this.resolve(relative));
-        return info
+        if (!info) return undefined;
+        return info.isFile()
             ? {
-                  kind: info.isFile() ? FileKind.File : FileKind.Directory,
-                  size: info.size
+                  kind: FileKind.File,
+                  size: Number(info.size),
+                  fingerprint: `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`
               }
-            : undefined;
-    }
-    public async exists(relative: string): Promise<boolean> {
-        return (await this.stat(relative)) !== undefined;
+            : {
+                  kind: FileKind.Directory,
+                  size: Number(info.size)
+              };
     }
     public async read(relative: string): Promise<FileSnapshot | undefined> {
         const absolute = await this.resolve(relative);
@@ -89,15 +90,21 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             await handle.close();
         }
     }
-    public async listFilesRecursively(root = ""): Promise<string[]> {
+    public async listFilesRecursively(
+        root = "",
+        onDirectory?: (path: string) => void
+    ): Promise<string[]> {
         const result: string[] = [];
         for (const name of await fs.readdir(await this.resolve(root))) {
             const relative = root ? `${root}/${name}` : name;
             const entry = await this.stat(relative);
             assert(entry, `File changed during scan: ${relative}`);
-            if (entry.kind === FileKind.Directory)
-                result.push(...(await this.listFilesRecursively(relative)));
-            else result.push(relative);
+            if (entry.kind === FileKind.Directory) {
+                onDirectory?.(relative);
+                result.push(
+                    ...(await this.listFilesRecursively(relative, onDirectory))
+                );
+            } else result.push(relative);
         }
         return result.sort();
     }
@@ -182,21 +189,23 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         unlinkSync(source);
         this.probes.checkpoint?.(`native:unlinked:${from}->${to}`);
     }
-    public async deleteDirectory(relative: string): Promise<void> {
-        assert(relative, "Cannot prune root");
+    public async removeEmptyDirectory(relative: string): Promise<boolean> {
+        assert(relative, "Cannot remove root");
         const absolute = await this.resolve(relative);
-        const entry = await this.info(absolute);
-        if (!entry) return;
-        assert(entry.isDirectory(), "Cannot delete regular file");
-        for (const child of await fs.readdir(absolute))
-            await this.deleteDirectory(`${relative}/${child}`);
-        rmdirSync(absolute);
+        try {
+            await fs.rmdir(absolute);
+            return true;
+        } catch (error) {
+            if (hasCode(error, "ENOENT")) return true;
+            if (hasCode(error, "ENOTEMPTY", "EEXIST", "ENOTDIR")) return false;
+            throw error;
+        }
     }
     public async deleteFile(relative: string): Promise<void> {
         const absolute = await this.resolve(relative);
         const entry = await this.info(absolute);
         if (!entry) return;
-        assert(entry.isFile() && entry.nlink === 1, "Cannot unlink non-file");
+        assert(entry.isFile() && entry.nlink === 1n, "Cannot unlink non-file");
         try {
             this.probes.checkpoint?.(`native:before-unlink:${relative}`);
             unlinkSync(absolute);
@@ -231,15 +240,15 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             if (entry)
                 assert(
                     entry.isDirectory() ||
-                        (entry.isFile() && entry.nlink === 1),
+                        (entry.isFile() && entry.nlink === 1n),
                     "Symlink, hardlink or special file"
                 );
         }
         return current;
     }
-    private async info(absolute: string): Promise<Stats | undefined> {
+    private async info(absolute: string): Promise<BigIntStats | undefined> {
         try {
-            return await fs.lstat(absolute);
+            return await fs.lstat(absolute, { bigint: true });
         } catch (error) {
             if (hasCode(error, "ENOENT", "ENOTDIR")) return undefined;
             throw error;

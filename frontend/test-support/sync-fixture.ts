@@ -1,11 +1,10 @@
 import {
-    Database,
-    createEmptyDatabase,
-    type StoredDatabase
-} from "../sync-client/src/persistence/database";
+    ClientStore,
+    createEmptySyncState,
+    type SyncState
+} from "../sync-client/src/persistence/store";
 import { Settings } from "../sync-client/src/persistence/settings";
-import { FileApplication } from "../sync-client/src/file-operations/file-application";
-import { Syncer } from "../sync-client/src/sync-operations/syncer";
+import { SyncLoop } from "../sync-client/src/sync-operations/sync-loop";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import { Logger } from "../sync-client/src/tracing/logger";
 import { SyncHistory } from "../sync-client/src/tracing/sync-history";
@@ -15,8 +14,6 @@ import type { ServerConfig } from "../sync-client/src/services/server-config";
 import type { SyncService } from "../sync-client/src/services/sync-service";
 import type { WebSocketManager } from "../sync-client/src/services/websocket-manager";
 import { MemoryDisk, MemoryPersistence } from "./storage";
-import type { LocalEvent } from "../sync-client/src/sync-operations/local-events";
-import { LocalEventJournal } from "../sync-client/src/sync-operations/local-event-journal";
 
 export const bytes = (text: string) => new TextEncoder().encode(text);
 export const head = (id: string, version: number, content: string) => ({
@@ -34,84 +31,73 @@ export async function fixture(
     recovered?: { disk: MemoryDisk; persistence: MemoryPersistence }
 ) {
     const disk = recovered?.disk ?? new MemoryDisk();
-    const initial = recovered
-        ? (recovered.persistence.snapshot().database as StoredDatabase)
-        : createEmptyDatabase("test");
+    const initial: SyncState = recovered
+        ? structuredClone(
+              recovered.persistence.snapshot().sync ??
+                  createEmptySyncState("test")
+          )
+        : createEmptySyncState("test");
     if (!recovered) {
-        initial.lastSeenUpdateId = 0;
+        initial.cursor = 0;
+        const entries: Record<string, string> = {};
         for (const [path, content] of Object.entries(contents)) {
             await disk.userWrite(path, bytes(content));
-            const id = path.split(".")[0];
-            initial.actualFileManifest[id] = path;
-            initial.documents[id] = {
+            const id = path.split(".")[0] ?? path;
+            entries[id] = path;
+            initial.docs[id] = {
+                basePath: path,
+                path,
                 observedHash: (
                     await toHashedSnapshot({ content: bytes(content) })
                 ).hash
             };
         }
-        initial.parentFileManifest = {
+        initial.remoteManifest = {
             fileManifestId: 1,
-            entries: { ...initial.actualFileManifest }
+            entries
         };
     }
     const persistence =
-        recovered?.persistence ?? new MemoryPersistence({ database: initial });
+        recovered?.persistence ?? new MemoryPersistence({ sync: initial });
     const logger = new Logger();
-    const database = new Database(
-        initial,
-        "test",
-        async (next) => persistence.save({ database: next }),
-        async () => (await persistence.load()).database as StoredDatabase
-    );
+    const store = await ClientStore.load(persistence, () => "test");
     const config = {
         getConfig: async () => ({ mergeableFileExtensions: ["md"] }),
         reset: () => {}
     } as unknown as ServerConfig;
-    const settings = new Settings(
-        logger,
-        { syncIntervalMs: 0 },
-        async () => {}
-    );
-    const changes: LocalEvent[] = [];
-    const files = new FileApplication(
-        disk.session(),
-        database,
-        config,
-        undefined,
-        (path, size) => settings.isIgnored(path) || settings.isOversized(size)
-    );
-    const localEvents = new LocalEventJournal(
-        async () => files.readWorkingIdentityState(),
-        () => syncer.requestSync(),
-        { entries: changes, save: async () => {} }
+    const settings = new Settings(logger, { syncIntervalMs: 0 }, async (next) =>
+        store.saveSettings(next)
     );
     const websocket = {
+        isWebSocketConnected: false,
         onWebSocketStatusChanged: new EventListeners(),
         onRemoteVaultUpdateReceived: new EventListeners()
     } as unknown as WebSocketManager;
     const contentCache = new FixedSizeDocumentCache(1024);
-    const syncer: Syncer = new Syncer({
+    const syncService = {
+        historyCheckpoint: undefined,
+        resetHistory: () => {},
+        ...service
+    } as unknown as SyncService;
+    const loop = new SyncLoop({
         logger,
-        database,
+        store,
         settings,
-        service: service as SyncService,
+        service: syncService,
         websocket,
-        files,
+        fs: disk.session(),
         serverConfig: config,
         history: new SyncHistory(logger),
-        contentCache,
-        localEvents
+        contentCache
     });
     return {
         disk,
-        database,
-        files,
+        store,
         settings,
-        syncer,
-        localEvents,
-        engine: syncer.engine,
+        loop,
+        websocket,
         persistence,
-        changes,
-        contentCache
+        contentCache,
+        serverConfig: config
     };
 }

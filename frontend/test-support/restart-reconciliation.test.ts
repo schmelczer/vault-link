@@ -23,7 +23,7 @@ for (const powerLoss of [false, true])
                     const manifest = await f.put("/file-manifest", {
                         requestId: randomUUID(),
                         parentFileManifestId: 0,
-                        entries: { [id]: "note.md" }
+                        changes: { [id]: "note.md" }
                     });
                     if (operation !== "create") {
                         await f.client.start();
@@ -32,7 +32,7 @@ for (const powerLoss of [false, true])
                             await f.put("/file-manifest", {
                                 requestId: randomUUID(),
                                 parentFileManifestId: manifest.fileManifestId,
-                                entries: { [id]: "moved.md" }
+                                changes: { [id]: "moved.md" }
                             });
                         else
                             await f.put(
@@ -97,7 +97,7 @@ for (const powerLoss of [false, true])
                     await f.client.start();
                     const inspectable = {
                         files: () => f.disk.userFiles(),
-                        database: () => f.store.snapshot().database
+                        database: () => f.store.snapshot().sync
                     };
                     const edits = new ContentLedger();
                     edits.add("USER EDIT");
@@ -115,7 +115,7 @@ for (const powerLoss of [false, true])
                         inspectable,
                         {
                             files: () => peerDisk.userFiles(),
-                            database: () => peerStore.snapshot().database
+                            database: () => peerStore.snapshot().sync
                         }
                     ];
                     await assertCanonical(
@@ -174,7 +174,7 @@ for (const operation of ["create", "replace", "move"] as const)
                 const manifest = await f.put("/file-manifest", {
                     requestId: randomUUID(),
                     parentFileManifestId: 0,
-                    entries: { [id]: "note.md" }
+                    changes: { [id]: "note.md" }
                 });
                 if (operation !== "create") {
                     await f.client.start();
@@ -188,7 +188,7 @@ for (const operation of ["create", "replace", "move"] as const)
                         await f.put("/file-manifest", {
                             requestId: randomUUID(),
                             parentFileManifestId: manifest.fileManifestId,
-                            entries: { [id]: "moved.md" }
+                            changes: { [id]: "moved.md" }
                         });
                 }
                 const oldDisk = f.disk.image();
@@ -217,11 +217,11 @@ for (const operation of ["create", "replace", "move"] as const)
                     [
                         {
                             files: () => f.disk.userFiles(),
-                            database: () => f.store.snapshot().database
+                            database: () => f.store.snapshot().sync
                         },
                         {
                             files: () => peerDisk.userFiles(),
-                            database: () => peerStore.snapshot().database
+                            database: () => peerStore.snapshot().sync
                         }
                     ],
                     f.url,

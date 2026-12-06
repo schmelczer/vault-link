@@ -12,24 +12,30 @@ export class MobileFileSystemOperations implements FileSystemOperations {
 
     public async stat(path: string): ReturnType<FileSystemOperations["stat"]> {
         const entry = await this.adapter.stat(this.check(path));
-        return entry
+        if (!entry) return undefined;
+        return entry.type === "file"
             ? {
-                  kind:
-                      entry.type === "file"
-                          ? FileKind.File
-                          : FileKind.Directory,
-                  size: entry.size
+                  kind: FileKind.File,
+                  size: entry.size,
+                  fingerprint: `${entry.size}:${entry.mtime}:${entry.ctime}`
               }
-            : undefined;
+            : {
+                  kind: FileKind.Directory,
+                  size: entry.size
+              };
     }
-    public async exists(path: string): Promise<boolean> {
-        return (await this.stat(path)) !== undefined;
-    }
-    public async listFilesRecursively(root = ""): Promise<string[]> {
+    public async listFilesRecursively(
+        root = "",
+        onDirectory?: (path: string) => void
+    ): Promise<string[]> {
         const entries = await this.adapter.list(this.check(root));
         const files = [...entries.files];
-        for (const folder of entries.folders)
-            files.push(...(await this.listFilesRecursively(folder)));
+        for (const folder of entries.folders) {
+            onDirectory?.(folder);
+            files.push(
+                ...(await this.listFilesRecursively(folder, onDirectory))
+            );
+        }
         return files;
     }
     public async read(path: string): Promise<FileSnapshot | undefined> {
@@ -53,7 +59,7 @@ export class MobileFileSystemOperations implements FileSystemOperations {
         let current = "";
         for (const part of path.split("/").filter(Boolean)) {
             current = current ? `${current}/${part}` : part;
-            if (!(await this.exists(current))) {
+            if ((await this.stat(current)) === undefined) {
                 try {
                     await this.adapter.mkdir(current);
                 } catch (error) {
@@ -105,18 +111,15 @@ export class MobileFileSystemOperations implements FileSystemOperations {
             throw new Error(`Not a file: ${path}`);
         await this.adapter.remove(path);
     }
-    public async deleteDirectory(path: string): Promise<void> {
-        if (!path) throw new Error("Cannot prune root");
+    public async removeEmptyDirectory(path: string): Promise<boolean> {
+        if (!path) throw new Error("Cannot remove root");
         const entry = await this.stat(path);
-        if (!entry) return;
-        if (entry.kind !== FileKind.Directory)
-            throw new Error(`Not a directory: ${path}`);
+        if (!entry) return true;
+        if (entry.kind !== FileKind.Directory) return false;
         const children = await this.adapter.list(path);
-        if (children.files.length)
-            throw new Error(`Directory contains files: ${path}`);
-        for (const folder of children.folders)
-            await this.deleteDirectory(folder);
+        if (children.files.length || children.folders.length) return false;
         await this.adapter.rmdir(path, false);
+        return true;
     }
     private check(path: string): string {
         if (

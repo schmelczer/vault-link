@@ -2,13 +2,11 @@ import { SyncEventType } from "../sync-client/src/services/protocol-types";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-    Database,
-    createEmptyDatabase,
-    type StoredDatabase
-} from "../sync-client/src/persistence/database";
+    ClientStore,
+    createEmptySyncState
+} from "../sync-client/src/persistence/store";
 import { Settings } from "../sync-client/src/persistence/settings";
-import { FileApplication } from "../sync-client/src/file-operations/file-application";
-import { Syncer } from "../sync-client/src/sync-operations/syncer";
+import { SyncLoop } from "../sync-client/src/sync-operations/sync-loop";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import { Logger } from "../sync-client/src/tracing/logger";
 import { SyncHistory } from "../sync-client/src/tracing/sync-history";
@@ -27,12 +25,10 @@ const interval = 1_000;
 const retryInterval = 75;
 const bytes = (text: string) => new TextEncoder().encode(text);
 
-/** Real sync loop over in-memory disk/persistence and an observable version
- * store. The transport never wakes the engine itself. */
 async function fixture(syncIntervalMs: number | undefined) {
     const disk = new MemoryDisk();
     await disk.userWrite("note.bin", bytes("base"));
-    let headEventId = 2; // Initial content (1), then manifest (2).
+    let headEventId = 2;
     const versions = new Map([[1, bytes("base")]]);
     const head = (version: number) => ({
         documentId,
@@ -66,6 +62,8 @@ async function fixture(syncIntervalMs: number | undefined) {
             events: events.filter((event) => event.eventId > after)
         });
     const service: Partial<SyncService> = {
+        historyCheckpoint: undefined,
+        resetHistory: () => {},
         getEvents: async (after) => {
             eventReads++;
             if (failNextRead) {
@@ -93,27 +91,22 @@ async function fixture(syncIntervalMs: number | undefined) {
             };
         }
     };
-    const initial = createEmptyDatabase("polling-test");
-    initial.lastSeenUpdateId = 2;
-    initial.actualFileManifest = { [documentId]: "note.bin" };
-    initial.parentFileManifest = {
+    const initial = createEmptySyncState("polling-test");
+    initial.cursor = 2;
+    initial.remoteManifest = {
         fileManifestId: 2,
-        entries: { ...initial.actualFileManifest }
+        entries: { [documentId]: "note.bin" }
     };
-    const hash = (await toHashedSnapshot({ content: bytes("base") })).hash;
-    initial.documents[documentId] = {
-        remote: latest,
-        observedHash: hash,
-        base: { ...latest, hash }
+    const digest = (await toHashedSnapshot({ content: bytes("base") })).hash;
+    initial.docs[documentId] = {
+        basePath: "note.bin",
+        path: "note.bin",
+        observedHash: digest,
+        baseContent: { version: latest.vaultUpdateId, hash: digest }
     };
-    const persistence = new MemoryPersistence({ database: initial });
+    const persistence = new MemoryPersistence({ sync: initial });
     const logger = new Logger();
-    const database = new Database(
-        initial,
-        initial.vaultKey,
-        async (next) => persistence.save({ database: next }),
-        async () => (await persistence.load()).database as StoredDatabase
-    );
+    const store = await ClientStore.load(persistence, () => initial.vaultKey);
     const settings = new Settings(
         logger,
         { syncIntervalMs, networkRetryIntervalMs: retryInterval },
@@ -124,30 +117,31 @@ async function fixture(syncIntervalMs: number | undefined) {
         reset: () => {}
     } as unknown as ServerConfig;
     const websocket = {
+        isWebSocketConnected: false,
         onWebSocketStatusChanged: new EventListeners<
             (connected: boolean) => unknown
         >(),
         onRemoteVaultUpdateReceived: new EventListeners<
-            (batch: EventBatch) => Promise<void>
+            (headEventId: number) => Promise<void>
         >()
     };
-    const syncer = new Syncer({
-        logger: logger,
-        database: database,
-        settings: settings,
+    const loop = new SyncLoop({
+        logger,
+        store,
+        settings,
         service: service as SyncService,
         websocket: websocket as unknown as WebSocketManager,
-        files: new FileApplication(disk.session(), database, config),
+        fs: disk.session(),
         serverConfig: config,
         history: new SyncHistory(logger),
         contentCache: new FixedSizeDocumentCache(0)
     });
     return {
         disk,
-        database,
-        syncer,
+        store,
+        loop,
         writes,
-        batch,
+        head: () => headEventId,
         websocket,
         reads: () => eventReads,
         serverContent: () => versions.get(latest.vaultUpdateId),
@@ -163,7 +157,10 @@ async function fixture(syncIntervalMs: number | undefined) {
                 type: SyncEventType.FileManifest,
                 fileManifest: {
                     fileManifestId: eventId,
-                    entries: { [documentId]: "renamed.bin" }
+                    parentFileManifestId: 2,
+                    userId: "user",
+                    deviceId: "device",
+                    changes: { [documentId]: "renamed.bin" }
                 }
             });
         }
@@ -176,8 +173,8 @@ for (const syncIntervalMs of [undefined, 0, interval]) {
             context.mock.timers.enable({ apis: ["setTimeout"] });
             const f = await fixture(syncIntervalMs);
             try {
-                f.syncer.start();
-                await f.syncer.waitUntilFinished();
+                f.loop.start();
+                await f.loop.waitUntilFinished();
                 const reads = f.reads();
                 if (side === "local")
                     await f.disk.userWrite("note.bin", bytes("local edit"));
@@ -188,7 +185,7 @@ for (const syncIntervalMs of [undefined, 0, interval]) {
                         reads,
                         "A hidden wakeup fetched events"
                     );
-                    assert.equal(f.database.state.lastSeenUpdateId, 2);
+                    assert.equal(f.store.state.cursor, 2);
                     assert.equal(f.writes.length, 0);
                     assert.deepEqual(
                         f.serverContent(),
@@ -207,18 +204,18 @@ for (const syncIntervalMs of [undefined, 0, interval]) {
                 context.mock.timers.tick(
                     syncIntervalMs ? interval - 1 : 60_000
                 );
-                await f.syncer.waitUntilFinished();
+                await f.loop.waitUntilFinished();
                 assertUnobserved();
                 if (syncIntervalMs) context.mock.timers.tick(1);
                 else if (side === "local")
-                    await f.syncer.syncLocallyUpdatedFile({
+                    await f.loop.syncLocallyUpdatedFile({
                         relativePath: "note.bin"
                     });
                 else
                     await f.websocket.onRemoteVaultUpdateReceived.triggerAsync(
-                        f.batch()
+                        f.head()
                     );
-                await f.syncer.waitUntilFinished();
+                await f.loop.waitUntilFinished();
                 const content = bytes(
                     side === "local" ? "local edit" : "remote edit"
                 );
@@ -228,19 +225,14 @@ for (const syncIntervalMs of [undefined, 0, interval]) {
                     f.disk.userFiles(),
                     new Map([[path, content]])
                 );
-                assert.deepEqual(f.database.state.actualFileManifest, {
-                    [documentId]: path
-                });
-                assert.equal(
-                    f.database.state.lastSeenUpdateId,
-                    side === "local" ? 3 : 4
-                );
-                assert.equal(f.syncer.isBusy, false);
+                assert.equal(f.store.state.docs[documentId]?.path, path);
+                assert.equal(f.store.state.cursor, side === "local" ? 3 : 4);
+                assert.equal(f.loop.isBusy, false);
                 assert.equal(f.writes.length, side === "local" ? 1 : 0);
                 if (syncIntervalMs) {
                     const beforeNextPoll = f.reads();
                     context.mock.timers.tick(interval);
-                    await f.syncer.waitUntilFinished();
+                    await f.loop.waitUntilFinished();
                     assert.equal(
                         f.reads(),
                         beforeNextPoll + 1,
@@ -252,17 +244,17 @@ for (const syncIntervalMs of [undefined, 0, interval]) {
                         "An idle poll resubmitted unchanged content"
                     );
                 }
-                await f.syncer.stop();
+                await f.loop.stop();
                 const stoppedReads = f.reads();
                 context.mock.timers.tick(60_000);
-                await f.syncer.waitUntilFinished();
+                await f.loop.waitUntilFinished();
                 assert.equal(
                     f.reads(),
                     stoppedReads,
                     "Polling continued after stop"
                 );
             } finally {
-                await f.syncer.stop();
+                await f.loop.stop();
                 context.mock.timers.reset();
             }
         });
@@ -275,30 +267,30 @@ test("transient failures retry with polling disabled, then leave the client idle
     try {
         f.changeRemote();
         f.failNextRead();
-        f.syncer.start();
-        await assert.rejects(f.syncer.waitUntilFinished(), /offline/);
+        f.loop.start();
+        await assert.rejects(f.loop.waitUntilFinished(), /offline/);
         const reads = f.reads();
         context.mock.timers.tick(retryInterval - 1);
-        await assert.rejects(f.syncer.waitUntilFinished(), /offline/);
+        await assert.rejects(f.loop.waitUntilFinished(), /offline/);
         assert.equal(f.reads(), reads);
         context.mock.timers.tick(1);
-        await f.syncer.waitUntilFinished();
+        await f.loop.waitUntilFinished();
         assert.equal(f.reads(), reads + 1);
         assert.deepEqual(
             f.disk.userFiles(),
             new Map([["renamed.bin", bytes("remote edit")]])
         );
-        assert.equal(f.database.state.lastSeenUpdateId, 4);
-        assert.equal(f.syncer.isBusy, false);
+        assert.equal(f.store.state.cursor, 4);
+        assert.equal(f.loop.isBusy, false);
         context.mock.timers.tick(60_000);
-        await f.syncer.waitUntilFinished();
+        await f.loop.waitUntilFinished();
         assert.equal(
             f.reads(),
             reads + 1,
             "Network retries became clean-state polling"
         );
     } finally {
-        await f.syncer.stop();
+        await f.loop.stop();
         context.mock.timers.reset();
     }
 });
@@ -306,17 +298,17 @@ test("transient failures retry with polling disabled, then leave the client idle
 test("a failed WebSocket connection catches up over HTTP even when polling is disabled", async () => {
     const f = await fixture(0);
     try {
-        f.syncer.start();
-        await f.syncer.waitUntilFinished();
+        f.loop.start();
+        await f.loop.waitUntilFinished();
         f.changeRemote();
         f.websocket.onWebSocketStatusChanged.trigger(false);
-        await f.syncer.waitUntilFinished();
-        assert.equal(f.database.state.lastSeenUpdateId, 4);
+        await f.loop.waitUntilFinished();
+        assert.equal(f.store.state.cursor, 4);
         assert.deepEqual(
             f.disk.userFiles(),
             new Map([["renamed.bin", bytes("remote edit")]])
         );
     } finally {
-        await f.syncer.stop();
+        await f.loop.stop();
     }
 });

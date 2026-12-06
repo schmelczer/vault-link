@@ -15,7 +15,7 @@ const text = (content: Uint8Array) => new TextDecoder().decode(content);
 
 test("Obsidian snapshots include unsaved editor text and restore merged selections", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-editor-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("saved") });
     let value = "unsaved\ntext";
@@ -42,7 +42,9 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         { id: 0, position: 2 },
         { id: 1, position: 11 }
     ]);
-    assert.equal((await adapter.stat("note.md"))!.size, bytes(value).length);
+    const activeStat = (await adapter.stat("note.md"))!;
+    assert.equal(activeStat.size, bytes(value).length);
+    assert.equal(activeStat.fingerprint, undefined);
     await adapter.write("note.md", {
         content: bytes("new\ntext"),
         cursors: [
@@ -95,25 +97,25 @@ async function mobile(root: string) {
                   }
                 : null;
         },
-        exists: (p: string) => disk.exists(p),
+        exists: async (p: string) => (await disk.stat(p)) !== undefined,
         readBinary: async (p: string) =>
             new Uint8Array((await disk.read(p))!.content).buffer,
-        writeBinary: (p: string, content: ArrayBuffer) =>
+        writeBinary: async (p: string, content: ArrayBuffer) =>
             fs.writeFile(path.join(root, p), new Uint8Array(content)),
-        process: (p: string, updater: (text: string) => string) =>
+        process: async (p: string, updater: (text: string) => string) =>
             disk.atomicUpdateText(p, ({ text }) => ({
                 text: updater(text),
                 cursors: []
             })),
-        copy: (from: string, to: string) =>
+        copy: async (from: string, to: string) =>
             fs.copyFile(
                 path.join(root, from),
                 path.join(root, to),
                 constants.COPYFILE_EXCL
             ),
-        mkdir: (p: string) => disk.createDirectory(p),
-        remove: (p: string) => disk.deleteFile(p),
-        rmdir: (p: string) => fs.rmdir(path.join(root, p)),
+        mkdir: async (p: string) => disk.createDirectory(p),
+        remove: async (p: string) => disk.deleteFile(p),
+        rmdir: async (p: string) => fs.rmdir(path.join(root, p)),
         list: async (p: string) => {
             const entries = await fs.readdir(path.join(root, p), {
                 withFileTypes: true
@@ -134,7 +136,7 @@ async function mobile(root: string) {
 for (const platform of ["desktop", "mobile"] as const) {
     test(`${platform} Obsidian moves preserve occupied destinations`, async (t) => {
         const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-move-"));
-        t.after(() => fs.rm(root, { recursive: true, force: true }));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
         const disk =
             platform === "desktop"
                 ? new NodeFileSystemOperations(root)
@@ -156,7 +158,7 @@ for (const platform of ["desktop", "mobile"] as const) {
 
 test("mobile updates files directly and moves preserve occupied destinations", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const { adapter } = await mobile(root);
     await adapter.createDirectory("folder/nested");
     await adapter.write("folder/note.md", { content: bytes("first") });
@@ -176,12 +178,13 @@ test("mobile updates files directly and moves preserve occupied destinations", a
         text((await adapter.read("destination.md"))!.content),
         "occupied"
     );
-    await assert.rejects(adapter.deleteDirectory("folder"));
+    assert.equal(await adapter.removeEmptyDirectory("folder"), false);
     await adapter.rename("folder/note.md", "moved.md");
     assert.deepEqual(await adapter.read("moved.md"), original);
-    await adapter.deleteDirectory("folder");
-    assert.equal(await adapter.exists("folder"), false);
-    assert.equal(await adapter.exists(".vault-link-sync"), false);
+    assert.equal(await adapter.removeEmptyDirectory("folder/nested"), true);
+    assert.equal(await adapter.removeEmptyDirectory("folder"), true);
+    assert.equal(await adapter.stat("folder"), undefined);
+    assert.equal(await adapter.stat(".vault-link-sync"), undefined);
     await assert.rejects(
         adapter.write("../escape", { content: bytes("bad") }),
         /Unsafe/
@@ -192,7 +195,7 @@ test("mobile scans propagate storage errors and snapshots reject read races", as
     const root = await fs.mkdtemp(
         path.join(tmpdir(), "vaultlink-mobile-read-")
     );
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const { adapter, host } = await mobile(root);
     await adapter.write("note.md", { content: bytes("before") });
     const read = host.readBinary.bind(host);

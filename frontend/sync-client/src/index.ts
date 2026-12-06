@@ -21,23 +21,28 @@ export {
 export { Logger, LogLevel, LogLine } from "./tracing/logger";
 export { type SyncSettings, DEFAULT_SETTINGS } from "./persistence/settings";
 export { rateLimit } from "./utils/rate-limit";
-export type {
-    DocumentId,
-    RelativePath,
-    StoredDatabase,
-    VaultUpdateId
-} from "./persistence/database";
+export {
+    hasInFlightUploads,
+    type ContentBase,
+    type ContentHead,
+    type DocState,
+    type DocumentId,
+    type InFlightUploads,
+    type MetadataPersistenceProvider as PersistenceProvider,
+    type RelativePath,
+    type StoredClient,
+    type SyncState,
+    type VaultUpdateId
+} from "./persistence/store";
 export {
     FileKind,
+    type FileStat,
     type FileSystemOperations
 } from "./file-operations/filesystem-operations";
 export type { FileSnapshot } from "./snapshot";
-export type {
-    MetadataPersistenceProvider as PersistenceProvider,
-    StoredClient
-} from "./persistence/metadata-persistence-provider";
 export type { CursorSpan } from "./services/types/CursorSpan";
 export type { ClientCursors } from "./services/types/ClientCursors";
+export type { UserId } from "./services/types/UserId";
 export type { NetworkConnectionStatus } from "./types/network-connection-status";
 export type {
     ServerVersionMismatchError,
@@ -65,13 +70,11 @@ export const utils = {
 export type { EventBatch } from "./services/types/EventBatch";
 export type { EventRecord } from "./services/types/EventRecord";
 export type { FileManifest } from "./services/types/FileManifest";
+export type { FileManifestDelta } from "./services/types/FileManifestDelta";
 export type { PushFileManifest } from "./services/types/PushFileManifest";
 export type { PutFileContent } from "./services/types/PutFileContent";
 export type { VaultSnapshot } from "./services/types/VaultSnapshot";
 export type { FileManifestEntries } from "./types/file-manifest-entries";
 
-export {
-    LocalEventType,
-    type LocalEvent
-} from "./sync-operations/local-events";
+export { LocalEventType, type LocalEvent } from "./sync-operations/local-scan";
 export { SyncEventType } from "./services/protocol-types";

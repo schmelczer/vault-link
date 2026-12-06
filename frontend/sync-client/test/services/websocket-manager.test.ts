@@ -4,7 +4,10 @@ import { describe, it, beforeEach } from "node:test";
 import assert from "node:assert";
 import { createServer } from "node:net";
 import { WebSocketManager } from "../../src/services/websocket-manager";
-import { WEBSOCKET_RECEIVE_TIMEOUT_MS } from "../../src/consts";
+import {
+    WEBSOCKET_PING_INTERVAL_MS,
+    WEBSOCKET_RECEIVE_TIMEOUT_MS
+} from "../../src/consts";
 import { Logger } from "../../src/tracing/logger";
 import { Settings } from "../../src/persistence/settings";
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -34,6 +37,7 @@ class MockMessageEvent extends Event {
 }
 
 class MockWebSocket {
+    public static OPEN = 1;
     public readyState: number = WebSocket.CONNECTING;
     public onopen: ((event: Event) => void) | null = null;
     public onclose: ((event: MockCloseEvent) => void) | null = null;
@@ -140,13 +144,16 @@ describe("WebSocketManager", () => {
             .webSocket;
 
         mockWs.simulateMessage({
-            type: WebSocketMessageType.VaultChanged
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 1
         });
         mockWs.simulateMessage({
-            type: WebSocketMessageType.VaultChanged
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 2
         });
         mockWs.simulateMessage({
-            type: WebSocketMessageType.VaultChanged
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 3
         });
 
         await new Promise((resolve) => setTimeout(resolve, 100));
@@ -308,7 +315,9 @@ describe("WebSocketManager", () => {
             resolveListener = resolve;
         });
 
-        manager.onRemoteVaultUpdateReceived.add(async () => {
+        const receivedHeads: number[] = [];
+        manager.onRemoteVaultUpdateReceived.add(async (headEventId) => {
+            receivedHeads.push(headEventId);
             await listenerPromise;
         });
 
@@ -318,7 +327,8 @@ describe("WebSocketManager", () => {
         const mockWs = (manager as unknown as { webSocket: MockWebSocket })
             .webSocket;
         mockWs.simulateMessage({
-            type: WebSocketMessageType.VaultChanged
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 42
         });
 
         await new Promise((resolve) => setTimeout(resolve, 10));
@@ -328,6 +338,7 @@ describe("WebSocketManager", () => {
         };
 
         assert.ok(outstandingPromises.size > 0);
+        assert.deepEqual(receivedHeads, [42]);
 
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         resolveListener!();
@@ -480,11 +491,15 @@ for (const closeBehavior of ["throws", "stays open"]) {
         assert.equal(manager.isWebSocketConnected, false);
         assert.equal(connected, false);
         socket.simulateMessage({
-            type: WebSocketMessageType.VaultChanged
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 1
         });
         delayedMessage?.(
             new MockMessageEvent("message", {
-                data: JSON.stringify({ type: WebSocketMessageType.VaultChanged })
+                data: JSON.stringify({
+                    type: WebSocketMessageType.VaultChanged,
+                    headEventId: 2
+                })
             })
         );
         await manager.waitUntilFinished();
@@ -520,7 +535,10 @@ it("stop retires the socket immediately but drains messages already being handle
         deviceId: "device"
     });
     manager.onRemoteVaultUpdateReceived.add(async () => release.promise);
-    socket.simulateMessage({ type: WebSocketMessageType.VaultChanged });
+    socket.simulateMessage({
+        type: WebSocketMessageType.VaultChanged,
+        headEventId: 1
+    });
     let finished = false;
     const stopping = manager.stop().then(() => {
         finished = true;
@@ -655,13 +673,46 @@ it("does not reconnect while messages keep arriving before the deadline", async 
         assert.equal(attempts, 1);
 
         context.mock.timers.tick(10_000);
-        socket.simulateMessage({ type: WebSocketMessageType.VaultChanged });
+        socket.simulateMessage({
+            type: WebSocketMessageType.VaultChanged,
+            headEventId: 1
+        });
         context.mock.timers.tick(10_000);
-        socket.simulateMessage({ type: WebSocketMessageType.CursorPositions, clients: [] });
+        socket.simulateMessage({ type: WebSocketMessageType.Pong });
         context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS - 20_000);
         assert.equal(manager.isWebSocketConnected, true);
         assert.equal(disconnected, 0);
         assert.equal(attempts, 1);
+    } finally {
+        await manager.stop();
+    }
+});
+
+it("sends periodic ping keepalives independent of cursor updates", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const logger = new Logger();
+    const settings = new Settings(
+        logger,
+        { remoteUri: "http://test", webSocketRetryIntervalMs: 1000 },
+        async () => undefined
+    );
+    const manager = new WebSocketManager(
+        "test",
+        logger,
+        settings,
+        MockWebSocket as unknown as typeof WebSocket
+    );
+    try {
+        manager.start();
+        context.mock.timers.tick(0);
+        const socket = (manager as unknown as { webSocket: MockWebSocket })
+            .webSocket;
+        assert.equal(socket.sentMessages.length, 1);
+        context.mock.timers.tick(WEBSOCKET_PING_INTERVAL_MS);
+        assert.equal(socket.sentMessages.length, 2);
+        assert.deepEqual(JSON.parse(socket.sentMessages[1] ?? ""), {
+            type: WebSocketMessageType.Ping
+        });
     } finally {
         await manager.stop();
     }

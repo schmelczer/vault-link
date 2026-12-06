@@ -22,10 +22,7 @@ const make = (fetch: typeof globalThis.fetch): ServerConfig => {
             async () => undefined
         ),
         fetch,
-        {
-            get: (): undefined => undefined,
-            save: async (): Promise<void> => undefined
-        }
+        () => undefined
     );
     service.resume();
     return new ServerConfig(service);

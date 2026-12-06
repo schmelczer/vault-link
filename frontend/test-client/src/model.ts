@@ -5,7 +5,7 @@ import type {
 } from "../../deterministic-tests/src/test-definition";
 import type { CrashWorkerInput } from "../../deterministic-tests/src/crash-worker";
 import type { RequestKind } from "../../test-support/network";
-import { compileHistory, conflictPath, type History } from "./histories";
+import { compileHistory, conflictPath, fold, type History } from "./histories";
 import { compileScenario, type AdversarialScenario } from "./scenarios";
 
 export const EDITOR_TEMP_PATTERN = "**/*.vault-link-editor-tmp";
@@ -394,8 +394,8 @@ export function compileProgram(program: Program): TestStep[] {
                 const existing = model.documents.get(doc.key);
                 if (existing)
                     assert.equal(
-                        doc.path.normalize("NFC").toUpperCase(),
-                        existing.path.normalize("NFC").toUpperCase(),
+                        fold(doc.path),
+                        fold(existing.path),
                         "Bootstrap adoption must target the remote path or an alias"
                     );
                 else model.apply(doc);

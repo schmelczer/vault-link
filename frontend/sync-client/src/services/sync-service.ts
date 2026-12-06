@@ -1,5 +1,5 @@
 import { HISTORY_HEADER, HISTORY_MISMATCH_HEADER } from "../consts";
-import type { DocumentId, VaultUpdateId } from "../persistence/database";
+import type { DocumentId, VaultUpdateId } from "../persistence/store";
 import type { Settings } from "../persistence/settings";
 import { abortable } from "../utils/abortable";
 import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
@@ -17,21 +17,42 @@ import {
     SyncResetError
 } from "../errors/errors";
 
+export function mergeHistoryCheckpoint(
+    previous: string | undefined,
+    incoming: string
+): string {
+    if (previous === undefined || incoming === previous) {
+        return incoming;
+    }
+
+    return Number(incoming.split(":")[0]) >= Number(previous.split(":")[0])
+        ? incoming
+        : previous;
+}
+
 export class SyncService {
     private readonly fetchImplementation: typeof fetch;
     private session = new AbortController();
+    private latestCheckpoint?: string;
 
     public constructor(
         private readonly deviceId: string,
         private readonly settings: Settings,
         fetchImplementation: typeof fetch | undefined,
-        private readonly history: {
-            get: () => string | undefined;
-            save: (checkpoint: string | undefined) => Promise<void>;
-        }
+        private readonly getStoredCheckpoint: () => string | undefined = () =>
+            undefined
     ) {
         this.fetchImplementation = fetchImplementation ?? globalThis.fetch;
         this.pause();
+    }
+
+    public get historyCheckpoint(): string | undefined {
+        const stored = this.getStoredCheckpoint();
+        if (this.latestCheckpoint === undefined) {
+            return stored;
+        }
+
+        return mergeHistoryCheckpoint(stored, this.latestCheckpoint);
     }
 
     public pause(): void {
@@ -42,8 +63,8 @@ export class SyncService {
         this.session = new AbortController();
     }
 
-    public async resetHistory(): Promise<void> {
-        await this.history.save(undefined);
+    public resetHistory(): void {
+        this.latestCheckpoint = undefined;
     }
 
     public async getServerConfig(
@@ -98,7 +119,7 @@ export class SyncService {
         );
     }
 
-    private async recordHistory(response: Response): Promise<void> {
+    private recordHistory(response: Response): void {
         const checkpoint = response.headers.get(HISTORY_HEADER);
         if (checkpoint === null || checkpoint === "") {
             throw new PermanentSyncError(
@@ -106,17 +127,10 @@ export class SyncService {
             );
         }
 
-        const previous = this.history.get();
-        if (checkpoint === previous) {
-            return;
-        }
-
-        if (
-            previous === undefined ||
-            Number(checkpoint.split(":")[0]) >= Number(previous.split(":")[0])
-        ) {
-            await this.history.save(checkpoint);
-        }
+        this.latestCheckpoint = mergeHistoryCheckpoint(
+            this.historyCheckpoint,
+            checkpoint
+        );
     }
 
     private async request<T>(
@@ -138,7 +152,7 @@ export class SyncService {
         const { remoteUri, vaultName, token, requestTimeoutMs } =
             this.settings.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
-        const checkpoint = ignoreAborts ? undefined : this.history.get();
+        const checkpoint = ignoreAborts ? undefined : this.historyCheckpoint;
 
         const timeout = AbortSignal.timeout(requestTimeoutMs);
         const signal = ignoreAborts
@@ -163,8 +177,19 @@ export class SyncService {
 
         signal.throwIfAborted();
         if (response.headers.get(HISTORY_MISMATCH_HEADER) === "1") {
+            const problem: unknown = await abortable(
+                signal,
+                async (): Promise<unknown> =>
+                    response.json().catch(() => undefined)
+            );
             throw new ServerHistoryChangedError(
-                "Server history changed; recovering local work"
+                typeof problem === "object" &&
+                problem !== null &&
+                "message" in problem &&
+                typeof problem.message === "string" &&
+                problem.message.trim() !== ""
+                    ? problem.message
+                    : "The server cannot resume from the saved sync position. Fetch a fresh vault snapshot and reconcile pending local changes."
             );
         }
 
@@ -175,9 +200,8 @@ export class SyncService {
             );
         }
 
-        // Finish metadata saves even if the transport is paused meanwhile.
         if (!ignoreAborts && recordCheckpoint) {
-            await this.recordHistory(response);
+            this.recordHistory(response);
         }
 
         return abortable(signal, async () => decode(response));

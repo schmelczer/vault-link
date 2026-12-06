@@ -1,13 +1,8 @@
 import { FileKind } from "./filesystem-operations";
 import { v4 as uuid } from "uuid";
 import type { FileSystemOperations } from "./filesystem-operations";
-import type { FilePlanSession } from "./file-plan-session";
 import { posix } from "path";
-import type {
-    DocumentId,
-    FileState,
-    RelativePath
-} from "../persistence/database";
+import type { DocumentId, RelativePath, SyncState } from "../persistence/store";
 import { allocatePortablePath, isInternalPath } from "../utils/portable-path";
 
 interface PathCollision {
@@ -18,6 +13,14 @@ interface PathCollision {
 interface Occupant {
     id: DocumentId;
     path: RelativePath;
+}
+
+export interface RenameGuard {
+    working: SyncState;
+    target: SyncState;
+    abortIfStale: () => void;
+    beforeMutation: () => void;
+    onPathTouched: (path: RelativePath) => void;
 }
 
 // Free destinations without replacing existing occupants; swaps use temporary paths.
@@ -31,11 +34,10 @@ export class FileRenamer {
     ) {}
 
     public async ensureClearPath(
-        session: FilePlanSession,
+        guard: RenameGuard,
         id: DocumentId,
         path: RelativePath
     ): Promise<RelativePath> {
-        const { current, result } = session;
         for (;;) {
             const collision = await this.findCollision(path);
             if (!collision) {
@@ -44,41 +46,53 @@ export class FileRenamer {
 
             const occupants = await this.findMovableOccupants(
                 collision,
-                current,
-                result
+                guard.working,
+                guard.target
             );
 
             if (occupants === undefined) {
-                // path must be occupied by an ignored file which we can't move
-                path = await this.allocateConflictPath(result, id, path);
+                path = await this.allocateConflictPath(guard.target, id, path);
                 continue;
             }
 
-            await this.relocateOccupants(occupants, session);
+            await this.relocateOccupants(occupants, guard);
 
             if (collision.kind === FileKind.Directory) {
-                session.beforeFileMutation();
-                await this.fs.deleteDirectory(collision.path);
+                for (const occupant of occupants) {
+                    await this.removeEmptyParents(occupant.path, [
+                        ...guard.target.directories,
+                        collision.path
+                    ]);
+                }
+
+                guard.beforeMutation();
+                if (!(await this.fs.removeEmptyDirectory(collision.path))) {
+                    path = await this.allocateConflictPath(
+                        guard.target,
+                        id,
+                        path
+                    );
+                }
             }
         }
 
-        session.abortIfStale();
+        guard.abortIfStale();
         await this.createParentDirectories(path);
-
         return path;
     }
 
-    public async removeEmptyParents(path: RelativePath): Promise<void> {
+    public async removeEmptyParents(
+        path: RelativePath,
+        keep: readonly string[] = []
+    ): Promise<void> {
         let parent = posix.dirname(path);
 
-        while (parent !== "." && !isInternalPath(parent)) {
-            if ((await this.fs.listFilesRecursively(parent)).length) {
-                break;
-            }
-
-            try {
-                await this.fs.deleteDirectory(parent);
-            } catch {
+        while (
+            parent !== "." &&
+            !isInternalPath(parent) &&
+            !keep.includes(parent)
+        ) {
+            if (!(await this.fs.removeEmptyDirectory(parent))) {
                 break;
             }
 
@@ -105,29 +119,36 @@ export class FileRenamer {
 
     private async findMovableOccupants(
         collision: PathCollision,
-        current: FileState,
-        result: FileState
+        working: Readonly<SyncState>,
+        target: Readonly<SyncState>
     ): Promise<Occupant[] | undefined> {
+        if (
+            collision.kind === FileKind.Directory &&
+            (this.isProtectedFile(collision.path, 0) ||
+                this.isProtectedFile(collision.path + "/", 0))
+        ) {
+            return undefined;
+        }
+
         const children =
             collision.kind === FileKind.File
                 ? [collision.path]
                 : await this.fs.listFilesRecursively(collision.path);
 
-        const occupants = [];
+        const occupants: Occupant[] = [];
         for (const child of children) {
-            const occupant = Object.keys(current.actualFileManifest).find(
-                (key) =>
-                    current.documents[key]?.observedHash !== undefined &&
-                    current.actualFileManifest[key] === child
-            );
+            const occupant = Object.keys(working.docs).find((key) => {
+                const doc = working.docs[key];
+                return doc?.observedHash !== undefined && doc.path === child;
+            });
             const info = await this.fs.stat(child);
 
             if (
-                !info || // doesn't exist anymore
+                !info ||
                 this.isProtectedFile(child, info.size) ||
                 (collision.kind === FileKind.Directory &&
                     (occupant === undefined ||
-                        result.actualFileManifest[occupant] === child))
+                        target.docs[occupant]?.path === child))
             ) {
                 return undefined;
             }
@@ -139,16 +160,27 @@ export class FileRenamer {
     }
 
     private async allocateConflictPath(
-        result: FileState,
+        target: Readonly<SyncState>,
         id: DocumentId,
         path: RelativePath
     ): Promise<RelativePath> {
-        const occupied = Object.entries(result.actualFileManifest).flatMap(
-            ([other, occupiedPath]) => (other === id ? [] : [occupiedPath])
-        );
+        const occupied: RelativePath[] = [];
+        for (const [other, doc] of Object.entries(target.docs)) {
+            if (other !== id && doc.path !== undefined) {
+                occupied.push(doc.path);
+            }
+        }
 
-        const files = (await this.fs.listFilesRecursively()).filter(
-            (diskPath) => !isInternalPath(diskPath)
+        const directories: string[] = [];
+        const files = (
+            await this.fs.listFilesRecursively("", (directory) =>
+                directories.push(directory)
+            )
+        ).filter((diskPath) => !isInternalPath(diskPath));
+        occupied.push(
+            ...directories.filter(
+                (directory) => !path.startsWith(directory + "/")
+            )
         );
 
         return allocatePortablePath(path, id, [...occupied, ...files]);
@@ -156,28 +188,33 @@ export class FileRenamer {
 
     private async relocateOccupants(
         occupants: Occupant[],
-        session: FilePlanSession
+        guard: RenameGuard
     ): Promise<void> {
-        const { current, result } = session;
+        const { working, target } = guard;
         for (const occupant of occupants) {
             const displaced = await this.allocateConflictPath(
-                result,
+                target,
                 occupant.id,
                 posix.basename(occupant.path)
             );
 
-            session.beforeFileMutation();
-            current.actualFileManifest[occupant.id] = displaced;
-            current.documents[occupant.id] ??= { observedHash: "" };
+            guard.beforeMutation();
+            const workingDoc = (working.docs[occupant.id] ??= {
+                observedHash: ""
+            });
+            workingDoc.path = displaced;
             await this.fs.rename(occupant.path, displaced);
+            guard.onPathTouched(occupant.path);
+            guard.onPathTouched(displaced);
 
-            if (!result.documents[occupant.id]) {
-                result.documents[occupant.id] = { observedHash: "" };
-                result.actualFileManifest[occupant.id] = displaced;
-            } else if (
-                result.actualFileManifest[occupant.id] === occupant.path
-            ) {
-                result.actualFileManifest[occupant.id] = displaced;
+            const targetDoc = target.docs[occupant.id];
+            if (!targetDoc) {
+                target.docs[occupant.id] = {
+                    path: displaced,
+                    observedHash: ""
+                };
+            } else if (targetDoc.path === occupant.path) {
+                targetDoc.path = displaced;
             }
         }
     }

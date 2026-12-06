@@ -24,7 +24,7 @@ for (const mode of [
             await f.put("/file-manifest", {
                 requestId: randomUUID(),
                 parentFileManifestId: 0,
-                entries: { [id]: "a.md" }
+                changes: { [id]: "a.md" }
             });
             await f.client.start();
             await f.client.setSetting("isSyncEnabled", false);
@@ -47,9 +47,7 @@ for (const mode of [
             await f.client.setSetting("isSyncEnabled", true);
             await f.client.setSetting("isSyncEnabled", false);
             assert.equal(
-                Buffer.from(
-                    (await f.disk.read("a.md"))!.content
-                ).toString(),
+                Buffer.from((await f.disk.read("a.md"))!.content).toString(),
                 "OLD BRANCH"
             );
             if (hasLocalEdit) {
@@ -81,9 +79,9 @@ for (const mode of [
                 mode === "behind"
                     ? h
                     : await f.put(
-                        "/documents/" + id,
-                        f.content("NEW BRANCH", h.vaultUpdateId)
-                    );
+                          "/documents/" + id,
+                          f.content("NEW BRANCH", h.vaultUpdateId)
+                      );
             if (mode !== "behind")
                 assert.equal(fork.vaultUpdateId, old.vaultUpdateId);
             let interrupted = false,
@@ -119,7 +117,7 @@ for (const mode of [
                     f.client.setSetting("isSyncEnabled", true)
                 );
                 assert(interrupted && mismatch);
-                f.store.boundary = () => { };
+                f.store.boundary = () => {};
                 await f.reopenClient();
                 await f.client.start();
             }
@@ -127,25 +125,18 @@ for (const mode of [
             const actual = Buffer.from(
                 (await f.disk.read("a.md"))!.content
             ).toString();
-            const remote = Buffer.from(
-                (await f.get("/documents/" + id)).contentBase64,
-                "base64"
-            ).toString();
+            const remote = await f.getDocumentText(id);
 
             assert.equal(actual, remote);
             assert.equal(remote, mode === "behind" ? "BASE" : "NEW BRANCH");
             if (hasLocalEdit) {
-                const manifest = await f.get("/file-manifest");
+                const manifest = await f.getManifest();
                 const recovered = Object.keys(manifest.entries).filter(
                     (other) => other !== id
                 );
                 assert.equal(recovered.length, 1);
                 assert.equal(
-                    Buffer.from(
-                        (await f.get("/documents/" + recovered[0]))
-                            .contentBase64,
-                        "base64"
-                    ).toString(),
+                    await f.getDocumentText(recovered[0]),
                     "OLD BRANCH LOCAL"
                 );
                 assert.equal(
@@ -157,9 +148,7 @@ for (const mode of [
             }
             await f.client.reset();
             assert.equal(
-                Buffer.from(
-                    (await f.disk.read("a.md"))!.content
-                ).toString(),
+                Buffer.from((await f.disk.read("a.md"))!.content).toString(),
                 remote
             );
         } finally {

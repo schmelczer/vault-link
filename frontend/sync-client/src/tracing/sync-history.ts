@@ -2,9 +2,10 @@ import {
     MAX_HISTORY_ENTRY_COUNT,
     TIMEOUT_FOR_MERGING_HISTORY_ENTRIES_IN_SECONDS
 } from "../consts";
-import type { DocumentId, RelativePath } from "../persistence/database";
+import type { DocumentId, RelativePath } from "../persistence/store";
+import type { UserId } from "../services/types/UserId";
 import type { FileManifestEntries } from "../types/file-manifest-entries";
-import type { PlannedContentWrite } from "../file-operations/file-plan";
+import type { PlannedContentWrite } from "../file-operations/file-apply";
 import type { Logger } from "./logger";
 import { removeFromArray } from "../utils/remove-from-array";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -46,7 +47,7 @@ export interface CommonHistoryEntry {
     status: SyncStatus;
     message: string;
     details: SyncDetails;
-    author?: string;
+    author?: UserId;
     timestamp?: Date;
 }
 

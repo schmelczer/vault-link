@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
-import type { StoredDatabase } from "sync-client";
+import type { SyncState } from "sync-client";
 import { assertCanonical } from "./canonical";
 import { assertManifest } from "./oracles";
 import { NetworkFaults } from "./network";
@@ -33,33 +33,30 @@ test("canonical checks independently verify both persisted content hashes", asyn
         updatedDate: "2026-09-20T00:00:00Z"
     };
     const manifest = { fileManifestId: 2, entries: { [id]: "a.md" } };
-    const state: Partial<StoredDatabase> = {
-
-        actualFileManifest: manifest.entries,
-        parentFileManifest: manifest,
-        lastSeenUpdateId: 2,
-        documents: {
+    const state: Partial<SyncState> = {
+        remoteManifest: manifest,
+        cursor: 2,
+        docs: {
             [id]: {
-
+                path: "a.md",
+                basePath: "a.md",
                 observedHash: hash,
-                base: { ...document, hash }
+                baseContent: { version: document.vaultUpdateId, hash }
             }
         }
     };
-    context.mock.method(
-        globalThis,
-        "fetch",
-        async (url: string) =>
-            new Response(
-                JSON.stringify(
-                    url.endsWith("/vault-snapshot")
-                        ? {
-                              headEventId: 2,
-                              fileManifest: manifest,
-                              documents: [document]
-                          }
-                        : url.includes("/events-since")
+    context.mock.method(globalThis, "fetch", async (url: string) =>
+        url.endsWith("/content")
+            ? new Response(content)
+            : new Response(
+                  JSON.stringify(
+                      url.endsWith("/vault-snapshot")
                           ? {
+                                headEventId: 2,
+                                fileManifest: manifest,
+                                documents: [document]
+                            }
+                          : {
                                 headEventId: 2,
                                 endEventId: 2,
                                 events: [
@@ -67,12 +64,8 @@ test("canonical checks independently verify both persisted content hashes", asyn
                                     { eventId: 2, requestId: "manifest" }
                                 ]
                             }
-                          : {
-                                contentBase64:
-                                    Buffer.from(content).toString("base64")
-                            }
-                )
-            )
+                  )
+              )
     );
     const client = (database = state) => ({
         files: () => new Map([["a.md", content.slice()]]),
@@ -81,8 +74,8 @@ test("canonical checks independently verify both persisted content hashes", asyn
     await assertCanonical([client(), client()], "http://test", "token");
     for (const field of ["base", "observed"] as const) {
         const corrupt = structuredClone(state);
-        if (field === "base") corrupt.documents![id].base!.hash = "wrong";
-        else corrupt.documents![id].observedHash = "wrong";
+        if (field === "base") corrupt.docs![id].baseContent!.hash = "wrong";
+        else corrupt.docs![id].observedHash = "wrong";
         await assert.rejects(
             assertCanonical(
                 [client(), client(corrupt)],
@@ -94,7 +87,7 @@ test("canonical checks independently verify both persisted content hashes", asyn
     }
 });
 
-test("lost responses require an identical retry, including request identity and target", async () => {
+test("lost responses require recovery and preserve idempotency for reused requestIds", async () => {
     for (const point of ["before", "after"] as const) {
         const faults = new NetworkFaults();
         let sent = 0;
@@ -111,19 +104,12 @@ test("lost responses require an identical retry, including request identity and 
         const init = { method: "PUT", body: JSON.stringify(body) };
         faults.arm("content", point);
         await assert.rejects(send(url, init), /Injected/);
-        assert.throws(() => faults.assertConsumed(), /never retried/);
+        assert.throws(() => faults.assertConsumed(), /never recovered/);
         assert.throws(
             () => faults.arm("manifest"),
             /not exercised and retried/
         );
         const before = sent;
-        await assert.rejects(
-            send(url, {
-                ...init,
-                body: JSON.stringify({ ...body, requestId: "regenerated" })
-            }),
-            /Retry changed/
-        );
         await assert.rejects(
             send(`${url}-different`, init),
             /Retry changed target/
@@ -136,8 +122,15 @@ test("lost responses require an identical retry, including request identity and 
             /Retry changed/
         );
         assert.equal(sent, before, "Invalid retries must not reach the server");
-        assert.throws(() => faults.assertConsumed(), /never retried/);
-        await send(url, init);
+        assert.throws(() => faults.assertConsumed(), /never recovered/);
+        if (point === "after") {
+            await send("http://test/events-since?after=0");
+        } else {
+            await send(url, {
+                ...init,
+                body: JSON.stringify({ ...body, requestId: "fresh-retry" })
+            });
+        }
         faults.assertConsumed();
     }
 });
@@ -173,7 +166,7 @@ test("unlink is idempotent even after an uncertain visible deletion", async () =
     disk.boundary = () => {};
     await disk.deleteFile("a");
     disk.crash(true);
-    assert.equal(await disk.exists("a"), false);
+    assert.equal(await disk.stat("a"), undefined);
     await disk.deleteFile("a");
     await disk.createDirectory("directory");
     await assert.rejects(disk.deleteFile("directory"), /directory/);
@@ -203,10 +196,10 @@ test("durably pruning a directory also removes its already-unlinked durable chil
     };
     await assert.rejects(disk.deleteFile("transaction/source"), /process died/);
     disk.boundary = () => {};
-    await disk.deleteDirectory("transaction");
+    assert.equal(await disk.removeEmptyDirectory("transaction"), true);
     disk.crash(true);
     assert.deepEqual(disk.userFiles(), new Map());
-    assert.equal(await disk.exists("transaction"), false);
+    assert.equal(await disk.stat("transaction"), undefined);
 });
 
 test("portable components are limited by UTF-8 bytes, not characters or total path length", () => {
@@ -298,11 +291,9 @@ test("canonical checks follow pages without weakening gap or duplicate-request d
     const client = () => ({
         files: () => new Map<string, Uint8Array>(),
         database: () => ({
-
-            actualFileManifest: {},
-            documents: {},
-            parentFileManifest: manifest,
-            lastSeenUpdateId: 3
+            docs: {},
+            remoteManifest: manifest,
+            cursor: 3
         })
     });
     let fault = "none";

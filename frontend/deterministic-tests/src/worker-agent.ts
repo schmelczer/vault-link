@@ -154,9 +154,9 @@ export class WorkerAgent extends DeterministicAgent {
             for (const call of this.calls.values()) call.reject(error);
         };
         worker.on("error", failed);
-        worker.on("exit", (code) =>
-            failed(new Error(`Worker runtime exited: ${code}`))
-        );
+        worker.on("exit", (code) => {
+            failed(new Error(`Worker runtime exited: ${code}`));
+        });
         worker.on(
             "message",
             (message: {
@@ -193,13 +193,13 @@ export class WorkerAgent extends DeterministicAgent {
                         else call?.resolve(message.result);
                     } else if (message.error)
                         ready.reject(new Error(message.error));
-                })().catch((error: unknown) =>
+                })().catch((error: unknown) => {
                     failed(
                         error instanceof Error
                             ? error
                             : new Error(String(error))
-                    )
-                );
+                    );
+                });
             }
         );
         await withTimeout(
@@ -214,15 +214,6 @@ export class WorkerAgent extends DeterministicAgent {
     }
     public override async hardReset(): Promise<void> {
         await this.rpc("capture-and-block");
-        const requestId =
-            this.state!.stored.database?.pending?.request.requestId;
-        const interrupted =
-            requestId === undefined
-                ? undefined
-                : this.state!.requests.findLast(
-                      (request) => request.body.requestId === requestId
-                  );
-        const firstRetry = this.state!.requests.length;
         await this.worker!.terminate();
         this.calls.clear();
         this.worker = undefined;
@@ -232,20 +223,6 @@ export class WorkerAgent extends DeterministicAgent {
         });
         await this.launch();
         await this.waitForSync();
-        if (interrupted) {
-            const retry = this.network.requests[firstRetry];
-            assert(retry, "Hard-reset CAS was never retried");
-            assert.equal(
-                retry.url,
-                interrupted.url,
-                "Hard-reset retry changed target"
-            );
-            assert.deepEqual(
-                retry.body,
-                interrupted.body,
-                "Hard-reset retry changed payload/request identity"
-            );
-        }
     }
     public override async cleanup(): Promise<void> {
         try {

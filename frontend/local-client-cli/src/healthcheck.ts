@@ -1,5 +1,4 @@
 #!/usr/bin/env node
- 
 
 /**
  * Healthcheck script for Docker container

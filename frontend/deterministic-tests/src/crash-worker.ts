@@ -95,7 +95,7 @@ if (disk instanceof NativeDisk)
     };
 
 async function main() {
-    const create = () =>
+    const create = async () =>
         SyncClient.create({
             fs: disk.session(),
             persistence,
@@ -147,14 +147,14 @@ async function main() {
         await new Promise<never>(() => {});
     }
     if (input.editAfterSync) {
-        const state = persistence.snapshot().database!;
-        const documentId = Object.keys(state.actualFileManifest!).find(
-            (id) => state.actualFileManifest![id] === input.editAfterSync!.path
+        const state = persistence.snapshot().sync!;
+        const documentId = Object.keys(state.docs).find(
+            (id) => state.docs[id]?.path === input.editAfterSync!.path
         );
         assert(documentId, "Edit must target an established document");
         editedBase = {
             documentId,
-            vaultUpdateId: state.documents![documentId].base!.vaultUpdateId!
+            vaultUpdateId: state.docs[documentId].baseContent!.version
         };
         await disk.userWrite(
             input.editAfterSync.path,

@@ -44,8 +44,8 @@ export type History =
           limitBytes?: number;
       };
 
-const fold = (path: string): string =>
-    path.normalize("NFC").toUpperCase().normalize("NFC");
+export const fold = (path: string): string =>
+    path.normalize("NFD").toLowerCase().toUpperCase().normalize("NFC");
 const equal = (a: unknown, b: unknown): boolean =>
     JSON.stringify(a) === JSON.stringify(b);
 const size = (part: string): number =>

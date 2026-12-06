@@ -97,16 +97,16 @@ export class NativeDisk extends MemoryDisk {
         await this.boundary(`read:stat:${relative}`);
         return this.adapter.stat(relative);
     }
-    public override async exists(relative: string) {
-        return (await this.stat(relative)) !== undefined;
-    }
     public override async read(relative: string) {
         await this.boundary(`read:snapshot:${relative}`);
         return this.adapter.read(relative);
     }
-    public override async listFilesRecursively(relative = "") {
+    public override async listFilesRecursively(
+        relative = "",
+        onDirectory?: (path: string) => void
+    ) {
         await this.boundary(`read:list:${relative}`);
-        return this.adapter.listFilesRecursively(relative);
+        return this.adapter.listFilesRecursively(relative, onDirectory);
     }
     public override async createDirectory(relative: string) {
         await this.mutation(`mkdir:${relative}`, () =>
@@ -138,10 +138,14 @@ export class NativeDisk extends MemoryDisk {
             this.adapter.deleteFile(relative)
         );
     }
-    public override async deleteDirectory(relative: string) {
-        await this.mutation(`rmdir:${relative}`, () =>
-            this.adapter.deleteDirectory(relative)
-        );
+    public override async removeEmptyDirectory(
+        relative: string
+    ): Promise<boolean> {
+        let removed = false;
+        await this.mutation(`rmdir:${relative}`, async () => {
+            removed = await this.adapter.removeEmptyDirectory(relative);
+        });
+        return removed;
     }
     public override userFiles(): Map<string, Uint8Array> {
         return new Map(

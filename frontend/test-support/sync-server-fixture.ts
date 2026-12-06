@@ -36,6 +36,21 @@ export async function fixture() {
         assert(r.ok);
         return r.json();
     };
+    const getManifest = async () => (await get("/vault-snapshot")).fileManifest;
+    const getDocumentText = async (id: string) => {
+        const meta = await get("/documents/" + id + "/metadata");
+        const r = await fetch(
+            url +
+                "/documents/" +
+                id +
+                "/versions/" +
+                meta.vaultUpdateId +
+                "/content",
+            { headers }
+        );
+        assert(r.ok);
+        return Buffer.from(await r.arrayBuffer()).toString();
+    };
     const disk = new MemoryDisk();
     const store = new MemoryPersistence({
         settings: {
@@ -80,6 +95,8 @@ export async function fixture() {
         headers,
         put,
         get,
+        getManifest,
+        getDocumentText,
         content,
         setFetchHook: (hook: typeof fetch) => {
             fetchHook = hook;

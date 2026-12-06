@@ -9,7 +9,7 @@ import type {
     ViewUpdate
 } from "@codemirror/view";
 import { RemoteCursorWidget } from "./remote-cursor-widget";
-import type { RelativePath } from "sync-client";
+import type { RelativePath, UserId } from "sync-client";
 import {
     utils,
     type CursorSpan,
@@ -26,7 +26,7 @@ const forceUpdate = StateEffect.define();
 
 export class RemoteCursorsPluginValue implements PluginValue {
     private static cursors: {
-        name: string;
+        name: UserId;
         path: string;
         span: CursorSpan;
         deviceId: string;
@@ -61,7 +61,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
                     return clientCursors.flatMap((cursor) =>
                         cursor.cursors.map((span) => ({
                             name: client.userName,
-                            path: cursor.relative_path,
+                            path: cursor.relativePath,
                             deviceId: client.deviceId,
                             isOutdated: client.isOutdated,
                             span: { ...span }

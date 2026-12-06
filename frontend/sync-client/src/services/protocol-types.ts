@@ -17,5 +17,7 @@ export enum UpdateResponseType {
 export enum WebSocketMessageType {
     Handshake = "handshake",
     CursorPositions = "cursorPositions",
-    VaultChanged = "vaultChanged"
+    VaultChanged = "vaultChanged",
+    Ping = "ping",
+    Pong = "pong"
 }

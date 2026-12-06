@@ -107,9 +107,7 @@ async function main(): Promise<void> {
         webSocketRetryIntervalMs:
             args.webSocketRetryIntervalMs ??
             DEFAULT_SETTINGS.webSocketRetryIntervalMs,
-        isSyncEnabled: true,
-        enableTelemetry:
-            args.enableTelemetry ?? DEFAULT_SETTINGS.enableTelemetry
+        isSyncEnabled: true
     };
 
     const client = await SyncClient.create({

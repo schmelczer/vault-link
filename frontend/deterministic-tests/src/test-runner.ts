@@ -302,7 +302,9 @@ export class TestRunner {
                 remoteUri: this.remoteUri
             };
 
-            const log = (msg: string) => this.logger.info(msg);
+            const log = (msg: string) => {
+                this.logger.info(msg);
+            };
             const agent =
                 runtime === "worker"
                     ? new WorkerAgent(i, settings, log, filesystem)
@@ -378,7 +380,7 @@ export class TestRunner {
             case "seed-local": {
                 const agent = this.getAgent(step.client);
                 assert(
-                    agent.database()?.lastSeenUpdateId === undefined,
+                    agent.database()?.cursor === undefined,
                     "Local bootstrap must precede initialization"
                 );
                 for (const doc of step.documents)
@@ -434,7 +436,7 @@ export class TestRunner {
                 await put("/file-manifest", {
                     requestId: randomUUID(),
                     parentFileManifestId: 0,
-                    entries
+                    changes: entries
                 });
                 break;
             }
@@ -480,15 +482,27 @@ export class TestRunner {
                 );
                 const bytes = new Map<string, Uint8Array>();
                 const files = new Map<string, string>();
+                const heads = Object.fromEntries(
+                    snapshot.documents.map((doc) => [doc.documentId, doc])
+                );
                 for (const [id, path] of Object.entries(
                     snapshot.fileManifest.entries
                 )) {
-                    const document = await getJson<{ contentBase64: string }>(
-                        `${url}/documents/${id}`,
-                        this.token
+                    const versionId = heads[id]?.vaultUpdateId;
+                    assert(
+                        versionId !== undefined,
+                        `Missing head metadata for ${id}`
+                    );
+                    const response = await fetch(
+                        `${url}/documents/${id}/versions/${versionId}/content`,
+                        { headers: { Authorization: `Bearer ${this.token}` } }
+                    );
+                    assert(
+                        response.ok,
+                        `GET content failed: ${response.status}`
                     );
                     const content = new Uint8Array(
-                        Buffer.from(document.contentBase64, "base64")
+                        await response.arrayBuffer()
                     );
                     bytes.set(path, content);
                     files.set(
@@ -567,7 +581,7 @@ export class TestRunner {
                 const agent = this.getAgent(step.client);
                 await agent.drain();
                 const stored = agent.persistence.snapshot();
-                const created = stored.localChanges
+                const created = stored.sync?.pendingEvents
                     ?.filter(
                         (change) =>
                             change.type === "create" &&
@@ -578,9 +592,9 @@ export class TestRunner {
                     (created?.type === "create"
                         ? created.documentId
                         : undefined) ??
-                    Object.entries(
-                        agent.database()?.actualFileManifest ?? {}
-                    ).find(([, path]) => path === step.path)?.[0];
+                    Object.entries(agent.database()?.docs ?? {}).find(
+                        ([, doc]) => doc.path === step.path
+                    )?.[0];
                 assert(id !== undefined, `No local identity at ${step.path}`);
                 this.bindIdentity(step.key, id);
                 break;
@@ -599,7 +613,7 @@ export class TestRunner {
                 this.getAgent(step.client).network.resumeRequest();
                 break;
             case "assert-response": {
-                const network = this.getAgent(step.client).network;
+                const { network } = this.getAgent(step.client);
                 const matching = (
                     step.sinceCheckpoint
                         ? network.requestsSinceCheckpoint()
@@ -953,8 +967,15 @@ export class TestRunner {
                     new AssertableState({
                         files: clientFiles[0],
                         clientFiles,
-                        manifests: this.agents.map(
-                            (agent) => agent.database()!.actualFileManifest!
+                        manifests: this.agents.map((agent) =>
+                            Object.fromEntries(
+                                Object.entries(agent.database()!.docs).flatMap(
+                                    ([id, doc]) =>
+                                        doc.path !== undefined
+                                            ? [[id, doc.path]]
+                                            : []
+                                )
+                            )
                         ),
                         canonical: canonical.fileManifest.entries,
                         bytes: this.agents[0].files()

@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import type {
     FileSnapshot,
     FileSystemOperations,
-    StoredDatabase,
+    StoredClient,
     TextWithCursors
 } from "sync-client";
 
-import type { StoredClient } from "sync-client";
 export type { StoredClient } from "sync-client";
 export type Boundary = (label: string) => void | Promise<void>;
 type Entry = FileSnapshot | null; // null is a directory; absence is not a directory.
@@ -29,8 +28,15 @@ export const isInternal = (path: string) =>
 export class MemoryDisk implements FileSystemOperations {
     private visible = new Map<string, Entry>([["", null]]);
     private durable = new Map<string, Entry>([["", null]]);
+    private visibleRevs = new Map<string, number>();
+    private durableRevs = new Map<string, number>();
+    private nextRev = 1;
     private crashRevision = 0;
     public boundary: Boundary = () => {};
+
+    private bumpRev(path: string): void {
+        this.visibleRevs.set(path, this.nextRev++);
+    }
 
     public image(): DiskImage {
         return structuredClone({
@@ -42,11 +48,22 @@ export class MemoryDisk implements FileSystemOperations {
     public restore(image: DiskImage): void {
         this.visible = new Map(structuredClone(image.visible));
         this.durable = new Map(structuredClone(image.durable));
+        this.visibleRevs.clear();
+        this.durableRevs.clear();
+        for (const [path, entry] of this.visible) {
+            if (entry !== null) this.visibleRevs.set(path, this.nextRev++);
+        }
+        for (const [path, entry] of this.durable) {
+            if (entry !== null) this.durableRevs.set(path, this.nextRev++);
+        }
     }
 
     public crash(powerLoss = false): void {
         this.crashRevision++;
-        if (powerLoss) this.visible = structuredClone(this.durable);
+        if (powerLoss) {
+            this.visible = structuredClone(this.durable);
+            this.visibleRevs = new Map(this.durableRevs);
+        }
     }
 
     // Fence an abandoned runtime, including calls it makes after a restart.
@@ -112,12 +129,18 @@ export class MemoryDisk implements FileSystemOperations {
             "Flush resumed after crash"
         );
         for (const path of paths) {
-            if (this.visible.has(path))
+            if (this.visible.has(path)) {
                 this.durable.set(
                     path,
                     structuredClone(this.visible.get(path)!)
                 );
-            else this.durable.delete(path);
+                const rev = this.visibleRevs.get(path);
+                if (rev !== undefined) this.durableRevs.set(path, rev);
+                else this.durableRevs.delete(path);
+            } else {
+                this.durable.delete(path);
+                this.durableRevs.delete(path);
+            }
         }
         await this.boundary(`durable:${label}`);
         assert.equal(
@@ -135,11 +158,11 @@ export class MemoryDisk implements FileSystemOperations {
             ? undefined
             : entry === null
               ? { kind: FileKind.Directory, size: 0 }
-              : { kind: FileKind.File, size: entry.content.length };
-    }
-
-    public async exists(path: string): Promise<boolean> {
-        return (await this.stat(path)) !== undefined;
+              : {
+                    kind: FileKind.File,
+                    size: entry.content.length,
+                    fingerprint: `${entry.content.length}:${this.visibleRevs.get(path) ?? 0}`
+                };
     }
 
     public async read(path: string): Promise<FileSnapshot | undefined> {
@@ -150,7 +173,10 @@ export class MemoryDisk implements FileSystemOperations {
         return structuredClone(entry);
     }
 
-    public async listFilesRecursively(root = ""): Promise<string[]> {
+    public async listFilesRecursively(
+        root = "",
+        onDirectory?: (path: string) => void
+    ): Promise<string[]> {
         this.check(root);
         await this.boundary(`read:list:${root}`);
         assert.equal(
@@ -158,13 +184,13 @@ export class MemoryDisk implements FileSystemOperations {
             null,
             `Cannot list non-directory: ${root}`
         );
-        return [...this.visible]
-            .filter(
-                ([p, entry]) =>
-                    entry !== null && (!root || p.startsWith(`${root}/`))
-            )
-            .map(([p]) => p)
-            .sort();
+        const files: string[] = [];
+        for (const [path, entry] of this.visible) {
+            if (!path || (root && !path.startsWith(`${root}/`))) continue;
+            if (entry === null) onDirectory?.(path);
+            else files.push(path);
+        }
+        return files.sort();
     }
 
     public userFiles(): Map<string, Uint8Array> {
@@ -202,6 +228,7 @@ export class MemoryDisk implements FileSystemOperations {
                 `Parent missing: ${path}`
             );
             this.visible.set(path, structuredClone(snapshot));
+            this.bumpRev(path);
         });
     }
 
@@ -226,6 +253,7 @@ export class MemoryDisk implements FileSystemOperations {
                 content: new TextEncoder().encode(text),
                 cursors: result.cursors
             });
+            this.bumpRev(path);
         });
         return text;
     }
@@ -244,35 +272,30 @@ export class MemoryDisk implements FileSystemOperations {
             );
             this.visible.set(to, source);
             this.visible.delete(from);
+            this.visibleRevs.delete(from);
+            this.bumpRev(to);
         });
     }
 
-    public async deleteDirectory(path: string): Promise<void> {
+    public async removeEmptyDirectory(path: string): Promise<boolean> {
         this.check(path);
-        assert(path !== "", "Cannot remove vault root");
-        const visiblePaths = [...this.visible.keys()].filter(
-            (p) => p === path || p.startsWith(`${path}/`)
-        );
-        // A durable rmdir removes access to the whole subtree. A child whose
-        // unlink was visible but unflushed cannot reappear beneath a durably
-        // removed directory when this flat namespace is restored.
-        const paths = [
-            ...new Set([
-                ...visiblePaths,
-                ...[...this.durable.keys()].filter(
-                    (p) => p === path || p.startsWith(`${path}/`)
-                )
-            ])
+        assert(path, "Cannot remove root");
+        const occupied = () =>
+            Boolean(this.visible.get(path)) ||
+            [...this.visible.keys()].some((p) => p.startsWith(path + "/"));
+        if (occupied()) return false;
+        if (!this.visible.has(path)) return true;
+        let removed = false;
+        const affected = [
+            path,
+            ...[...this.durable.keys()].filter((p) => p.startsWith(path + "/"))
         ];
-        await this.change(`rmdir:${path}`, paths, () => {
-            for (const p of visiblePaths)
-                assert.equal(
-                    this.visible.get(p),
-                    null,
-                    `Cannot unlink regular file: ${p}`
-                );
-            for (const p of visiblePaths) this.visible.delete(p);
+        await this.change(`rmdir:${path}`, affected, () => {
+            if (occupied()) return;
+            this.visible.delete(path);
+            removed = true;
         });
+        return removed;
     }
 
     public async deleteFile(path: string): Promise<void> {
@@ -281,6 +304,7 @@ export class MemoryDisk implements FileSystemOperations {
             const entry = this.visible.get(path);
             assert(entry !== null, `Cannot unlink directory: ${path}`);
             this.visible.delete(path);
+            this.visibleRevs.delete(path);
         });
     }
 
@@ -294,6 +318,9 @@ export class MemoryDisk implements FileSystemOperations {
         );
         this.visible.set(path, { content: content.slice() });
         this.durable.set(path, { content: content.slice() });
+        const rev = this.nextRev++;
+        this.visibleRevs.set(path, rev);
+        this.durableRevs.set(path, rev);
     }
 
     public async userDelete(path: string): Promise<void> {
@@ -301,6 +328,8 @@ export class MemoryDisk implements FileSystemOperations {
         assert(this.visible.get(path), `Cannot delete missing file: ${path}`);
         this.visible.delete(path);
         this.durable.delete(path);
+        this.visibleRevs.delete(path);
+        this.durableRevs.delete(path);
     }
 
     public async userRename(from: string, to: string): Promise<void> {
@@ -317,8 +346,13 @@ export class MemoryDisk implements FileSystemOperations {
         // engine's rename API, which must never overwrite it.
         this.visible.delete(from);
         this.durable.delete(from);
+        this.visibleRevs.delete(from);
+        this.durableRevs.delete(from);
         this.visible.set(to, structuredClone(source));
         this.durable.set(to, structuredClone(source));
+        const rev = this.nextRev++;
+        this.visibleRevs.set(to, rev);
+        this.durableRevs.set(to, rev);
     }
 }
 

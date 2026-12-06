@@ -7,11 +7,12 @@ import {
 } from "@codemirror/view";
 
 import type { PluginValue, DecorationSet, EditorView } from "@codemirror/view";
+import type { UserId } from "sync-client";
 
 export class RemoteCursorWidget extends WidgetType {
     public constructor(
         private readonly color: string,
-        private readonly name: string
+        private readonly name: UserId
     ) {
         super();
     }

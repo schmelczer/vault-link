@@ -176,7 +176,7 @@ export default class VaultLinkPlugin extends Plugin {
                         }
                     };
                 },
-                save: (stored) => persistence.save(stored)
+                save: async (stored) => persistence.save(stored)
             },
             ...(IS_DEBUG_BUILD
                 ? {
@@ -272,9 +272,7 @@ export default class VaultLinkPlugin extends Plugin {
                 }
             ),
             this.app.vault.on("create", (file: TAbstractFile) => {
-                if (file instanceof TFile) {
-                    void this.rateLimitedUpdate(file.path, client);
-                }
+                void this.rateLimitedUpdate(file.path, client);
             }),
             this.app.vault.on("modify", async (file: TAbstractFile) => {
                 if (file instanceof TFile) {

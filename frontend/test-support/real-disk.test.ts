@@ -5,11 +5,10 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import { NodeFileSystemOperations } from "../local-client-cli/src/node-filesystem";
 import {
-    Database,
-    createEmptyDatabase
-} from "../sync-client/src/persistence/database";
-import { FileApplication } from "../sync-client/src/file-operations/file-application";
-import { LocalEventJournal } from "../sync-client/src/sync-operations/local-event-journal";
+    ClientStore,
+    createEmptySyncState
+} from "../sync-client/src/persistence/store";
+import { applyFilePlan } from "../sync-client/src/file-operations/file-apply";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 
@@ -67,7 +66,7 @@ test(
             assert.equal(await disk.stat("a.md/absent.md"), undefined);
             assert.equal(await disk.read("a.md/absent.md"), undefined);
             await assert.rejects(disk.rename("a.md", "b.md"));
-            await assert.rejects(disk.deleteDirectory("a.md"), /regular file/);
+            assert.equal(await disk.removeEmptyDirectory("a.md"), false);
             await fs.symlink("a.md", path.join(root, "symlink"));
             await assert.rejects(disk.read("symlink"), /Symlink/);
             await fs.unlink(path.join(root, "symlink"));
@@ -81,7 +80,7 @@ test(
             ]) {
                 await disk.write(original, snapshot("original bytes"));
                 await disk.write("alias-source.bin", snapshot("alias bytes"));
-                if (await disk.exists(alias))
+                if ((await disk.stat(alias)) !== undefined)
                     await assert.rejects(
                         disk.rename("alias-source.bin", alias)
                     );
@@ -101,39 +100,47 @@ test(
                     "original bytes"
                 );
             }
-            const initial = createEmptyDatabase("real");
-            initial.actualFileManifest = { a: "a.md", b: "b.md" };
-            for (const [id, relative] of Object.entries(
-                initial.actualFileManifest
-            ))
-                initial.documents[id] = {
+            const initial = createEmptySyncState("real");
+            initial.docs = {
+                a: {
+                    path: "a.md",
                     observedHash: (
-                        await toHashedSnapshot((await disk.read(relative))!)
+                        await toHashedSnapshot((await disk.read("a.md"))!)
                     ).hash
-                };
-            const database = new Database(
-                initial,
-                "real",
-                async () => {},
-                async () => initial
+                },
+                b: {
+                    path: "b.md",
+                    observedHash: (
+                        await toHashedSnapshot((await disk.read("b.md"))!)
+                    ).hash
+                }
+            };
+            const store = await ClientStore.load(
+                {
+                    load: async () => ({ sync: initial }),
+                    save: async () => {}
+                },
+                () => "real"
             );
-            const operations = new FileApplication(disk, database, {
-                getConfig: async () => ({ mergeableFileExtensions: ["md"] })
-            } as ServerConfig);
-            // This adapter-only test has no watcher producing notifications.
-            const localEvents = new LocalEventJournal(
-                async () => operations.readWorkingIdentityState(),
-                () => undefined,
-                { entries: [], save: async () => undefined }
-            );
-            const planningLocalEventRevision = localEvents.revision;
-            const next = structuredClone(initial);
-            next.actualFileManifest = { a: "b.md", b: "a.md" };
-            await operations.executeFilePlan(
-                next,
-                {},
-                localEvents,
-                planningLocalEventRevision
+            const next = store.cloneSync();
+            next.docs.a.path = "b.md";
+            next.docs.b.path = "a.md";
+            await applyFilePlan(
+                {
+                    fs: disk,
+                    store,
+                    serverConfig: {
+                        getConfig: async () => ({
+                            mergeableFileExtensions: ["md"]
+                        })
+                    } as ServerConfig,
+                    isProtectedFile: () => false
+                },
+                {
+                    target: next,
+                    writes: {},
+                    assertRevision: () => {}
+                }
             );
             assert.equal(
                 Buffer.from((await disk.read("a.md"))!.content).toString(),

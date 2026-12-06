@@ -1,22 +1,27 @@
-import {
-    LocalEventType,
-    type LocalEvent
-} from "../sync-client/src/sync-operations/local-events";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { MemoryDisk, MemoryPersistence } from "./storage";
 import {
-    Database,
-    createEmptyDatabase,
-    type StoredDatabase
-} from "../sync-client/src/persistence/database";
-import { FileApplication } from "../sync-client/src/file-operations/file-application";
+    ClientStore,
+    createEmptySyncState,
+    type SyncState
+} from "../sync-client/src/persistence/store";
+import {
+    applyFilePlan,
+    type PlannedContentWrite
+} from "../sync-client/src/file-operations/file-apply";
 import { toHashedSnapshot } from "../sync-client/src/snapshot";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
-import { mergeFileManifests } from "../sync-client/src/sync-operations/file-manifest";
+import {
+    localFileManifestEntries,
+    mergeFileManifests
+} from "../sync-client/src/sync-operations/manifest";
+import {
+    LocalEventType,
+    LocalScanner,
+    type LocalEvent
+} from "../sync-client/src/sync-operations/local-scan";
 import { assertManifest, pathDecision } from "./oracles";
-import { LocalFileScanner } from "../sync-client/src/sync-operations/scan";
-import { LocalEventJournal } from "../sync-client/src/sync-operations/local-event-journal";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const config = {
@@ -30,31 +35,41 @@ async function fixture(
     }
 ) {
     const disk = new MemoryDisk();
-    const initial = createEmptyDatabase("recovery-test");
+    const initial = createEmptySyncState("recovery-test");
     for (const [id, { path, text }] of Object.entries(contents)) {
         await disk.userWrite(path, bytes(text));
-        initial.actualFileManifest[id] = path;
-    }
-    for (const [id, path] of Object.entries(initial.actualFileManifest))
-        initial.documents[id] = {
+        initial.docs[id] = {
+            basePath: path,
+            path,
             observedHash: (await toHashedSnapshot((await disk.read(path))!))
                 .hash
         };
-    const persistence = new MemoryPersistence({ database: initial });
-    const restart = () => {
-        const database = new Database(
-            persistence.snapshot().database,
-            "recovery-test",
-            async (next) => persistence.save({ database: next }),
-            async () => (await persistence.load()).database as StoredDatabase
+    }
+    const persistence = new MemoryPersistence({ sync: initial });
+    const restart = async () => {
+        const store = await ClientStore.load(
+            persistence,
+            () => "recovery-test"
         );
-        const files = new FileApplication(disk.session(), database, config);
-        const localEvents = new LocalEventJournal(
-            async () => files.readWorkingIdentityState(),
-            () => undefined,
-            { entries: [], save: async () => undefined }
-        );
-        return { database, files, localEvents };
+        const fs = disk.session();
+        const executePlan = (
+            target: SyncState,
+            writes: Readonly<Partial<Record<string, PlannedContentWrite>>> = {}
+        ) =>
+            applyFilePlan(
+                {
+                    fs,
+                    store,
+                    serverConfig: config,
+                    isProtectedFile: () => false
+                },
+                {
+                    target,
+                    writes,
+                    assertRevision: () => {}
+                }
+            );
+        return { store, fs, executePlan };
     };
     return {
         disk,
@@ -71,9 +86,10 @@ async function fixture(
 async function swapFixture() {
     const current = await fixture();
     const next = structuredClone(current.initial);
-    next.actualFileManifest = { a: "b.md", b: "a.md", c: "nested/c.md" };
-    next.documents.c = {};
-    const writes = {
+    next.docs.a.path = "b.md";
+    next.docs.b.path = "a.md";
+    next.docs.c = { path: "nested/c.md" };
+    const writes: Record<string, PlannedContentWrite> = {
         c: { replacement: await toHashedSnapshot({ content: bytes("C") }) }
     };
     const expected = new Map([
@@ -90,11 +106,12 @@ async function directoryCycleFixture() {
         b: { path: "b/deep/child", text: "B" }
     });
     const next = structuredClone(current.initial);
-    next.actualFileManifest = { a: "b", b: "a/deep/child" };
+    next.docs.a.path = "b";
+    next.docs.b.path = "a/deep/child";
     return {
         ...current,
         next,
-        writes: {},
+        writes: {} as Record<string, PlannedContentWrite>,
         expected: new Map([
             ["b", bytes("A")],
             ["a/deep/child", bytes("B")]
@@ -105,17 +122,20 @@ async function directoryCycleFixture() {
 async function crossDirectoryFixture() {
     const current = await fixture({
         a: { path: "src/a.md", text: "A" },
-        // Keep src nonempty: deleting an empty source directory would mask an
-        // unflushed source unlink in the staging rename.
         b: { path: "src/keep.md", text: "untouched sibling" }
     });
     const next = structuredClone(current.initial);
-    next.actualFileManifest.a = "dst/a.md";
+    next.docs.a.path = "dst/a.md";
     const expected = new Map([
         ["dst/a.md", bytes("A")],
         ["src/keep.md", bytes("untouched sibling")]
     ]);
-    return { ...current, next, writes: {}, expected };
+    return {
+        ...current,
+        next,
+        writes: {} as Record<string, PlannedContentWrite>,
+        expected
+    };
 }
 
 async function mergeFixture() {
@@ -138,7 +158,7 @@ async function mergeFixture() {
                 expected: await toHashedSnapshot({ content: bytes(base) }),
                 replacement: await toHashedSnapshot({ content: bytes(remote) })
             }
-        },
+        } as Record<string, PlannedContentWrite>,
         expected: new Map([
             [
                 "note.md",
@@ -154,7 +174,8 @@ async function deletionFixture() {
         b: { path: "deleted.md", text: "unsent deleted bytes" }
     });
     const next = structuredClone(current.initial);
-    delete next.actualFileManifest.b;
+    delete next.docs.b.path;
+    delete next.docs.b.observedHash;
     return {
         ...current,
         next,
@@ -164,43 +185,61 @@ async function deletionFixture() {
                     content: bytes("remote binary\0")
                 })
             }
-        },
+        } as Record<string, PlannedContentWrite>,
         expected: new Map([["a.bin", bytes("remote binary\0")]])
     };
+}
+
+async function scanChanges(
+    runtime: { store: ClientStore; fs: ReturnType<MemoryDisk["session"]> },
+    changes: LocalEvent[]
+): Promise<void> {
+    await runtime.store.reloadIfUncertain();
+    for (const event of changes) {
+        await runtime.store.appendPendingEvent(event);
+    }
+    await scanAndCommit(runtime);
+}
+
+async function scanAndCommit(runtime: {
+    store: ClientStore;
+    fs: ReturnType<MemoryDisk["session"]>;
+}): Promise<void> {
+    const scanner = new LocalScanner(runtime.fs, {
+        isIgnored: () => false,
+        isOversized: () => false
+    });
+    const result = await scanner.scanFull(runtime.store.state);
+    await runtime.store.commitSync(result.state, result.consumedEventIds);
 }
 
 test("a destination failure after a move leaves bytes and identities recoverable by scanning", async () => {
     const current = await fixture();
     const next = structuredClone(current.initial);
-    next.actualFileManifest = { a: "good.md", b: "unsupported/b.md" };
+    next.docs.a.path = "good.md";
+    next.docs.b.path = "unsupported/b.md";
     const failure = Object.assign(new Error("Unsupported destination"), {
         code: "ENAMETOOLONG"
     });
     current.disk.boundary = (label) => {
         if (label === "before:mkdir:unsupported") throw failure;
     };
-    const interrupted = current.restart();
-    const planningLocalEventRevision = interrupted.localEvents.revision;
+    const interrupted = await current.restart();
     await assert.rejects(
-        interrupted.files.executeFilePlan(
-            next,
-            {},
-            interrupted.localEvents,
-            planningLocalEventRevision
-        ),
+        interrupted.executePlan(next),
         (error: unknown) => error === failure
     );
-    assert.deepEqual(current.persistence.snapshot().database, current.initial);
+    assert.deepEqual(current.persistence.snapshot().sync, current.initial);
     const expected = new Map([
         ["good.md", bytes("A")],
         ["b.md", bytes("B")]
     ]);
     assert.deepEqual(current.disk.userFiles(), expected);
     current.disk.boundary = () => {};
-    const runtime = current.restart();
+    const runtime = await current.restart();
     await scanChanges(runtime, []);
     assert.deepEqual(current.disk.userFiles(), expected);
-    assert.deepEqual(runtime.database.state.actualFileManifest, {
+    assert.deepEqual(localFileManifestEntries(runtime.store.state), {
         a: "good.md",
         b: "b.md"
     });
@@ -218,15 +257,18 @@ for (const [name, create] of [
             const current = await create();
             const content = bytes("UNTOUCHED DURABLE BYTES\0\xff");
             await current.disk.userWrite("untouched.bin", content);
+            const digest = (await toHashedSnapshot({ content })).hash;
             const stored = current.persistence.snapshot();
-            stored.database!.actualFileManifest!.protected = "untouched.bin";
-            stored.database!.documents!.protected = {
-                observedHash: (await toHashedSnapshot({ content })).hash
+            stored.sync!.docs.protected = {
+                basePath: "untouched.bin",
+                path: "untouched.bin",
+                observedHash: digest
             };
             await current.persistence.save(stored);
-            current.next.actualFileManifest.protected = "untouched.bin";
-            current.next.documents.protected = {
-                observedHash: (await toHashedSnapshot({ content })).hash
+            current.next.docs.protected = {
+                basePath: "untouched.bin",
+                path: "untouched.bin",
+                observedHash: digest
             };
             if (current.expectedLocal)
                 (current.expectedLocal as Record<string, string>).protected =
@@ -239,22 +281,14 @@ for (const [name, create] of [
         const trace = (label: string) => {
             if (!label.startsWith("read:")) labels.push(label);
         };
-        baseline.disk.boundary = (label) => {
-            trace(label);
-        };
+        const baselineRuntime = await baseline.restart();
+        baseline.disk.boundary = trace;
         baseline.persistence.boundary = trace;
-        const baselineRuntime = baseline.restart();
-        const planningLocalEventRevision = baselineRuntime.localEvents.revision;
-        await baselineRuntime.files.executeFilePlan(
-            baseline.next,
-            baseline.writes,
-            baselineRuntime.localEvents,
-            planningLocalEventRevision
-        );
+        await baselineRuntime.executePlan(baseline.next, baseline.writes);
         assert.deepEqual(baseline.disk.userFiles(), baseline.expected);
         assert.deepEqual(
-            baseline.persistence.snapshot().database!.actualFileManifest,
-            baseline.expectedLocal ?? baseline.next.actualFileManifest
+            localFileManifestEntries(baseline.persistence.snapshot().sync!),
+            baseline.expectedLocal ?? localFileManifestEntries(baseline.next)
         );
         assert(labels.length > 0);
         for (const powerLoss of [false, true])
@@ -263,16 +297,16 @@ for (const [name, create] of [
                     `${powerLoss ? "power" : "process"} interruption at ${labels[cut]}`,
                     async () => {
                         const current = await protectedFixture();
-                        // Moving a file does not authorize losing its bytes. Writes
-                        // and explicit deletions have separate replacement policies.
-                        const required = Object.entries(
-                            current.persistence.snapshot().database!
-                                .actualFileManifest!
-                        )
+                        const initialEntries = localFileManifestEntries(
+                            current.persistence.snapshot().sync!
+                        );
+                        const nextEntries = localFileManifestEntries(
+                            current.next
+                        );
+                        const required = Object.entries(initialEntries)
                             .filter(
                                 ([id]) =>
-                                    id in current.next.actualFileManifest &&
-                                    !(id in current.writes)
+                                    id in nextEntries && !(id in current.writes)
                             )
                             .map(
                                 ([, path]) =>
@@ -322,33 +356,25 @@ for (const [name, create] of [
                                 throw new Error("interrupted");
                             }
                         };
-                        current.disk.boundary = (label) => {
-                            interrupt(label);
-                        };
+                        const interrupted = await current.restart();
+                        current.disk.boundary = interrupt;
                         current.persistence.boundary = interrupt;
-                        const interrupted = current.restart();
-                        const planningLocalEventRevision =
-                            interrupted.localEvents.revision;
                         await assert.rejects(
-                            interrupted.files.executeFilePlan(
+                            interrupted.executePlan(
                                 current.next,
-                                current.writes,
-                                interrupted.localEvents,
-                                planningLocalEventRevision
+                                current.writes
                             ),
                             /interrupted/
                         );
                         assert(fired);
                         current.disk.boundary = () => {};
                         current.persistence.boundary = () => {};
-                        // The user may edit after the interruption, including a partial
-                        // write or a file whose metadata was never saved.
                         await current.disk.userWrite(
                             "after-restart.md",
                             bytes("user edit")
                         );
                         preserve();
-                        const runtime = current.restart();
+                        const runtime = await current.restart();
                         const observed = current.disk.userFiles();
                         await scanChanges(runtime, []);
                         assert.deepEqual(
@@ -356,45 +382,44 @@ for (const [name, create] of [
                             observed,
                             "A scan must not replay old filesystem intentions"
                         );
-                        assertManifest(
-                            runtime.database.state.actualFileManifest
+                        const actualEntries = localFileManifestEntries(
+                            runtime.store.state
                         );
+                        assertManifest(actualEntries);
                         preserve();
                         assert.equal(
-                            runtime.database.state.actualFileManifest.protected,
+                            actualEntries.protected,
                             "untouched.bin",
                             "Unrelated durable identity changed"
                         );
                         assert.deepEqual(
-                            new Set(
-                                Object.values(
-                                    runtime.database.state.actualFileManifest
-                                )
-                            ),
+                            new Set(Object.values(actualEntries)),
                             new Set(observed.keys())
                         );
                         for (const [id, path] of Object.entries(
-                            runtime.database.state.actualFileManifest
+                            actualEntries
                         )) {
                             assert(
-                                runtime.database.state.documents[id]
-                                    .observedHash !== undefined
+                                runtime.store.state.docs[id]?.observedHash !==
+                                    undefined
+                            );
+                            const snapshot = await toHashedSnapshot(
+                                (await runtime.fs.read(path))!
                             );
                             assert.equal(
-                                runtime.database.state.documents[id]
-                                    .observedHash,
-                                (await runtime.files.readSnapshot(path))!.hash
+                                runtime.store.state.docs[id].observedHash,
+                                snapshot.hash
                             );
                         }
                         assert(
-                            (await runtime.files.listFilesRecursively()).every(
+                            (await runtime.fs.listFilesRecursively()).every(
                                 (path) => !path.startsWith(".vault-link-sync/")
                             )
                         );
-                        const state = structuredClone(runtime.database.state);
-                        await scanChanges(current.restart(), []);
+                        const state = structuredClone(runtime.store.state);
+                        await scanChanges(await current.restart(), []);
                         assert.deepEqual(
-                            current.persistence.snapshot().database,
+                            current.persistence.snapshot().sync,
                             state,
                             "Second startup must be stable"
                         );
@@ -490,8 +515,8 @@ test("exhaustive two-document manifest states preserve IDs and canonical collisi
 test("scan failures cannot masquerade as deletions", async () => {
     for (const point of ["read:list:", "read:snapshot:a.md"]) {
         const current = await fixture();
-        const runtime = current.restart();
-        const original = structuredClone(runtime.database.state);
+        const runtime = await current.restart();
+        const original = structuredClone(runtime.store.state);
         let fired = false;
         current.disk.boundary = (label) => {
             if (label === point) {
@@ -499,10 +524,10 @@ test("scan failures cannot masquerade as deletions", async () => {
                 throw new Error("permission denied");
             }
         };
-        await assert.rejects(scanAndCommit(runtime, []), /permission denied/);
+        await assert.rejects(scanAndCommit(runtime), /permission denied/);
         assert(fired);
-        assert.deepEqual(runtime.database.state, original);
-        assert.deepEqual(current.persistence.snapshot().database, original);
+        assert.deepEqual(runtime.store.state, original);
+        assert.deepEqual(current.persistence.snapshot().sync, original);
     }
 });
 
@@ -515,72 +540,33 @@ for (const phase of ["before", "durable"]) {
             { type: LocalEventType.Delete, path: "a.md", changeId: "delete" },
             { type: LocalEventType.Create, path: "a.md", changeId: "recreate" }
         ];
-        const scan = async () => {
-            const runtime = current.restart();
-            await scanAndCommit(runtime, changes);
-            return runtime.database.state;
-        };
+        const runtime = await current.restart();
+        for (const event of changes) {
+            await runtime.store.appendPendingEvent(event);
+        }
         current.persistence.boundary = (label) => {
             if (label === `${phase}:save`) throw new Error("save failure");
         };
-        await assert.rejects(scan(), /save failure/);
+        await assert.rejects(scanAndCommit(runtime), /save failure/);
         current.persistence.boundary = () => {};
-        const state = await scan();
+        await scanChanges(runtime, []);
+        const entries = localFileManifestEntries(runtime.store.state);
         assert.equal(
-            state.actualFileManifest.a,
+            entries.a,
             undefined,
             "Retry reused the deleted document's UUID"
         );
         assert.equal(
-            Object.values(state.actualFileManifest).filter(
-                (path) => path === "a.md"
-            ).length,
+            Object.values(entries).filter((path) => path === "a.md").length,
             1
         );
-    });
-}
-
-async function scanChanges(
-    runtime: { database: Database; files: FileApplication },
-    changes: LocalEvent[]
-): Promise<void> {
-    await runtime.database.reloadFromSave();
-    await scanAndCommit(runtime, changes);
-}
-
-async function scanAndCommit(
-    runtime: { database: Database; files: FileApplication },
-    changes: LocalEvent[]
-): Promise<void> {
-    const scanner = createScanner(runtime, changes);
-    const result = await scanner.scan();
-    await runtime.database.commit({
-        ...runtime.database.state,
-        ...result.files
-    });
-    scanner.acknowledgeScan(result);
-}
-
-function createScanner(
-    runtime: { database: Database; files: FileApplication },
-    changes: LocalEvent[]
-): LocalFileScanner {
-    const localEvents = new LocalEventJournal(
-        async () => runtime.files.readWorkingIdentityState(),
-        () => undefined,
-        { entries: changes, save: async () => undefined }
-    );
-
-    return new LocalFileScanner(runtime.database, localEvents, runtime.files, {
-        isIgnored: () => false,
-        isOversized: () => false
     });
 }
 
 for (const editedContent of ["new bytes", "B"]) {
     test(`explicit rename then edit to ${JSON.stringify(editedContent)} preserves both UUIDs`, async () => {
         const current = await fixture();
-        const runtime = current.restart();
+        const runtime = await current.restart();
         await current.disk.userRename("a.md", "moved.md");
         await current.disk.userWrite("moved.md", bytes(editedContent));
         const changes: LocalEvent[] = [
@@ -593,7 +579,7 @@ for (const editedContent of ["new bytes", "B"]) {
         ];
         await scanChanges(runtime, changes);
         assert.deepEqual(
-            runtime.database.state.actualFileManifest,
+            localFileManifestEntries(runtime.store.state),
             { a: "moved.md", b: "b.md" },
             "Matching another live document's bytes must not steal its UUID"
         );
@@ -604,7 +590,7 @@ for (const editedContent of ["new bytes", "B"]) {
                 ["b.md", bytes("B")]
             ])
         );
-        assert.equal(changes.length, 0);
+        assert.equal(runtime.store.hasPendingEvents, false);
     });
 }
 
@@ -615,15 +601,14 @@ for (const equalContent of [false, true]) {
                 a: { path: "a.md", text: "A" },
                 b: { path: "b.md", text: equalContent ? "A" : "B" }
             });
-            const runtime = current.restart();
-            const changes: LocalEvent[] = [];
+            const runtime = await current.restart();
             for (const [oldPath, relativePath] of [
                 ["a.md", "temporary.md"],
                 ["b.md", "a.md"],
                 ["temporary.md", "b.md"]
             ]) {
                 await current.disk.userRename(oldPath, relativePath);
-                changes.push({
+                await runtime.store.appendPendingEvent({
                     type: LocalEventType.Move,
                     oldPath,
                     relativePath,
@@ -642,38 +627,32 @@ for (const equalContent of [false, true]) {
                     throw new Error("uncertain save");
                 }
             };
-            await assert.rejects(
-                scanChanges(runtime, changes),
-                /uncertain save/
-            );
+            await assert.rejects(scanAndCommit(runtime), /uncertain save/);
             assert(fired, "The requested save failure must be exercised");
             assert.deepEqual(
-                current.persistence.snapshot().database!.actualFileManifest,
+                localFileManifestEntries(current.persistence.snapshot().sync!),
                 phase === "durable"
                     ? expected
-                    : current.initial.actualFileManifest,
+                    : localFileManifestEntries(current.initial),
                 "The fault must occur on the intended side of the durable save"
             );
             current.persistence.boundary = () => {};
-            // Model an uncertain save in a live client: durable state reloads,
-            // but the original editor notifications remain in memory. Do not
-            // clear, reconstruct or deduplicate that queue in the harness.
-            await scanChanges(runtime, changes);
+            await scanChanges(runtime, []);
             assert.deepEqual(
-                runtime.database.state.actualFileManifest,
+                localFileManifestEntries(runtime.store.state),
                 expected,
                 "Retry replayed an already committed swap and reversed its identities"
             );
-            assert.equal(changes.length, 0);
-            await scanChanges(runtime, changes);
+            assert.equal(runtime.store.hasPendingEvents, false);
+            await scanChanges(runtime, []);
             assert.deepEqual(
-                runtime.database.state.actualFileManifest,
+                localFileManifestEntries(runtime.store.state),
                 expected
             );
-            const restarted = current.restart();
+            const restarted = await current.restart();
             await scanChanges(restarted, []);
             assert.deepEqual(
-                restarted.database.state.actualFileManifest,
+                localFileManifestEntries(restarted.store.state),
                 expected
             );
             assert.deepEqual(current.disk.userFiles(), expectedFiles);
@@ -684,15 +663,14 @@ for (const equalContent of [false, true]) {
 test("normalization-sensitive disk does not lose a distinct decomposed filename", async () => {
     const current = await fixture();
     await current.disk.userWrite("é.md", bytes("composed"));
-    const runtime = current.restart();
-    const next = structuredClone(runtime.database.state);
-    next.actualFileManifest.composed = "é.md";
-    next.documents.composed = { observedHash: "" };
-    await runtime.database.commit(next);
+    const runtime = await current.restart();
+    const next = runtime.store.cloneSync();
+    next.docs.composed = { path: "é.md", observedHash: "" };
+    await runtime.store.commitSync(next);
     await current.disk.userWrite("e\u0301.md", bytes("decomposed"));
-    await scanAndCommit(runtime, []);
+    await scanAndCommit(runtime);
     assert.equal(
-        Object.keys(runtime.database.state.actualFileManifest).length,
+        Object.keys(localFileManifestEntries(runtime.store.state)).length,
         4,
         "Distinct Unicode file vanished from the scan"
     );

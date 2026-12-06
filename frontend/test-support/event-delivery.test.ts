@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-    Database,
-    createEmptyDatabase,
-    type StoredDatabase
-} from "../sync-client/src/persistence/database";
+    ClientStore,
+    createEmptySyncState,
+    hasInFlightUploads
+} from "../sync-client/src/persistence/store";
 import { Settings } from "../sync-client/src/persistence/settings";
-import { FileApplication } from "../sync-client/src/file-operations/file-application";
 import type { ServerConfig } from "../sync-client/src/services/server-config";
 import type { SyncService } from "../sync-client/src/services/sync-service";
 import type { WebSocketManager } from "../sync-client/src/services/websocket-manager";
 import type { EventBatch } from "../sync-client/src/services/types/EventBatch";
 import type { EventRecord } from "../sync-client/src/services/types/EventRecord";
-import { Syncer } from "../sync-client/src/sync-operations/syncer";
+import { SyncLoop } from "../sync-client/src/sync-operations/sync-loop";
 import { Logger } from "../sync-client/src/tracing/logger";
 import { SyncHistory } from "../sync-client/src/tracing/sync-history";
 import { EventListeners } from "../sync-client/src/utils/data-structures/event-listeners";
@@ -29,15 +28,12 @@ for (const [count, delivery] of [
         { timeout: 5_000 },
         async () => {
             const logger = new Logger();
-            const initial = createEmptyDatabase("event-delivery");
-            initial.lastSeenUpdateId = 0;
-            const persistence = new MemoryPersistence({ database: initial });
-            const database = new Database(
-                initial,
-                initial.vaultKey,
-                async (next) => persistence.save({ database: next }),
-                async () =>
-                    (await persistence.load()).database as StoredDatabase
+            const initial = createEmptySyncState("event-delivery");
+            initial.cursor = 0;
+            const persistence = new MemoryPersistence({ sync: initial });
+            const store = await ClientStore.load(
+                persistence,
+                () => initial.vaultKey
             );
             const settings = new Settings(
                 logger,
@@ -54,8 +50,7 @@ for (const [count, delivery] of [
             const applied: number[] = [];
             persistence.boundary = async (label) => {
                 if (label !== "durable:save") return;
-                const cursor =
-                    persistence.snapshot().database!.lastSeenUpdateId;
+                const cursor = persistence.snapshot().sync!.cursor;
                 if (cursor && applied.at(-1) !== cursor) applied.push(cursor);
                 if (
                     delivery === "during the first batch" &&
@@ -81,12 +76,20 @@ for (const [count, delivery] of [
                     eventId: index + 1,
                     requestId: `manifest-${index + 1}`,
                     type: "fileManifest",
-                    fileManifest: { fileManifestId: index + 1, entries: {} }
+                    fileManifest: {
+                        fileManifestId: index + 1,
+                        parentFileManifestId: index,
+                        userId: "user",
+                        deviceId: "device",
+                        changes: {}
+                    }
                 })
             );
             let available: number = delivery === "before the loop" ? count : 1;
             const fetchedAfter: number[] = [];
             const service = {
+                historyCheckpoint: undefined,
+                resetHistory: () => {},
                 getEvents: async (after: number): Promise<EventBatch> => {
                     fetchedAfter.push(after);
                     return {
@@ -101,41 +104,32 @@ for (const [count, delivery] of [
                 }
             } as unknown as SyncService;
             const websocket = {
+                isWebSocketConnected: true,
                 onWebSocketStatusChanged: new EventListeners<
                     (connected: boolean) => unknown
                 >(),
                 onRemoteVaultUpdateReceived: new EventListeners<
-                    (batch: EventBatch) => unknown
+                    (headEventId: number) => Promise<void>
                 >()
             };
-            const syncer = new Syncer({
-                logger: logger,
-                database: database,
-                settings: settings,
-                service: service,
+            const loop = new SyncLoop({
+                logger,
+                store,
+                settings,
+                service,
                 websocket: websocket as unknown as WebSocketManager,
-                files: new FileApplication(disk.session(), database, config),
+                fs: disk.session(),
                 serverConfig: config,
                 history: new SyncHistory(logger),
                 contentCache: new FixedSizeDocumentCache(1024)
             });
             const deliver = async (event: EventRecord) => {
-                await websocket.onRemoteVaultUpdateReceived.triggerAsync({
-                    headEventId: event.eventId,
-                    endEventId: event.eventId,
-                    // Payloads are deliberately inconsistent with HTTP. The socket
-                    // only wakes the loop; it cannot supply reconciliation state.
-                    events: [
-                        {
-                            ...event,
-                            type: "fileManifest",
-                            fileManifest: { fileManifestId: 999, entries: {} }
-                        }
-                    ]
-                });
+                await websocket.onRemoteVaultUpdateReceived.triggerAsync(
+                    event.eventId
+                );
             };
             try {
-                syncer.start();
+                loop.start();
                 await initializing.promise;
                 if (delivery === "before the loop") {
                     for (const event of events) await deliver(event);
@@ -148,9 +142,9 @@ for (const [count, delivery] of [
                     for (const event of events.slice(1)) await deliver(event);
                     continueBatch.resolve();
                 }
-                await syncer.waitUntilFinished();
+                await loop.waitUntilFinished();
                 assert.equal(
-                    database.state.lastSeenUpdateId,
+                    store.state.cursor,
                     count,
                     "Client became idle with already-delivered events unapplied"
                 );
@@ -163,16 +157,13 @@ for (const [count, delivery] of [
                     fetchedAfter,
                     delivery === "before the loop" ? [0] : [0, 1]
                 );
-                assert.equal(
-                    database.state.parentFileManifest.fileManifestId,
-                    count
-                );
-                assert.equal(database.state.pending, undefined);
-                assert.equal(syncer.isBusy, false);
+                assert.equal(store.state.remoteManifest.fileManifestId, count);
+                assert.equal(hasInFlightUploads(store.state.inFlight), false);
+                assert.equal(loop.isBusy, false);
             } finally {
                 initialized.resolve();
                 continueBatch.resolve();
-                await syncer.stop();
+                await loop.stop();
             }
         }
     );

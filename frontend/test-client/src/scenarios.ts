@@ -116,10 +116,12 @@ export function compileScenario(
             { type: "assert-documents", expected: model.expected() }
         );
     };
-    const change = (action: Mutation, client = writer): void =>
+    const change = (action: Mutation, client = writer): void => {
         emit(action, client, model);
-    const write = (key: string, content: Content, client = writer): void =>
+    };
+    const write = (key: string, content: Content, client = writer): void => {
         change({ type: "write", key, content }, client);
+    };
     all("disable-sync");
     for (const doc of scenario.type === "namespace"
         ? [...initial].reverse()
@@ -152,7 +154,7 @@ export function compileScenario(
             type: "drop-response",
             client: peer,
             kind: "content",
-            point: "after",
+            point: scenario.drops > 1 ? "before" : "after",
             count: scenario.drops
         });
         if (scenario.delayed)
@@ -160,10 +162,7 @@ export function compileScenario(
         for (
             let index = 1;
             index <
-            Math.max(
-                scenario.revisions.length,
-                scenario.peerRevisions.length
-            );
+            Math.max(scenario.revisions.length, scenario.peerRevisions.length);
             index++
         ) {
             if (index < scenario.revisions.length) {
@@ -226,7 +225,7 @@ export function compileScenario(
                 type: "drop-response",
                 client: writer,
                 kind: "manifest",
-                point: "after",
+                point: scenario.drops > 1 ? "before" : "after",
                 count: scenario.drops
             },
             { type: "release-request", client: writer }
@@ -348,7 +347,7 @@ export function compileScenario(
                 type: "drop-response",
                 client: peer,
                 kind: scenario.operation === "write" ? "content" : "manifest",
-                point: "after",
+                point: scenario.drops > 1 ? "before" : "after",
                 count: scenario.drops
             });
         steps.push({ type: "enable-sync", client: peer });
@@ -462,7 +461,7 @@ export function compileScenario(
                 type: "drop-response",
                 client: writer,
                 kind: "manifest",
-                point: "after",
+                point: scenario.drops > 1 ? "before" : "after",
                 count: scenario.drops
             },
             { type: "enable-sync", client: writer, wait: false }

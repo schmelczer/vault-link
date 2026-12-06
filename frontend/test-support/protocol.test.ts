@@ -121,7 +121,6 @@ for (const [kind, format, originalPath] of [
                     stored: {
                         settings: {
                             isSyncEnabled: true,
-                            enableTelemetry: false,
                             remoteUri: server.remoteUri,
                             vaultName: vault,
                             token,
@@ -143,12 +142,10 @@ for (const [kind, format, originalPath] of [
                     };
                 } else if (kind === "content") {
                     const initialized = await runWorker(input);
-                    originalId = Object.keys(
-                        initialized.stored.database!.actualFileManifest!
-                    )[0];
+                    originalId = Object.keys(initialized.stored.sync!.docs)[0];
                     originalParent =
-                        initialized.stored.database!.documents![originalId]
-                            .base!.vaultUpdateId!;
+                        initialized.stored.sync!.docs[originalId].baseContent!
+                            .version;
                     disk.restore(initialized.disk);
                     uploaded += "local-update\n";
                     await disk.userWrite(
@@ -166,10 +163,10 @@ for (const [kind, format, originalPath] of [
                     originalId = checkpoint.editedBase.documentId;
                     originalParent = checkpoint.editedBase.vaultUpdateId;
                 }
-                const pending = checkpoint.stored.database!.pending!;
+                const inFlight = checkpoint.stored.sync!.inFlight;
                 assert(
-                    pending,
-                    "The uncertain request was not persisted before sending"
+                    inFlight,
+                    "The uncertain request receipt was not persisted before sending"
                 );
                 const interrupted = checkpoint.requests.at(-1)!;
                 assert.equal(
@@ -177,20 +174,42 @@ for (const [kind, format, originalPath] of [
                     kind,
                     "Wrong CAS was interrupted"
                 );
+                let inFlightDocId: string | undefined;
+                const interruptedRequestId = String(interrupted.body.requestId);
                 if (kind !== "manifest") {
-                    assert.equal(pending.type, "content");
-                    assert(pending.type === "content");
-                    assert.equal(pending.request.content.type, format);
+                    const contentEntries = Object.entries(
+                        inFlight.content ?? {}
+                    );
+                    assert.equal(contentEntries.length, 1);
+                    const [docId, receipt] = contentEntries[0];
+                    inFlightDocId = docId;
                     assert.equal(
-                        pending.request.parentVersionId,
+                        (interrupted.body.content as { type: string }).type,
+                        format
+                    );
+                    assert.equal(
+                        receipt.parentVersion,
                         kind === "create" ? null : originalParent
+                    );
+                    assert(
+                        receipt.attempts.some(
+                            (attempt) =>
+                                attempt.requestId === interruptedRequestId
+                        )
                     );
                     if (originalId)
                         assert.equal(
-                            pending.documentId,
+                            docId,
                             originalId,
                             "Update created a replacement UUID"
                         );
+                } else {
+                    assert(
+                        inFlight.manifest?.attempts.some(
+                            (attempt) =>
+                                attempt.requestId === interruptedRequestId
+                        )
+                    );
                 }
                 const accepted = await getJson<CanonicalSnapshot>(
                     `${url}/vault-snapshot`,
@@ -199,11 +218,14 @@ for (const [kind, format, originalPath] of [
                 // Unpublished content has no manifest membership yet, so it is
                 // deliberately absent from /vault-snapshot's document list.
                 const doc =
-                    pending.type === "content"
+                    inFlightDocId !== undefined
                         ? await getJson<{
                               documentId: string;
                               vaultUpdateId: number;
-                          }>(`${url}/documents/${pending.documentId}`, token)
+                          }>(
+                              `${url}/documents/${inFlightDocId}/metadata`,
+                              token
+                          )
                         : accepted.documents[0];
                 assert(doc);
                 const remote = await put(
@@ -215,7 +237,7 @@ for (const [kind, format, originalPath] of [
                 const renamed = await put(`${url}/file-manifest`, {
                     requestId: randomUUID(),
                     parentFileManifestId: accepted.fileManifest.fileManifestId,
-                    entries: { [doc.documentId]: remotePath }
+                    changes: { [doc.documentId]: remotePath }
                 });
                 assert.equal(renamed.type, "Accepted");
                 const before = await getJson<CanonicalSnapshot>(
@@ -233,21 +255,16 @@ for (const [kind, format, originalPath] of [
                     disk: checkpoint.disk,
                     stored: checkpoint.stored
                 });
+                // Committed requests resolve via /events-since requestId without resending the PUT.
                 const replay = restarted.requests.find(
-                    (r) => r.body.requestId === pending.request.requestId
+                    (r) => r.body.requestId === interruptedRequestId
                 );
-                assert(replay, "Restart never retried the uncertain request");
                 assert.equal(
-                    replay.url,
-                    interrupted.url,
-                    "Restart changed the request target"
+                    replay,
+                    undefined,
+                    "Already-committed CAS should resolve via /events-since without resending"
                 );
-                assert.deepEqual(
-                    replay.body,
-                    pending.request,
-                    "Restart changed the persisted request"
-                );
-                assert.equal(restarted.stored.database!.pending, undefined);
+                assert.equal(restarted.stored.sync!.inFlight, undefined);
                 const recovered = new MemoryDisk();
                 recovered.restore(restarted.disk);
                 assert.deepEqual(
@@ -261,18 +278,19 @@ for (const [kind, format, originalPath] of [
                         ]
                     ])
                 );
-                assert.deepEqual(restarted.stored.database!.actualFileManifest, {
-                    [doc.documentId]: remotePath
-                });
+                assert.equal(
+                    restarted.stored.sync!.docs[doc.documentId]?.path,
+                    remotePath
+                );
                 const events = await getJson<{
                     events: { requestId: string }[];
                 }>(`${url}/events-since?after=0`, token);
                 assert.equal(
                     events.events.filter(
-                        (e) => e.requestId === pending.request.requestId
+                        (e) => e.requestId === interruptedRequestId
                     ).length,
                     1,
-                    "Retry emitted a duplicate event"
+                    "Recovery emitted a duplicate event"
                 );
             } finally {
                 await server.stop();
@@ -300,7 +318,8 @@ test(
                     if (hint.type !== "vaultChanged") return;
                     catchup = catchup
                         .then(async () => {
-                            assert.deepEqual(hint, { type: "vaultChanged" });
+                            assert.equal(hint.type, "vaultChanged");
+                            assert.equal(typeof hint.headEventId, "number");
                             const batch = await getJson<{
                                 events: { eventId: number }[];
                             }>(
@@ -342,9 +361,11 @@ test(
                 replies.map((r) => r.vaultUpdateId).sort((a, b) => a - b),
                 ids.map((_, i) => i + 1)
             );
-            const emptyManifest = await getJson<{
-                entries: Record<string, string>;
-            }>(`${url}/file-manifest`, token);
+            const emptyManifest = (
+                await getJson<{
+                    fileManifest: { entries: Record<string, string> };
+                }>(`${url}/vault-snapshot`, token)
+            ).fileManifest;
             assert.deepEqual(
                 emptyManifest.entries,
                 {},
@@ -356,7 +377,7 @@ test(
             await put(`${url}/file-manifest`, {
                 requestId: randomUUID(),
                 parentFileManifestId: 0,
-                entries
+                changes: entries
             });
             // All retries must return original receipts without emitting events.
             assert.deepEqual(
@@ -400,7 +421,7 @@ test(
             const stale = await put(`${url}/file-manifest`, {
                 requestId: randomUUID(),
                 parentFileManifestId: 0,
-                entries: {}
+                changes: {}
             });
             assert.equal(stale.type, "StaleBase");
             const invalid = await fetch(`${url}/file-manifest`, {
@@ -409,10 +430,10 @@ test(
                 body: JSON.stringify({
                     requestId: randomUUID(),
                     parentFileManifestId: 13,
-                    entries: { [ids[0]]: "same", [ids[1]]: "same" }
+                    changes: { [ids[0]]: "same", [ids[1]]: "same" }
                 })
             });
-            assert.equal(invalid.status, 422);
+            assert.equal(invalid.status, 400);
             assert.equal(
                 (
                     await getJson<CanonicalSnapshot>(

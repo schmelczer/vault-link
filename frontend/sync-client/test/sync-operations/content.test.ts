@@ -1,7 +1,14 @@
+/* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { toHashedSnapshot, type HashedSnapshot } from "../../src/snapshot";
-import { mergeContent } from "../../src/sync-operations/content";
+import { ContentSync, mergeContent } from "../../src/sync-operations/content";
+import { FixedSizeDocumentCache } from "../../src/utils/data-structures/fix-sized-cache";
+import { Settings } from "../../src/persistence/settings";
+import { Logger } from "../../src/tracing/logger";
+import type { SyncService } from "../../src/services/sync-service";
+import type { FileSystemOperations } from "../../src/file-operations/filesystem-operations";
+import type { ServerConfig } from "../../src/services/server-config";
 
 const extensions = ["md"];
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
@@ -95,5 +102,39 @@ describe("content reconciliation without file timestamps", () => {
             new TextDecoder().decode(merged.content),
             "Updated first paragraph.\n\nUpdated last paragraph.\n"
         );
+    });
+
+    it("builds PushContent::Diff payloads when the base version is cached in FixedSizeDocumentCache", async () => {
+        const cache = new FixedSizeDocumentCache(4096);
+        const contentSync = new ContentSync(
+            new Settings(new Logger(), {}, async () => undefined),
+            {} as SyncService,
+            {} as FileSystemOperations,
+            {
+                getConfig: async () => ({ mergeableFileExtensions: ["md"] })
+            } as unknown as ServerConfig,
+            cache
+        );
+
+        const baseText = `${"alpha\n".repeat(40)}middle\n${"omega\n".repeat(40)}`;
+        const nextText = `${"alpha\n".repeat(40)}changed\n${"omega\n".repeat(40)}`;
+        await contentSync.cacheContent(
+            1,
+            "note.md",
+            new TextEncoder().encode(baseText)
+        );
+        const payload = await contentSync.createUploadPayload(
+            "note.md",
+            1,
+            await createSnapshot(nextText)
+        );
+        assert.equal(payload.type, "Diff");
+
+        const binaryPayload = await contentSync.createUploadPayload(
+            "file.bin",
+            1,
+            await createSnapshot("\0binary")
+        );
+        assert.equal(binaryPayload.type, "Snapshot");
     });
 });

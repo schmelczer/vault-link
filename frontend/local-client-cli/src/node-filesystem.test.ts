@@ -42,18 +42,18 @@ test("NodeFileSystemOperations - create nested directories with forward slashes"
     }
 });
 
-test("NodeFileSystemOperations - exists with forward slashes", async () => {
+test("NodeFileSystemOperations - stat existence with forward slashes", async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
     const fsOps = new NodeFileSystemOperations(tempDir);
 
     try {
-        assert.equal(await fsOps.exists("test.txt"), false);
+        assert.equal(await fsOps.stat("test.txt"), undefined);
 
         await fsOps.write("test.txt", {
             content: new TextEncoder().encode("test")
         });
 
-        assert.equal(await fsOps.exists("test.txt"), true);
+        assert.notEqual(await fsOps.stat("test.txt"), undefined);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -67,10 +67,10 @@ test("NodeFileSystemOperations - deleteFile with forward slashes", async () => {
         await fsOps.write("test.txt", {
             content: new TextEncoder().encode("test")
         });
-        assert.equal(await fsOps.exists("test.txt"), true);
+        assert.notEqual(await fsOps.stat("test.txt"), undefined);
 
         await fsOps.deleteFile("test.txt");
-        assert.equal(await fsOps.exists("test.txt"), false);
+        assert.equal(await fsOps.stat("test.txt"), undefined);
 
         await fsOps.deleteFile("test.txt");
     } finally {
@@ -88,8 +88,8 @@ test("NodeFileSystemOperations - rename with forward slashes", async () => {
 
         await fsOps.rename("old.txt", "new.txt");
 
-        assert.equal(await fsOps.exists("old.txt"), false);
-        assert.equal(await fsOps.exists("new.txt"), true);
+        assert.equal(await fsOps.stat("old.txt"), undefined);
+        assert.notEqual(await fsOps.stat("new.txt"), undefined);
 
         const readContent = await fsOps.read("new.txt");
         assert.equal(
@@ -111,8 +111,8 @@ test("NodeFileSystemOperations - rename to nested path with forward slashes", as
 
         await fsOps.rename("old.txt", "dir1/dir2/new.txt");
 
-        assert.equal(await fsOps.exists("old.txt"), false);
-        assert.equal(await fsOps.exists("dir1/dir2/new.txt"), true);
+        assert.equal(await fsOps.stat("old.txt"), undefined);
+        assert.notEqual(await fsOps.stat("dir1/dir2/new.txt"), undefined);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -126,8 +126,15 @@ test("NodeFileSystemOperations - stat", async () => {
         const content = new TextEncoder().encode("Hello!");
         await fsOps.write("test.txt", { content });
 
-        const size = (await fsOps.stat("test.txt"))!.size;
-        assert.equal(size, content.length);
+        const first = (await fsOps.stat("test.txt"))!;
+        assert.equal(first.size, content.length);
+        assert.equal(typeof first.fingerprint, "string");
+
+        await fsOps.write("test.txt", {
+            content: new TextEncoder().encode("Hello, updated!")
+        });
+        const second = (await fsOps.stat("test.txt"))!;
+        assert.notEqual(second.fingerprint, first.fingerprint);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -143,19 +150,19 @@ test("NodeFileSystemOperations - handles paths with forward slashes on all platf
         const content = new TextEncoder().encode("test");
 
         await fsOps.write(testPath, { content });
-        assert.equal(await fsOps.exists(testPath), true);
+        assert.notEqual(await fsOps.stat(testPath), undefined);
 
         const readContent = await fsOps.read(testPath);
         assert.equal(new TextDecoder().decode(readContent!.content), "test");
 
         await fsOps.deleteFile(testPath);
-        assert.equal(await fsOps.exists(testPath), false);
+        assert.equal(await fsOps.stat(testPath), undefined);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
 });
 
-test("NodeFileSystemOperations - deleteDirectory prunes empty directory trees", async () => {
+test("NodeFileSystemOperations - removeEmptyDirectory removes only empty directories", async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
     const fsOps = new NodeFileSystemOperations(tempDir);
 
@@ -164,16 +171,17 @@ test("NodeFileSystemOperations - deleteDirectory prunes empty directory trees", 
             recursive: true
         });
 
-        await fsOps.deleteDirectory("parent");
-        assert.equal(await fsOps.exists("parent"), false);
-
-        await fsOps.deleteDirectory("parent");
+        assert.equal(await fsOps.removeEmptyDirectory("parent"), false);
+        assert.equal(await fsOps.removeEmptyDirectory("parent/child"), true);
+        assert.equal(await fsOps.removeEmptyDirectory("parent"), true);
+        assert.equal(await fsOps.stat("parent"), undefined);
+        assert.equal(await fsOps.removeEmptyDirectory("parent"), true);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
 });
 
-test("NodeFileSystemOperations - deleteDirectory does not remove files", async () => {
+test("NodeFileSystemOperations - removeEmptyDirectory does not remove files", async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
     const fsOps = new NodeFileSystemOperations(tempDir);
 
@@ -182,12 +190,13 @@ test("NodeFileSystemOperations - deleteDirectory does not remove files", async (
             content: new TextEncoder().encode("preserve me")
         });
 
-        await assert.rejects(async () => fsOps.deleteDirectory("parent"));
-        assert.equal(await fsOps.exists("parent/file.txt"), true);
-        await assert.rejects(async () =>
-            fsOps.deleteDirectory("parent/file.txt")
+        assert.equal(await fsOps.removeEmptyDirectory("parent"), false);
+        assert.notEqual(await fsOps.stat("parent/file.txt"), undefined);
+        assert.equal(
+            await fsOps.removeEmptyDirectory("parent/file.txt"),
+            false
         );
-        assert.equal(await fsOps.exists("parent/file.txt"), true);
+        assert.notEqual(await fsOps.stat("parent/file.txt"), undefined);
     } finally {
         await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -195,7 +204,7 @@ test("NodeFileSystemOperations - deleteDirectory does not remove files", async (
 
 test("NodeFileSystemOperations - atomic text updates use current text and preserve bytes on updater failure", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-text-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", {
         content: new TextEncoder().encode("original text")
@@ -223,5 +232,5 @@ test("NodeFileSystemOperations - atomic text updates use current text and preser
             cursors: []
         }))
     );
-    assert.equal(await disk.exists("missing.md"), false);
+    assert.equal(await disk.stat("missing.md"), undefined);
 });

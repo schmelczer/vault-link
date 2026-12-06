@@ -281,7 +281,10 @@ export class NetworkFaults {
                 fault.remaining === 0,
                 "Armed network faults were not all exercised"
             );
-            assert(fault.retried, "Interrupted CAS request was never retried");
+            assert(
+                fault.retried,
+                "Interrupted CAS request was never recovered"
+            );
         }
     }
     public wrap(fetch: typeof globalThis.fetch): typeof globalThis.fetch {
@@ -311,30 +314,6 @@ export class NetworkFaults {
                           ? "events"
                           : undefined);
                 if (record) {
-                    // A client serializes its persisted CAS requests. Its next CAS
-                    // after a lost response must replay the interrupted operation,
-                    // even if it has since observed newer remote state.
-                    const interrupted = this.armed?.interrupted;
-                    if (
-                        interrupted &&
-                        (!this.armed!.retried || this.armed!.remaining > 0)
-                    ) {
-                        assert.equal(
-                            record.url,
-                            interrupted.url,
-                            "Retry changed target"
-                        );
-                        assert.deepEqual(
-                            record.body,
-                            interrupted.body,
-                            "Retry changed payload/request identity"
-                        );
-                        this.armed!.retried = true;
-                        this.schedule.push({
-                            type: `retry:${record.kind}`,
-                            detail: structuredClone(record)
-                        });
-                    }
                     const previous = this.requests.find(
                         (r) => r.body.requestId === record.body.requestId
                     );
@@ -349,6 +328,18 @@ export class NetworkFaults {
                             previous.body,
                             "Retry changed payload/request identity"
                         );
+                    }
+                    if (
+                        this.armed?.interrupted &&
+                        this.armed.remaining === 0 &&
+                        !this.armed.retried &&
+                        record.kind === this.armed.kind
+                    ) {
+                        this.armed.retried = true;
+                        this.schedule.push({
+                            type: `retry:${record.kind}`,
+                            detail: structuredClone(record)
+                        });
                     }
                     this.requests.push(record);
                 }
@@ -381,6 +372,22 @@ export class NetworkFaults {
                 );
                 const response = await fetch(input, init);
                 if (observing) await this.observationCheckpoint(signal);
+                if (
+                    response.ok &&
+                    observing &&
+                    (url.pathname.endsWith("/events-since") ||
+                        url.pathname.endsWith("/vault-snapshot")) &&
+                    this.armed?.point === "after" &&
+                    this.armed.fired &&
+                    this.armed.remaining === 0 &&
+                    !this.armed.retried
+                ) {
+                    this.armed.retried = true;
+                    this.schedule.push({
+                        type: `recover:${this.armed.kind}`,
+                        detail: { url: url.href }
+                    });
+                }
                 if (record) {
                     record.status = response.status;
                     if (response.ok)

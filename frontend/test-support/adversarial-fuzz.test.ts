@@ -23,7 +23,7 @@ import { randomUUID } from "node:crypto";
 import { DeterministicAgent } from "../deterministic-tests/src/deterministic-agent";
 import type { NodeFileSystemOperations } from "../local-client-cli/src/node-filesystem";
 
-test("repeated lost acknowledgements retry one identical request until all faults fire", async () => {
+test("repeated lost requests stay active until all faults fire and recover", async () => {
     const network = new NetworkFaults();
     const request = {
         method: "PUT",
@@ -33,7 +33,7 @@ test("repeated lost acknowledgements retry one identical request until all fault
             content: { type: "Snapshot", value: "AA==" }
         })
     };
-    network.arm("content", "after", 3);
+    network.arm("content", "before", 3);
     const wrapped = network.wrap(async () =>
         Response.json({ type: "Accepted" })
     );
@@ -43,15 +43,10 @@ test("repeated lost acknowledgements retry one identical request until all fault
             /Injected/
         );
     await network.wait();
-    assert.throws(() => network.assertConsumed(), /never retried/);
+    assert.throws(() => network.assertConsumed(), /never recovered/);
     await wrapped("http://server/documents/id", request);
     network.assertConsumed();
     assert.equal(network.requests.length, 4);
-    assert.equal(
-        new Set(network.requests.map((record) => JSON.stringify(record.body)))
-            .size,
-        1
-    );
 });
 
 test("production adapter interruption after copy leaves both ordinary files discoverable", async () => {

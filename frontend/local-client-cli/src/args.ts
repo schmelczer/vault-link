@@ -12,7 +12,6 @@ interface CliArgs {
     webSocketRetryIntervalMs?: number;
     logLevel: LogLevel;
     health?: string;
-    enableTelemetry?: boolean;
     quiet: boolean;
 }
 
@@ -117,12 +116,6 @@ export function parseArgs(argv: string[]): CliArgs {
         )
         .addOption(
             new Option(
-                "--enable-telemetry",
-                "[OPTIONAL] Enable telemetry (disabled by default)"
-            ).env("VAULTLINK_ENABLE_TELEMETRY")
-        )
-        .addOption(
-            new Option(
                 "-q, --quiet",
                 "[OPTIONAL] Suppress startup banner for non-interactive use"
             ).env("VAULTLINK_QUIET")
@@ -158,7 +151,6 @@ Environment variables:
         | undefined;
     const logLevelStr = (opts.logLevel as string | undefined) ?? "INFO";
     const health = opts.health as string | undefined;
-    const enableTelemetry = opts.enableTelemetry as boolean | undefined;
     const quiet = (opts.quiet as boolean | undefined) ?? false;
     /* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
 
@@ -199,7 +191,6 @@ Environment variables:
         webSocketRetryIntervalMs: websocketRetryIntervalMs,
         logLevel,
         health,
-        enableTelemetry,
         quiet
     };
 }

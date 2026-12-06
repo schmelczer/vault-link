@@ -4,27 +4,31 @@ import { fixture } from "./sync-fixture";
     const f = await fixture(
         {},
         {
-            getEvents: async () => ({ headEventId: 0, endEventId: 0, events: [] })
+            getEvents: async () => ({
+                headEventId: 0,
+                endEventId: 0,
+                events: []
+            })
         }
     );
     let delivered = 0;
-    f.syncer.onRemainingOperationsCountChanged.add(() => {
+    f.loop.onRemainingOperationsCountChanged.add(() => {
         throw new Error("observer failure");
     });
-    f.syncer.onRemainingOperationsCountChanged.add(async () => {
+    f.loop.onRemainingOperationsCountChanged.add(async () => {
         throw new Error("async observer failure");
     });
-    f.syncer.onRemainingOperationsCountChanged.add(() => {
+    f.loop.onRemainingOperationsCountChanged.add(() => {
         delivered++;
     });
     try {
-        f.syncer.start();
-        await f.syncer.waitUntilFinished();
+        f.loop.start();
+        await f.loop.waitUntilFinished();
         const before = delivered;
-        f.syncer.requestSync();
-        await f.syncer.waitUntilFinished();
+        f.loop.requestSync();
+        await f.loop.waitUntilFinished();
         assert(delivered > before, "Background sync must remain usable");
     } finally {
-        await f.syncer.stop();
+        await f.loop.stop();
     }
 })();

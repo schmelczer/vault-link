@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { StoredDatabase } from "sync-client";
+import { hasInFlightUploads, type SyncState } from "sync-client";
 
 export function assertSameFiles(
     clients: readonly Map<string, Uint8Array>[]
@@ -25,9 +25,9 @@ export function assertSameFiles(
 
 export function assertManifest(entries: Record<string, string>): void {
     const paths = Object.values(entries);
-    const folded = paths.map((p) =>
-        p.normalize("NFC").toUpperCase().normalize("NFC")
-    );
+    const fold = (path: string): string =>
+        path.normalize("NFD").toLowerCase().toUpperCase().normalize("NFC");
+    const folded = paths.map(fold);
     const directorySpellings = new Map<string, string>();
     for (const path of paths) {
         assert.equal(
@@ -53,7 +53,7 @@ export function assertManifest(entries: Record<string, string>): void {
             );
             if (i < parts.length - 1) {
                 const prefix = parts.slice(0, i + 1).join("/");
-                const key = prefix.toUpperCase().normalize("NFC");
+                const key = fold(prefix);
                 const previous = directorySpellings.get(key);
                 assert(
                     previous === undefined || previous === prefix,
@@ -102,27 +102,31 @@ export function pathDecision(
 }
 
 export function assertQuiescent(
-    state: Partial<StoredDatabase>,
+    state: Partial<SyncState>,
     entries: Record<string, string>,
     head: number
 ): void {
     assert.equal(
-        state.pending,
-        undefined,
-        "Pending CAS request at convergence"
+        hasInFlightUploads(state.inFlight),
+        false,
+        "In-flight CAS receipt remaining at convergence"
     );
+    const localEntries: Record<string, string> = {};
+    for (const [id, doc] of Object.entries(state.docs ?? {})) {
+        if (doc.path !== undefined) localEntries[id] = doc.path;
+    }
     assert.deepEqual(
-        state.actualFileManifest,
+        localEntries,
         entries,
         "Local UUID/path map differs from server"
     );
     assert.deepEqual(
-        state.parentFileManifest?.entries,
+        state.remoteManifest?.entries,
         entries,
         "Client manifest differs from server"
     );
     assert.equal(
-        state.lastSeenUpdateId,
+        state.cursor,
         head,
         "Client event watermark differs from server"
     );

@@ -18,22 +18,27 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             | undefined
     ) {}
 
-    public async listFilesRecursively(root?: string): Promise<string[]> {
-        return this.disk.listFilesRecursively(root);
-    }
-    public async exists(path: string): Promise<boolean> {
-        return this.disk.exists(path);
+    public async listFilesRecursively(
+        root?: string,
+        onDirectory?: (path: string) => void
+    ): Promise<string[]> {
+        return this.disk.listFilesRecursively(root, onDirectory);
     }
     public async createDirectory(path: string): Promise<void> {
         return this.disk.createDirectory(path);
     }
-    public async deleteDirectory(path: string): Promise<void> {
-        return this.disk.deleteDirectory(path);
+    public async removeEmptyDirectory(path: string): Promise<boolean> {
+        return this.disk.removeEmptyDirectory(path);
     }
     public async deleteFile(path: string): Promise<void> {
         return this.disk.deleteFile(path);
     }
     public async rename(from: string, to: string): Promise<void> {
+        const view = this.activeEditor();
+        if (view?.path !== from) {
+            await this.disk.rename(from, to);
+            return;
+        }
         const snapshot = await this.read(from);
         if (!snapshot) throw new Error(`Missing source: ${from}`);
         await this.disk.rename(from, to);
@@ -45,7 +50,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         const view = this.activeEditor();
         if (entry?.kind === FileKind.File && view?.path === path)
             return {
-                ...entry,
+                kind: FileKind.File,
                 size: new TextEncoder().encode(view.editor.getValue())
                     .byteLength
             };
@@ -88,8 +93,21 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         if ((await this.disk.stat(path))?.kind !== FileKind.File)
             throw new Error(`Missing text file: ${path}`);
         const view = this.activeEditor();
-        if (view?.path !== path)
-            return this.disk.atomicUpdateText(path, updater);
+        if (view?.path !== path) {
+            if (this.disk.atomicUpdateText) {
+                return this.disk.atomicUpdateText(path, updater);
+            }
+            const snapshot = await this.disk.read(path);
+            if (!snapshot) throw new Error(`Missing text file: ${path}`);
+            const text = new TextDecoder().decode(snapshot.content);
+            const result = updater({ text, cursors: [] });
+            if (result.text !== text) {
+                await this.disk.write(path, {
+                    content: new TextEncoder().encode(result.text)
+                });
+            }
+            return result.text;
+        }
         const current = {
             text: view.editor.getValue(),
             cursors: getSelectionsFromEditor(view.editor).flatMap(

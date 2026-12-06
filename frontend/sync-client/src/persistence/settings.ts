@@ -1,4 +1,4 @@
-import type { RelativePath } from "./database";
+import type { RelativePath } from "./store";
 import type { Logger } from "../tracing/logger";
 import { makeRe } from "minimatch";
 import { isInternalPath } from "../utils/portable-path";
@@ -14,7 +14,6 @@ export interface SyncSettings {
     ignorePatterns: string[];
     webSocketRetryIntervalMs: number;
     diffCacheSizeMB: number;
-    enableTelemetry: boolean;
     requestTimeoutMs: number;
     networkRetryIntervalMs: number;
     syncIntervalMs?: number;
@@ -29,11 +28,20 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     ignorePatterns: [],
     webSocketRetryIntervalMs: 3500,
     diffCacheSizeMB: 4,
-    enableTelemetry: false,
     requestTimeoutMs: 30_000,
     networkRetryIntervalMs: 1000,
     syncIntervalMs: undefined
 };
+
+export function getVaultKey(
+    settings: Partial<SyncSettings> | undefined
+): string {
+    const resolved = { ...DEFAULT_SETTINGS, ...settings };
+    return JSON.stringify([
+        resolved.remoteUri.replace(/\/$/u, ""),
+        resolved.vaultName
+    ]);
+}
 
 export class Settings {
     public readonly onSettingsChanged = new EventListeners<

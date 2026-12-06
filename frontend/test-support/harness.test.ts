@@ -61,8 +61,8 @@ test("memory adapter enforces v4 operations and snapshot ownership", async () =>
     );
     await disk.userWrite("folder/b", bytes("B"));
     await assert.rejects(disk.rename("folder/a", "folder/b"), /exists/);
-    await assert.rejects(disk.deleteDirectory("folder/a"), /regular file/);
-    await assert.rejects(disk.deleteDirectory("folder"), /regular file/);
+    assert.equal(await disk.removeEmptyDirectory("folder/a"), false);
+    assert.equal(await disk.removeEmptyDirectory("folder"), false);
     await assert.rejects(disk.read("../outside"), /Unsafe/);
     await assert.rejects(disk.stat("folder/a/child"), /ancestor/);
     await assert.rejects(disk.read("folder"), /directory/);
@@ -134,9 +134,9 @@ test("CAS hooks match v4 create, update and manifest and preserve retry payload"
         net.arm(kind);
         await assert.rejects(wrapped(url, init), /Injected after-commit/);
         await net.wait();
-        assert.throws(() => net.assertConsumed(), /never retried/);
+        assert.throws(() => net.assertConsumed(), /never recovered/);
         assert.equal(committed, 1);
-        await wrapped(url, init);
+        await wrapped("http://test/vaults/test/events-since?after=0");
         net.assertConsumed();
         await assert.rejects(
             wrapped(url, {
@@ -167,7 +167,7 @@ test("unconsumed and before-send faults cannot silently pass", async () => {
         })
     );
     assert(!called);
-    assert.throws(() => net.assertConsumed(), /never retried/);
+    assert.throws(() => net.assertConsumed(), /never recovered/);
     await net.wrap(async () => Response.json({ type: "Accepted" }))(
         "http://test/file-manifest",
         {
