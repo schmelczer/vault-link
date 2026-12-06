@@ -1288,9 +1288,9 @@ dependencies = [
 
 [[package]]
 name = "reconcile-text"
-version = "0.13.2"
+version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7283802ea19d95f818b9065c12ed24d4192400182409f50450c9b22682225b2b"
+checksum = "2cf4a4cecc12202226face707e68fb8031d992310f873951ec0eef89c1d3f060"
 dependencies = [
  "serde",
  "thiserror 2.0.20",

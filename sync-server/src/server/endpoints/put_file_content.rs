@@ -1,10 +1,10 @@
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{anyhow, ensure};
 use axum::{
     Extension, Json,
     extract::{Path, State},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reconcile_text::{EditedText, NumberOrText, Token};
+use reconcile_text::apply_diff;
 use tracing::debug;
 
 use super::{
@@ -170,49 +170,15 @@ fn decode_content(
         }
         PushContent::Diff(diff) => {
             let text = str::from_utf8(parent.ok_or_else(|| anyhow!("Diff requires a parent"))?)?;
-            apply_diff(text, diff, limit)
+            Ok(apply_diff(text, &diff, limit)?.into_bytes())
         }
     }
 }
 
-fn apply_diff(
-    parent: &str,
-    diff: Vec<NumberOrText>,
-    mut byte_budget: usize,
-) -> anyhow::Result<Vec<u8>> {
-    // Check the exact UTF-8 size before reconcile-text allocates the result.
-    let mut chars = parent.char_indices();
-    for op in &diff {
-        let bytes = match op {
-            NumberOrText::Text(text) => text.len(),
-            NumberOrText::Number(0) => continue,
-            NumberOrText::Number(length) => {
-                let count = usize::try_from(length.unsigned_abs())?;
-                let start = chars.offset();
-                ensure!(
-                    count <= chars.as_str().len() && chars.nth(count - 1).is_some(),
-                    "Diff length exceeds parent"
-                );
-                if *length < 0 {
-                    continue;
-                }
-                chars.offset() - start
-            }
-        };
-        byte_budget = byte_budget
-            .checked_sub(bytes)
-            .context("Diff exceeds reconstructed byte limit")?;
-    }
-
-    // Each wire operation already identifies a complete span. Keep it as one token.
-    let edited = EditedText::from_diff(&parent[..chars.offset()], diff, &|span| {
-        vec![Token::new((), span.to_owned(), false, false)]
-    })?;
-    Ok(edited.apply().text().into_bytes())
-}
-
 #[cfg(test)]
 mod tests {
+    use reconcile_text::{EditedText, NumberOrText};
+
     use super::*;
     use crate::{
         app_state::database::{
