@@ -33,9 +33,9 @@ pub fn manifest_sort_key(path: &str) -> String {
     get_path_key(path).replace('/', "\x01")
 }
 
-// All paths sharing a portable prefix are contiguous in the namespace index.
+// All file paths sharing a portable prefix are contiguous in the namespace index.
 // In a valid namespace, either immediate neighbor witnesses a conflicting prefix.
-pub fn validate_neighbor(path: &str, file: bool, other: &str, other_file: bool) -> Result<()> {
+pub fn validate_neighbor(path: &str, other: &str) -> Result<()> {
     let mut parts = path.split('/');
     let mut others = other.split('/');
     loop {
@@ -48,14 +48,12 @@ pub fn validate_neighbor(path: &str, file: bool, other: &str, other_file: bool) 
                 );
                 return Ok(());
             }
-            (None, Some(_)) if !file => return Ok(()),
-            (Some(_), None) if !other_file => return Ok(()),
             _ => anyhow::bail!("Conflicting path: {path}"),
         }
     }
 }
 
-/// Validate one filename independently of the manifest's path relationships.
+/// Validate one filename independently of the vault's path relationships.
 fn validate_component(part: &str) -> Result<()> {
     ensure!(!part.is_empty(), "Invalid path component");
     ensure!(part.len() <= 255, "Path component exceeds 255 UTF-8 bytes");
@@ -92,39 +90,17 @@ fn is_reserved_windows_name(stem: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{get_path_key, manifest_sort_key, validate_neighbor, validate_path};
-    use crate::app_state::database::models::FileManifestEntries;
-    use std::collections::BTreeSet;
-    use uuid::Uuid;
 
-    fn validate_manifest_paths(
-        entries: &FileManifestEntries,
-        directories: &BTreeSet<String>,
-    ) -> anyhow::Result<()> {
-        let mut paths: Vec<_> = entries
-            .values()
-            .map(|p| (p, true))
-            .chain(directories.iter().map(|p| (p, false)))
-            .collect();
-        paths.sort_by_cached_key(|(path, _)| manifest_sort_key(path));
-        for (path, _) in &paths {
+    fn validate_file_paths(paths: &[&str]) -> anyhow::Result<()> {
+        let mut sorted: Vec<_> = paths.to_vec();
+        sorted.sort_by_cached_key(|path| manifest_sort_key(path));
+        for path in &sorted {
             validate_path(path)?;
         }
-        for pair in paths.windows(2) {
-            validate_neighbor(pair[0].0, pair[0].1, pair[1].0, pair[1].1)?;
+        for pair in sorted.windows(2) {
+            validate_neighbor(pair[0], pair[1])?;
         }
         Ok(())
-    }
-
-    fn validate_file_manifest(entries: &FileManifestEntries) -> anyhow::Result<()> {
-        validate_manifest_paths(entries, &BTreeSet::new())
-    }
-
-    fn manifest(paths: &[&str]) -> FileManifestEntries {
-        paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| (Uuid::from_u128(index as u128), (*path).to_owned()))
-            .collect()
     }
 
     #[test]
@@ -143,10 +119,9 @@ mod tests {
     }
 
     #[test]
-    fn accepts_empty_manifests_and_portable_paths_with_shared_directories() {
-        validate_file_manifest(&manifest(&[])).unwrap();
-
-        let entries = manifest(&[
+    fn accepts_empty_vaults_and_portable_paths_with_shared_directories() {
+        validate_file_paths(&[]).unwrap();
+        validate_file_paths(&[
             "Notes/Café.md",
             "Notes/日記.md",
             "Notes/Archive/old.md",
@@ -155,34 +130,16 @@ mod tests {
             "LPT0.txt",
             ".vault-link-sync-backup/state.json",
             "Notes/.vault-link-sync/state.json",
-        ]);
-
-        validate_file_manifest(&entries).unwrap();
-    }
-
-    #[test]
-    fn explicit_directories_share_the_portable_file_namespace() {
-        let entries = manifest(&["Library/note.md"]);
-        let paths = |values: &[&str]| values.iter().map(|path| (*path).to_owned()).collect();
-        validate_manifest_paths(&entries, &paths(&["Library", "Library/Empty"])).unwrap();
-        for invalid in [
-            "library/Empty",
-            "Library/note.md",
-            "Library/note.md/Child",
-            "Library/../Other",
-            ".vault-link-sync/Child",
-            "Archive/COM1",
-        ] {
-            assert!(validate_manifest_paths(&entries, &paths(&[invalid])).is_err());
-        }
+        ])
+        .unwrap();
     }
 
     #[test]
     fn does_not_impose_a_cross_platform_total_path_limit() {
         let path = format!("{}/{}", "a".repeat(255), "é".repeat(127));
-        validate_file_manifest(&manifest(&[&path])).unwrap();
+        validate_file_paths(&[&path]).unwrap();
         for part in ["a".repeat(256), "é".repeat(128)] {
-            assert!(validate_file_manifest(&manifest(&[&part])).is_err());
+            assert!(validate_file_paths(&[&part]).is_err());
         }
     }
 
@@ -200,16 +157,15 @@ mod tests {
             "Cafe\u{301}.md",
         ] {
             assert!(
-                validate_file_manifest(&manifest(&[path])).is_err(),
+                validate_file_paths(&[path]).is_err(),
                 "accepted invalid path: {path:?}"
             );
         }
 
         for character in ['\\', '<', '>', ':', '"', '|', '?', '*', '\0', '\u{85}'] {
             let path = format!("notes/a{character}b.md");
-
             assert!(
-                validate_file_manifest(&manifest(&[&path])).is_err(),
+                validate_file_paths(&[&path]).is_err(),
                 "accepted non-portable character in path: {path:?}"
             );
         }
@@ -233,7 +189,7 @@ mod tests {
             "COM³.txt",
         ] {
             assert!(
-                validate_file_manifest(&manifest(&[path])).is_err(),
+                validate_file_paths(&[path]).is_err(),
                 "accepted reserved path: {path:?}"
             );
         }
@@ -253,7 +209,7 @@ mod tests {
         ] {
             for paths in [[first, second], [second, first]] {
                 assert!(
-                    validate_file_manifest(&manifest(&paths)).is_err(),
+                    validate_file_paths(&paths).is_err(),
                     "accepted conflicting paths: {paths:?}"
                 );
             }

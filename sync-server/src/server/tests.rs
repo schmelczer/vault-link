@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::*;
-use crate::consts::{HISTORY_HEADER, HISTORY_MISMATCH_HEADER};
 
 async fn app(directory: &tempfile::TempDir) -> Router {
     build_router(app_state(directory).await)
@@ -64,7 +63,7 @@ async fn request_with_device(
 }
 
 #[tokio::test]
-async fn checkpoints_follow_the_snapshot_and_delivered_page_under_concurrent_writes() {
+async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
     let directory = tempfile::tempdir().unwrap();
     let writer = app(&directory).await;
     let mut config: Config = serde_json::from_value(json!({
@@ -73,16 +72,11 @@ async fn checkpoints_follow_the_snapshot_and_delivered_page_under_concurrent_wri
     .unwrap();
     config.database.databases_directory_path = directory.path().join("databases");
     let state = AppState::try_new(config).await.unwrap();
-    let path = "/vaults/test/vault-snapshot";
-    let manifest = "/vaults/test/file-manifest";
-    let push = |parent| {
-        json!({
-            "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": parent, "changes": {}
-        })
-    };
+    let snapshot_path = "/vaults/test/vault-snapshot";
+    let doc_path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
 
     // Force a second connection to commit after the snapshot handler returns
-    // to confirm the checkpoint matches the snapshot's transaction, not a later write.
+    // to confirm the ETag matches the snapshot's transaction, not a later write.
     let other = writer.clone();
     let reader = Router::new()
         .route(
@@ -92,10 +86,23 @@ async fn checkpoints_follow_the_snapshot_and_delivered_page_under_concurrent_wri
         .layer(middleware::from_fn(
             move |req: Request, next: middleware::Next| {
                 let other = other.clone();
+                let doc_path = doc_path.clone();
                 async move {
                     let response = next.run(req).await;
                     assert_eq!(
-                        request(other, manifest, "admin", Some(push(0))).await.0,
+                        request(
+                            other,
+                            &doc_path,
+                            "admin",
+                            Some(json!({
+                                "requestId": uuid::Uuid::new_v4(),
+                                "parentVersionId": null,
+                                "path": "first.md",
+                                "content": { "type": "Snapshot", "value": "" }
+                            })),
+                        )
+                        .await
+                        .0,
                         StatusCode::OK
                     );
                     response
@@ -104,156 +111,92 @@ async fn checkpoints_follow_the_snapshot_and_delivered_page_under_concurrent_wri
         ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
-            auth::auth_and_history_middleware,
+            auth::auth_middleware,
         ))
         .with_state(state);
-    let get_response = |app: Router, path: &str| {
-        app.oneshot(
-            Request::builder()
-                .uri(path)
-                .header(http::header::AUTHORIZATION, "Bearer admin")
-                .body(Body::empty())
-                .unwrap(),
-        )
-    };
-    let snapshot = get_response(reader, path).await.unwrap();
-    assert_eq!(snapshot.headers()[HISTORY_HEADER], "0:empty");
-    let body: Value =
-        serde_json::from_slice(&to_bytes(snapshot.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(body["headEventId"], 0);
 
-    let first = get_response(writer.clone(), path).await.unwrap();
-    let first_checkpoint = first.headers()[HISTORY_HEADER].clone();
-    assert_eq!(
-        request(writer.clone(), manifest, "admin", Some(push(1)))
-            .await
-            .0,
-        StatusCode::OK
-    );
-    let page = get_response(
-        writer.clone(),
-        "/vaults/test/events-since?after=0&page_size=1",
-    )
-    .await
-    .unwrap();
-    assert_eq!(page.headers()[HISTORY_HEADER], first_checkpoint);
+    let get_snapshot = |app: Router, if_none_match: Option<&str>| {
+        let mut builder = Request::builder()
+            .uri(snapshot_path)
+            .header(http::header::AUTHORIZATION, "Bearer admin");
+        if let Some(etag) = if_none_match {
+            builder = builder.header(header::IF_NONE_MATCH, etag);
+        }
+        app.oneshot(builder.body(Body::empty()).unwrap())
+    };
+
+    let empty = get_snapshot(reader, None).await.unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(empty.headers()[header::ETAG], "\"0:empty\"");
     let body: Value =
-        serde_json::from_slice(&to_bytes(page.into_body(), usize::MAX).await.unwrap()).unwrap();
-    assert_eq!(body["headEventId"], 2);
-    assert_eq!(body["endEventId"], 1);
-    let second = get_response(writer.clone(), path).await.unwrap();
-    let empty = get_response(writer, "/vaults/test/events-since?after=2")
+        serde_json::from_slice(&to_bytes(empty.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["headEventId"], 0);
+    assert_eq!(body["stateTag"], "0:empty");
+
+    // Stale If-None-Match returns 200 with updated ETag.
+    let updated = get_snapshot(writer.clone(), Some("\"0:empty\""))
         .await
         .unwrap();
-    assert_eq!(
-        empty.headers()[HISTORY_HEADER],
-        second.headers()[HISTORY_HEADER]
+    assert_eq!(updated.status(), StatusCode::OK);
+    let etag = updated.headers()[header::ETAG].to_str().unwrap().to_owned();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(updated.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["headEventId"], 1);
+    assert_eq!(etag, format!("\"{}\"", body["stateTag"].as_str().unwrap()));
+
+    // Matching If-None-Match returns 304 Not Modified with empty body.
+    let not_modified = get_snapshot(writer.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()[header::ETAG], etag);
+    assert!(
+        to_bytes(not_modified.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
     );
+
+    // Weak ETag form also matches.
+    let weak = format!("W/{etag}");
+    let weak_not_modified = get_snapshot(writer, Some(&weak)).await.unwrap();
+    assert_eq!(weak_not_modified.status(), StatusCode::NOT_MODIFIED);
 }
 
 #[tokio::test]
-async fn manifest_attribution_survives_retries_and_restart() {
+async fn document_attribution_survives_retries_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
-    let path = "/vaults/myvault/file-manifest";
+    let doc = uuid::Uuid::new_v4();
+    let doc_path = format!("/vaults/myvault/documents/{doc}");
     let snapshot_path = "/vaults/myvault/vault-snapshot";
     let push = json!({
         "requestId": uuid::Uuid::new_v4(),
-        "parentFileManifestId": 0,
-        "changes": {}
+        "parentVersionId": null,
+        "path": "hello.md",
+        "content": { "type": "Snapshot", "value": "aGVsbG8=" }
     });
-    let (_, empty) = request(router.clone(), snapshot_path, "admin", None).await;
-    assert!(
-        empty["fileManifest"].get("userId").is_none()
-            && empty["fileManifest"].get("deviceId").is_none()
-    );
+
     let (status, body) =
-        request_with_device(router.clone(), path, "admin", "", Some(push.clone())).await;
+        request_with_device(router.clone(), &doc_path, "admin", "", Some(push.clone())).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["errorType"], "ClientError");
 
     let (status, accepted) =
-        request_with_device(router, path, "mixed", "laptop", Some(push.clone())).await;
+        request_with_device(router, &doc_path, "mixed", "laptop", Some(push.clone())).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["type"], "Accepted");
+
     let reopened = app(&directory).await;
     let (status, retry) =
-        request_with_device(reopened.clone(), path, "admin", "phone", Some(push)).await;
+        request_with_device(reopened.clone(), &doc_path, "admin", "phone", Some(push)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retry, accepted);
 
-    let (_, snapshot) = request(reopened.clone(), snapshot_path, "admin", None).await;
-    let current = &snapshot["fileManifest"];
+    let (_, snapshot) = request(reopened, snapshot_path, "admin", None).await;
+    assert_eq!(snapshot["documents"].as_array().unwrap().len(), 1);
+    let current = &snapshot["documents"][0];
     assert_eq!(current["userId"], " Mixed Case ");
     assert_eq!(current["deviceId"], "laptop");
-
-    let (_, events) = request(
-        reopened,
-        "/vaults/myvault/events-since?after=0",
-        "admin",
-        None,
-    )
-    .await;
-    assert_eq!(events["events"].as_array().unwrap().len(), 1);
-    let event = &events["events"][0]["fileManifest"];
-    assert_eq!(event["fileManifestId"], current["fileManifestId"]);
-    assert_eq!(event["userId"], current["userId"]);
-    assert_eq!(event["deviceId"], current["deviceId"]);
-    assert_eq!(event["parentFileManifestId"], 0);
-    assert_eq!(event["changes"], json!({}));
-}
-
-#[tokio::test]
-async fn empty_directories_survive_reopen_and_history_replay() {
-    let directory = tempfile::tempdir().unwrap();
-    let router = app(&directory).await;
-    let manifest = "/vaults/test/file-manifest";
-    let change = |parent, directory_changes| {
-        json!({
-            "requestId": uuid::Uuid::new_v4(),
-            "parentFileManifestId": parent,
-            "changes": {},
-            "directoryChanges": directory_changes
-        })
-    };
-    let first = change(0, json!({"Notes/Empty": true, "Shared": true}));
-    let (status, response) = request(router.clone(), manifest, "admin", Some(first)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["fileManifestId"], 1);
-    let aliases_parent = change(1, json!({"notes/Nested": true}));
-    assert_eq!(
-        request(router.clone(), manifest, "admin", Some(aliases_parent))
-            .await
-            .0,
-        StatusCode::BAD_REQUEST
-    );
-    let second = change(1, json!({"Notes/Empty": false, "Moved": true}));
-    let (status, response) = request(router, manifest, "admin", Some(second)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(response["fileManifestId"], 2);
-
-    let reopened = app(&directory).await;
-    let (_, snapshot) = request(
-        reopened.clone(),
-        "/vaults/test/vault-snapshot",
-        "admin",
-        None,
-    )
-    .await;
-    assert_eq!(
-        snapshot["fileManifest"]["directories"],
-        json!(["Moved", "Shared"])
-    );
-    assert_eq!(snapshot["documents"], json!([]));
-    let (_, page) = request(reopened, "/vaults/test/events-since?after=0", "admin", None).await;
-    assert_eq!(
-        page["events"][0]["fileManifest"]["directoryChanges"],
-        json!({"Notes/Empty": true, "Shared": true})
-    );
-    assert_eq!(page["events"][1]["fileManifest"]["parentFileManifestId"], 1);
-    assert_eq!(
-        page["events"][1]["fileManifest"]["directoryChanges"],
-        json!({"Moved": true, "Notes/Empty": false})
-    );
+    assert_eq!(current["path"], "hello.md");
 }
 
 #[tokio::test]
@@ -305,16 +248,15 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
     let router = app(&directory).await;
     let id = "12345678-1234-1234-1234-abcdef123456";
     let path = format!("/vaults/test/documents/{id}");
-    let alias_path = format!(
-        "/vaults/test/documents/{}/metadata",
-        id.to_ascii_uppercase()
-    );
+    let alias_path = format!("/vaults/test/documents/{}/history", id.to_ascii_uppercase());
     let (bad_path_status, bad_path_body) =
         request(router.clone(), &alias_path, "admin", None).await;
     assert_eq!(bad_path_status, StatusCode::BAD_REQUEST);
     assert_eq!(bad_path_body["errorType"], "ClientError");
     let push = json!({
-        "requestId": id.replace('-', ""), "parentVersionId": null,
+        "requestId": id.replace('-', ""),
+        "parentVersionId": null,
+        "path": "a.md",
         "content": { "type": "Snapshot", "value": "" }
     });
     let (bad_json_status, bad_json_body) = request(router, &path, "admin", Some(push)).await;
@@ -330,18 +272,20 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     let composed = format!("/vaults/caf%C3%A9/documents/{document}");
     let decomposed = format!("/vaults/cafe%CC%81/documents/{document}");
     let push = json!({
-        "requestId": uuid::Uuid::new_v4(), "parentVersionId": null,
+        "requestId": uuid::Uuid::new_v4(),
+        "parentVersionId": null,
+        "path": "hello.md",
         "content": { "type": "Snapshot", "value": "aGVsbG8=" }
     });
     let (status, accepted) = request(router, &composed, "composed", Some(push)).await;
     assert_eq!(status, StatusCode::OK);
-    let version_id = accepted["vaultUpdateId"].as_i64().unwrap();
+    let version_id = accepted["document"]["contentVersion"].as_i64().unwrap();
 
     let reopened = app(&directory).await;
     assert_eq!(
         request(
             reopened.clone(),
-            &format!("{composed}/metadata"),
+            &format!("{composed}/history"),
             "decomposed",
             None
         )
@@ -352,7 +296,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     assert_eq!(
         request(
             reopened.clone(),
-            &format!("{decomposed}/metadata"),
+            &format!("{decomposed}/history"),
             "decomposed",
             None
         )
@@ -360,16 +304,16 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         .0,
         StatusCode::NOT_FOUND
     );
-    let (status, meta) = request(
+    let (status, history) = request(
         reopened.clone(),
-        &format!("{composed}/metadata"),
+        &format!("{composed}/history"),
         "composed",
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(meta["vaultUpdateId"], version_id);
-    assert_eq!(meta["contentSize"], 5);
+    assert_eq!(history[0]["vaultUpdateId"], version_id);
+    assert_eq!(history[0]["contentSize"], 5);
 
     let response = reopened
         .oneshot(
@@ -385,83 +329,6 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(bytes.as_ref(), b"hello");
-}
-
-#[tokio::test]
-async fn manifest_delta_applies_to_its_parent_atomically_and_can_be_retried() {
-    let directory = tempfile::tempdir().unwrap();
-    let router = app(&directory).await;
-    let path = "/vaults/test/file-manifest";
-    let [rename, remove, keep, add] = std::array::from_fn(|_| uuid::Uuid::new_v4().to_string());
-    for id in [&rename, &remove, &keep, &add] {
-        let push = json!({
-            "requestId": uuid::Uuid::new_v4(),
-            "content": { "type": "Snapshot", "value": "" }
-        });
-        let url = format!("/vaults/test/documents/{id}");
-        assert_eq!(
-            request(router.clone(), &url, "admin", Some(push)).await.0,
-            StatusCode::OK
-        );
-    }
-
-    let initial = json!({
-        "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": 0,
-        "changes": {&rename: "a.md", &remove: "b.md", &keep: "keep.md"}
-    });
-    let (_, accepted) = request(router.clone(), path, "admin", Some(initial)).await;
-    let parent = accepted["fileManifestId"].as_i64().unwrap();
-    let delta = json!({
-        "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": parent,
-        "changes": {&rename: "b.md", &remove: null, &add: "a.md"}
-    });
-
-    for invalid in [
-        json!({&add: "keep.md"}),
-        json!({&add: "keep.md/child"}),
-        json!({uuid::Uuid::new_v4().to_string(): "missing.md"}),
-    ] {
-        let mut push = delta.clone();
-        push["changes"] = invalid;
-        assert!(
-            request(router.clone(), path, "admin", Some(push))
-                .await
-                .0
-                .is_client_error()
-        );
-    }
-
-    let (_, receipt) = request(router.clone(), path, "admin", Some(delta.clone())).await;
-    assert_eq!(receipt["fileManifestId"], parent + 1);
-    let (_, retry) = request(router.clone(), path, "admin", Some(delta.clone())).await;
-    assert_eq!(retry, receipt);
-
-    let (_, page) = request(
-        router.clone(),
-        &format!("/vaults/test/events-since?after={parent}"),
-        "admin",
-        None,
-    )
-    .await;
-    let replay = &page["events"][0]["fileManifest"];
-    assert_eq!(replay["parentFileManifestId"], parent);
-    assert_eq!(replay["changes"], delta["changes"]);
-    assert!(replay.get("entries").is_none());
-
-    let mut stale = delta;
-    stale["requestId"] = json!(uuid::Uuid::new_v4());
-    let (_, latest) = request(router.clone(), path, "admin", Some(stale)).await;
-    assert_eq!(
-        latest,
-        json!({"type": "StaleBase", "fileManifestId": parent + 1})
-    );
-    let entries = json!({rename: "b.md", keep: "keep.md", add: "a.md"});
-    assert_eq!(
-        request(router, "/vaults/test/vault-snapshot", "admin", None)
-            .await
-            .1["fileManifest"]["entries"],
-        entries
-    );
 }
 
 #[tokio::test]
@@ -498,7 +365,7 @@ async fn configured_cors_controls_preflight_and_response_headers() {
                 response.headers()["access-control-expose-headers"]
                     .to_str()
                     .unwrap()
-                    .contains(HISTORY_HEADER.as_str())
+                    .contains("etag")
             );
         }
     }
@@ -508,19 +375,20 @@ async fn configured_cors_controls_preflight_and_response_headers() {
 async fn browser_preflight_and_authenticated_put_use_the_production_router() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
-    let path = "/vaults/test/file-manifest";
+    let doc = uuid::Uuid::new_v4();
+    let path = format!("/vaults/test/documents/{doc}");
     let origin = "https://client.example";
     let response = router
         .clone()
         .oneshot(
             Request::builder()
                 .method(Method::OPTIONS)
-                .uri(path)
+                .uri(&path)
                 .header("Origin", origin)
                 .header("Access-Control-Request-Method", "PUT")
                 .header(
                     "Access-Control-Request-Headers",
-                    "authorization,content-type,device-id,x-vault-link-history",
+                    "authorization,content-type,device-id,if-none-match",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -537,31 +405,35 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
             .split(',')
             .any(|s| s.trim() == "PUT")
     );
-    for header in [
+    for header_name in [
         "authorization",
         "content-type",
         "device-id",
-        "x-vault-link-history",
+        "if-none-match",
     ] {
         assert!(
             headers["access-control-allow-headers"]
                 .to_str()
                 .unwrap()
                 .split(',')
-                .any(|s| s.trim() == header)
+                .any(|s| s.trim() == header_name)
         );
     }
-    let body = json!({"requestId": uuid::Uuid::new_v4(), "parentFileManifestId": 0, "changes": {}});
+    let body = json!({
+        "requestId": uuid::Uuid::new_v4(),
+        "parentVersionId": null,
+        "path": "a.md",
+        "content": { "type": "Snapshot", "value": "" }
+    });
     let response = router
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
-                .uri(path)
+                .uri(&path)
                 .header("Origin", origin)
                 .header("Authorization", "Bearer admin")
                 .header("Content-Type", "application/json")
                 .header("Device-Id", "browser")
-                .header(HISTORY_HEADER, "0:empty")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -569,66 +441,16 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
-    assert!(response.headers().contains_key(HISTORY_HEADER));
     assert!(
         response.headers()["access-control-expose-headers"]
             .to_str()
             .unwrap()
-            .contains(HISTORY_MISMATCH_HEADER.as_str())
+            .contains("etag")
     );
     let body: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
-    assert_eq!(body, json!({"type": "Accepted", "fileManifestId": 1}));
-}
-
-#[tokio::test]
-async fn event_queries_have_bounded_pages_and_recovery_errors() {
-    let directory = tempfile::tempdir().unwrap();
-    let router = app(&directory).await;
-    let path = "/vaults/test/events-since";
-    for query in [
-        "",
-        "?after=bad",
-        "?after=-1",
-        "?after=0&page_size=0",
-        "?after=0&page_size=257",
-        "?after=0&page_siz=1",
-    ] {
-        let (status, body) =
-            request(router.clone(), &format!("{path}{query}"), "admin", None).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["errorType"], "ClientError");
-    }
-    for size in [1, crate::consts::MAX_EVENTS_PAGE_SIZE] {
-        let (status, body) = request(
-            router.clone(),
-            &format!("{path}?after=0&page_size={size}"),
-            "admin",
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body["events"], json!([]));
-    }
-    for (after, checkpoint) in [(1, "0:empty"), (0, "malformed"), (0, "1:unknown")] {
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("{path}?after={after}"))
-                    .header("Authorization", "Bearer admin")
-                    .header(HISTORY_HEADER, checkpoint)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        assert_eq!(response.headers()[HISTORY_MISMATCH_HEADER], "1");
-        let body: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
-        assert_eq!(body["errorType"], "ServerHistoryChanged");
-    }
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(body["type"], "Accepted");
+    assert_eq!(body["document"]["version"], 1);
 }
 
 #[tokio::test]
@@ -641,7 +463,7 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
         .oneshot(
             Request::builder()
                 .method(Method::POST)
-                .uri("/vaults/test/file-manifest")
+                .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
                 .header(http::header::AUTHORIZATION, "Bearer admin")
                 .body(Body::empty())
                 .unwrap(),
@@ -676,6 +498,7 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
     assert_eq!(body["isAuthenticated"], json!(true));
+    assert_eq!(body["supportedApiVersion"], json!(4));
 }
 
 #[tokio::test]
@@ -716,12 +539,17 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         assert_eq!(body["errorType"], "Unauthenticated");
     }
 
-    let push = json!({"requestId": uuid::Uuid::new_v4(), "parentFileManifestId": 0, "changes": {}});
+    let push = json!({
+        "requestId": uuid::Uuid::new_v4(),
+        "parentVersionId": null,
+        "path": "a.md",
+        "content": { "type": "Snapshot", "value": "" }
+    });
     let missing_device = router
         .oneshot(
             Request::builder()
                 .method(Method::PUT)
-                .uri("/vaults/test/file-manifest")
+                .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
                 .header(http::header::AUTHORIZATION, "Bearer admin")
                 .header(http::header::CONTENT_TYPE, "application/json")
                 .body(Body::from(push.to_string()))
@@ -751,13 +579,16 @@ async fn websocket_control_frames_and_initial_watermark() {
     let state = app_state(&directory).await;
     let vault = crate::ids::VaultId::parse("test").unwrap();
     let router = build_router(Arc::clone(&state));
-    for id in 0..2 {
+    for name in ["one.md", "two.md"] {
         let (status, _) = request(
             router.clone(),
-            "/vaults/test/file-manifest",
+            &format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()),
             "admin",
             Some(json!({
-                "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": id, "changes": {}
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": null,
+                "path": name,
+                "content": { "type": "Snapshot", "value": "" }
             })),
         )
         .await;
@@ -806,10 +637,13 @@ async fn websocket_control_frames_and_initial_watermark() {
         );
         let (status, _) = request(
             router,
-            "/vaults/test/file-manifest",
+            &format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()),
             "admin",
             Some(json!({
-                "requestId": uuid::Uuid::new_v4(), "parentFileManifestId": 2, "changes": {}
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": null,
+                "path": "three.md",
+                "content": { "type": "Snapshot", "value": "" }
             })),
         )
         .await;
@@ -825,81 +659,6 @@ async fn websocket_control_frames_and_initial_watermark() {
     .await
     .unwrap();
     server.abort();
-}
-
-#[tokio::test]
-async fn oversized_manifest_is_a_client_error_and_rolls_back_its_event() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = app_state(&directory).await;
-    let vault = crate::ids::VaultId::parse("test").unwrap();
-    let mut tx = state
-        .database
-        .create_write_transaction(&vault)
-        .await
-        .unwrap();
-    // Exercise SQLite's actual SQLITE_TOOBIG error without allocating a gigabyte.
-    sqlx::query(
-        "CREATE TRIGGER oversized BEFORE INSERT ON file_manifests
-                 WHEN NEW.directory_changes != '{}' BEGIN SELECT zeroblob(1000000001); END",
-    )
-    .execute(&mut **tx)
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    let router = build_router(state);
-    let id = uuid::Uuid::new_v4();
-    let mut push = json!({"requestId": id, "parentFileManifestId": 0, "changes": {}, "directoryChanges": {"dir": true} });
-    let (status, body) = request(
-        router.clone(),
-        "/vaults/test/file-manifest",
-        "admin",
-        Some(push.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["errorType"], "ClientError");
-    push["directoryChanges"] = json!({});
-    let (status, body) = request(router, "/vaults/test/file-manifest", "admin", Some(push)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["fileManifestId"], 1);
-}
-
-#[tokio::test]
-async fn invalid_directory_removals_are_rejected_even_if_the_path_exists() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = app_state(&directory).await;
-    let vault = crate::ids::VaultId::parse("test").unwrap();
-    let mut tx = state
-        .database
-        .create_write_transaction(&vault)
-        .await
-        .unwrap();
-    let overlong = "é".repeat(128);
-    sqlx::query("INSERT INTO current_manifest_directories(path, path_key) VALUES (?, ?)")
-        .bind(&overlong)
-        .bind(portable_path::manifest_sort_key(&overlong))
-        .execute(&mut **tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
-    let router = build_router(state);
-
-    for path in ["../bad", &overlong] {
-        let (status, body) = request(
-            router.clone(),
-            "/vaults/test/file-manifest",
-            "admin",
-            Some(json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 0,
-                "changes": {},
-                "directoryChanges": { (path): false }
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body["errorType"], "ClientError");
-    }
 }
 
 #[tokio::test]
@@ -937,12 +696,13 @@ async fn document_history_paginates_versions_and_validates_queries() {
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
                 "parentVersionId": parent,
+                "path": "note.md",
                 "content": { "type": "Snapshot", "value": encoded }
             })),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let id = body["vaultUpdateId"].as_i64().unwrap();
+        let id = body["document"]["version"].as_i64().unwrap();
         version_ids.push(id);
         parent = json!(id);
     }
@@ -965,21 +725,14 @@ async fn document_history_paginates_versions_and_validates_queries() {
         assert_eq!(body["errorType"], "ClientError");
     }
 
-    let first_response = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri(format!("/vaults/test/documents/{doc}/history?page_size=2"))
-                .header(http::header::AUTHORIZATION, "Bearer admin")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(first_response.status(), StatusCode::OK);
-    assert!(first_response.headers().contains_key(HISTORY_HEADER));
-    let first_page: Value =
-        serde_json::from_slice(&to_bytes(first_response.into_body(), 4096).await.unwrap()).unwrap();
+    let (status, first_page) = request(
+        router.clone(),
+        &format!("/vaults/test/documents/{doc}/history?page_size=2"),
+        "admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let updated_date = first_page[0]["updatedDate"].as_str().unwrap();
     let timestamp =
         time::OffsetDateTime::parse(updated_date, &time::format_description::well_known::Rfc3339)
@@ -1021,7 +774,9 @@ async fn content_upload_admission_precedes_body_buffering() {
         read.send(()).unwrap();
         Ok::<_, std::convert::Infallible>(
             json!({
-                "requestId": uuid::Uuid::new_v4(), "parentVersionId": null,
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": null,
+                "path": "a.md",
                 "content": {"type": "Snapshot", "value": ""}
             })
             .to_string(),
@@ -1030,47 +785,6 @@ async fn content_upload_admission_precedes_body_buffering() {
     let request = Request::builder()
         .method(Method::PUT)
         .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
-        .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("device-id", "test")
-        .body(body)
-        .unwrap();
-    let response = build_router(state).oneshot(request);
-    tokio::pin!(response);
-    assert!(futures_util::FutureExt::now_or_never(response.as_mut()).is_none());
-    assert!(matches!(
-        observed.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
-    drop(held);
-    assert_eq!(response.await.unwrap().status(), StatusCode::OK);
-    observed.await.unwrap();
-}
-
-#[tokio::test]
-async fn manifest_upload_admission_precedes_body_buffering() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut config = Config::default();
-    config.database.databases_directory_path = directory.path().to_owned();
-    config.server.max_concurrent_uploads = 1;
-    let token = config.users[0].token.clone();
-    let state = AppState::try_new(config).await.unwrap();
-    let held = state.upload_slots.clone().acquire_owned().await.unwrap();
-    let (read, mut observed) = tokio::sync::oneshot::channel();
-    let body = Body::from_stream(futures_util::stream::once(async move {
-        read.send(()).unwrap();
-        Ok::<_, std::convert::Infallible>(
-            json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 0,
-                "changes": {}
-            })
-            .to_string(),
-        )
-    }));
-    let request = Request::builder()
-        .method(Method::PUT)
-        .uri("/vaults/test/file-manifest")
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, "application/json")
         .header("device-id", "test")
@@ -1105,12 +819,13 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
             "parentVersionId": null,
+            "path": "hello.md",
             "content": { "type": "Snapshot", "value": "aGVsbG8=" }
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let version = accepted["vaultUpdateId"].as_i64().unwrap();
+    let version = accepted["document"]["contentVersion"].as_i64().unwrap();
 
     let response = router
         .oneshot(
@@ -1137,78 +852,6 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
     assert_eq!(state.download_slots.available_permits(), 1);
 }
 
-#[tokio::test]
-async fn manifest_replays_stale_bases_and_invalid_paths_do_not_wait_for_writer() {
-    let directory = tempfile::tempdir().unwrap();
-    let state = app_state(&directory).await;
-    let router = build_router(Arc::clone(&state));
-    let vault = crate::ids::VaultId::parse("test").unwrap();
-    let initial_req = json!({
-        "requestId": uuid::Uuid::new_v4(),
-        "parentFileManifestId": 0,
-        "changes": {}
-    });
-    let (status, accepted) = request(
-        router.clone(),
-        "/vaults/test/file-manifest",
-        "admin",
-        Some(initial_req.clone()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-
-    let writer = state
-        .database
-        .create_write_transaction(&vault)
-        .await
-        .unwrap();
-
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let (status, retry) = request(
-            router.clone(),
-            "/vaults/test/file-manifest",
-            "admin",
-            Some(initial_req),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(retry, accepted);
-
-        let (status, stale) = request(
-            router.clone(),
-            "/vaults/test/file-manifest",
-            "admin",
-            Some(json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 0,
-                "changes": {}
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(stale["type"], "StaleBase");
-
-        let (status, invalid) = request(
-            router.clone(),
-            "/vaults/test/file-manifest",
-            "admin",
-            Some(json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 1,
-                "changes": {},
-                "directoryChanges": { "../escape": true }
-            })),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(invalid["errorType"], "ClientError");
-    })
-    .await
-    .expect("manifest pre-checks should not block on an active writer");
-
-    writer.rollback().await.unwrap();
-}
-
 async fn assert_json_error(
     router: Router,
     req: Request,
@@ -1233,11 +876,13 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
     let state = AppState::try_new(config).await.unwrap();
     let router = build_router(Arc::clone(&state));
 
+    let doc_uri = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+
     assert_json_error(
         router.clone(),
         Request::builder()
             .method(Method::PUT)
-            .uri("/vaults/test/file-manifest")
+            .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header("Device-Id", "test")
             .body(Body::from("{}"))
@@ -1251,7 +896,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
         router.clone(),
         Request::builder()
             .method(Method::PUT)
-            .uri("/vaults/test/file-manifest")
+            .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Device-Id", "test")
@@ -1266,7 +911,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
         router.clone(),
         Request::builder()
             .method(Method::PUT)
-            .uri("/vaults/test/file-manifest")
+            .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Device-Id", "test")
@@ -1298,15 +943,16 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
         router,
         Request::builder()
             .method(Method::PUT)
-            .uri("/vaults/test/file-manifest")
+            .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, "application/json")
             .header("Device-Id", "test")
             .body(Body::from(
                 json!({
                     "requestId": uuid::Uuid::new_v4(),
-                    "parentFileManifestId": 0,
-                    "changes": {}
+                    "parentVersionId": null,
+                    "path": "a.md",
+                    "content": { "type": "Snapshot", "value": "" }
                 })
                 .to_string(),
             ))
@@ -1325,27 +971,12 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
 
     let (status, body) = request(
         router.clone(),
-        "/vaults/test/file-manifest",
-        "admin",
-        Some(json!({
-            "requestId": uuid::Uuid::new_v4(),
-            "parentFileManifestId": -1,
-            "changes": {}
-        })),
-    )
-    .await;
-    assert_eq!(
-        (status, body["errorType"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("ClientError"))
-    );
-
-    let (status, body) = request(
-        router.clone(),
         &format!("/vaults/test/documents/{doc}"),
         "admin",
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
             "parentVersionId": -1,
+            "path": "a.md",
             "content": { "type": "Snapshot", "value": "" }
         })),
     )
@@ -1369,24 +1000,10 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
     .await;
 
     assert_json_error(
-        router.clone(),
-        Request::builder()
-            .uri("/vaults/test/vault-snapshot")
-            .header(header::AUTHORIZATION, "Bearer admin")
-            .header(HISTORY_HEADER, "0:empty")
-            .header(HISTORY_HEADER, "1:stale")
-            .body(Body::empty())
-            .unwrap(),
-        StatusCode::BAD_REQUEST,
-        "ClientError",
-    )
-    .await;
-
-    assert_json_error(
         router,
         Request::builder()
             .method(Method::PUT)
-            .uri("/vaults/test/file-manifest")
+            .uri(format!("/vaults/test/documents/{doc}"))
             .header(header::AUTHORIZATION, "Bearer admin")
             .header(header::CONTENT_TYPE, "application/json")
             .header("Device-Id", "one")
@@ -1394,8 +1011,9 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
             .body(Body::from(
                 json!({
                     "requestId": uuid::Uuid::new_v4(),
-                    "parentFileManifestId": 0,
-                    "changes": {}
+                    "parentVersionId": null,
+                    "path": "a.md",
+                    "content": { "type": "Snapshot", "value": "" }
                 })
                 .to_string(),
             ))
@@ -1420,21 +1038,6 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             StatusCode::OK,
         ),
         (
-            "/vaults/ghost/events-since?after=0".to_owned(),
-            None,
-            StatusCode::OK,
-        ),
-        (
-            "/vaults/ghost/events-since?after=1".to_owned(),
-            None,
-            StatusCode::CONFLICT,
-        ),
-        (
-            format!("/vaults/ghost/documents/{doc}/metadata"),
-            None,
-            StatusCode::NOT_FOUND,
-        ),
-        (
             format!("/vaults/ghost/documents/{doc}/history"),
             None,
             StatusCode::NOT_FOUND,
@@ -1449,26 +1052,18 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
                 "parentVersionId": 1,
+                "path": "a.md",
                 "content": { "type": "Snapshot", "value": "" }
             })),
-            StatusCode::NOT_FOUND,
+            StatusCode::OK, // Conflict without creating DB
         ),
         (
-            "/vaults/ghost/file-manifest".to_owned(),
+            format!("/vaults/ghost/documents/{doc}"),
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 5,
-                "changes": {}
-            })),
-            StatusCode::OK,
-        ),
-        (
-            "/vaults/ghost/file-manifest".to_owned(),
-            Some(json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "parentFileManifestId": 0,
-                "changes": {},
-                "directoryChanges": { "../bad": true }
+                "parentVersionId": null,
+                "path": "../bad",
+                "content": { "type": "Snapshot", "value": "" }
             })),
             StatusCode::BAD_REQUEST,
         ),

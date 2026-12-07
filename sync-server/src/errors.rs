@@ -8,8 +8,6 @@ use axum::{
 use serde::Serialize;
 use tracing::{debug, error};
 
-use crate::consts::HISTORY_MISMATCH_HEADER;
-
 #[derive(Debug)]
 pub enum SyncServerError {
     ClientError(anyhow::Error),
@@ -19,7 +17,6 @@ pub enum SyncServerError {
     RequestTimeout(anyhow::Error),
     TooManyRequests(anyhow::Error),
     ServerError(anyhow::Error),
-    ServerHistoryChanged(anyhow::Error),
     NotFound(anyhow::Error),
     MethodNotAllowed(anyhow::Error),
     Unauthenticated(anyhow::Error),
@@ -70,7 +67,6 @@ impl SyncServerError {
             Self::RequestTimeout(e) => (StatusCode::REQUEST_TIMEOUT, "RequestTimeout", e),
             Self::TooManyRequests(e) => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", e),
             Self::ServerError(e) => (StatusCode::INTERNAL_SERVER_ERROR, "ServerError", e),
-            Self::ServerHistoryChanged(e) => (StatusCode::CONFLICT, "ServerHistoryChanged", e),
             Self::NotFound(e) => (StatusCode::NOT_FOUND, "NotFound", e),
             Self::MethodNotAllowed(e) => (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", e),
             Self::Unauthenticated(e) => (StatusCode::UNAUTHORIZED, "Unauthenticated", e),
@@ -111,11 +107,7 @@ impl IntoResponse for SyncServerError {
         }
 
         let body = Json(self.serialize());
-        if matches!(self, Self::ServerHistoryChanged(_)) {
-            (status, [(HISTORY_MISMATCH_HEADER, "1")], body).into_response()
-        } else {
-            (status, body).into_response()
-        }
+        (status, body).into_response()
     }
 }
 
@@ -170,11 +162,6 @@ mod tests {
                 SyncServerError::TooManyRequests(anyhow!("r")),
                 StatusCode::TOO_MANY_REQUESTS,
                 "TooManyRequests",
-            ),
-            (
-                SyncServerError::ServerHistoryChanged(anyhow!("e")),
-                StatusCode::CONFLICT,
-                "ServerHistoryChanged",
             ),
             (
                 SyncServerError::ServerError(anyhow!("f")),

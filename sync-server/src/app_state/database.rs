@@ -13,12 +13,22 @@ use tokio::sync::{OnceCell, OwnedMutexGuard};
 
 pub mod models;
 
-mod history;
 mod mutations;
 mod queries;
 
-pub use history::HistoryCheckpoint;
-pub use queries::EventsPage;
+pub use mutations::PathMutationError;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllocatedEvent {
+    pub event_id: models::VaultUpdateId,
+    pub state_tag: String,
+}
+
+pub const EMPTY_STATE_TAG: &str = "0:empty";
+
+pub fn format_state_tag(event_id: models::VaultUpdateId, token: &str) -> String {
+    format!("{event_id}:{token}")
+}
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +40,7 @@ use crate::{
 };
 
 const VAULT_DATABASE_DIRECTORY: &str = "vaults";
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/app_state/database/migrations");
 
 #[derive(Debug)]
 struct VaultPool {
@@ -44,6 +55,7 @@ type VaultPools = Mutex<HashMap<VaultId, PoolSlot>>;
 pub struct Database {
     config: DatabaseConfig,
     pools: Arc<VaultPools>,
+    empty_vault: Pool<Sqlite>,
 }
 
 pub type Transaction<'a> = sqlx::Transaction<'a, Sqlite>;
@@ -115,9 +127,23 @@ impl Database {
                 Self::evict_drained_pools(&pools);
             }
         });
+
+        let empty_vault = SqlitePoolOptions::new()
+            .max_connections(config.max_connections_per_vault)
+            .idle_timeout(Some(IDLE_CONNECTION_TIMEOUT))
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    MIGRATOR.run_direct(None, conn, false).await?;
+                    sqlx::query("PRAGMA query_only = ON").execute(conn).await?;
+                    Ok(())
+                })
+            })
+            .connect_lazy_with(SqliteConnectOptions::new().in_memory(true));
+
         Ok(Self {
             config: config.clone(),
             pools,
+            empty_vault,
         })
     }
 
@@ -192,9 +218,7 @@ impl Database {
         // SQLx's SQLite migrator has no lock of its own. Serialize the history
         // check and pending migrations across processes opening the same vault.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::migrate!("src/app_state/database/migrations")
-            .run_direct(None, &mut *tx, false)
-            .await?;
+        MIGRATOR.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -281,15 +305,21 @@ impl Database {
         }
     }
 
-    pub(super) async fn vault_exists(&self, vault: &VaultId) -> Result<bool> {
-        let has_open_pool = {
+    async fn existing_vault_pool(&self, vault: &VaultId) -> Result<Option<Arc<VaultPool>>> {
+        let cached = {
             let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-            pools.get(vault).and_then(|slot| slot.get()).is_some()
+            pools.get(vault).and_then(|slot| slot.get()).cloned()
         };
-        if has_open_pool {
-            return Ok(true);
+
+        if cached.is_some() {
+            return Ok(cached);
         }
-        Ok(tokio::fs::try_exists(Self::get_database_path(&self.config, vault)).await?)
+
+        if !tokio::fs::try_exists(Self::get_database_path(&self.config, vault)).await? {
+            return Ok(None);
+        }
+
+        Ok(Some(self.get_vault_pool(vault).await?))
     }
 
     async fn get_vault_pool(&self, vault: &VaultId) -> Result<Arc<VaultPool>> {
@@ -326,30 +356,19 @@ impl Database {
         }
     }
 
-    /// Attempting to write from this transaction might result in a
-    /// database locked error. Use this transaction for read-only operations.
+    /// Read a snapshot of the vault. A vault without a database reads as empty
+    /// without creating a file or a per-vault pool.
     pub async fn create_readonly_transaction(
         &self,
         vault: &VaultId,
     ) -> Result<Transaction<'static>> {
-        self.get_vault_pool(vault)
-            .await?
-            .pool
+        let vault_pool = self.existing_vault_pool(vault).await?;
+        vault_pool
+            .as_ref()
+            .map_or(&self.empty_vault, |vault| &vault.pool)
             .begin()
             .await
             .context("Cannot create transaction")
-    }
-
-    /// Open a read-only transaction if the vault's database file already exists.
-    /// Returns `Ok(None)` without creating an empty database file on disk.
-    pub async fn create_readonly_transaction_if_exists(
-        &self,
-        vault: &VaultId,
-    ) -> Result<Option<Transaction<'static>>> {
-        if !self.vault_exists(vault).await? {
-            return Ok(None);
-        }
-        Ok(Some(self.create_readonly_transaction(vault).await?))
     }
 
     pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<WriteTransaction> {

@@ -1,14 +1,12 @@
 CREATE TABLE events (
-    -- Per-vault sequence number used as a version and as the cursor for fetching later events.
+    -- Per-vault sequence number used as a monotonic version.
     -- Cap IDs at JavaScript's Number.MAX_SAFE_INTEGER (2^53 - 1) so clients can represent every ID exactly.
     event_id INTEGER PRIMARY KEY CHECK(event_id <= 9007199254740991),
-    -- The server gives each committed event a fresh UUID. If a restore reuses an event_id,
-    -- the new token lets clients detect that their saved checkpoint belongs to the old history.
+    -- Fresh UUID per committed event; combined with event_id to form the vault ETag/stateTag.
     event_token TEXT NOT NULL,
-    -- The client reuses this UUID when retrying a write, so the server can return the original
-    -- acknowledgement. If a restore erased the write, committing it again gets a fresh event_token.
+    -- Client-chosen UUID reused when retrying a write so the server can return the original acknowledgement.
     request_id TEXT NOT NULL UNIQUE,
-    -- SHA-256 of the operation and payload, including the document ID for content writes.
+    -- SHA-256 of the operation and payload, including the document ID for document writes.
     -- A different fingerprint for the same request_id means the server must reject the retry.
     request_fingerprint BLOB NOT NULL
 );
@@ -24,26 +22,12 @@ CREATE TABLE documents (
 
 CREATE INDEX documents_by_id ON documents(document_id);
 
-CREATE TABLE file_manifests (
-    file_manifest_id INTEGER PRIMARY KEY REFERENCES events(event_id),
-    parent_file_manifest_id INTEGER NOT NULL,
-    user_id TEXT NOT NULL,
-    device_id TEXT NOT NULL,
-    changes TEXT NOT NULL CHECK(json_valid(changes)),
-    directory_changes TEXT NOT NULL CHECK(json_valid(directory_changes))
-);
-
-CREATE TABLE current_manifest_entries (
+CREATE TABLE current_documents (
     document_id TEXT PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
-    path_key TEXT NOT NULL
+    path_key TEXT NOT NULL,
+    version INTEGER NOT NULL REFERENCES events(event_id),
+    content_version INTEGER NOT NULL REFERENCES documents(vault_update_id)
 );
 
-CREATE INDEX manifest_files_by_key ON current_manifest_entries(path_key);
-
-CREATE TABLE current_manifest_directories (
-    path TEXT PRIMARY KEY,
-    path_key TEXT NOT NULL
-);
-
-CREATE INDEX manifest_directories_by_key ON current_manifest_directories(path_key);
+CREATE INDEX current_documents_by_key ON current_documents(path_key);

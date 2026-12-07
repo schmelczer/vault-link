@@ -1,28 +1,21 @@
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use axum::{
     Extension, Json,
-    extract::{Query, State, rejection::QueryRejection},
-    http::HeaderMap,
+    extract::State,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
 };
-use serde::Deserialize;
 use tracing::debug;
 
 use crate::{
-    app_state::{
-        AppState,
-        database::{
-            Database, EventsPage, HistoryCheckpoint,
-            models::{EventBatch, FileManifest, VaultSnapshot, VaultUpdateId},
-        },
-    },
-    consts::{DEFAULT_EVENTS_PAGE_SIZE, MAX_EVENTS_PAGE_SIZE, SUPPORTED_API_VERSION},
+    app_state::{AppState, database::Database},
+    consts::SUPPORTED_API_VERSION,
     errors::SyncServerError,
     ids::VaultId,
     server::{
         auth::{VaultContext, authenticate_user, extract_bearer_token},
-        responses::{HistoryResponse, ServerConfigResponse},
+        responses::ServerConfigResponse,
     },
 };
 
@@ -47,89 +40,45 @@ pub async fn get_server_config(
 
 #[axum::debug_handler]
 pub async fn vault_snapshot(
+    headers: HeaderMap,
     Extension(ctx): Extension<VaultContext>,
     State(state): State<Arc<AppState>>,
-) -> Result<HistoryResponse<Json<VaultSnapshot>>, SyncServerError> {
+) -> Result<Response, SyncServerError> {
     debug!("Fetching vault snapshot for vault `{}`", ctx.vault_id);
 
-    let Some(mut tx) = state
+    let mut tx = state
         .database
-        .create_readonly_transaction_if_exists(&ctx.vault_id)
-        .await?
-    else {
-        return Ok(HistoryResponse::new(
-            HistoryCheckpoint::Empty,
-            Json(VaultSnapshot {
-                head_event_id: 0,
-                file_manifest: FileManifest::default(),
-                documents: Vec::new(),
-            }),
-        ));
-    };
-    let snapshot = Database::get_vault_snapshot(&mut tx).await?;
-    Ok(HistoryResponse::at(&mut tx, snapshot.head_event_id, Json(snapshot)).await?)
+        .create_readonly_transaction(&ctx.vault_id)
+        .await?;
+    let (head_event_id, state_tag) = Database::get_vault_head(&mut tx).await?;
+    let etag = HeaderValue::from_str(&format!("\"{state_tag}\""))
+        .map_err(|error| SyncServerError::ServerError(error.into()))?;
+
+    if if_none_match_matches(&headers, &state_tag) {
+        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+    }
+
+    let snapshot =
+        Database::get_vault_snapshot_with_head(&mut tx, head_event_id, state_tag).await?;
+    Ok(([(header::ETAG, etag)], Json(snapshot)).into_response())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventsQuery {
-    pub after: VaultUpdateId,
-    pub page_size: Option<usize>,
-}
-
-#[axum::debug_handler]
-pub async fn events(
-    Extension(ctx): Extension<VaultContext>,
-    query: Result<Query<EventsQuery>, QueryRejection>,
-    State(state): State<Arc<AppState>>,
-) -> Result<HistoryResponse<Json<EventBatch>>, SyncServerError> {
-    let Query(query) = query.map_err(|error| SyncServerError::ClientError(error.into()))?;
-    if query.after < 0 {
-        return Err(SyncServerError::ClientError(anyhow!(
-            "after must be nonnegative"
-        )));
-    }
-
-    let page_size = query.page_size.unwrap_or(DEFAULT_EVENTS_PAGE_SIZE);
-    if !(1..=MAX_EVENTS_PAGE_SIZE).contains(&page_size) {
-        return Err(SyncServerError::ClientError(anyhow!(
-            "page_size must be between 1 and {MAX_EVENTS_PAGE_SIZE}"
-        )));
-    }
-
-    debug!(
-        "Fetching events after `{}` for vault `{}`",
-        query.after, ctx.vault_id
-    );
-
-    let Some(mut tx) = state
-        .database
-        .create_readonly_transaction_if_exists(&ctx.vault_id)
-        .await?
-    else {
-        if query.after > 0 {
-            return Err(SyncServerError::ServerHistoryChanged(anyhow!(
-                "The requested event cursor {} is ahead of the vault's latest event 0. Fetch a fresh vault snapshot and reconcile pending local changes before resuming event replay.",
-                query.after
-            )));
-        }
-        return Ok(HistoryResponse::new(
-            HistoryCheckpoint::Empty,
-            Json(EventBatch {
-                head_event_id: 0,
-                end_event_id: 0,
-                events: Vec::new(),
-            }),
-        ));
-    };
-
-    match Database::get_events_after(&mut tx, query.after, page_size).await? {
-        EventsPage::Ready(batch) => {
-            Ok(HistoryResponse::at(&mut tx, batch.end_event_id, Json(batch)).await?)
-        }
-        EventsPage::CursorAhead { head } => Err(SyncServerError::ServerHistoryChanged(anyhow!(
-            "The requested event cursor {} is ahead of the vault's latest event {head}. Fetch a fresh vault snapshot and reconcile pending local changes before resuming event replay.",
-            query.after
-        ))),
-    }
+fn if_none_match_matches(headers: &HeaderMap, state_tag: &str) -> bool {
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|raw| {
+            let trimmed = raw.trim();
+            if trimmed == "*" {
+                return true;
+            }
+            let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
+            let unquoted = unweak
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(unweak);
+            unquoted == state_tag
+        })
 }

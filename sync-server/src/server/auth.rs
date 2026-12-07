@@ -12,9 +12,9 @@ use serde::Deserialize;
 use tracing::{debug, info};
 
 use crate::{
-    app_state::{AppState, database::HistoryCheckpoint},
+    app_state::AppState,
     config::User,
-    consts::{DEVICE_ID_HEADER_NAME, HISTORY_HEADER},
+    consts::DEVICE_ID_HEADER_NAME,
     errors::SyncServerError,
     ids::{UserId, VaultId},
 };
@@ -99,7 +99,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-pub async fn auth_and_history_middleware(
+pub async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
@@ -114,31 +114,6 @@ pub async fn auth_and_history_middleware(
         .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
     let vault_id = req.extract_parts::<VaultId>().await?;
     let user_id = authorize_user(user, &vault_id)?.clone();
-
-    // A restore happens while the server is stopped. Validate before executing
-    // any old request, including retries whose numeric parent IDs were reused.
-    if let Some(checkpoint) = single_header(req.headers(), &HISTORY_HEADER)? {
-        let checkpoint = checkpoint
-            .to_str()
-            .map_err(|error| SyncServerError::ClientError(error.into()))?;
-
-        let exists = match HistoryCheckpoint::parse(checkpoint) {
-            Some(checkpoint) => {
-                state
-                    .database
-                    .contains_checkpoint(&vault_id, &checkpoint)
-                    .await?
-            }
-            None => false,
-        };
-        if !exists {
-            return Err(SyncServerError::ServerHistoryChanged(anyhow!(
-                "The server could not find your saved checkpoint in this vault's history. \
-                 This can happen after restoring a backup. Fetch a fresh vault snapshot and \
-                 reconcile pending local changes before retrying."
-            )));
-        }
-    }
 
     req.extensions_mut()
         .insert(VaultContext { vault_id, user_id });

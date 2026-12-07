@@ -29,9 +29,7 @@ use tracing::{Level, info, warn};
 use crate::{
     app_state::AppState,
     config::{Config, CorsAllowedOrigins},
-    consts::{
-        DEVICE_ID_HEADER_NAME, HISTORY_HEADER, HISTORY_MISMATCH_HEADER, SHUTDOWN_DRAIN_TIMEOUT,
-    },
+    consts::{DEVICE_ID_HEADER_NAME, SHUTDOWN_DRAIN_TIMEOUT},
     errors::SyncServerError,
 };
 
@@ -56,9 +54,9 @@ fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             DEVICE_ID_HEADER_NAME,
-            HISTORY_HEADER,
+            header::IF_NONE_MATCH,
         ])
-        .expose_headers([HISTORY_HEADER, HISTORY_MISMATCH_HEADER])
+        .expose_headers([header::ETAG])
 }
 
 fn build_router(app_state: Arc<AppState>) -> Router {
@@ -101,7 +99,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
                 response.headers_mut().append(
                     header::VARY,
-                    HeaderValue::from_static("authorization, x-vault-link-history"),
+                    HeaderValue::from_static("authorization, if-none-match"),
                 );
                 response
             },
@@ -119,24 +117,12 @@ fn build_router(app_state: Arc<AppState>) -> Router {
 fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/vaults/{vault_id}/file-manifest",
-            put(endpoints::put_file_manifest::put_file_manifest),
-        )
-        .route(
             "/vaults/{vault_id}/vault-snapshot",
             get(endpoints::vault::vault_snapshot),
         )
         .route(
-            "/vaults/{vault_id}/events-since",
-            get(endpoints::vault::events),
-        )
-        .route(
             "/vaults/{vault_id}/documents/{document_id}",
-            put(endpoints::put_file_content::put_file_content),
-        )
-        .route(
-            "/vaults/{vault_id}/documents/{document_id}/metadata",
-            get(endpoints::documents::fetch_latest_document_metadata),
+            put(endpoints::put_file_content::put_document),
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}/history",
@@ -148,7 +134,7 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
         )
         .layer(middleware::from_fn_with_state(
             app_state,
-            auth::auth_and_history_middleware,
+            auth::auth_middleware,
         ))
 }
 

@@ -9,7 +9,7 @@ use crate::{
     app_state::{
         AppState,
         database::{
-            Database, HistoryCheckpoint, Transaction, WriteTransaction, models::VaultUpdateId,
+            AllocatedEvent, Database, Transaction, WriteTransaction, models::VaultUpdateId,
         },
     },
     errors::SyncServerError,
@@ -41,8 +41,8 @@ pub(super) async fn find_replayed_request(
     tx: &mut Transaction<'_>,
     request_id: uuid::Uuid,
     fingerprint: &[u8],
-) -> Result<Option<HistoryCheckpoint>, SyncServerError> {
-    let Some((checkpoint, stored_fingerprint)) =
+) -> Result<Option<AllocatedEvent>, SyncServerError> {
+    let Some((event, stored_fingerprint)) =
         Database::find_event_by_request_id(tx, request_id).await?
     else {
         return Ok(None);
@@ -54,7 +54,7 @@ pub(super) async fn find_replayed_request(
         )));
     }
 
-    Ok(Some(checkpoint))
+    Ok(Some(event))
 }
 
 /// Hash the canonical wire payload, including the operation and document ID.

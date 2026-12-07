@@ -1,11 +1,6 @@
-use std::collections::BTreeMap;
-
 use super::*;
-use crate::{
-    consts::{DEFAULT_EVENTS_PAGE_SIZE, MAX_EVENTS_PAGE_BYTES},
-    ids::UserId,
-};
-use models::{DocumentId, EventBatch, StoredDocumentVersion};
+use crate::{ids::UserId, server::portable_path::manifest_sort_key};
+use models::{DocumentId, StoredDocumentVersion};
 
 fn config(directory: &tempfile::TempDir) -> DatabaseConfig {
     DatabaseConfig {
@@ -18,20 +13,20 @@ fn vault(name: &str) -> VaultId {
     VaultId::parse(name).unwrap()
 }
 
-async fn insert_content(
+async fn insert_document(
     database: &Database,
     vault: &VaultId,
     document_id: DocumentId,
+    path: &str,
     content: &[u8],
-) -> StoredDocumentVersion {
+) -> (AllocatedEvent, StoredDocumentVersion) {
     let mut tx = database.create_write_transaction(vault).await.unwrap();
     let request_id = uuid::Uuid::new_v4();
-    let vault_update_id = Database::allocate_event(&mut tx, request_id, b"test")
+    let event = Database::allocate_event(&mut tx, request_id, b"test")
         .await
-        .unwrap()
-        .event_id();
+        .unwrap();
     let version = StoredDocumentVersion {
-        vault_update_id,
+        vault_update_id: event.event_id,
         document_id,
         updated_date: time::OffsetDateTime::now_utc(),
         content: content.to_vec(),
@@ -41,8 +36,18 @@ async fn insert_content(
     Database::insert_document_version(&mut tx, &version)
         .await
         .unwrap();
+    Database::upsert_current_document(
+        &mut tx,
+        &document_id,
+        path,
+        &manifest_sort_key(path),
+        event.event_id,
+        event.event_id,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
-    version
+    (event, version)
 }
 
 async fn latest_content(
@@ -51,27 +56,12 @@ async fn latest_content(
     document: &DocumentId,
 ) -> Option<Vec<u8>> {
     let mut tx = database.create_readonly_transaction(vault).await.unwrap();
-    let meta = Database::get_latest_document_metadata(&mut tx, document)
+    let doc = Database::get_current_document(&mut tx, document)
         .await
         .unwrap()?;
-    Database::get_document_content(&mut tx, document, meta.vault_update_id)
+    Database::get_document_content(&mut tx, document, doc.content_version)
         .await
         .unwrap()
-}
-
-async fn events_page(
-    database: &Database,
-    vault: &VaultId,
-    after: models::VaultUpdateId,
-) -> EventBatch {
-    let mut tx = database.create_readonly_transaction(vault).await.unwrap();
-    match Database::get_events_after(&mut tx, after, DEFAULT_EVENTS_PAGE_SIZE)
-        .await
-        .unwrap()
-    {
-        EventsPage::Ready(batch) => batch,
-        EventsPage::CursorAhead { head } => panic!("unexpected cursor ahead: {after} > {head}"),
-    }
 }
 
 async fn open_raw_pool(config: &DatabaseConfig, vault: &VaultId) -> Pool<Sqlite> {
@@ -98,7 +88,7 @@ async fn unicode_vaults_remain_isolated_after_reopening() {
     for name in names {
         let v = vault(name);
         assert!(latest_content(&database, &v, &document).await.is_none());
-        insert_content(&database, &v, document, name.as_bytes()).await;
+        insert_document(&database, &v, document, "note.md", name.as_bytes()).await;
     }
 
     let reopened = Database::try_new(&config).await.unwrap();
@@ -111,14 +101,13 @@ async fn unicode_vaults_remain_isolated_after_reopening() {
 }
 
 #[tokio::test]
-async fn migrations_preserve_requests_and_content_on_reopen() {
+async fn schema_init_preserves_requests_and_content_on_reopen() {
     let directory = tempfile::tempdir().unwrap();
     let config = config(&directory);
     let database = Database::try_new(&config).await.unwrap();
     let v = vault("initialization");
     let doc = uuid::Uuid::new_v4();
-    let version = insert_content(&database, &v, doc, b"only copy").await;
-    let request_id = events_page(&database, &v, 0).await.events[0].request_id;
+    let (event, version) = insert_document(&database, &v, doc, "only.md", b"only copy").await;
     drop(database);
 
     let reopened = Database::try_new(&config).await.unwrap();
@@ -126,261 +115,49 @@ async fn migrations_preserve_requests_and_content_on_reopen() {
         latest_content(&reopened, &v, &doc).await.unwrap(),
         version.content
     );
-    let events = events_page(&reopened, &v, 0).await.events;
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0].request_id, request_id);
+    let mut tx = reopened.create_readonly_transaction(&v).await.unwrap();
+    let snapshot = Database::get_vault_snapshot(&mut tx).await.unwrap();
+    assert_eq!(snapshot.head_event_id, event.event_id);
+    assert_eq!(snapshot.state_tag, event.state_tag);
+    assert_eq!(snapshot.documents.len(), 1);
+    assert_eq!(snapshot.documents[0].path, "only.md");
 }
 
 #[tokio::test]
-async fn snapshot_returns_latest_referenced_metadata_and_byte_lengths() {
+async fn snapshot_returns_current_documents_and_byte_lengths() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::try_new(&config(&directory)).await.unwrap();
     let v = vault("snapshot");
     let text_id = uuid::Uuid::new_v4();
     let binary_id = uuid::Uuid::new_v4();
-    insert_content(&database, &v, text_id, b"old").await;
-    let binary = insert_content(&database, &v, binary_id, &[0, 255, 0, 128]).await;
-    let text = insert_content(&database, &v, text_id, "café 🌍".as_bytes()).await;
-    insert_content(&database, &v, uuid::Uuid::new_v4(), b"unreferenced").await;
+    let deleted_id = uuid::Uuid::new_v4();
+
+    insert_document(&database, &v, text_id, "text.md", b"old").await;
+    let (_, binary) =
+        insert_document(&database, &v, binary_id, "binary.dat", &[0, 255, 0, 128]).await;
+    let (_, text) = insert_document(&database, &v, text_id, "text.md", "café 🌍".as_bytes()).await;
+    insert_document(&database, &v, deleted_id, "gone.md", b"deleted").await;
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
-    let file_manifest_id = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"manifest")
+    Database::delete_current_document(&mut tx, &deleted_id)
         .await
-        .unwrap()
-        .event_id();
-    let changes: BTreeMap<_, _> = [
-        (text_id, Some("text.md".to_owned())),
-        (binary_id, Some("binary.dat".to_owned())),
-    ]
-    .into();
-    let directory_changes: BTreeMap<_, _> = [("Empty/Nested".to_owned(), true)].into();
-    Database::insert_file_manifest_delta(
-        &mut tx,
-        file_manifest_id,
-        0,
-        &changes,
-        &directory_changes,
-        &UserId::from("user"),
-        "device",
-    )
-    .await
-    .unwrap();
+        .unwrap();
+    let head = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"delete")
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
     let snapshot = Database::get_vault_snapshot(&mut tx).await.unwrap();
-    assert_eq!(snapshot.head_event_id, file_manifest_id);
-    assert_eq!(
-        snapshot.file_manifest.entries,
-        [
-            (text_id, "text.md".to_owned()),
-            (binary_id, "binary.dat".to_owned()),
-        ]
-        .into()
-    );
-    assert_eq!(
-        snapshot.file_manifest.directories,
-        ["Empty/Nested".to_owned()].into()
-    );
+    assert_eq!(snapshot.head_event_id, head.event_id);
+    assert_eq!(snapshot.state_tag, head.state_tag);
     assert_eq!(snapshot.documents.len(), 2);
-    for (actual, expected) in snapshot.documents.iter().zip([binary, text]) {
-        assert_eq!(
-            serde_json::to_value(actual).unwrap(),
-            serde_json::to_value(models::DocumentVersionWithoutContent::from(expected)).unwrap()
-        );
-    }
-}
-
-#[tokio::test]
-async fn replay_pages_are_bounded_and_cover_every_event_in_order() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = Database::try_new(&config(&directory)).await.unwrap();
-    let v = vault("pages");
-    let id = uuid::Uuid::new_v4();
-    for _ in 0..150 {
-        insert_content(&database, &v, id, b"edit").await;
-    }
-    let mut after = 0;
-    while after < 150 {
-        let batch = events_page(&database, &v, after).await;
-        assert!(batch.events.len() <= 64, "catchup must bound each page");
-        assert!(!batch.events.is_empty());
-        assert_eq!(batch.head_event_id, 150);
-        for event in batch.events {
-            assert_eq!(event.event_id, after + 1);
-            after = event.event_id;
-        }
-    }
-    assert!(events_page(&database, &v, after).await.events.is_empty());
-}
-
-#[tokio::test]
-async fn replay_rejects_an_event_without_a_payload() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = Database::try_new(&config(&directory)).await.unwrap();
-    let mut tx = database
-        .create_write_transaction(&vault("pages"))
-        .await
-        .unwrap();
-    let checkpoint = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"test")
-        .await
-        .unwrap();
-
-    let error = Database::get_events_after(&mut tx, 0, DEFAULT_EVENTS_PAGE_SIZE)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        format!(
-            "Event {} has no content or file manifest",
-            checkpoint.event_id()
-        )
-    );
-}
-
-#[tokio::test]
-async fn oversized_event_gets_its_own_page_without_decoding_the_next_event() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = Database::try_new(&config(&directory)).await.unwrap();
-    let mut tx = database
-        .create_write_transaction(&vault("replay"))
-        .await
-        .unwrap();
-    let first = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"manifest")
-        .await
-        .unwrap()
-        .event_id();
-    let directories: BTreeMap<_, _> = (0..5000)
-        .map(|i| (format!("{i}-{}", "d".repeat(205)), true))
-        .collect();
-    assert!(crate::util::json_size(&directories).unwrap() > MAX_EVENTS_PAGE_BYTES);
-    Database::insert_file_manifest_delta(
-        &mut tx,
-        first,
-        0,
-        &BTreeMap::new(),
-        &directories,
-        &UserId::from("user"),
-        "device",
-    )
-    .await
-    .unwrap();
-    let next = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"missing payload")
-        .await
-        .unwrap()
-        .event_id();
-    // Make SQLite itself fail on the second row. Fetching all rows up front
-    // would fail the first page even if the Rust decoder stopped at its budget.
-    sqlx::query(
-        "CREATE TEMP VIEW events AS
-         SELECT event_id, CASE WHEN event_id = 1 THEN request_id ELSE json('invalid') END AS request_id
-         FROM main.events",
-    )
-    .execute(&mut **tx)
-    .await
-    .unwrap();
-
-    let EventsPage::Ready(page) = Database::get_events_after(&mut tx, 0, 64).await.unwrap() else {
-        panic!("expected a replay page");
-    };
-    assert_eq!(
-        (page.events.len(), page.end_event_id, page.head_event_id),
-        (1, first, next)
-    );
-    let error = Database::get_events_after(&mut tx, first, 64)
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("malformed JSON"));
-}
-
-#[tokio::test]
-async fn manifest_existence_checks_are_independent_of_payload_decoding() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = Database::try_new(&config(&directory)).await.unwrap();
-    let v = vault("existence");
-    let id = uuid::Uuid::new_v4();
-    insert_content(&database, &v, id, b"content").await;
-    let mut tx = database.create_write_transaction(&v).await.unwrap();
-    sqlx::query("UPDATE documents SET updated_date = 'unreadable timestamp'")
-        .execute(&mut **tx)
-        .await
-        .unwrap();
-    assert_eq!(
-        Database::get_missing_document(&mut tx, &[id])
-            .await
-            .unwrap(),
-        None
-    );
-    let missing = uuid::Uuid::new_v4();
-    assert_eq!(
-        Database::get_missing_document(&mut tx, &[id, missing])
-            .await
-            .unwrap(),
-        Some(missing.to_string())
-    );
-    assert_eq!(
-        Database::get_missing_document(&mut tx, &[]).await.unwrap(),
-        None
-    );
-}
-
-#[tokio::test]
-async fn replay_byte_budget_prevents_accumulating_large_historical_manifests() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = Database::try_new(&config(&directory)).await.unwrap();
-    let v = vault("large-manifests");
-    let mut tx = database.create_write_transaction(&v).await.unwrap();
-
-    let entries: BTreeMap<_, _> = (0..1500)
-        .map(|index| {
-            (
-                uuid::Uuid::new_v4(),
-                Some(format!("{index}-{}.md", "x".repeat(180))),
-            )
-        })
-        .collect();
-    let mut parent = 0;
-    for revision in 0..8 {
-        let delta: BTreeMap<_, _> = if revision == 0 {
-            entries.clone()
-        } else if revision < 4 {
-            BTreeMap::new()
-        } else {
-            entries
-                .iter()
-                .map(|(id, path)| (*id, Some(format!("{}{revision}", path.as_ref().unwrap()))))
-                .collect()
-        };
-        let file_manifest_id = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"test")
-            .await
-            .unwrap()
-            .event_id();
-        Database::insert_file_manifest_delta(
-            &mut tx,
-            file_manifest_id,
-            parent,
-            &delta,
-            &BTreeMap::new(),
-            &UserId::from("user"),
-            "device",
-        )
-        .await
-        .unwrap();
-        parent = file_manifest_id;
-    }
-    tx.commit().await.unwrap();
-
-    let batch = events_page(&database, &v, 0).await;
-    assert!((5..8).contains(&batch.events.len()));
-    for record in &batch.events[1..4] {
-        let models::VaultEvent::FileManifest { file_manifest } = &record.event else {
-            panic!("expected a manifest update");
-        };
-        assert!(file_manifest.changes.is_empty());
-        assert_eq!(file_manifest.parent_file_manifest_id, record.event_id - 1);
-    }
-    assert!(serde_json::to_vec(&batch).unwrap().len() < MAX_EVENTS_PAGE_BYTES + 1024);
-    assert_eq!(batch.end_event_id, batch.events.last().unwrap().event_id);
+    assert_eq!(snapshot.documents[0].document_id, binary_id);
+    assert_eq!(snapshot.documents[0].path, "binary.dat");
+    assert_eq!(snapshot.documents[0].content_size, binary.content.len());
+    assert_eq!(snapshot.documents[1].document_id, text_id);
+    assert_eq!(snapshot.documents[1].path, "text.md");
+    assert_eq!(snapshot.documents[1].content_size, text.content.len());
 }
 
 #[tokio::test]
@@ -389,13 +166,14 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
     let config = config(&directory);
     let database = Database::try_new(&config).await.unwrap();
     let other_vault = vault("other");
-    {
-        let mut tx = database
-            .create_readonly_transaction(&other_vault)
-            .await
-            .unwrap();
-        Database::get_vault_snapshot(&mut tx).await.unwrap();
-    }
+    let (_, saved) = insert_document(
+        &database,
+        &other_vault,
+        uuid::Uuid::new_v4(),
+        "s.md",
+        b"saved",
+    )
+    .await;
     let locked = vault("locked-opening");
     let external = open_raw_pool(&config, &locked).await;
     let transaction = external.begin_with("BEGIN IMMEDIATE").await.unwrap();
@@ -428,7 +206,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
             .expect("a blocked database open must not lock every vault")
             .unwrap()
             .head_event_id,
-        0
+        saved.vault_update_id
     );
 }
 
@@ -484,7 +262,7 @@ async fn eviction_releases_drained_pools_and_preserves_active_vaults() {
     let idle = vault("idle");
     let active = vault("active");
     let id = uuid::Uuid::new_v4();
-    insert_content(&database, &idle, id, b"saved").await;
+    insert_document(&database, &idle, id, "saved.md", b"saved").await;
     let active_write = database.create_write_transaction(&active).await.unwrap();
     let idle_pool = database.get_vault_pool(&idle).await.unwrap();
     // Drain connections immediately to exercise the state after SQLx's idle timeout.
@@ -537,7 +315,14 @@ async fn one_corrupt_vault_does_not_prevent_startup_or_healthy_vault_access() {
     );
 
     let healthy = vault("healthy");
-    let saved = insert_content(&database, &healthy, uuid::Uuid::new_v4(), b"safe").await;
+    let (_, saved) = insert_document(
+        &database,
+        &healthy,
+        uuid::Uuid::new_v4(),
+        "safe.md",
+        b"safe",
+    )
+    .await;
     assert_eq!(saved.content, b"safe");
     assert_eq!(
         tokio::fs::read(bad).await.unwrap(),
@@ -545,49 +330,35 @@ async fn one_corrupt_vault_does_not_prevent_startup_or_healthy_vault_access() {
     );
 }
 
-#[test]
-fn checkpoints_round_trip_only_canonical_event_ids() {
-    for value in [
-        "",
-        "bad",
-        ":tok",
-        "0:bad",
-        "-1:tok",
-        "+1:tok",
-        "01:tok",
-        "9223372036854775808:tok",
-    ] {
-        assert!(
-            HistoryCheckpoint::parse(value).is_none(),
-            "accepted {value:?}"
-        );
-    }
-    for value in ["0:empty", "1:tok", "42:opaque:token"] {
-        assert_eq!(HistoryCheckpoint::parse(value).unwrap().to_string(), value);
-    }
-}
-
 #[tokio::test]
-async fn checking_a_checkpoint_does_not_create_a_missing_vault() {
+async fn missing_vault_read_stays_empty_across_first_write() {
+    const SQLITE_READONLY: &str = "8";
     let directory = tempfile::tempdir().unwrap();
-    let config = config(&directory);
-    let database = Database::try_new(&config).await.unwrap();
-    let missing = vault("never-created");
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let v = vault("new");
+    let mut empty = database.create_readonly_transaction(&v).await.unwrap();
+    let error = sqlx::query("DELETE FROM events")
+        .execute(&mut *empty)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().code().as_deref(),
+        Some(SQLITE_READONLY)
+    );
 
-    let checkpoint = HistoryCheckpoint::parse("1:tok").unwrap();
-    assert!(
-        !database
-            .contains_checkpoint(&missing, &checkpoint)
-            .await
-            .unwrap()
+    let doc = uuid::Uuid::new_v4();
+    insert_document(&database, &v, doc, "first.md", b"first").await;
+    assert_eq!(
+        Database::get_vault_head(&mut empty).await.unwrap(),
+        (0, EMPTY_STATE_TAG.to_owned())
     );
+    drop(empty);
+    assert_eq!(latest_content(&database, &v, &doc).await.unwrap(), b"first");
     assert!(
-        database
-            .contains_checkpoint(&missing, &HistoryCheckpoint::Empty)
+        latest_content(&database, &vault("other"), &doc)
             .await
-            .unwrap()
+            .is_none()
     );
-    assert!(!Database::get_database_path(&config, &missing).exists());
 }
 
 #[tokio::test]
@@ -598,10 +369,10 @@ async fn document_history_pages_descending_and_isolates_documents() {
     let doc_a = uuid::Uuid::new_v4();
     let doc_b = uuid::Uuid::new_v4();
 
-    let v1 = insert_content(&database, &v, doc_a, b"first").await;
-    insert_content(&database, &v, doc_b, b"other").await;
-    let v2 = insert_content(&database, &v, doc_a, b"second").await;
-    let v3 = insert_content(&database, &v, doc_a, b"third").await;
+    let (_, v1) = insert_document(&database, &v, doc_a, "a.md", b"first").await;
+    insert_document(&database, &v, doc_b, "b.md", b"other").await;
+    let (_, v2) = insert_document(&database, &v, doc_a, "a.md", b"second").await;
+    let (_, v3) = insert_document(&database, &v, doc_a, "a.md", b"third").await;
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
     let first_page = Database::get_document_history(&mut tx, &doc_a, None, 2)

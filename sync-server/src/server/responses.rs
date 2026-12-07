@@ -1,37 +1,6 @@
-use anyhow::Result;
-use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    app_state::database::{
-        Database, HistoryCheckpoint, Transaction,
-        models::{DocumentVersionWithoutContent, VaultUpdateId},
-    },
-    consts::HISTORY_HEADER,
-};
-
-#[derive(Debug)]
-pub struct HistoryResponse<T> {
-    pub body: T,
-    checkpoint: HistoryCheckpoint,
-}
-
-impl<T> HistoryResponse<T> {
-    pub fn new(checkpoint: HistoryCheckpoint, body: T) -> Self {
-        Self { body, checkpoint }
-    }
-
-    pub async fn at(tx: &mut Transaction<'_>, event_id: VaultUpdateId, body: T) -> Result<Self> {
-        let checkpoint = Database::checkpoint_at(tx, event_id).await?;
-        Ok(Self { body, checkpoint })
-    }
-}
-
-impl<T: IntoResponse> IntoResponse for HistoryResponse<T> {
-    fn into_response(self) -> Response {
-        ([(HISTORY_HEADER, self.checkpoint.to_string())], self.body).into_response()
-    }
-}
+use crate::app_state::database::models::{DocumentId, VaultDocument, VaultUpdateId};
 
 /// Server configuration and authentication status.
 #[derive(Debug, Clone, Serialize)]
@@ -53,28 +22,25 @@ pub struct ServerConfigResponse {
     pub supported_api_version: u32,
 }
 
-/// Response to an update document request.
+/// Response to a unified document create / edit / rename / delete request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all_fields = "camelCase")]
 pub enum DocumentUpdateResponse {
-    /// The exact snapshot was committed, or this is its original acknowledgement.
-    Accepted(DocumentVersionWithoutContent),
-
-    /// Nothing was written. The client must incorporate this version before retrying.
-    StaleBase(DocumentVersionWithoutContent),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
-#[serde(tag = "type")]
-pub enum FileManifestUpdateResponse {
+    /// The create, edit, or rename was committed (or replayed).
     Accepted {
-        #[serde(rename = "fileManifestId")]
-        file_manifest_id: VaultUpdateId,
+        document: VaultDocument,
+        state_tag: String,
     },
-    StaleBase {
-        #[serde(rename = "fileManifestId")]
-        file_manifest_id: VaultUpdateId,
+
+    /// The delete was committed (or replayed).
+    Deleted {
+        document_id: DocumentId,
+        vault_update_id: VaultUpdateId,
+        state_tag: String,
     },
+
+    /// Nothing was written (stale parentVersionId or path collision).
+    /// The client should fetch `/vault-snapshot` and reconcile before retrying.
+    Conflict { head_event_id: VaultUpdateId },
 }

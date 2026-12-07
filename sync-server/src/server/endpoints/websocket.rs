@@ -1,17 +1,23 @@
-use std::{sync::Arc, time::Duration};
+use std::{fmt, sync::Arc, time::Duration};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use axum::{
     extract::{
         State,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{
+            CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code,
+            rejection::WebSocketUpgradeRejection,
+        },
     },
-    http::{HeaderMap, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, Uri, header},
+    response::Response,
 };
 use futures_util::SinkExt as _;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, MissedTickBehavior};
+use tokio::{
+    sync::watch,
+    time::{Instant, MissedTickBehavior},
+};
 use tracing::{debug, info};
 
 use crate::{
@@ -26,23 +32,36 @@ use crate::{
         },
     },
     config::CorsAllowedOrigins,
-    consts::{MAX_CURSOR_DOCUMENTS, MAX_CURSOR_SPANS, MAX_SOCKET_MESSAGE_BYTES},
+    consts::{
+        CURSOR_RATE_LIMIT_BURST, CURSOR_RATE_LIMIT_INTERVAL, MAX_CURSOR_DOCUMENTS,
+        MAX_CURSOR_PATH_BYTES, MAX_CURSOR_SPANS, MAX_CURSOR_TOTAL_PATH_BYTES,
+        MAX_SOCKET_MESSAGE_BYTES,
+    },
     errors::SyncServerError,
     ids::{UserId, VaultId},
     server::auth::authenticate_user,
 };
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct WebSocketHandshake {
     token: String,
     device_id: DeviceId,
 }
 
+impl fmt::Debug for WebSocketHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebSocketHandshake")
+            .field("token", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
 #[derive(Deserialize, Clone, Debug)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CursorPositionFromClient {
     documents_with_cursors: Vec<DocumentWithCursors>,
 }
@@ -56,7 +75,19 @@ impl CursorPositionFromClient {
                 && documents.iter().map(|d| d.cursors.len()).sum::<usize>() <= MAX_CURSOR_SPANS,
             "Cursor update exceeds the presence limit"
         );
+        let mut total_path_bytes = 0usize;
         for document in documents {
+            anyhow::ensure!(
+                !document.relative_path.is_empty()
+                    && document.relative_path.len() <= MAX_CURSOR_PATH_BYTES
+                    && !document.relative_path.chars().any(char::is_control),
+                "Cursor relativePath must be a nonempty path within the length limit"
+            );
+            total_path_bytes = total_path_bytes.saturating_add(document.relative_path.len());
+            anyhow::ensure!(
+                total_path_bytes <= MAX_CURSOR_TOTAL_PATH_BYTES,
+                "Cursor update exceeds the path size limit"
+            );
             anyhow::ensure!(
                 document
                     .vault_update_id
@@ -74,11 +105,26 @@ impl CursorPositionFromClient {
 
 #[derive(Deserialize, Clone, Debug)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
-#[serde(rename_all = "camelCase", tag = "type")]
+#[serde(rename_all = "camelCase", tag = "type", deny_unknown_fields)]
 enum WebSocketClientMessage {
     Handshake(WebSocketHandshake),
     CursorPositions(CursorPositionFromClient),
     Ping,
+}
+
+fn parse_client_message(text: &str) -> Result<WebSocketClientMessage> {
+    let message: WebSocketClientMessage =
+        serde_json::from_str(text).context("Invalid client message")?;
+    if matches!(message, WebSocketClientMessage::Ping) {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct StrictPing {
+            #[serde(rename = "type")]
+            _kind: String,
+        }
+        serde_json::from_str::<StrictPing>(text).context("Invalid ping message")?;
+    }
+    Ok(message)
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -93,6 +139,72 @@ enum WebSocketServerMessage {
     Pong,
 }
 
+struct SocketClose {
+    code: u16,
+    reason: &'static str,
+    detail: anyhow::Error,
+}
+
+impl SocketClose {
+    fn policy(reason: &'static str, detail: impl Into<anyhow::Error>) -> Self {
+        Self {
+            code: close_code::POLICY,
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    fn internal(detail: impl Into<anyhow::Error>) -> Self {
+        Self {
+            code: close_code::ERROR,
+            reason: "Internal server error",
+            detail: detail.into(),
+        }
+    }
+}
+
+struct CursorRateLimiter {
+    tokens: u32,
+    last_refill: Instant,
+}
+
+impl CursorRateLimiter {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: CURSOR_RATE_LIMIT_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if let Some(ticks) = elapsed
+            .as_nanos()
+            .checked_div(CURSOR_RATE_LIMIT_INTERVAL.as_nanos())
+        {
+            let replenished = u32::try_from(ticks).unwrap_or(u32::MAX);
+            if replenished > 0 {
+                self.tokens = self
+                    .tokens
+                    .saturating_add(replenished)
+                    .min(CURSOR_RATE_LIMIT_BURST);
+                if let Some(advance) = CURSOR_RATE_LIMIT_INTERVAL.checked_mul(replenished)
+                    && let Some(next_refill) = self.last_refill.checked_add(advance)
+                {
+                    self.last_refill = next_refill.min(now);
+                } else {
+                    self.last_refill = now;
+                }
+            }
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
 fn allows_origin(policy: &CorsAllowedOrigins, headers: &HeaderMap, uri: &Uri) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let Some(origin) = origins.next() else {
@@ -102,7 +214,8 @@ fn allows_origin(policy: &CorsAllowedOrigins, headers: &HeaderMap, uri: &Uri) ->
         return false;
     }
     if matches!(policy, CorsAllowedOrigins::Any)
-        || matches!(policy, CorsAllowedOrigins::List(allowed) if allowed.contains(origin))
+        || matches!(policy, CorsAllowedOrigins::List(allowed)
+            if allowed.iter().any(|entry| entry.as_bytes().eq_ignore_ascii_case(origin.as_bytes())))
     {
         return true;
     }
@@ -116,7 +229,11 @@ fn allows_origin(policy: &CorsAllowedOrigins, headers: &HeaderMap, uri: &Uri) ->
     else {
         return false;
     };
-    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        ":80"
+    };
     let authority = authority.strip_suffix(default_port).unwrap_or(authority);
     origin
         .as_bytes()
@@ -125,12 +242,13 @@ fn allows_origin(policy: &CorsAllowedOrigins, headers: &HeaderMap, uri: &Uri) ->
 
 #[axum::debug_handler]
 pub async fn websocket_handler(
-    ws: WebSocketUpgrade,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     headers: HeaderMap,
     uri: Uri,
     vault_id: VaultId,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
+    let ws = ws.map_err(|error| SyncServerError::ClientError(error.into()))?;
     debug!("Upgrading WebSocket connection for vault `{vault_id}`");
 
     if !allows_origin(&state.config.server.cors_allowed_origins, &headers, &uri) {
@@ -140,21 +258,26 @@ pub async fn websocket_handler(
     }
 
     let Some(connection) = state.vaults.try_admit(&vault_id) else {
-        return Ok((
-            StatusCode::TOO_MANY_REQUESTS,
-            "Vault connection limit reached",
-        )
-            .into_response());
+        return Err(SyncServerError::TooManyRequests(anyhow!(
+            "Vault connection limit reached"
+        )));
     };
 
+    let task_guard = state.track_task();
     Ok(ws
         .max_frame_size(MAX_SOCKET_MESSAGE_BYTES)
         .max_message_size(MAX_SOCKET_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+            let _task_guard = task_guard;
             if let Err(error) = serve_connection(state, socket, vault_id, connection).await {
                 debug!("WebSocket disconnected: {error}");
             }
         }))
+}
+
+async fn read_initial_head(state: &AppState, vault: &VaultId) -> Result<VaultUpdateId> {
+    let mut tx = state.database.create_readonly_transaction(vault).await?;
+    Database::get_latest_event_id(&mut tx).await
 }
 
 async fn serve_connection(
@@ -163,51 +286,121 @@ async fn serve_connection(
     vault: VaultId,
     mut connection: VaultConnection,
 ) -> Result<()> {
+    let send_timeout = state.config.server.websocket_send_timeout;
+    let close_timeout = send_timeout.min(Duration::from_secs(2));
+    let mut shutdown = state.subscribe_shutdown();
+
+    if state.is_shutting_down() {
+        close_with_frame(
+            &mut socket,
+            close_code::AWAY,
+            "Server shutting down",
+            close_timeout,
+        )
+        .await;
+        return Ok(());
+    }
+
+    let (handshake, user_name) =
+        match authenticate_handshake(&state, &vault, &mut socket, &mut shutdown).await {
+            Ok(Some(auth)) => auth,
+            Ok(None) => return Ok(()),
+            Err(close) => {
+                close_with_frame(&mut socket, close.code, close.reason, close_timeout).await;
+                return Err(close.detail);
+            }
+        };
+    let device_id = handshake.device_id;
+    let authenticated = connection.authenticate(device_id.clone());
+    info!("WebSocket connected to vault {vault}");
+
+    let initial_head = match read_initial_head(&state, &vault).await {
+        Ok(head) => head,
+        Err(error) => {
+            close_with_frame(
+                &mut socket,
+                close_code::ERROR,
+                "Internal server error",
+                close_timeout,
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    send_vault_changed(&mut socket, initial_head, send_timeout).await?;
+    if !authenticated.initial_cursors.clients.is_empty() {
+        send_other_clients_cursors(
+            &authenticated.initial_cursors,
+            &device_id,
+            &mut socket,
+            send_timeout,
+        )
+        .await?;
+    }
+
+    run_connection_loop(
+        &state,
+        &mut socket,
+        &connection,
+        authenticated,
+        &user_name,
+        &device_id,
+        initial_head,
+        &mut shutdown,
+    )
+    .await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn run_connection_loop(
+    state: &AppState,
+    socket: &mut WebSocket,
+    connection: &VaultConnection,
+    authenticated: AuthenticatedSession,
+    user_name: &UserId,
+    device_id: &str,
+    initial_head: VaultUpdateId,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<()> {
     let config = &state.config.server;
     let send_timeout = config.websocket_send_timeout;
+    let close_timeout = send_timeout.min(Duration::from_secs(2));
     let cursor_timeout = state.config.database.cursor_timeout;
-    let (handshake, user_name) = authenticate_handshake(&state, &vault, &mut socket).await?;
-    let device_id = handshake.device_id;
     let AuthenticatedSession {
         session,
         mut updates,
         mut cursors,
-        initial_cursors,
-    } = connection.authenticate(device_id.clone());
-    info!("WebSocket connected to vault {vault}");
+        ..
+    } = authenticated;
 
-    let initial_head = {
-        let mut tx = state.database.create_readonly_transaction(&vault).await?;
-        Database::get_latest_event_id(&mut tx).await?
-    };
-    send_vault_changed(&mut socket, initial_head, send_timeout).await?;
-    if !initial_cursors.clients.is_empty() {
-        send_other_clients_cursors(&initial_cursors, &device_id, &mut socket, send_timeout).await?;
-    }
-
+    let mut last_sent_head = initial_head;
     let cursor_expiry = tokio::time::sleep(cursor_timeout);
     tokio::pin!(cursor_expiry);
     let mut has_active_cursors = false;
+    let mut cursor_rate_limiter = CursorRateLimiter::new(Instant::now());
 
-    let mut ping_interval = tokio::time::interval_at(
-        Instant::now() + config.websocket_ping_interval,
-        config.websocket_ping_interval,
-    );
+    let ping_start = checked_deadline(config.websocket_ping_interval)?;
+    let mut ping_interval = tokio::time::interval_at(ping_start, config.websocket_ping_interval);
     ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut awaiting_pong = false;
 
     loop {
         tokio::select! {
+            () = wait_for_shutdown(shutdown) => {
+                close_with_frame(socket, close_code::AWAY, "Server shutting down", close_timeout).await;
+                break;
+            }
             changed = updates.changed() => {
                 if changed.is_err() {
                     break;
                 }
                 let head_event_id = *updates.borrow_and_update();
                 // A commit can be visible to the initial read before its notification arrives.
-                if head_event_id <= initial_head {
+                if head_event_id <= last_sent_head {
                     continue;
                 }
-                send_vault_changed(&mut socket, head_event_id, send_timeout).await?;
+                send_vault_changed(socket, head_event_id, send_timeout).await?;
+                last_sent_head = head_event_id;
             }
             changed = cursors.changed() => {
                 if changed.is_err() {
@@ -215,7 +408,7 @@ async fn serve_connection(
                 }
                 let update = cursors.borrow_and_update().clone();
                 if update.origin_session != Some(session) {
-                    send_other_clients_cursors(&update.positions, &device_id, &mut socket, send_timeout).await?;
+                    send_other_clients_cursors(&update.positions, device_id, socket, send_timeout).await?;
                 }
             }
             () = &mut cursor_expiry, if has_active_cursors => {
@@ -224,35 +417,32 @@ async fn serve_connection(
             }
             _ = ping_interval.tick() => {
                 if awaiting_pong {
-                    bail!("WebSocket keepalive ping timed out");
+                    close_with_frame(socket, close_code::POLICY, "Keepalive timeout", close_timeout).await;
+                    anyhow::bail!("WebSocket keepalive ping timed out");
                 }
-                send_raw(Message::Ping(axum::body::Bytes::new()), &mut socket, send_timeout).await?;
+                send_raw(Message::Ping(axum::body::Bytes::new()), socket, send_timeout).await?;
                 awaiting_pong = true;
             }
             incoming = socket.recv() => {
                 awaiting_pong = false;
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if handle_client_text(
-                            &text,
-                            &user_name,
-                            &device_id,
-                            &connection,
-                            &mut socket,
-                            send_timeout,
-                        )
-                        .await?
-                        {
-                            cursor_expiry.as_mut().reset(Instant::now() + cursor_timeout);
-                            has_active_cursors = true;
-                        }
+                match handle_incoming_frame(
+                    incoming,
+                    user_name,
+                    device_id,
+                    connection,
+                    &mut cursor_rate_limiter,
+                    socket,
+                    send_timeout,
+                    close_timeout,
+                )
+                .await?
+                {
+                    IncomingOutcome::Continue => {}
+                    IncomingOutcome::UpdatedCursors => {
+                        cursor_expiry.as_mut().reset(checked_deadline(cursor_timeout)?);
+                        has_active_cursors = true;
                     }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) => {
-                        flush_control_reply(&mut socket, send_timeout).await?;
-                        break;
-                    }
-                    _ => break,
+                    IncomingOutcome::Closed => break,
                 }
             }
         }
@@ -261,30 +451,113 @@ async fn serve_connection(
     Ok(())
 }
 
+enum IncomingOutcome {
+    Continue,
+    UpdatedCursors,
+    Closed,
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn handle_incoming_frame(
+    incoming: Option<std::result::Result<Message, axum::Error>>,
+    user_name: &UserId,
+    device_id: &str,
+    connection: &VaultConnection,
+    cursor_rate_limiter: &mut CursorRateLimiter,
+    socket: &mut WebSocket,
+    send_timeout: Duration,
+    close_timeout: Duration,
+) -> Result<IncomingOutcome> {
+    match incoming {
+        Some(Ok(Message::Text(text))) => {
+            match handle_client_text(
+                &text,
+                user_name,
+                device_id,
+                connection,
+                cursor_rate_limiter,
+                socket,
+                send_timeout,
+            )
+            .await
+            {
+                Ok(true) => Ok(IncomingOutcome::UpdatedCursors),
+                Ok(false) => Ok(IncomingOutcome::Continue),
+                Err(close) => {
+                    close_with_frame(socket, close.code, close.reason, close_timeout).await;
+                    Err(close.detail)
+                }
+            }
+        }
+        Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(IncomingOutcome::Continue),
+        Some(Ok(Message::Close(_))) => {
+            flush_control_reply(socket, send_timeout).await?;
+            Ok(IncomingOutcome::Closed)
+        }
+        Some(Ok(Message::Binary(_))) => {
+            close_with_frame(
+                socket,
+                close_code::UNSUPPORTED,
+                "Binary frames are not supported",
+                close_timeout,
+            )
+            .await;
+            Ok(IncomingOutcome::Closed)
+        }
+        _ => Ok(IncomingOutcome::Closed),
+    }
+}
+
+fn checked_deadline(duration: Duration) -> Result<Instant> {
+    Instant::now()
+        .checked_add(duration)
+        .ok_or_else(|| anyhow!("Timer deadline overflow"))
+}
+
+async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|&shutting_down| shutting_down).await;
+}
+
 /// Returns `true` when the message updated this connection's cursor presence.
 async fn handle_client_text(
     text: &str,
     user_name: &UserId,
     device_id: &str,
     connection: &VaultConnection,
+    rate_limiter: &mut CursorRateLimiter,
     socket: &mut WebSocket,
     send_timeout: Duration,
-) -> Result<bool> {
-    let message: WebSocketClientMessage =
-        serde_json::from_str(text).context("Invalid client message")?;
+) -> std::result::Result<bool, SocketClose> {
+    let message = parse_client_message(text)
+        .map_err(|error| SocketClose::policy("Invalid client message", error))?;
     match message {
         WebSocketClientMessage::CursorPositions(positions) => {
-            positions.validate()?;
+            if !rate_limiter.allow(Instant::now()) {
+                return Err(SocketClose::policy(
+                    "Cursor update rate limit exceeded",
+                    anyhow!("Cursor update rate limit exceeded"),
+                ));
+            }
+            positions
+                .validate()
+                .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
             let snapshot =
                 connection.update_cursors(user_name.clone(), positions.documents_with_cursors);
-            send_other_clients_cursors(&snapshot, device_id, socket, send_timeout).await?;
+            send_other_clients_cursors(&snapshot, device_id, socket, send_timeout)
+                .await
+                .map_err(SocketClose::internal)?;
             Ok(true)
         }
         WebSocketClientMessage::Ping => {
-            send_message(&WebSocketServerMessage::Pong, socket, send_timeout).await?;
+            send_message(&WebSocketServerMessage::Pong, socket, send_timeout)
+                .await
+                .map_err(SocketClose::internal)?;
             Ok(false)
         }
-        WebSocketClientMessage::Handshake(_) => bail!("Unexpected handshake"),
+        WebSocketClientMessage::Handshake(_) => Err(SocketClose::policy(
+            "Unexpected handshake",
+            anyhow!("Unexpected handshake"),
+        )),
     }
 }
 
@@ -292,36 +565,83 @@ async fn authenticate_handshake(
     state: &AppState,
     vault_id: &VaultId,
     socket: &mut WebSocket,
-) -> Result<(WebSocketHandshake, UserId)> {
-    let message = tokio::time::timeout(state.config.server.websocket_handshake_timeout, async {
-        loop {
-            match socket.recv().await.transpose()? {
-                Some(Message::Text(text)) => return Ok(text),
-                Some(Message::Ping(_) | Message::Pong(_)) => {}
-                Some(Message::Close(_)) => {
-                    flush_control_reply(socket, state.config.server.websocket_send_timeout).await?;
-                    bail!("WebSocket closed before authentication");
+    shutdown: &mut watch::Receiver<bool>,
+) -> std::result::Result<Option<(WebSocketHandshake, UserId)>, SocketClose> {
+    let send_timeout = state.config.server.websocket_send_timeout;
+    let close_timeout = send_timeout.min(Duration::from_secs(2));
+    let message = tokio::select! {
+        () = wait_for_shutdown(shutdown) => {
+            close_with_frame(socket, close_code::AWAY, "Server shutting down", close_timeout).await;
+            return Ok(None);
+        }
+        result = tokio::time::timeout(state.config.server.websocket_handshake_timeout, async {
+            loop {
+                match socket.recv().await.transpose().map_err(SocketClose::internal)? {
+                    Some(Message::Text(text)) => return Ok(Some(text)),
+                    Some(Message::Ping(_) | Message::Pong(_)) => {}
+                    Some(Message::Close(_)) => {
+                        let _ = flush_control_reply(socket, send_timeout).await;
+                        return Ok(None);
+                    }
+                    Some(Message::Binary(_)) => {
+                        return Err(SocketClose::policy(
+                            "Expected text handshake",
+                            anyhow!("Expected a text handshake"),
+                        ));
+                    }
+                    None => return Ok(None),
                 }
-                _ => bail!("Expected a text handshake"),
+            }
+        }) => {
+            match result {
+                Ok(Ok(Some(text))) => text,
+                Ok(Ok(None)) => return Ok(None),
+                Ok(Err(close)) => return Err(close),
+                Err(_) => {
+                    return Err(SocketClose::policy(
+                        "Handshake timeout",
+                        anyhow!("WebSocket handshake deadline expired"),
+                    ));
+                }
             }
         }
-    })
-    .await
-    .context("WebSocket handshake deadline expired")??;
+    };
 
-    let message: WebSocketClientMessage =
-        serde_json::from_str(&message).context("Failed to parse message")?;
+    let message = parse_client_message(&message)
+        .map_err(|error| SocketClose::policy("Invalid handshake", error))?;
 
     match message {
         WebSocketClientMessage::Handshake(handshake) => {
-            let user_name = authenticate_user(state, &handshake.token, vault_id)
-                .map_err(|err| anyhow!("{err}"))?;
-            Ok((handshake, user_name.clone()))
+            let user_name =
+                authenticate_user(state, &handshake.token, vault_id).map_err(|err| {
+                    let reason = match err {
+                        SyncServerError::PermissionDeniedError(_) => "Permission denied",
+                        _ => "Authentication failed",
+                    };
+                    SocketClose::policy(reason, anyhow!("{err}"))
+                })?;
+            Ok(Some((handshake, user_name.clone())))
         }
         WebSocketClientMessage::CursorPositions(_) | WebSocketClientMessage::Ping => {
-            bail!("Expected a handshake message")
+            Err(SocketClose::policy(
+                "Expected handshake",
+                anyhow!("Expected a handshake message"),
+            ))
         }
     }
+}
+
+async fn close_with_frame(
+    socket: &mut WebSocket,
+    code: u16,
+    reason: &'static str,
+    send_timeout: Duration,
+) {
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    let _ = send_raw(Message::Close(Some(frame)), socket, send_timeout).await;
 }
 
 async fn send_vault_changed(
@@ -424,6 +744,75 @@ mod tests {
         assert!(!allows_origin(&none, &headers, &uri));
         headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
         assert!(!allows_origin(&allowed, &headers, &uri));
+        headers.insert(header::ORIGIN, "HTTPS://NOTES.EXAMPLE".parse().unwrap());
+        assert!(allows_origin(&allowed, &headers, &uri));
         assert!(allows_origin(&CorsAllowedOrigins::Any, &headers, &uri));
+    }
+
+    #[test]
+    fn cursor_paths_rate_limit_unknown_fields_and_redacted_debug() {
+        let handshake = WebSocketHandshake {
+            token: "ws-secret-token".to_owned(),
+            device_id: "desktop".to_owned(),
+        };
+        let debug_output = format!("{handshake:?}");
+        assert!(!debug_output.contains("ws-secret-token"));
+        assert!(debug_output.contains("[REDACTED]"));
+
+        assert!(matches!(
+            parse_client_message(r#"{"type":"ping"}"#).unwrap(),
+            WebSocketClientMessage::Ping
+        ));
+        for invalid_message in [
+            r#"{"type":"handshake","token":"t","deviceId":"d","extra":1}"#,
+            r#"{"type":"ping","extra":1}"#,
+            r#"{"type":"cursorPositions","documentsWithCursors":[],"extra":1}"#,
+        ] {
+            assert!(
+                parse_client_message(invalid_message).is_err(),
+                "accepted {invalid_message}"
+            );
+        }
+
+        let make_update = |paths: Vec<String>| CursorPositionFromClient {
+            documents_with_cursors: paths
+                .into_iter()
+                .map(|relative_path| DocumentWithCursors {
+                    vault_update_id: Some(1),
+                    document_id: uuid::Uuid::nil(),
+                    relative_path,
+                    cursors: vec![],
+                })
+                .collect(),
+        };
+        assert!(make_update(vec![String::new()]).validate().is_err());
+        assert!(
+            make_update(vec!["bad\npath.md".to_owned()])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES + 1)])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES); 5])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES); 4])
+                .validate()
+                .is_ok()
+        );
+
+        let start = Instant::now();
+        let mut limiter = CursorRateLimiter::new(start);
+        for _ in 0..CURSOR_RATE_LIMIT_BURST {
+            assert!(limiter.allow(start));
+        }
+        assert!(!limiter.allow(start));
+        assert!(limiter.allow(start + CURSOR_RATE_LIMIT_INTERVAL));
     }
 }

@@ -1,23 +1,29 @@
-use std::collections::BTreeMap;
-
 use anyhow::Result;
 
 use super::{
-    Database, HistoryCheckpoint, Transaction,
+    AllocatedEvent, Database, Transaction, format_state_tag,
     models::{DocumentId, StoredDocumentVersion, VaultUpdateId},
 };
-use crate::{
-    errors::SyncServerError,
-    ids::UserId,
-    server::portable_path::{manifest_sort_key, validate_neighbor},
-};
+use crate::server::portable_path::{manifest_sort_key, validate_neighbor};
+
+#[derive(Debug)]
+pub enum PathMutationError {
+    Conflict,
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for PathMutationError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
 
 impl Database {
     pub async fn allocate_event(
         tx: &mut Transaction<'_>,
         request_id: uuid::Uuid,
         fingerprint: &[u8],
-    ) -> Result<HistoryCheckpoint> {
+    ) -> Result<AllocatedEvent> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let event_id = sqlx::query(
             "INSERT INTO events(request_id, request_fingerprint, event_token) VALUES (?, ?, ?)",
@@ -29,7 +35,10 @@ impl Database {
         .await?
         .last_insert_rowid();
 
-        Ok(HistoryCheckpoint::Event { event_id, token })
+        Ok(AllocatedEvent {
+            event_id,
+            state_tag: format_state_tag(event_id, &token),
+        })
     }
 
     pub async fn insert_document_version(
@@ -52,97 +61,69 @@ impl Database {
         Ok(())
     }
 
-    async fn checked_manifest_key(
+    pub async fn check_path_available(
         tx: &mut Transaction<'_>,
         path: &str,
-        is_file: bool,
-    ) -> Result<String, SyncServerError> {
+        exclude_document_id: &DocumentId,
+    ) -> Result<String, PathMutationError> {
         let key = manifest_sort_key(path);
-        let neighbors: Vec<(String, bool)> = sqlx::query_as(
-            "SELECT path, 1 FROM (SELECT path FROM current_manifest_entries
-                WHERE path_key < ?1 ORDER BY path_key DESC LIMIT 1)
-             UNION ALL SELECT path, 1 FROM (SELECT path FROM current_manifest_entries
-                WHERE path_key >= ?1 ORDER BY path_key LIMIT 1)
-             UNION ALL SELECT path, 0 FROM (SELECT path FROM current_manifest_directories
-                WHERE path_key < ?1 ORDER BY path_key DESC LIMIT 1)
-             UNION ALL SELECT path, 0 FROM (SELECT path FROM current_manifest_directories
-                WHERE path_key >= ?1 ORDER BY path_key LIMIT 1)",
+        let exclude = exclude_document_id.hyphenated();
+        let neighbors: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM (SELECT path FROM current_documents
+                WHERE path_key < ?1 AND document_id != ?2 ORDER BY path_key DESC LIMIT 1)
+             UNION ALL SELECT path FROM (SELECT path FROM current_documents
+                WHERE path_key >= ?1 AND document_id != ?2 ORDER BY path_key LIMIT 1)",
         )
         .bind(&key)
+        .bind(exclude)
         .fetch_all(&mut **tx)
         .await?;
 
-        for (neighbor, neighbor_file) in neighbors {
-            validate_neighbor(path, is_file, &neighbor, neighbor_file)
-                .map_err(SyncServerError::ClientError)?;
+        for neighbor in neighbors {
+            if validate_neighbor(path, &neighbor).is_err() {
+                return Err(PathMutationError::Conflict);
+            }
         }
 
         Ok(key)
     }
 
-    pub async fn insert_file_manifest_delta(
+    pub async fn upsert_current_document(
         tx: &mut Transaction<'_>,
-        file_manifest_id: VaultUpdateId,
-        parent_file_manifest_id: VaultUpdateId,
-        changes: &BTreeMap<DocumentId, Option<String>>,
-        directory_changes: &BTreeMap<String, bool>,
-        user_id: &UserId,
-        device_id: &str,
-    ) -> Result<(), SyncServerError> {
-        let changes_json = serde_json::to_string(changes).map_err(anyhow::Error::from)?;
-        let directories_json =
-            serde_json::to_string(directory_changes).map_err(anyhow::Error::from)?;
-
+        document_id: &DocumentId,
+        path: &str,
+        path_key: &str,
+        version: VaultUpdateId,
+        content_version: VaultUpdateId,
+    ) -> Result<()> {
         sqlx::query(
-            "INSERT INTO file_manifests(
-                 file_manifest_id, parent_file_manifest_id, user_id, device_id, changes, directory_changes
-             ) VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO current_documents(document_id, path, path_key, version, content_version)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(document_id) DO UPDATE SET
+                 path = excluded.path,
+                 path_key = excluded.path_key,
+                 version = excluded.version,
+                 content_version = excluded.content_version",
         )
-        .bind(file_manifest_id)
-        .bind(parent_file_manifest_id)
-        .bind(user_id)
-        .bind(device_id)
-        .bind(changes_json)
-        .bind(directories_json)
+        .bind(document_id.hyphenated())
+        .bind(path)
+        .bind(path_key)
+        .bind(version)
+        .bind(content_version)
         .execute(&mut **tx)
         .await?;
 
-        // Delete every touched document first so path swaps/cycles never hit
-        // transient UNIQUE(path) violations before new paths are inserted.
-        for document_id in changes.keys() {
-            sqlx::query("DELETE FROM current_manifest_entries WHERE document_id = ?")
-                .bind(document_id.hyphenated())
-                .execute(&mut **tx)
-                .await?;
-        }
-        for (path, present) in directory_changes {
-            if !present {
-                sqlx::query("DELETE FROM current_manifest_directories WHERE path = ?")
-                    .bind(path)
-                    .execute(&mut **tx)
-                    .await?;
-            }
-        }
+        Ok(())
+    }
 
-        for (document_id, path) in changes {
-            if let Some(path) = path {
-                let key = Self::checked_manifest_key(tx, path, true).await?;
-                sqlx::query("INSERT INTO current_manifest_entries(document_id, path, path_key) VALUES (?, ?, ?)")
-                    .bind(document_id.hyphenated()).bind(path).bind(key).execute(&mut **tx).await?;
-            }
-        }
-        for (path, present) in directory_changes {
-            if *present {
-                let key = Self::checked_manifest_key(tx, path, false).await?;
-                sqlx::query(
-                    "INSERT INTO current_manifest_directories(path, path_key) VALUES (?, ?)",
-                )
-                .bind(path)
-                .bind(key)
-                .execute(&mut **tx)
-                .await?;
-            }
-        }
+    pub async fn delete_current_document(
+        tx: &mut Transaction<'_>,
+        document_id: &DocumentId,
+    ) -> Result<()> {
+        sqlx::query("DELETE FROM current_documents WHERE document_id = ?")
+            .bind(document_id.hyphenated())
+            .execute(&mut **tx)
+            .await?;
 
         Ok(())
     }
