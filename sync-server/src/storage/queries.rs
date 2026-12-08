@@ -84,6 +84,36 @@ impl ReadTransaction {
         })
     }
 
+    pub async fn contains_state_tag(
+        &mut self,
+        tag: &str,
+        min_event_id: VaultUpdateId,
+    ) -> Result<bool> {
+        if tag == EMPTY_STATE_TAG {
+            return Ok(min_event_id == 0);
+        }
+        let Some((id, token)) = tag.split_once(':') else {
+            return Ok(false);
+        };
+        let Some(id) = id
+            .parse::<VaultUpdateId>()
+            .ok()
+            .filter(|&id| id > 0 && id >= min_event_id)
+        else {
+            return Ok(false);
+        };
+        let Some(tx) = self.0.as_mut() else {
+            return Ok(false);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ? AND event_token = ?)",
+        )
+        .bind(id)
+        .bind(token)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
     pub async fn get_latest_event_id(&mut self) -> Result<VaultUpdateId> {
         let Some(tx) = self.0.as_mut() else {
             return Ok(0);
@@ -194,11 +224,13 @@ impl ReadTransaction {
         &mut self,
         head_event_id: VaultUpdateId,
         state_tag: String,
+        history_reset: Option<bool>,
     ) -> Result<VaultSnapshot> {
         let Some(tx) = self.0.as_mut() else {
             return Ok(VaultSnapshot {
                 head_event_id,
                 state_tag,
+                history_reset,
                 documents: Vec::new(),
             });
         };
@@ -217,6 +249,7 @@ impl ReadTransaction {
         Ok(VaultSnapshot {
             head_event_id,
             state_tag,
+            history_reset,
             documents,
         })
     }
@@ -224,7 +257,7 @@ impl ReadTransaction {
     #[cfg(test)]
     pub async fn get_vault_snapshot(&mut self) -> Result<VaultSnapshot> {
         let (head_event_id, state_tag) = self.get_vault_head().await?;
-        self.get_vault_snapshot_with_head(head_event_id, state_tag)
+        self.get_vault_snapshot_with_head(head_event_id, state_tag, None)
             .await
     }
 }

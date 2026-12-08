@@ -30,6 +30,7 @@ async fn content_upload_admission_precedes_body_buffering() {
         Ok::<_, std::convert::Infallible>(
             json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "a.md",
                 "content": {"type": "Snapshot", "value": ""}
@@ -73,6 +74,7 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "hello.md",
             "content": { "type": "Snapshot", "value": "aGVsbG8=" }
@@ -192,6 +194,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .body(Body::from(
                 json!({
                     "requestId": uuid::Uuid::new_v4(),
+                    "baseStateTag": "0:empty",
                     "parentVersionId": null,
                     "path": "a.md",
                     "content": { "type": "Snapshot", "value": "" }
@@ -226,6 +229,7 @@ async fn stalled_download_times_out_and_releases_slot() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "big.bin",
             "content": { "type": "Snapshot", "value": encoded }
@@ -304,6 +308,7 @@ async fn shutdown_bounds_stalled_http() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "stalled.bin",
             "content": { "type": "Snapshot", "value": encoded }

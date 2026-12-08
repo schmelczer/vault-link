@@ -14,6 +14,8 @@ pub struct PutDocument {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
     pub parent_version_id: Option<VaultUpdateId>,
+    pub base_state_tag: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub path: Option<String>,
     #[serde(default)]
     #[cfg_attr(test, ts(optional))]

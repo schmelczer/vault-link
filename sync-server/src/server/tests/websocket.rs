@@ -39,6 +39,7 @@ async fn websocket_control_frames_and_initial_watermark() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": name,
                 "content": { "type": "Snapshot", "value": "" }
@@ -90,6 +91,7 @@ async fn websocket_control_frames_and_initial_watermark() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "three.md",
                 "content": { "type": "Snapshot", "value": "" }

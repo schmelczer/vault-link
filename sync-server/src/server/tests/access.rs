@@ -60,6 +60,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     let decomposed = format!("/vaults/cafe%CC%81/documents/{document}");
     let push = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
         "content": { "type": "Snapshot", "value": "aGVsbG8=" }
@@ -208,6 +209,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
     }
     let body = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
         "content": { "type": "Snapshot", "value": "" }
@@ -285,7 +287,10 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
     assert_eq!(body["isAuthenticated"], json!(true));
-    assert_eq!(body["supportedApiVersion"], json!(4));
+    assert_eq!(
+        body["supportedApiVersion"],
+        json!(crate::consts::SUPPORTED_API_VERSION)
+    );
 }
 
 #[tokio::test]
@@ -328,6 +333,7 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
 
     let push = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
         "content": { "type": "Snapshot", "value": "" }
@@ -362,6 +368,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
         "admin",
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "baseStateTag": "0:empty",
             "parentVersionId": -1,
             "path": "a.md",
             "content": { "type": "Snapshot", "value": "" }
@@ -398,6 +405,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
             .body(Body::from(
                 json!({
                     "requestId": uuid::Uuid::new_v4(),
+                    "baseStateTag": "0:empty",
                     "parentVersionId": null,
                     "path": "a.md",
                     "content": { "type": "Snapshot", "value": "" }

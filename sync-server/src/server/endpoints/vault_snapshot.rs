@@ -6,13 +6,25 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 use tracing::debug;
 
-use crate::{app_state::AppState, errors::SyncServerError, server::auth::VaultContext};
+use crate::{
+    app_state::AppState,
+    errors::SyncServerError,
+    server::{auth::VaultContext, extractors::ValidatedQuery},
+};
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotQuery {
+    base_state_tag: Option<String>,
+}
 
 #[axum::debug_handler]
 pub async fn vault_snapshot(
     headers: HeaderMap,
+    ValidatedQuery(query): ValidatedQuery<SnapshotQuery>,
     Extension(ctx): Extension<VaultContext>,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
@@ -30,8 +42,12 @@ pub async fn vault_snapshot(
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
 
+    let history_reset = match query.base_state_tag {
+        Some(base) => Some(base != state_tag && !tx.contains_state_tag(&base, 0).await?),
+        None => None,
+    };
     let snapshot = tx
-        .get_vault_snapshot_with_head(head_event_id, state_tag)
+        .get_vault_snapshot_with_head(head_event_id, state_tag, history_reset)
         .await?;
     Ok(([(header::ETAG, etag)], Json(snapshot)).into_response())
 }

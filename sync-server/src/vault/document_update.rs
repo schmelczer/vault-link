@@ -47,14 +47,18 @@ enum DocumentOperation<C> {
 }
 
 impl DocumentOperation<PushContent> {
-    fn parse(push: PutDocument) -> Result<Self, SyncServerError> {
-        if push.parent_version_id.is_some_and(|id| id < 0) {
+    fn parse(
+        parent_id: Option<VaultUpdateId>,
+        path: Option<String>,
+        content: Option<PushContent>,
+    ) -> Result<Self, SyncServerError> {
+        if parent_id.is_some_and(|id| id < 0) {
             return Err(SyncServerError::ClientError(anyhow!(
                 "parentVersionId must be nonnegative"
             )));
         }
 
-        let operation = match (push.parent_version_id, push.path, push.content) {
+        let operation = match (parent_id, path, content) {
             (None, None, _) => {
                 return Err(SyncServerError::ClientError(anyhow!(
                     "Delete requires parentVersionId"
@@ -103,6 +107,7 @@ struct DocumentMutation {
     document_id: DocumentId,
     request_id: uuid::Uuid,
     fingerprint: [u8; 32],
+    base_state_tag: String,
     user_id: UserId,
     device_id: DeviceId,
 }
@@ -145,21 +150,22 @@ where
         debug!("Updating document `{document_id}` in vault `{vault}`");
         let request_id = push.request_id;
 
-        let (operation, fingerprint, permit) = tokio::task::spawn_blocking(move || {
+        let (operation, mutation, permit) = tokio::task::spawn_blocking(move || {
             let fingerprint =
                 request_fingerprint(document_id, &push).map_err(anyhow::Error::from)?;
-            let operation = DocumentOperation::parse(push)?;
-            Ok::<_, SyncServerError>((operation, fingerprint, permit))
+            let operation =
+                DocumentOperation::parse(push.parent_version_id, push.path, push.content)?;
+            let mutation = DocumentMutation {
+                document_id,
+                request_id,
+                fingerprint,
+                base_state_tag: push.base_state_tag,
+                user_id,
+                device_id,
+            };
+            Ok::<_, SyncServerError>((operation, mutation, permit))
         })
         .await??;
-
-        let mutation = DocumentMutation {
-            document_id,
-            request_id,
-            fingerprint,
-            user_id,
-            device_id,
-        };
 
         let mut tx = self.database.create_readonly_transaction(&vault).await?;
         let checked = match mutation.check_preconditions(&mut tx, operation).await? {
@@ -169,6 +175,7 @@ where
         let prepared = mutation
             .prepare(checked, tx, permit, self.max_body_bytes)
             .await?;
+        debug!("Prepared document update {request_id} for commit");
         self.commit(mutation, vault, prepared).await
     }
 }

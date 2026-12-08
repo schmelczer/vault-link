@@ -26,7 +26,7 @@ use crate::{config::Config, consts::DEFAULT_CONFIG_PATH, server::create_server};
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    #[arg(index = 1, default_value = DEFAULT_CONFIG_PATH)]
+    #[arg(index = 1, env = "VAULT_LINK_CONFIG", default_value = DEFAULT_CONFIG_PATH)]
     config_path: PathBuf,
 
     #[arg(

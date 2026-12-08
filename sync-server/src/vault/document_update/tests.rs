@@ -22,6 +22,13 @@ struct Push {
 
 impl Push {
     async fn send(self, vault: &TestVault) -> Result<DocumentUpdateResponse, SyncServerError> {
+        let base_state_tag = vault
+            .database
+            .create_readonly_transaction(&vault.vault)
+            .await?
+            .get_vault_head()
+            .await?
+            .1;
         vault
             .send_document(
                 self.document_id,
@@ -29,6 +36,7 @@ impl Push {
                 self.device_id,
                 PutDocument {
                     request_id: self.request_id,
+                    base_state_tag,
                     parent_version_id: self.parent_version_id,
                     path: self.path,
                     content: self.content,
@@ -226,6 +234,7 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
     let content = [0, 255, 13, 10, 42];
     let request: PutDocument = serde_json::from_value(serde_json::json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "bin.dat",
         "content": { "type": "Snapshot", "value": STANDARD.encode(content) },
@@ -242,6 +251,7 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
 
     let invalid: PutDocument = serde_json::from_value(serde_json::json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": vault.snapshot().await.state_tag,
         "parentVersionId": base.version,
         "path": "bin.dat",
         "content": { "type": "Snapshot", "value": "not base64!" },
@@ -277,6 +287,7 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
             document_id,
             request_id: uuid::Uuid::new_v4(),
             fingerprint: [0; 32],
+            base_state_tag: String::from("0:empty"),
             user_id: UserId::from("user"),
             device_id: "device".to_owned(),
         };
@@ -716,6 +727,7 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
         document_id: doc,
         request_id,
         fingerprint: [0xff; 32],
+        base_state_tag: String::from("0:empty"),
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
     };

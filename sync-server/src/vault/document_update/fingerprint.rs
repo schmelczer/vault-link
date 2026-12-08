@@ -36,6 +36,9 @@ pub(super) fn request_fingerprint(
         parent_version_id,
         path,
         content,
+        // A retry may use a newer checkpoint on the same history.
+        // The checkpoint is a precondition, independent of the stored payload.
+        base_state_tag: _,
     } = push;
     let payload = ReceiptPayload {
         request_id: *request_id,
@@ -62,18 +65,21 @@ mod tests {
         let request_id = uuid::Uuid::from_u128(2);
         let cases = [
             PutDocument {
+                base_state_tag: String::from("0:empty"),
                 request_id,
                 parent_version_id: None,
                 path: Some("note.md".to_owned()),
                 content: Some(PushContent::Snapshot(STANDARD.encode("hello"))),
             },
             PutDocument {
+                base_state_tag: String::from("0:empty"),
                 request_id,
                 parent_version_id: Some(3),
                 path: Some("note.md".to_owned()),
                 content: Some(PushContent::Snapshot(STANDARD.encode("world"))),
             },
             PutDocument {
+                base_state_tag: String::from("0:empty"),
                 request_id,
                 parent_version_id: Some(3),
                 path: Some("note.md".to_owned()),
@@ -83,12 +89,14 @@ mod tests {
                 ])),
             },
             PutDocument {
+                base_state_tag: String::from("0:empty"),
                 request_id,
                 parent_version_id: Some(3),
                 path: Some("renamed.md".to_owned()),
                 content: None,
             },
             PutDocument {
+                base_state_tag: String::from("0:empty"),
                 request_id,
                 parent_version_id: Some(3),
                 path: None,

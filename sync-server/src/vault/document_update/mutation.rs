@@ -83,6 +83,20 @@ impl DocumentMutation {
         tx: &mut ReadTransaction,
         operation: DocumentOperation<C>,
     ) -> Result<Precondition<C>, SyncServerError> {
+        let parent = match &operation {
+            DocumentOperation::WriteContent { parent_id, .. } => *parent_id,
+            DocumentOperation::Rename { parent_id, .. }
+            | DocumentOperation::Delete { parent_id } => Some(*parent_id),
+        };
+        // A checkpoint at or after the parent proves which incarnation of that
+        // numeric revision the client saw. Later unrelated commits remain valid.
+        if !tx
+            .contains_state_tag(&self.base_state_tag, parent.unwrap_or(0))
+            .await?
+        {
+            return conflict(tx).await;
+        }
+
         if let Some(response) = self.replay_response(tx, &operation).await? {
             return Ok(Precondition::Done(response));
         }

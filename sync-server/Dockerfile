@@ -32,4 +32,4 @@ USER vaultlink
 HEALTHCHECK --interval=30s --timeout=5s \
     CMD ["/app/sync_server", "--healthcheck"]
 
-CMD ["/app/sync_server"]
+ENTRYPOINT ["/app/sync_server"]

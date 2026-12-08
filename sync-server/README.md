@@ -106,7 +106,7 @@ with the following settings.
 LOAD_TEST_CLIENTS=12 LOAD_TEST_ATTACHMENT_KIB=256 LOAD_TEST_DB_CONNECTIONS=2 node scripts/server-load/run.mjs
 ```
 
-## API v4
+## API v5
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
@@ -134,6 +134,7 @@ and delete in one atomic transaction:
 {
   "requestId": "2e3ac3fe-a8d2-49ef-bdba-30ab5b7336f1",
   "parentVersionId": null,
+  "baseStateTag": "0:empty",
   "path": "notes/hello.md",
   "content": { "type": "Snapshot", "value": "aGVsbG8=" }
 }
@@ -143,6 +144,12 @@ and delete in one atomic transaction:
 - **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: Snapshot | Diff` (a `Diff` applies against the document's `contentVersion`).
 - **Rename-only**: `parentVersionId: v`, `path: "..."`, omit `content` (bumps `version` while keeping `contentVersion` unchanged so peers do not re-download bytes).
 - **Delete**: `parentVersionId: v`, `path: null`, omit `content`.
+
+Every PUT requires an explicit `path` field. An omitted field returns HTTP 422.
+Send the `stateTag` from the snapshot or acknowledgement used to prepare the operation
+as `baseStateTag`. The server checks that this checkpoint belongs to its history
+and covers the parent version. Unrelated commits after the checkpoint can proceed
+concurrently. A stale checkpoint returns `Conflict` before any change is committed.
 
 Paths use `/` and must be NFC. Each component may contain up to 255 UTF-8 bytes.
 Alias checks decompose each segment to NFD, apply Unicode lowercase and uppercase
@@ -183,9 +190,11 @@ hint carrying the vault's current `headEventId`, expires its own cursors after
 `server.cursor_timeout` without a cursor update, and sends periodic WebSocket pings to reap half-open
 connections.
 
-Because `stateTag` includes a per-event random token, restoring a server backup
-changes the vault's `stateTag` (and lowers or alters `headEventId`), allowing
-clients fetching `/vault-snapshot` to detect the reset and reconcile safely.
+Send the last observed checkpoint as `GET /vault-snapshot?baseStateTag=<tag>`.
+A full response includes `historyReset` when the request supplies a checkpoint.
+A value of `true` means the checkpoint is absent from the current history. The
+client reconciles with the restored snapshot even when its head has advanced
+past the old head. Each event's random token distinguishes reused event numbers.
 
 ## Vault names and database files
 

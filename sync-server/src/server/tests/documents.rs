@@ -49,6 +49,7 @@ async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
                             "admin",
                             Some(json!({
                                 "requestId": uuid::Uuid::new_v4(),
+                                "baseStateTag": "0:empty",
                                 "parentVersionId": null,
                                 "path": "first.md",
                                 "content": { "type": "Snapshot", "value": "" }
@@ -123,6 +124,7 @@ async fn document_attribution_survives_retries_and_restart() {
     let snapshot_path = "/vaults/myvault/vault-snapshot";
     let push = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
         "content": { "type": "Snapshot", "value": "aGVsbG8=" }
@@ -165,6 +167,7 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
     assert_eq!(bad_path_body["errorType"], "ClientError");
     let push = json!({
         "requestId": id.replace('-', ""),
+        "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
         "content": { "type": "Snapshot", "value": "" }
@@ -198,6 +201,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["errorType"], "NotFound");
 
+    let mut base_tag = json!("0:empty");
     let mut parent = Value::Null;
     let mut version_ids = Vec::new();
     for text in ["first", "second", "third"] {
@@ -208,6 +212,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": base_tag,
                 "parentVersionId": parent,
                 "path": "note.md",
                 "content": { "type": "Snapshot", "value": encoded }
@@ -218,6 +223,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
         let id = body["document"]["version"].as_i64().unwrap();
         version_ids.push(id);
         parent = json!(id);
+        base_tag = body["stateTag"].clone();
     }
 
     for bad_query in [
@@ -300,6 +306,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             format!("/vaults/ghost/documents/{doc}"),
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": "0:empty",
                 "parentVersionId": 1,
                 "path": "a.md",
                 "content": { "type": "Snapshot", "value": "" }
@@ -310,6 +317,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             format!("/vaults/ghost/documents/{doc}"),
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "../bad",
                 "content": { "type": "Snapshot", "value": "" }
@@ -325,4 +333,157 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
         );
     }
     assert_eq!(std::fs::read_dir(vaults_dir).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn missing_path_is_rejected_and_explicit_null_deletes() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let (_, created) = request(router.clone(), &path, "admin", Some(json!({
+        "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+        "parentVersionId": null, "path": "note.md", "content": {"type":"Snapshot","value":"YQ=="}
+    }))).await;
+    let mut delete = json!({
+        "requestId": uuid::Uuid::new_v4(), "baseStateTag": created["stateTag"],
+        "parentVersionId": created["document"]["version"]
+    });
+    let (status, _) = request(router.clone(), &path, "admin", Some(delete.clone())).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, snapshot) = request(router.clone(), "/vaults/test/vault-snapshot", "admin", None).await;
+    assert_eq!(snapshot["stateTag"], created["stateTag"]);
+    assert_eq!(snapshot["documents"], json!([created["document"]]));
+    delete["path"] = Value::Null;
+    let (status, deleted) = request(router, &path, "admin", Some(delete)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(deleted["type"], "Deleted");
+}
+
+async fn restore_vault_backup(original_dir: &tempfile::TempDir, restored_dir: &tempfile::TempDir) {
+    use sqlx::{Connection as _, SqliteConnection, sqlite::SqliteConnectOptions};
+    // Fork a consistent backup of the committed common prefix, including WAL data.
+    let vaults = "databases/vaults";
+    let source = std::fs::read_dir(original_dir.path().join(vaults))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|p| p.extension().is_some_and(|e| e == "sqlite"))
+        .unwrap();
+    let target = restored_dir
+        .path()
+        .join(vaults)
+        .join(source.file_name().unwrap());
+    let mut connection =
+        SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(source))
+            .await
+            .unwrap();
+    sqlx::query("VACUUM INTO ?")
+        .bind(target.to_str().unwrap())
+        .execute(&mut connection)
+        .await
+        .unwrap();
+    connection.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn restored_branch_rejects_writes_based_on_reused_versions() {
+    let original_dir = tempfile::tempdir().unwrap();
+    let restored_dir = tempfile::tempdir().unwrap();
+    let original = app(&original_dir).await;
+    let restored = app(&restored_dir).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let snapshot_path = "/vaults/test/vault-snapshot";
+    let write = |base: &Value, parent: Option<i64>, text: &str| {
+        json!({
+            "requestId": uuid::Uuid::new_v4(), "baseStateTag": base, "parentVersionId": parent,
+            "path": "note.md", "content": {"type":"Snapshot","value":text}
+        })
+    };
+    let (_, first) = request(
+        original.clone(),
+        &path,
+        "admin",
+        Some(write(&json!("0:empty"), None, "YQ==")),
+    )
+    .await;
+    let common = &first["stateTag"];
+
+    restore_vault_backup(&original_dir, &restored_dir).await;
+
+    let (_, old) = request(
+        original,
+        &path,
+        "admin",
+        Some(write(common, Some(1), "Yg==")),
+    )
+    .await;
+    let (_, live) = request(
+        restored.clone(),
+        &path,
+        "admin",
+        Some(write(common, Some(1), "Yw==")),
+    )
+    .await;
+    assert_eq!(old["document"]["version"], 2);
+    assert_eq!(live["document"]["version"], 2);
+    assert_ne!(old["stateTag"], live["stateTag"]);
+    let other = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let mut create = write(&live["stateTag"], None, "");
+    create["path"] = json!("other.md");
+    let (_, third) = request(restored.clone(), &other, "admin", Some(create)).await;
+    assert_eq!(third["document"]["version"], 3);
+
+    for mut stale in [
+        json!({"path":"note.md","content":{"type":"Snapshot","value":"ZA=="}}),
+        json!({"path":"note.md","content":{"type":"Diff","value":[1,"d"]}}),
+        json!({"path":"rename.md"}),
+        json!({"path":null}),
+    ] {
+        stale["parentVersionId"] = json!(2);
+        stale["baseStateTag"] = old["stateTag"].clone();
+        stale["requestId"] = json!(uuid::Uuid::new_v4());
+        let (status, reply) = request(restored.clone(), &path, "admin", Some(stale)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply, json!({"type":"Conflict","headEventId":3}));
+    }
+    // Even a genuine common ancestor cannot vouch for a parent created after it.
+    let (_, reply) = request(
+        restored.clone(),
+        &path,
+        "admin",
+        Some(write(common, Some(2), "ZA==")),
+    )
+    .await;
+    assert_eq!(reply["type"], "Conflict");
+    let mut missing_checkpoint = write(common, Some(2), "ZA==");
+    missing_checkpoint
+        .as_object_mut()
+        .unwrap()
+        .remove("baseStateTag");
+    assert_eq!(
+        request(restored.clone(), &path, "admin", Some(missing_checkpoint))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    for (checkpoint, reset) in [(&old["stateTag"], true), (&live["stateTag"], false)] {
+        let url = format!(
+            "{snapshot_path}?baseStateTag={}",
+            checkpoint.as_str().unwrap()
+        );
+        let (_, snapshot) = request(restored.clone(), &url, "admin", None).await;
+        assert_eq!(snapshot["historyReset"], reset);
+        assert_eq!(snapshot["stateTag"], third["stateTag"]);
+        assert_eq!(snapshot["documents"][0], live["document"]);
+    }
+    let (_, reply) = request(
+        restored,
+        &path,
+        "admin",
+        Some(write(&live["stateTag"], Some(2), "ZA==")),
+    )
+    .await;
+    assert_eq!(reply["type"], "Accepted");
+    assert_eq!(reply["document"]["version"], 4);
 }
