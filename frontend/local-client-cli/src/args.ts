@@ -33,17 +33,46 @@ const REQUIRED_OPTIONS = {
     }
 } as const;
 
-function requireOption<T>(
-    value: T | undefined,
+function requireOption(
+    value: string | undefined,
     name: keyof typeof REQUIRED_OPTIONS
-): T {
-    if (value === undefined) {
+): string {
+    if (value === undefined || value.trim() === "") {
         const { flags, env } = REQUIRED_OPTIONS[name];
         throw new Error(
             `required option '${flags}' not specified (or set ${env})`
         );
     }
     return value;
+}
+
+function parseFileSize(value: string): number {
+    const mb = Number(value);
+    if (
+        !/^\d+(?:\.\d+)?$/u.test(value) ||
+        !Number.isFinite(mb) ||
+        mb * 1024 * 1024 > Number.MAX_SAFE_INTEGER
+    ) {
+        throw new Error(
+            "--max-file-size-mb requires a nonnegative decimal size in MB"
+        );
+    }
+    return mb;
+}
+
+function parseRetryInterval(value: string): number {
+    const ms = Number(value);
+    if (
+        !/^\d+$/u.test(value) ||
+        !Number.isSafeInteger(ms) ||
+        ms < 1 ||
+        ms > 2_147_483_647
+    ) {
+        throw new Error(
+            "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
+        );
+    }
+    return ms;
 }
 
 export function parseArgs(argv: string[]): CliArgs {
@@ -83,7 +112,7 @@ export function parseArgs(argv: string[]): CliArgs {
                 "--max-file-size-mb <number>",
                 "[OPTIONAL] Maximum file size in MB"
             )
-                .argParser(parseInt)
+                .argParser(parseFileSize)
                 .env("VAULTLINK_MAX_FILE_SIZE_MB")
         )
         .addOption(
@@ -97,7 +126,7 @@ export function parseArgs(argv: string[]): CliArgs {
                 "--websocket-retry-interval-ms <number>",
                 "[OPTIONAL] WebSocket retry interval in milliseconds"
             )
-                .argParser(parseInt)
+                .argParser(parseRetryInterval)
                 .env("VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS")
         )
         .addOption(

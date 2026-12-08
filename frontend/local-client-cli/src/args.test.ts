@@ -210,3 +210,64 @@ test("parseArgs - CLI arguments take precedence over environment variables", () 
         delete process.env.VAULTLINK_TOKEN;
     }
 });
+
+const required = [
+    "node",
+    "cli.js",
+    "-l",
+    "notes",
+    "-r",
+    "https://example.test",
+    "-t",
+    "token",
+    "-v",
+    "test"
+];
+
+test("rejects blank vault roots from arguments and the environment", () => {
+    assert.throws(() => parseArgs([...required, "-l", ""]), /--local-path/);
+    const previous = process.env.VAULTLINK_LOCAL_PATH;
+    try {
+        process.env.VAULTLINK_LOCAL_PATH = " ";
+        assert.throws(
+            () => parseArgs([...required.slice(0, 2), ...required.slice(4)]),
+            /--local-path/
+        );
+    } finally {
+        if (previous === undefined) delete process.env.VAULTLINK_LOCAL_PATH;
+        else process.env.VAULTLINK_LOCAL_PATH = previous;
+    }
+});
+
+test("parses repeated numeric options in decimal and rejects invalid limits", () => {
+    const result = parseArgs([
+        ...required,
+        "--max-file-size-mb",
+        "16",
+        "--max-file-size-mb",
+        "0.5",
+        "--websocket-retry-interval-ms",
+        "16",
+        "--websocket-retry-interval-ms",
+        "12"
+    ]);
+    assert.equal(result.maxFileSizeMB, 0.5);
+    assert.equal(result.webSocketRetryIntervalMs, 12);
+    for (const value of ["invalid", "2MiB", "-1", "Infinity", "1e100"]) {
+        assert.throws(
+            () => parseArgs([...required, "--max-file-size-mb", value]),
+            /--max-file-size-mb/
+        );
+    }
+    for (const value of ["0", "-1", "0.5", "2147483648", "12ms"]) {
+        assert.throws(
+            () =>
+                parseArgs([
+                    ...required,
+                    "--websocket-retry-interval-ms",
+                    value
+                ]),
+            /--websocket-retry-interval-ms/
+        );
+    }
+});

@@ -1,19 +1,23 @@
 import Watcher from "watcher";
 import { once } from "node:events";
 import * as path from "node:path";
-import type { SyncClient } from "sync-client";
-import { toUnixPath, matchesGlob } from "./path-utils";
+import { createIgnoreMatcher, type SyncClient } from "sync-client";
+import { toUnixPath } from "./path-utils";
 
 /** OS events include sync writes and editor temporary-file replacements. They
  * wake reconciliation; only a fresh scan determines the current namespace. */
 export class FileWatcher {
     private watcher: Watcher | undefined;
 
+    private readonly isIgnored: (path: string) => boolean;
+
     public constructor(
         private readonly basePath: string,
         private readonly client: SyncClient,
-        private readonly ignorePatterns: string[] = []
-    ) {}
+        ignorePatterns: string[] = []
+    ) {
+        this.isIgnored = createIgnoreMatcher(ignorePatterns);
+    }
 
     public async start(): Promise<void> {
         if (this.watcher) return;
@@ -22,9 +26,7 @@ export class FileWatcher {
             renameDetection: false,
             ignoreInitial: true,
             ignore: (filePath: string): boolean =>
-                this.ignorePatterns.some((pattern) =>
-                    matchesGlob(this.toRelativePath(filePath), pattern)
-                )
+                this.isIgnored(this.toRelativePath(filePath))
         });
         this.watcher.on("all", (_event: string, filePath: string) => {
             void this.client

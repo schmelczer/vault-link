@@ -70,6 +70,7 @@ vaultlink \
 
 - `.vaultlink/**` - Internal sync metadata
 - `.git/**` - Git repository files
+- `.obsidian/**` and VaultLink plugin state - Local Obsidian configuration
 
 ### Examples
 
@@ -139,17 +140,17 @@ The Docker container includes a built-in healthcheck that monitors the WebSocket
 
 ### Healthcheck Configuration
 
-- **Interval**: 30 seconds
-- **Timeout**: 10 seconds
-- **Start period**: 30 seconds (grace period for initial connection)
-- **Retries**: 3 failed checks before marking unhealthy
+- **Interval**: 10 seconds
+- **Timeout**: 5 seconds
+- **Start period**: 60 seconds (grace period for initial connection)
+- **Retries**: 1 failed check before marking unhealthy
 
 ### How It Works
 
-The CLI writes connection status to `/tmp/vaultlink-health.json` every 10 seconds and whenever the WebSocket connection status changes. The healthcheck script verifies:
+The CLI writes connection status to `/tmp/vaultlink-health.json` at startup and every 30 seconds. The healthcheck script verifies:
 
 1. The health file exists
-2. The status is recent (updated within last 30 seconds)
+2. The status is recent (updated within the last 60 seconds)
 3. The WebSocket connection is active
 
 ### Checking Container Health
@@ -210,7 +211,9 @@ docker build -f local-client-cli/Dockerfile -t vault-link-cli:test .
 5. Handles graceful shutdown on SIGINT/SIGTERM
 
 The CLI saves settings, document versions, the server snapshot checkpoint and
-pending upload receipts atomically in `.vaultlink/sync-data.json`.
+pending upload receipts atomically in `.vaultlink/data.json`. An existing
+`sync-data.json` is migrated on startup. The CLI reads its token from its
+arguments or environment and omits it from the stored settings.
 
 File moves use an exclusive copy followed by deletion of the source. An
 interruption may leave both files; the next scan reconciles the visible files.

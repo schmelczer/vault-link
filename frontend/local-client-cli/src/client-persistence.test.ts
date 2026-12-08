@@ -1,3 +1,4 @@
+import { DEFAULT_SETTINGS } from "sync-client";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import fs from "node:fs/promises";
@@ -109,3 +110,38 @@ for (const afterReplacement of [false, true]) {
         assert.deepEqual(await fs.readdir(directory), ["state.json"]);
     });
 }
+
+test("CLI upgrades the legacy checkpoint and keeps runtime credentials out of data.json", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-upgrade-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const sync = {
+        vaultKey: "vault",
+        stateTag: "checkpoint",
+        headEventId: 7,
+        remoteDocs: {},
+        docs: {}
+    };
+    await fs.writeFile(
+        path.join(root, "sync-data.json"),
+        JSON.stringify({ settings: { token: "old" }, sync })
+    );
+    const settings = { ...DEFAULT_SETTINGS, token: "runtime-token" };
+    const disk = await ClientPersistence.openCli(root, settings);
+    assert.deepEqual(await disk.load(), { settings, sync });
+    assert.deepEqual(await fs.readdir(root), ["data.json"]);
+    const state = path.join(root, "data.json");
+    assert.deepEqual(JSON.parse(await fs.readFile(state, "utf8")), {
+        settings: {},
+        sync
+    });
+    await disk.save({ sync, settings });
+    assert.equal(
+        JSON.parse(await fs.readFile(state, "utf8")).settings.token,
+        undefined
+    );
+    assert.equal(
+        (await (await ClientPersistence.openCli(root, settings)).load()).sync
+            ?.headEventId,
+        7
+    );
+});

@@ -18,6 +18,7 @@ import { LogsView } from "./views/logs/logs-view";
 import { StatusDescription } from "./views/status-description/status-description";
 import {
     SyncClient,
+    CLIENT_DATA_FILENAME,
     Logger,
     type FileSystemOperations,
     type MetadataPersistenceProvider
@@ -28,7 +29,10 @@ import {
     slowFetchFactory,
     slowWebSocketFactory
 } from "./utils/debugging";
-import { ObsidianFileSystemOperations } from "./obsidian-file-system";
+import {
+    ObsidianFileSystemOperations,
+    type OpenNote
+} from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 import { SyncSettingsTab } from "./views/settings/settings-tab";
 import { EditorStatusDisplayManager } from "./views/editor-status-display-manager/editor-status-display-manager";
@@ -53,40 +57,16 @@ export default class VaultLinkPlugin extends Plugin {
     private settingsTab: SyncSettingsTab | undefined;
 
     public async onload(): Promise<void> {
-        this.app.workspace.onLayoutReady(() =>
-            this.startSyncClient().catch((error: unknown) => {
-                new Notice(`VaultLink could not start: ${String(error)}`);
+        const lifetime = new AbortController();
+        this.register(() => {
+            lifetime.abort();
+        });
+        this.app.workspace.onLayoutReady(async () =>
+            this.startSyncClient(lifetime.signal).catch((error: unknown) => {
+                if (!lifetime.signal.aborted)
+                    new Notice(`VaultLink could not start: ${String(error)}`);
             })
         );
-    }
-
-    private async startSyncClient(): Promise<void> {
-        // eslint-disable-next-line
-        if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
-            throw new Error(
-                "Another instance of VaultLink is already running. Please disable the duplicate instance."
-            );
-        }
-        // eslint-disable-next-line
-        (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = this;
-
-        this.register(() => {
-            // eslint-disable-next-line
-            (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = null;
-        });
-        const client = (this.syncClient = await this.createSyncClient());
-
-        this.registerObsidianExtensions(client);
-
-        this.registerEditorEvents(client);
-
-        this.register(async () => {
-            this.syncClient = undefined;
-            this.rateLimitedUpdatesPerFile.clear();
-            await client.destroy();
-        });
-
-        await client.start();
     }
 
     public onUserEnable(): void {
@@ -136,8 +116,45 @@ export default class VaultLinkPlugin extends Plugin {
         }
     }
 
+    private async startSyncClient(signal: AbortSignal): Promise<void> {
+        if (signal.aborted) return;
+        // eslint-disable-next-line
+        if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
+            throw new Error(
+                "Another instance of VaultLink is already running. Please disable the duplicate instance."
+            );
+        }
+        // eslint-disable-next-line
+        (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = this;
+
+        this.register(() => {
+            // eslint-disable-next-line
+            (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = null;
+        });
+        const client = await this.createSyncClient();
+        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Unload can abort while creation is pending.
+        if (signal.aborted) {
+            await client.destroy();
+            return;
+        }
+        this.syncClient = client;
+        this.register(async () => {
+            this.syncClient = undefined;
+            this.rateLimitedUpdatesPerFile.clear();
+            await client.destroy();
+        });
+
+        this.registerObsidianExtensions(client);
+        this.registerEditorEvents(client);
+        await client.start();
+    }
+
     private async createSyncClient(): Promise<SyncClient> {
-        const { vault, workspace } = this.app;
+        const { vault } = this.app;
+        const pluginDir =
+            this.manifest.dir ??
+            `${vault.configDir}/plugins/${this.manifest.id}`;
+        const metadataPath = `${pluginDir}/${CLIENT_DATA_FILENAME}`;
         let disk: FileSystemOperations;
         let persistence: MetadataPersistenceProvider;
         if (vault.adapter instanceof FileSystemAdapter) {
@@ -148,10 +165,7 @@ export default class VaultLinkPlugin extends Plugin {
                 require("../../local-client-cli/src/client-persistence") as typeof import("../../local-client-cli/src/client-persistence");
             const root = vault.adapter.getBasePath();
             disk = new NodeFileSystemOperations(root);
-            persistence = new ClientPersistence(
-                `${root}/${this.manifest.dir ?? `${vault.configDir}/plugins/${this.manifest.id}`}/data.json`,
-                {}
-            );
+            persistence = new ClientPersistence(`${root}/${metadataPath}`, {});
         } else {
             disk = new MobileFileSystemOperations(vault.adapter);
             persistence = {
@@ -160,13 +174,11 @@ export default class VaultLinkPlugin extends Plugin {
             };
         }
         const client = await SyncClient.create({
-            fs: new ObsidianFileSystemOperations(disk, () => {
-                const view = workspace.getActiveViewOfType(MarkdownView);
-                return view?.file
-                    ? { path: view.file.path, editor: view.editor }
-                    : undefined;
-            }),
+            fs: new ObsidianFileSystemOperations(disk, (path) =>
+                this.findOpenNote(path)
+            ),
             persistence: {
+                vaultRelativePath: metadataPath,
                 load: async () => {
                     const stored = await persistence.load();
                     return {
@@ -200,6 +212,36 @@ export default class VaultLinkPlugin extends Plugin {
         }
 
         return client;
+    }
+
+    private findOpenNote(path: string): OpenNote | undefined {
+        const { vault, workspace } = this.app;
+        const active = workspace.getActiveViewOfType(MarkdownView);
+        const view =
+            active?.file?.path === path && active.getMode() === "source"
+                ? active
+                : workspace
+                      .getLeavesOfType("markdown")
+                      .map((leaf) => leaf.view)
+                      .find(
+                          (candidate): candidate is MarkdownView =>
+                              candidate instanceof MarkdownView &&
+                              candidate.file?.path === path &&
+                              candidate.getMode() === "source"
+                      );
+        const file = view?.file;
+        if (!view || !file) return undefined;
+        return {
+            editor: view.editor,
+            save: async (): Promise<void> => {
+                if (view.file === file) await view.save();
+            },
+            rename: async (to): Promise<void> => {
+                if (file.path !== path || vault.getFileByPath(path) !== file)
+                    throw new Error(`File moved before rename: ${path}`);
+                await vault.rename(file, to);
+            }
+        };
     }
 
     private registerObsidianExtensions(client: SyncClient): void {
@@ -291,8 +333,7 @@ export default class VaultLinkPlugin extends Plugin {
             this.app.vault.on("delete", (file: TAbstractFile) => {
                 void this.rateLimitedUpdate(file.path, client);
             }),
-            // Vault.rename is a logical move (including folders). Engine file
-            // moves use copy/unlink, so they cannot generate this event.
+            // Both user and sync moves can wake a fresh scan.
             this.app.vault.on(
                 "rename",
                 (file: TAbstractFile, oldPath: string) => {

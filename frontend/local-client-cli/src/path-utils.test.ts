@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
-import { matchesGlob, toUnixPath } from "./path-utils";
+import { createIgnoreMatcher } from "sync-client";
+import { toUnixPath } from "./path-utils";
+
+const matchesGlob = (path: string, pattern: string): boolean =>
+    createIgnoreMatcher([pattern])(path);
 
 test("matchesGlob - exact match", () => {
     assert.equal(matchesGlob(".DS_Store", ".DS_Store"), true);

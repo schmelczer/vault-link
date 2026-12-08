@@ -1,5 +1,5 @@
 import type { Range } from "@codemirror/state";
-import { RangeSet } from "@codemirror/state";
+import { RangeSet, StateEffect } from "@codemirror/state";
 import { ViewPlugin, Decoration } from "@codemirror/view";
 
 import type {
@@ -15,23 +15,22 @@ import { getRandomColor } from "../../utils/editor-utils";
 import type { App } from "obsidian";
 import { MarkdownView } from "obsidian";
 
-import { StateEffect } from "@codemirror/state";
-import type { SpanWithHistory } from "reconcile-text";
-import { reconcileWithHistory } from "reconcile-text";
-
 const forceUpdate = StateEffect.define();
 
-export class RemoteCursorsPluginValue implements PluginValue {
-    private static cursors: {
-        name: UserId;
-        path: string;
-        span: CursorSpan;
-        deviceId: string;
-        isOutdated: boolean;
-    }[] = [];
+interface RemoteCursor {
+    name: UserId;
+    path: string;
+    span: CursorSpan;
+    deviceId: string;
+}
 
+export class RemoteCursorsPluginValue implements PluginValue {
+    private static cursors: RemoteCursor[] = [];
     private static app?: App;
     public decorations: DecorationSet = RangeSet.of([]);
+    // Each split receives its own CodeMirror transactions for the same file.
+    private positions = new Map<RemoteCursor, CursorSpan>();
+    private path?: string;
 
     public static setCursors(
         clients: MaybeOutdatedClientCursors[],
@@ -60,7 +59,6 @@ export class RemoteCursorsPluginValue implements PluginValue {
                             name: client.userName,
                             path: cursor.relativePath,
                             deviceId: client.deviceId,
-                            isOutdated: client.isOutdated,
                             span: { ...span }
                         }))
                     );
@@ -85,172 +83,53 @@ export class RemoteCursorsPluginValue implements PluginValue {
     private static findFileForEditor(
         editor: EditorView
     ): RelativePath | undefined {
-        return RemoteCursorsPluginValue.app?.workspace
-            .getLeavesOfType("markdown")
-            .map((leaf) => leaf.view)
-            .filter((view) => view instanceof MarkdownView)
-            .flatMap((view) => {
-                // @ts-expect-error, not typed
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                if ((view.editor.cm as EditorView) !== editor) {
-                    return [];
-                }
-
-                const { file } = view;
-                if (!file) {
-                    return;
-                }
-
-                return [file.path];
-            })
-            .first();
-    }
-
-    private static interpolateRemoteCursorPositions(
-        original: string,
-        edited: string
-    ): void {
-        if (
-            original === edited ||
-            RemoteCursorsPluginValue.cursors.length === 0
-        ) {
-            return;
+        for (const leaf of RemoteCursorsPluginValue.app?.workspace.getLeavesOfType(
+            "markdown"
+        ) ?? []) {
+            const { view } = leaf;
+            // @ts-expect-error Obsidian exposes the CodeMirror view on the editor.
+            if (view instanceof MarkdownView && view.editor.cm === editor)
+                return view.file?.path;
         }
-
-        const updatedPositions: number[] = [];
-        const reconciled = reconcileWithHistory(
-            original,
-            {
-                text: original,
-                cursors: RemoteCursorsPluginValue.cursors.flatMap(
-                    ({ span }, i) => [
-                        { id: i * 2, position: span.start },
-                        { id: i * 2 + 1, position: span.end }
-                    ]
-                )
-            },
-            edited,
-            "Markdown"
-        );
-
-        reconciled.cursors.forEach(({ id, position }) => {
-            const whereToJump = RemoteCursorsPluginValue.findWhereToMoveCursor(
-                position,
-                reconciled.history
-            );
-            if (whereToJump !== null) {
-                updatedPositions[id] = whereToJump;
-            } else {
-                updatedPositions[id] = position;
-            }
-        });
-
-        RemoteCursorsPluginValue.cursors.forEach(({ span }, i) => {
-            span.start = updatedPositions[i * 2];
-            span.end = updatedPositions[i * 2 + 1];
-        });
-    }
-
-    private static findWhereToMoveCursor(
-        cursor: number,
-        spans: SpanWithHistory[]
-    ): number | null {
-        let position = 0;
-        for (const span of spans) {
-            // left and origin are the same
-            if (position === cursor && span.history === "AddedFromRight") {
-                return position + span.text.length;
-            }
-            position += span.text.length;
-            if (position === cursor && span.history === "RemovedFromRight") {
-                return position - span.text.length;
-            }
-        }
-
-        return null;
+        return undefined;
     }
 
     public update(update: ViewUpdate): void {
-        const original = update.startState.doc.toString();
-        const edited = update.state.doc.toString();
-
-        RemoteCursorsPluginValue.interpolateRemoteCursorPositions(
-            original,
-            edited
-        );
-
+        const path = RemoteCursorsPluginValue.findFileForEditor(update.view);
+        const positions = new Map<RemoteCursor, CursorSpan>();
         const decorations: Range<Decoration>[] = [];
-        const relative_path = RemoteCursorsPluginValue.findFileForEditor(
-            update.view
-        );
-        RemoteCursorsPluginValue.cursors
-            .filter(({ path }) => path == relative_path)
-            .forEach(({ name, span: { start, end } }) => {
-                const color = getRandomColor(name);
-                const startLine = update.view.state.doc.lineAt(start);
-                const endLine = update.view.state.doc.lineAt(end);
 
-                const attributes = {
-                    style: `background-color: ${color};`
-                };
+        for (const cursor of RemoteCursorsPluginValue.cursors) {
+            if (cursor.path !== path) continue;
+            const previous =
+                this.path === path ? this.positions.get(cursor) : undefined;
+            const { length } = update.state.doc;
+            const start = previous
+                ? update.changes.mapPos(previous.start, 1)
+                : Math.min(cursor.span.start, length);
+            const end = previous
+                ? update.changes.mapPos(previous.end, 1)
+                : Math.min(cursor.span.end, length);
+            positions.set(cursor, { start, end });
 
-                if (startLine.number === endLine.number) {
-                    // selected content in a single line.
-                    decorations.push({
-                        from: start,
-                        to: end,
-                        value: Decoration.mark({
-                            attributes
-                        })
-                    });
-                } else {
-                    // selected content in multiple lines
-                    // first, render text-selection in the first line
-                    decorations.push({
-                        from: start,
-                        to: startLine.from + startLine.length,
-                        value: Decoration.mark({
-                            attributes
-                        })
-                    });
+            const color = getRandomColor(cursor.name);
+            if (start < end) {
+                decorations.push(
+                    Decoration.mark({
+                        attributes: { style: `background-color: ${color};` }
+                    }).range(start, end)
+                );
+            }
+            decorations.push(
+                Decoration.widget({
+                    side: end > start ? -1 : 1,
+                    widget: new RemoteCursorWidget(color, cursor.name)
+                }).range(end)
+            );
+        }
 
-                    // render text-selection in the lines between the first and last line
-                    for (
-                        let i = startLine.number + 1;
-                        i < endLine.number;
-                        i++
-                    ) {
-                        const currentLine = update.view.state.doc.line(i);
-                        decorations.push({
-                            from: currentLine.from,
-                            to: currentLine.to,
-                            value: Decoration.mark({
-                                attributes
-                            })
-                        });
-                    }
-
-                    // render text-selection in the last line
-                    decorations.push({
-                        from: endLine.from,
-                        to: end,
-                        value: Decoration.mark({
-                            attributes
-                        })
-                    });
-                }
-
-                decorations.push({
-                    from: end,
-                    to: end,
-                    value: Decoration.widget({
-                        side: end - start > 0 ? -1 : 1, // the local cursor should be rendered outside the remote selection
-                        block: false,
-                        widget: new RemoteCursorWidget(color, name)
-                    })
-                });
-            });
-
+        this.path = path;
+        this.positions = positions;
         this.decorations = Decoration.set(decorations, true);
     }
 }

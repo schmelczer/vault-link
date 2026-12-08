@@ -1,4 +1,4 @@
-import { FileKind } from "sync-client";
+import { createIgnoreMatcher, FileKind } from "sync-client";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fs from "node:fs/promises";
@@ -32,10 +32,19 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
             selections = next;
         }
     } as Editor;
-    const adapter = new ObsidianFileSystemOperations(disk, () => ({
-        path: "note.md",
-        editor
-    }));
+    let openPath = "note.md";
+    const note = {
+        editor,
+        save: async () => disk.write(openPath, { content: bytes(value) }),
+        rename: async (to: string) => {
+            await disk.rename(openPath, to);
+            openPath = to;
+            value += " while moving";
+        }
+    };
+    const adapter = new ObsidianFileSystemOperations(disk, (file) =>
+        file === openPath ? note : undefined
+    );
     const snapshot = await adapter.read("note.md");
     assert.equal(text(snapshot!.content), value);
     assert.deepEqual(snapshot!.cursors, [
@@ -71,14 +80,131 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     });
     assert.equal(updated, "prefix unsaved again");
     assert.equal(value, updated);
+    assert.equal(text((await disk.read("note.md"))!.content), updated);
     assert.deepEqual(selections, [
         { anchor: { line: 0, ch: 7 }, head: { line: 0, ch: 9 } }
     ]);
     value = "edited before rename";
     selections = [{ anchor: { line: 0, ch: 1 }, head: { line: 0, ch: 4 } }];
-    await adapter.rename("note.md", "moved.md");
+    const failedSave = t.mock.method(note, "save", async () => {
+        throw new Error("save failed");
+    });
+    await assert.rejects(adapter.rename("note.md", "moved.md"), /save failed/u);
+    assert(await disk.stat("note.md"));
+    assert.equal(await disk.stat("moved.md"), undefined);
+    failedSave.mock.restore();
+    const interrupted = t.mock.method(note, "save", async () => {
+        if (openPath === "moved.md") throw new Error("destination save failed");
+        await disk.write(openPath, { content: bytes(value) });
+    });
+    await assert.rejects(
+        adapter.rename("note.md", "moved.md"),
+        /destination save failed/u
+    );
+    assert.equal(
+        text((await disk.read("moved.md"))!.content),
+        "edited before rename"
+    );
+    interrupted.mock.restore();
+    assert.equal(text((await adapter.read("moved.md"))!.content), value);
+    assert.equal(value, "edited before rename while moving");
     assert.equal(text((await disk.read("moved.md"))!.content), value);
     assert.equal(await adapter.read("note.md"), undefined);
+});
+
+test("a remote edit stays pending until Obsidian saves, even after switching tabs", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-save-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const disk = new NodeFileSystemOperations(root);
+    await disk.write("note.md", { content: bytes("old") });
+    const saving = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    let value = "old";
+    let open = true;
+    const editor = {
+        getValue: () => value,
+        setValue: (next: string) => {
+            value = next;
+        },
+        listSelections: () => []
+    } as unknown as Editor;
+    const note = {
+        editor,
+        save: async () => {
+            saving.resolve();
+            await resume.promise;
+            await disk.write("note.md", { content: bytes(value) });
+        },
+        rename: async () => assert.fail("unexpected rename")
+    };
+    const adapter = new ObsidianFileSystemOperations(disk, (file) =>
+        open && file === "note.md" ? note : undefined
+    );
+    let applied = false;
+    const update = adapter
+        .atomicUpdateText("note.md", () => ({ text: "peer edit", cursors: [] }))
+        .then(() => {
+            applied = true;
+        });
+    await saving.promise;
+    open = false;
+    assert.equal(applied, false);
+    assert.equal(text((await disk.read("note.md"))!.content), "old");
+    resume.resolve();
+    await update;
+    assert.equal(text((await adapter.read("note.md"))!.content), "peer edit");
+});
+
+test("an open LF editor preserves CRLF file content and serialized cursor offsets", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-crlf-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const disk = new NodeFileSystemOperations(root);
+    await disk.write("note.md", { content: bytes("a\r\nb") });
+    let value = "a\nb";
+    const end = { line: 1, ch: 1 };
+    const note = {
+        editor: {
+            getValue: () => value,
+            setValue: (next: string) => {
+                value = next.replaceAll("\r\n", "\n");
+            },
+            listSelections: () => [{ anchor: end, head: end }],
+            setSelections: (positions: EditorSelection[]) =>
+                assert.deepEqual(positions, [{ anchor: end, head: end }])
+        } as unknown as Editor,
+        save: async () => disk.write("note.md", { content: bytes(value) }),
+        rename: async () => assert.fail("unexpected rename")
+    };
+    const adapter = new ObsidianFileSystemOperations(disk, () => note);
+    await adapter.atomicUpdateText("note.md", ({ text: saved, cursors }) => {
+        assert.equal(saved, "a\r\nb");
+        assert.deepEqual(
+            cursors.map((cursor) => cursor.position),
+            [4, 4]
+        );
+        return { text: "A\r\nb", cursors };
+    });
+    assert.equal(text((await adapter.read("note.md"))!.content), "A\r\nb");
+});
+
+test("a desktop scan prunes ignored folders before inspecting their contents", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-ignore-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const plugins = path.join(root, ".obsidian", "plugins");
+    await fs.mkdir(plugins, { recursive: true });
+    await fs.symlink(root, path.join(plugins, "dev-plugin"), "junction");
+    const adapter = new ObsidianFileSystemOperations(
+        new NodeFileSystemOperations(root),
+        () => undefined
+    );
+    await adapter.write("note.md", { content: bytes("visible") });
+    assert.deepEqual(
+        await adapter.listFilesRecursively(
+            "",
+            createIgnoreMatcher([".obsidian/**"])
+        ),
+        ["note.md"]
+    );
 });
 
 // A storage host with Obsidian's documented semantics: writes replace, copies

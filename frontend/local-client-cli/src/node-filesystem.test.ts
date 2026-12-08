@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { createIgnoreMatcher } from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "fs/promises";
@@ -233,4 +235,53 @@ test("NodeFileSystemOperations - atomic text updates use current text and preser
         }))
     );
     assert.equal(await disk.stat("missing.md"), undefined);
+});
+
+test("partial text and binary writes preserve existing files and leave new destinations absent", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-full-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const note = path.join(root, "note.md");
+    await fs.writeFile(note, "local edit");
+    const disk = new NodeFileSystemOperations(root, {
+        write(fd) {
+            writeFileSync(fd, "partial");
+            throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+        }
+    });
+    await assert.rejects(
+        disk.atomicUpdateText("note.md", () => ({
+            text: "merged",
+            cursors: []
+        })),
+        { code: "ENOSPC" }
+    );
+    for (const name of ["note.md", "new.bin"]) {
+        await assert.rejects(
+            disk.write(name, { content: new Uint8Array([1, 2]) }),
+            { code: "ENOSPC" }
+        );
+    }
+    assert.equal(await fs.readFile(note, "utf8"), "local edit");
+    assert.deepEqual(await fs.readdir(root), ["note.md"]);
+});
+
+test("scan excludes a directory before inspecting its contents", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-prune-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    await fs.mkdir(path.join(root, "private"));
+    await fs.writeFile(path.join(root, "note.md"), "visible");
+    const disk = new NodeFileSystemOperations(root);
+    const stat = disk.stat.bind(disk);
+    t.mock.method(disk, "stat", async (relative: string) => {
+        if (relative.startsWith("private")) throw new Error("inaccessible");
+        return stat(relative);
+    });
+    assert.deepEqual(
+        await disk.listFilesRecursively(
+            "",
+            createIgnoreMatcher(["private/**"])
+        ),
+        ["note.md"]
+    );
+    await assert.rejects(disk.listFilesRecursively(), /inaccessible/);
 });

@@ -1,7 +1,7 @@
 # VaultLink Obsidian plugin
 
-Syncs an Obsidian vault with the VaultLink server, including active editor text,
-selections, remote cursors, history and connection status. Use an API v4 server.
+Syncs an Obsidian vault with the VaultLink server, including open editor text,
+selections, remote cursors, history and connection status. Use an API v5 server.
 The vault configuration directory, Git metadata and trash are ignored by default.
 
 From `frontend`:
@@ -23,9 +23,12 @@ directly and updating text through `DataAdapter.process`.
 Raw create/modify/delete events wake a fresh scan, including events caused by
 sync and editor replacements. Rename events report both paths. The sync client
 recognizes a move when a missing file and a new file have a unique, matching
-nonempty content hash. Editor snapshots include unsaved text and
-selections. Atomic text updates apply synchronously to the active editor, whose
-normal save mechanism persists them; closed files use the storage adapter.
+nonempty content hash.
+
+Open notes, including background tabs, are saved through Obsidian before sync
+acknowledges an edit. Obsidian moves open notes with their editors so typing
+continues at the new path. Closed files use the platform storage adapter.
+Both clients exclude VaultLink metadata from sync, including temporary copies.
 
 Adapter tests cover unsaved text, cursor restoration, direct updates and
 storage failures on desktop and mobile adapters.

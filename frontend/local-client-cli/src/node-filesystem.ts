@@ -1,4 +1,5 @@
 import { FileKind } from "sync-client";
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -6,6 +7,10 @@ import {
     closeSync,
     constants,
     copyFileSync,
+    fchmodSync,
+    fsyncSync,
+    lstatSync,
+    renameSync,
     openSync,
     readFileSync,
     unlinkSync,
@@ -90,14 +95,20 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             await handle.close();
         }
     }
-    public async listFilesRecursively(root = ""): Promise<string[]> {
+    public async listFilesRecursively(
+        root = "",
+        skip?: (path: string) => boolean
+    ): Promise<string[]> {
         const result: string[] = [];
         for (const name of await fs.readdir(await this.resolve(root))) {
             const relative = root ? `${root}/${name}` : name;
+            if (skip?.(relative)) continue;
             const entry = await this.stat(relative);
             assert(entry, `File changed during scan: ${relative}`);
             if (entry.kind === FileKind.Directory) {
-                result.push(...(await this.listFilesRecursively(relative)));
+                result.push(
+                    ...(await this.listFilesRecursively(relative, skip))
+                );
             } else result.push(relative);
         }
         return result.sort();
@@ -126,19 +137,56 @@ export class NodeFileSystemOperations implements FileSystemOperations {
                 ? ""
                 : path.posix.dirname(relative)
         );
-        const fd = openSync(
-            destination,
-            constants.O_WRONLY |
-                constants.O_CREAT |
-                constants.O_TRUNC |
-                constants.O_NOFOLLOW,
-            0o600
+        this.replaceFile(relative, destination, snapshot.content);
+    }
+
+    private replaceFile(
+        relative: string,
+        destination: string,
+        content: Uint8Array | string
+    ): void {
+        const before = lstatSync(destination, {
+            bigint: true,
+            throwIfNoEntry: false
+        });
+        if (before) {
+            assert(
+                before.isFile() && before.nlink === 1n,
+                "Not an independent regular file"
+            );
+            // A writable parent alone must not allow replacing a read-only file.
+            closeSync(
+                openSync(destination, constants.O_WRONLY | constants.O_NOFOLLOW)
+            );
+        }
+        const temporary = path.join(
+            path.dirname(destination),
+            `.vaultlink-write-${randomUUID()}.tmp`
         );
+        const fd = openSync(temporary, "wx", 0o600);
         try {
-            this.probes.checkpoint?.(`native:truncated:${relative}`);
-            (this.probes.write ?? writeFileSync)(fd, snapshot.content);
-        } finally {
-            closeSync(fd);
+            try {
+                this.probes.checkpoint?.(`native:staging:${relative}`);
+                (this.probes.write ?? writeFileSync)(fd, content);
+                if (before) fchmodSync(fd, Number(before.mode & 0o777n));
+                fsyncSync(fd);
+            } finally {
+                closeSync(fd);
+            }
+            const current = lstatSync(destination, {
+                bigint: true,
+                throwIfNoEntry: false
+            });
+            assert(
+                before?.ino === current?.ino &&
+                    before?.dev === current?.dev &&
+                    before?.ctimeNs === current?.ctimeNs,
+                "File changed during replacement"
+            );
+            renameSync(temporary, destination);
+        } catch (error) {
+            unlinkSync(temporary);
+            throw error;
         }
     }
     public async atomicUpdateText(
@@ -150,16 +198,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         const text = readFileSync(absolute, "utf8");
         const result = updater({ text, cursors: [] });
         if (result.text !== text) {
-            const fd = openSync(
-                absolute,
-                constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW
-            );
-            try {
-                this.probes.checkpoint?.(`native:truncated:${relative}`);
-                (this.probes.write ?? writeFileSync)(fd, result.text);
-            } finally {
-                closeSync(fd);
-            }
+            this.replaceFile(relative, absolute, result.text);
         }
         return result.text;
     }

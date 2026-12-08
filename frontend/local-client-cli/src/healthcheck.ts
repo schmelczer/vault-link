@@ -6,6 +6,7 @@
  */
 
 import * as fs from "fs";
+import { HEALTH_CHECK_INTERVAL_MS } from "./health-interval";
 import type { NetworkConnectionStatus } from "sync-client";
 
 function isHealthStatus(value: unknown): value is NetworkConnectionStatus {
@@ -24,18 +25,16 @@ function isHealthStatus(value: unknown): value is NetworkConnectionStatus {
 }
 
 function main(): void {
-    if (process.argv.length < 3) {
+    const healthFile = process.argv[2] ?? process.env.VAULTLINK_HEALTH;
+    if (!healthFile) {
         console.error("Usage: healthcheck <path-to-health-file>");
         process.exit(1);
     }
-    const [, , healthFile] = process.argv;
 
     try {
-        // Check if health file exists
-        if (!fs.existsSync(healthFile)) {
-            console.error(`Health file does not exist: ${healthFile}`);
-            process.exit(1);
-        }
+        const age = Date.now() - fs.statSync(healthFile).mtimeMs;
+        if (age > 2 * HEALTH_CHECK_INTERVAL_MS)
+            throw new Error("Stale health status");
 
         // Read and parse health status
         const content = fs.readFileSync(healthFile, "utf-8");

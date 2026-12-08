@@ -1,4 +1,6 @@
 import * as path from "path";
+import { randomUUID } from "node:crypto";
+import { HEALTH_CHECK_INTERVAL_MS } from "./health-interval";
 import * as fs from "fs/promises";
 import * as fsSync from "fs";
 import type { NetworkConnectionStatus, Logger } from "sync-client";
@@ -21,8 +23,17 @@ function writeHealthStatus(
     filePath: string,
     connectionStatus: NetworkConnectionStatus
 ): void {
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
     try {
-        fsSync.writeFileSync(filePath, JSON.stringify(connectionStatus));
+        fsSync.writeFileSync(temporary, JSON.stringify(connectionStatus), {
+            flag: "wx",
+            mode: 0o600
+        });
+        try {
+            fsSync.renameSync(temporary, filePath);
+        } finally {
+            fsSync.rmSync(temporary, { force: true });
+        }
     } catch (error) {
         logger.error(
             `Failed to write health status to ${filePath}: ${error instanceof Error ? error.message : String(error)}`
@@ -44,8 +55,6 @@ function createLogHandler(minLevel: LogLevel): (logLine: LogLine) => void {
         }
     };
 }
-
-const HEALTH_CHECK_INTERVAL_MS = 30 * 1000;
 
 async function main(): Promise<void> {
     const args = parseArgs(process.argv);
@@ -85,15 +94,13 @@ async function main(): Promise<void> {
     }
 
     const dataDir = path.join(absolutePath, VAULTLINK_DIR);
-    const dataFile = path.join(dataDir, "sync-data.json");
-
-    await fs.mkdir(dataDir, { recursive: true });
-
     const fileSystem = new NodeFileSystemOperations(absolutePath);
+    await fileSystem.createDirectory(VAULTLINK_DIR);
 
     const ignorePatterns = [
         ...(args.ignorePatterns ?? []),
-        `${VAULTLINK_DIR}/**`
+        ".obsidian/**",
+        ".git/**"
     ];
 
     const settings: SyncSettings = {
@@ -111,7 +118,7 @@ async function main(): Promise<void> {
 
     const client = await SyncClient.create({
         fs: fileSystem,
-        persistence: new ClientPersistence(dataFile, settings)
+        persistence: await ClientPersistence.openCli(dataDir, settings)
     });
 
     if (args.health !== undefined) {
