@@ -2,55 +2,67 @@ import { ConflictingPathError } from "../errors/errors";
 import type { DocumentId, RelativePath } from "../persistence/store";
 
 export const INTERNAL_DIRECTORY = ".vault-link-sync";
-const MAX_COMPONENT_BYTES = 255;
-const MAX_CONFLICT_ID_BYTES = 64;
-const MAX_EXTENSION_BYTES = 64;
 
-// Windows reserved device names, including extensions and superscript digits:
-// https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#naming-conventions
-const reservedDeviceName =
-    /^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/u;
+export const normalizePath = (path: string): string => path.normalize("NFC");
 
-const encoder = new TextEncoder();
+export const getPathKey = (path: string): string =>
+    path.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
 
 export const arePathAliases = (
     left: RelativePath,
     right: RelativePath
 ): boolean => getPathKey(left) === getPathKey(right);
 
-export function findPathWithSameSpelling(
-    paths: Iterable<RelativePath>,
-    wanted: RelativePath
-): RelativePath | undefined {
-    const normalized = wanted.normalize("NFC");
-    for (const path of paths) {
-        if (path !== wanted && path.normalize("NFC") === normalized) {
-            return path;
-        }
-    }
-
-    return undefined;
-}
-
 export const isInternalPath = (path: RelativePath): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
 
-export function validatePortablePaths(
-    paths: Iterable<RelativePath>,
-    directories: Iterable<RelativePath> = []
-): void {
+/** True if two file paths cannot coexist (exact/alias match, file/dir prefix, or case-alias parent dir). */
+export function pathsConflict(
+    left: RelativePath,
+    right: RelativePath
+): boolean {
+    const a = left.split("/");
+    const b = right.split("/");
+    const shared = Math.min(a.length, b.length);
+    for (let i = 0; i < shared; i++) {
+        const partA = a[i] ?? "";
+        const partB = b[i] ?? "";
+        if (getPathKey(partA) !== getPathKey(partB)) {
+            return false;
+        }
+
+        if (partA !== partB) {
+            return true;
+        }
+    }
+
+    return true;
+}
+
+export function validatePortablePaths(paths: Iterable<RelativePath>): void {
     const nodes = new Map<
         string,
         { id: number; spelling: string; file: boolean }
     >();
-    const insert = (path: string, isFile: boolean): void => {
-        validatePath(path);
+    for (const path of paths) {
+        if (
+            !path ||
+            !path.isWellFormed() ||
+            path !== normalizePath(path) ||
+            isInternalPath(path)
+        ) {
+            throw new Error(`Invalid portable path: ${path}`);
+        }
 
         const parts = path.split("/");
         let parent = 0;
+        for (let i = 0; i < parts.length; i++) {
+            const spelling = parts[i] ?? "";
+            if (!spelling || spelling === "." || spelling === "..") {
+                throw new Error(`Invalid portable path: ${path}`);
+            }
 
-        parts.forEach((spelling, index) => {
-            const file = isFile && index === parts.length - 1;
+            const file = i === parts.length - 1;
             const key = `${parent}/${getPathKey(spelling)}`;
             const previous = nodes.get(key);
             if (
@@ -63,42 +75,18 @@ export function validatePortablePaths(
             const node = previous ?? { id: nodes.size + 1, spelling, file };
             nodes.set(key, node);
             parent = node.id;
-        });
-    };
-
-    for (const path of paths) {
-        insert(path, true);
-    }
-
-    for (const path of directories) {
-        insert(path, false);
+        }
     }
 }
 
-// Deterministic allocation also handles a file blocking an ancestor directory.
+// Deterministic conflict allocation; handles case/NFC aliases and file/directory prefix clashes.
 export function allocatePortablePath(
     wanted: RelativePath,
     id: DocumentId,
     occupied: readonly RelativePath[]
 ): RelativePath {
-    id = truncateToByteLength(
-        sanitizeFileName(id.replaceAll("/", "_")),
-        MAX_CONFLICT_ID_BYTES
-    );
-
-    const originals = wanted.split("/");
-    const parts = originals.map((part, index) => {
-        const portable = sanitizeFileName(part);
-
-        return getByteLength(portable) > MAX_COMPONENT_BYTES
-            ? fitName(
-                  portable,
-                  ` (conflict ${id})`,
-                  index === originals.length - 1
-              )
-            : portable;
-    });
-
+    const cleanId = sanitizeSegment(id.replaceAll("/", "_"));
+    const parts = wanted.split("/").map(sanitizeSegment);
     if (isInternalPath(parts.join("/"))) {
         parts[0] = "_" + parts[0];
     }
@@ -110,14 +98,13 @@ export function allocatePortablePath(
             key: getPathKey(spelling)
         }))
     );
-    const suffix = ` (conflict ${id})`;
+    const suffix = ` (conflict ${cleanId})`;
     const limit = (occupied.length + 1) * (parts.length + 1);
 
     for (let attempt = 0; attempt <= limit; attempt++) {
         let conflictAt: number | undefined = undefined;
         for (const other of occupiedParts) {
             const index = findConflictIndex(current, other);
-
             if (
                 index !== undefined &&
                 (conflictAt === undefined || index < conflictAt)
@@ -130,8 +117,8 @@ export function allocatePortablePath(
             return current.join("/");
         }
 
-        current[conflictAt] = fitName(
-            parts[conflictAt] ?? "",
+        current[conflictAt] = appendSuffix(
+            parts[conflictAt] ?? "_",
             suffix + (attempt ? ` (${attempt})` : ""),
             conflictAt === current.length - 1
         );
@@ -140,33 +127,6 @@ export function allocatePortablePath(
     throw new Error(`Unable to allocate a portable path: ${wanted}`);
 }
 
-const getByteLength = (value: string): number => encoder.encode(value).length;
-
-// Match the server's comparison key. Lowercase first so both ẞ and ß expand to SS.
-const getPathKey = (path: RelativePath): string =>
-    path.normalize("NFD").toLowerCase().toUpperCase().normalize("NFC");
-
-function validatePath(path: RelativePath): void {
-    if (!path || path !== path.normalize("NFC") || isInternalPath(path)) {
-        throw new Error(`Invalid portable path: ${path}`);
-    }
-
-    for (const part of path.split("/")) {
-        if (
-            !part ||
-            part === "." ||
-            part === ".." ||
-            /[<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) ||
-            reservedDeviceName.test(
-                (part.split(".")[0] ?? "").replace(/ +$/u, "").toUpperCase()
-            )
-        ) {
-            throw new Error(`Invalid portable path: ${path}`);
-        }
-    }
-}
-
-// First aliased component, or the file occupying a shared path prefix.
 function findConflictIndex(
     left: readonly string[],
     right: readonly { spelling: string; key: string }[]
@@ -185,53 +145,18 @@ function findConflictIndex(
     return shared - 1;
 }
 
-function sanitizeFileName(part: string): string {
-    let result = part
-        .normalize("NFC")
+function sanitizeSegment(part: string): string {
+    const result = normalizePath(part.toWellFormed())
         .replace(/[<>:"\\|?*\p{Cc}]/gu, "_")
         .replace(/[. ]+$/u, "_");
-    if (!result || result === "." || result === "..") {
-        result = "_";
-    }
-
-    if (
-        reservedDeviceName.test(
-            (result.split(".")[0] ?? "").replace(/ +$/u, "").toUpperCase()
-        )
-    ) {
-        result = "_" + result;
-    }
-
-    return result;
+    return !result || result === "." || result === ".." ? "_" : result;
 }
 
-function truncateToByteLength(value: string, limit: number): string {
-    let result = "";
-    let bytes = 0;
-    for (const character of value) {
-        const characterBytes = getByteLength(character);
-        if (bytes + characterBytes > limit) {
-            break;
-        }
-
-        result += character;
-        bytes += characterBytes;
+function appendSuffix(name: string, suffix: string, isFile: boolean): string {
+    const dot = isFile ? name.lastIndexOf(".") : -1;
+    if (dot > 0) {
+        return name.slice(0, dot) + suffix + name.slice(dot);
     }
 
-    return result;
-}
-
-function fitName(name: string, suffix: string, file: boolean): string {
-    const dot = file ? name.lastIndexOf(".") : -1;
-    const extension =
-        dot > 0
-            ? truncateToByteLength(name.slice(dot), MAX_EXTENSION_BYTES)
-            : "";
-    const stem = dot > 0 ? name.slice(0, dot) : name;
-
-    // Reserve the suffix and extension first; only the original stem is shortened.
-    const stemBudget = MAX_COMPONENT_BYTES - getByteLength(suffix + extension);
-    return sanitizeFileName(
-        truncateToByteLength(stem, stemBudget) + suffix + extension
-    );
+    return name + suffix;
 }

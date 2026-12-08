@@ -1,107 +1,91 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { it } from "node:test";
 import { Logger, LogLevel } from "../../src/tracing/logger";
-import { Settings } from "../../src/persistence/settings";
+import { ClientStore } from "../../src/persistence/store";
+import { SyncClient } from "../../src/sync-client";
+import { MemoryDisk, MemoryPersistence } from "../test-helpers";
 
-describe("Settings logging", () => {
-    it("redacts tokens while loading and updating settings", async () => {
-        const logger = new Logger();
-        const settings = new Settings(
-            logger,
-            { token: "loaded-secret" },
-            async () => undefined
-        );
-        await settings.setSettings({ token: "updated-secret" });
-
-        const messages = logger
-            .getMessages(LogLevel.DEBUG)
-            .map((entry) => entry.message)
-            .join("\n");
-        assert.doesNotMatch(messages, /loaded-secret|updated-secret/u);
-        assert.match(messages, /\[REDACTED\]/u);
-    });
-
-    it("retains and persists the configured diff cache size", async () => {
-        let saved = 0;
-        const settings = new Settings(
-            new Logger(),
-            { diffCacheSizeMB: 7 },
-            async (value) => {
-                saved = value.diffCacheSizeMB;
-            }
-        );
-
-        assert.equal(settings.getSettings().diffCacheSizeMB, 7);
-        await settings.setSetting("diffCacheSizeMB", 9);
-        assert.equal(settings.getSettings().diffCacheSizeMB, 9);
-        assert.equal(saved, 9);
-    });
+it("redacts tokens while loading and updating settings", async () => {
+    const logger = new Logger();
+    const store = await ClientStore.load(
+        new MemoryPersistence({ settings: { token: "loaded-secret" } }),
+        logger
+    );
+    await store.saveSettings({ token: "updated-secret" });
+    const messages = logger
+        .getMessages(LogLevel.DEBUG)
+        .map((entry) => entry.message)
+        .join("\n");
+    assert.doesNotMatch(messages, /loaded-secret|updated-secret/u);
+    assert.match(messages, /\[REDACTED\]/u);
 });
 
-it("owns settings arrays instead of sharing them with callers and listeners", async () => {
-    const original = ["original"];
-    const settings = new Settings(
-        new Logger(),
-        { ignorePatterns: original },
-        async () => undefined
+it("applies saved file eligibility rules, including hidden files", async () => {
+    const store = await ClientStore.load(
+        new MemoryPersistence({
+            settings: {
+                ignorePatterns: [".git/**"],
+                maxFileSizeMB: 1
+            }
+        }),
+        new Logger()
     );
-    original.push("external mutation");
-    assert.deepEqual(settings.getSettings().ignorePatterns, ["original"]);
-    const update = ["updated"];
-    await settings.setSettings({ ignorePatterns: update });
-    update.push("external mutation");
-    assert.deepEqual(settings.getSettings().ignorePatterns, ["updated"]);
-    settings.onSettingsChanged.add((_, old) => {
+    assert(store.isIgnored(".git/objects/.object"));
+    assert(store.isIgnored(".vault-link-sync/state.json"));
+    assert(!store.isIgnored("notes/object.md"));
+    assert(!store.isOversized(1024 * 1024));
+    assert(store.isOversized(1024 * 1024 + 1));
+    await store.saveSettings({
+        ignorePatterns: ["notes/**"],
+        maxFileSizeMB: 2
+    });
+    assert(!store.isIgnored(".git/objects/.object"));
+    assert(store.isIgnored("notes/.hidden.md"));
+    assert(!store.isOversized(1024 * 1024 + 1));
+});
+
+it("publishes saved settings and allows listeners to update them again", async () => {
+    const persistence = new MemoryPersistence({
+        settings: { diffCacheSizeMB: 7 }
+    });
+    const client = await SyncClient.create({
+        fs: new MemoryDisk(),
+        persistence
+    });
+    const original = ["private/**"];
+    const notifications: number[] = [];
+    client.onSettingsChanged.add(async (next, old) => {
+        notifications.push(next.diffCacheSizeMB);
         old.ignorePatterns.push("listener mutation");
-    });
-    await settings.setSettings({ maxFileSizeMB: 12 });
-    assert.deepEqual(settings.getSettings().ignorePatterns, ["updated"]);
-});
-
-it("file eligibility follows successfully saved settings", async () => {
-    let fail = false;
-    const settings = new Settings(
-        new Logger(),
-        {
-            ignorePatterns: ["private/**"],
-            maxFileSizeMB: 1
-        },
-        async () => {
-            if (fail) {
-                throw new Error("save failed");
-            }
+        next.ignorePatterns.push("listener mutation");
+        if (old.diffCacheSizeMB === 7) {
+            await client.setSetting("diffCacheSizeMB", 10);
         }
-    );
-    assert(settings.isIgnored("private/note.md"));
-    assert(settings.isIgnored(".vault-link-sync/state.json"));
-    assert(!settings.isIgnored("public/note.md"));
-    assert(!settings.isOversized(1024 * 1024));
-    assert(settings.isOversized(1024 * 1024 + 1));
-    fail = true;
+    });
+
+    persistence.boundary = (label): void => {
+        if (label === "before:save") {
+            throw new Error("save failed");
+        }
+    };
+
     await assert.rejects(
-        settings.setSettings({ ignorePatterns: [], maxFileSizeMB: 2 }),
-        /save failed/
+        client.setSetting("diffCacheSizeMB", 8),
+        /save failed/u
     );
-    assert(settings.isIgnored("private/note.md"));
-    assert(settings.isOversized(1024 * 1024 + 1));
-    fail = false;
-    await settings.setSettings({ ignorePatterns: [], maxFileSizeMB: 2 });
-    assert(!settings.isIgnored("private/note.md"));
-    assert(!settings.isOversized(1024 * 1024 + 1));
-});
+    assert.equal(client.settings.diffCacheSizeMB, 7);
+    assert.deepEqual(notifications, []);
 
-it("ignore globs match hidden files and update with settings", async () => {
-    const settings = new Settings(
-        new Logger(),
-        { ignorePatterns: [".git/**"] },
-        async () => undefined
-    );
-
-    assert(settings.isIgnored(".git/objects/object"));
-    assert(settings.isIgnored(".git/objects/.object"));
-    assert(!settings.isIgnored("notes/object.md"));
-
-    await settings.setSettings({ ignorePatterns: ["notes/**"] });
-    assert(!settings.isIgnored(".git/objects/.object"));
-    assert(settings.isIgnored("notes/.hidden.md"));
+    persistence.boundary = (): void => undefined;
+    const saved = client.setSettings({
+        diffCacheSizeMB: 9,
+        ignorePatterns: original
+    });
+    original.push("caller mutation");
+    await saved;
+    assert.deepEqual(notifications, [9, 10]);
+    assert.equal(client.settings.diffCacheSizeMB, 10);
+    assert.deepEqual(client.settings.ignorePatterns, ["private/**"]);
+    assert.deepEqual(persistence.snapshot().settings, client.settings);
+    await client.destroy();
 });

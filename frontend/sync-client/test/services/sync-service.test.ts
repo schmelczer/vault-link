@@ -1,227 +1,225 @@
-import { HISTORY_HEADER, HISTORY_MISMATCH_HEADER } from "../../src/consts";
+import { SUPPORTED_API_VERSION } from "../../src/consts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Settings } from "../../src/persistence/settings";
-import { Logger } from "../../src/tracing/logger";
 import {
-    ServerHistoryChangedError,
+    DEFAULT_SETTINGS,
+    type SyncSettings
+} from "../../src/persistence/store";
+import {
+    AuthenticationError,
+    PermanentSyncError,
     SyncResetError
 } from "../../src/errors/errors";
 import { SyncService } from "../../src/services/sync-service";
+import { awaitAll } from "../../src/utils/await-all";
 
-const settings = (): Settings =>
-    new Settings(
-        new Logger(),
-        {
-            remoteUri: "http://test",
-            vaultName: "test",
-            requestTimeoutMs: 1000
-        },
-        async () => undefined
-    );
+const getSettings = (): SyncSettings => ({
+    ...DEFAULT_SETTINGS,
+    remoteUri: "http://test",
+    vaultName: "test",
+    requestTimeoutMs: 1000
+});
+
+const validConfig = {
+    supportedApiVersion: SUPPORTED_API_VERSION,
+    isAuthenticated: true,
+    mergeableFileExtensions: ["md"],
+    serverVersion: "test"
+};
+
+const emptySnapshot = {
+    headEventId: 0,
+    stateTag: "0:empty",
+    documents: []
+};
 
 test("paused sync sends no requests, while connection checks still work", async (): Promise<void> => {
     let requests = 0;
-    const service = new SyncService(
-        "device",
-        settings(),
-        async () => {
-            requests++;
-            return Response.json(
-                { headEventId: 0, endEventId: 0, events: [] },
-                { headers: { [HISTORY_HEADER]: "0:empty" } }
-            );
-        },
-        () => undefined
-    );
-    await assert.rejects(service.getEvents(0), SyncResetError);
+    const service = new SyncService("device", getSettings, async () => {
+        requests++;
+        return Response.json(requests === 1 ? validConfig : emptySnapshot);
+    });
+    await assert.rejects(service.getVaultSnapshot(), SyncResetError);
     assert.equal(requests, 0);
-    await service.getServerConfig();
+    assert.equal((await service.checkConnection()).isSuccessful, true);
     assert.equal(requests, 1);
     service.resume();
-    assert.equal((await service.getEvents(0)).headEventId, 0);
+    assert.equal((await service.getVaultSnapshot())?.headEventId, 0);
     assert.equal(requests, 2);
 });
 
-test("pause aborts requests and fences late responses from an injected fetch", async (): Promise<void> => {
-    const response = Promise.withResolvers<Response>();
+test("configuration shares one validated request, retries failures, and fences reset", async () => {
+    let calls = 0;
+    const service = new SyncService("device", getSettings, async () => {
+        if (++calls === 1) {
+            throw new Error("offline");
+        }
+
+        return Response.json(validConfig);
+    });
+    service.resume();
+    await assert.rejects(service.getConfig(), /offline/);
+    const [a, b] = await awaitAll([service.getConfig(), service.getConfig()]);
+    assert.equal(a, b);
+    assert.equal(calls, 2);
+    await service.getConfig();
+    assert.equal(calls, 2);
+});
+
+test("connection checks are independent and validate authentication and version", async () => {
+    let response = validConfig;
+    const service = new SyncService("device", getSettings, async () =>
+        Response.json(response)
+    );
+    service.resume();
+    const cached = await service.getConfig();
+    response = { ...validConfig, isAuthenticated: false };
+    assert.equal((await service.checkConnection()).isSuccessful, false);
+    response = {
+        ...validConfig,
+        supportedApiVersion: SUPPORTED_API_VERSION + 1
+    };
+    assert.equal((await service.checkConnection()).isSuccessful, false);
+    assert.equal(await service.getConfig(), cached);
+    service.resetConfig();
+    await assert.rejects(service.getConfig(), /Unsupported API/);
+    response = validConfig;
+    assert.deepEqual(await service.getConfig(), validConfig);
+});
+
+for (const fail of [false, true]) {
+    test(`resetConfig fences a late ${fail ? "failed" : "successful"} configuration request`, async () => {
+        const first = Promise.withResolvers<Response>();
+        let calls = 0;
+        const service = new SyncService("device", getSettings, async () =>
+            ++calls === 1 ? first.promise : Response.json(validConfig)
+        );
+        service.resume();
+        const old = service.getConfig();
+        service.resetConfig();
+        const current = await service.getConfig();
+        if (fail) {
+            first.reject(new Error("old request"));
+            await assert.rejects(old, /old request/);
+        } else {
+            first.resolve(
+                Response.json({
+                    ...validConfig,
+                    mergeableFileExtensions: ["txt"]
+                })
+            );
+            await old;
+        }
+
+        assert.equal(await service.getConfig(), current);
+        assert.equal(calls, 2);
+    });
+}
+
+test("pause aborts requests via AbortSignal and resumes cleanly", async (): Promise<void> => {
     const signals: AbortSignal[] = [];
     const service = new SyncService(
         "device",
-        settings(),
-        async (_, init) => {
-            assert.ok(init?.signal);
-            signals.push(init.signal);
-            return signals.length === 1
-                ? response.promise
-                : Response.json(
-                      { headEventId: 0, endEventId: 0, events: [] },
-                      { headers: { [HISTORY_HEADER]: "0:empty" } }
-                  );
-        },
-        () => undefined
+        getSettings,
+        async (_input, init) => {
+            const signal = init?.signal;
+            assert.ok(signal);
+            signals.push(signal);
+            if (signals.length === 1) {
+                return new Promise<Response>((_, reject) => {
+                    signal.addEventListener(
+                        "abort",
+                        () => {
+                            reject(
+                                new Error("Request aborted", {
+                                    cause: signal.reason
+                                })
+                            );
+                        },
+                        { once: true }
+                    );
+                });
+            }
+
+            return Response.json(emptySnapshot);
+        }
     );
     service.resume();
-    const first = service.getEvents(0);
+    const first = service.getVaultSnapshot();
     service.pause();
     await assert.rejects(first, SyncResetError);
     assert.equal(signals[0]?.aborted, true);
     service.resume();
-    await service.getEvents(0);
+    const second = await service.getVaultSnapshot();
+    assert.equal(second?.headEventId, 0);
     assert.equal(signals[1]?.aborted, false);
-    response.resolve(
-        Response.json({}, { headers: { [HISTORY_HEADER]: "99:abandoned" } })
-    );
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(service.historyCheckpoint, "0:empty");
 });
 
-for (const binary of [false, true]) {
-    test(`pause interrupts a stalled ${binary ? "binary" : "JSON"} response body`, async (): Promise<void> => {
-        const bodyReady =
-            Promise.withResolvers<
-                ReadableStreamDefaultController<Uint8Array>
-            >();
-        const service = new SyncService(
-            "device",
-            settings(),
-            async () =>
-                new Response(
-                    new ReadableStream<Uint8Array>({
-                        start(controller): void {
-                            bodyReady.resolve(controller);
-                        }
-                    }),
-                    { headers: { [HISTORY_HEADER]: "1:head" } }
-                ),
-            () => undefined
-        );
-        service.resume();
-        const request = binary
-            ? service.getDocumentVersionContent({
-                  documentId: "a",
-                  vaultUpdateId: 1
-              })
-            : service.getEvents(0);
-        const body = await bodyReady.promise;
-        await new Promise((resolve) => setImmediate(resolve));
-        service.pause();
-        await assert.rejects(request, SyncResetError);
-        body.enqueue(new TextEncoder().encode("{}"));
-        body.close();
-    });
-}
-
-test("history tracks the newest checkpoint, including a changed token at the same event ID", async (): Promise<void> => {
-    let responseCheckpoint = "1:first";
+test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modified", async (): Promise<void> => {
+    const seenHeaders: (string | null)[] = [];
     const service = new SyncService(
         "device",
-        settings(),
-        async () =>
-            Response.json(
-                {},
-                { headers: { [HISTORY_HEADER]: responseCheckpoint } }
-            ),
-        () => undefined
+        getSettings,
+        async (input, init) => {
+            assert.equal(input, "http://test/vaults/test/vault-snapshot");
+            const header = new Headers(init?.headers).get("If-None-Match");
+            seenHeaders.push(header);
+            if (header === '"2:tag"') {
+                return new Response(null, {
+                    status: 304,
+                    headers: { ETag: '"2:tag"' }
+                });
+            }
+
+            return Response.json({
+                headEventId: 2,
+                stateTag: "2:tag",
+                documents: []
+            });
+        }
     );
     service.resume();
-    const seen: (string | undefined)[] = [];
-    for (const value of [
-        "1:first",
-        "1:first",
-        "2:next",
-        "1:first",
-        "2:replacement",
-        "2:replacement"
-    ]) {
-        responseCheckpoint = value;
-        await service.getEvents(0);
-        seen.push(service.historyCheckpoint);
-    }
-
-    assert.deepEqual(seen, [
-        "1:first",
-        "1:first",
-        "2:next",
-        "2:next",
-        "2:replacement",
-        "2:replacement"
-    ]);
+    const full = await service.getVaultSnapshot();
+    assert.equal(full?.stateTag, "2:tag");
+    const unchanged = await service.getVaultSnapshot("2:tag");
+    assert.equal(unchanged, undefined);
+    assert.deepEqual(seenHeaders, [null, '"2:tag"']);
 });
 
-for (const checkpoint of [undefined, ""]) {
-    test(`successful sync responses reject ${checkpoint === undefined ? "missing" : "empty"} history checkpoints`, async () => {
-        const service = new SyncService(
-            "device",
-            settings(),
-            async () =>
-                Response.json(
-                    { headEventId: 0, endEventId: 0, events: [] },
-                    {
-                        headers:
-                            checkpoint === undefined
-                                ? {}
-                                : { [HISTORY_HEADER]: checkpoint }
-                    }
-                ),
-            () => undefined
-        );
-        service.resume();
-        await assert.rejects(
-            service.getEvents(0),
-            /Missing server history checkpoint/
-        );
-        assert.equal(service.historyCheckpoint, undefined);
-    });
-}
-
-test("history recovery retains the server's reason and handles a missing error body", async () => {
-    let body: string | undefined = JSON.stringify({
-        errorType: "ServerHistoryChanged",
-        message:
-            "The requested event cursor 9 is ahead of the vault's latest event 2."
-    });
+test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or retryable Error", async () => {
+    let status = 401;
     const service = new SyncService(
         "device",
-        settings(),
-        async () =>
-            new Response(body, {
-                status: 409,
-                headers: { [HISTORY_MISMATCH_HEADER]: "1" }
-            }),
-        () => undefined
+        getSettings,
+        async () => new Response("nope", { status })
     );
     service.resume();
-    await assert.rejects(service.getEvents(9), {
-        constructor: ServerHistoryChangedError,
-        message: /cursor 9.*latest event 2/
-    });
-    body = undefined;
-    await assert.rejects(service.getEvents(9), {
-        constructor: ServerHistoryChangedError,
-        message: /fresh vault snapshot/
+
+    status = 401;
+    await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
+    status = 403;
+    await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
+    status = 400;
+    await assert.rejects(service.getVaultSnapshot(), PermanentSyncError);
+    status = 503;
+    await assert.rejects(service.getVaultSnapshot(), (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err instanceof PermanentSyncError, false);
+        assert.equal(err instanceof AuthenticationError, false);
+        return true;
     });
 });
 
-test("server configuration uses GET /config even when synchronization is paused", async () => {
-    const config = {
-        supportedApiVersion: 4,
-        serverVersion: "test",
-        isAuthenticated: true,
-        mergeableFileExtensions: ["md"]
-    };
+test("connection checks use GET /config even when paused", async () => {
     const service = new SyncService(
         "device",
-        settings(),
+        getSettings,
         async (input, init) => {
             assert.equal(input, "http://test/vaults/test/config");
             assert.equal(init?.method, "GET");
             assert.equal(init.body, undefined);
-            assert.equal(new Headers(init.headers).has(HISTORY_HEADER), false);
-            return Response.json(config);
-        },
-        () => "10:old-history"
+            return Response.json(validConfig);
+        }
     );
-    assert.deepEqual(await service.getServerConfig(), config);
-    assert.equal(service.historyCheckpoint, "10:old-history");
+    assert.equal((await service.checkConnection()).isSuccessful, true);
 });

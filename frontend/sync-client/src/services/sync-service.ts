@@ -1,58 +1,39 @@
-import { HISTORY_HEADER, HISTORY_MISMATCH_HEADER } from "../consts";
-import type { DocumentId, VaultUpdateId } from "../persistence/store";
-import type { Settings } from "../persistence/settings";
-import { abortable } from "../utils/abortable";
+import { SUPPORTED_API_VERSION } from "../consts";
+import type {
+    DocumentId,
+    SyncSettings,
+    VaultUpdateId
+} from "../persistence/store";
 import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
-import type { DocumentVersionWithoutContent } from "./types/DocumentVersionWithoutContent";
-import type { EventBatch } from "./types/EventBatch";
-import type { FileManifestUpdateResponse } from "./types/FileManifestUpdateResponse";
-import type { PutFileContent } from "./types/PutFileContent";
-import type { PushFileManifest } from "./types/PushFileManifest";
-import type { VaultSnapshot } from "./types/VaultSnapshot";
+import type { PutDocument } from "./types/PutDocument";
 import type { ServerConfigResponse } from "./types/ServerConfigResponse";
+import type { VaultSnapshot } from "./types/VaultSnapshot";
 import {
     AuthenticationError,
     PermanentSyncError,
-    ServerHistoryChangedError,
+    ServerVersionMismatchError,
     SyncResetError
 } from "../errors/errors";
 
-export function mergeHistoryCheckpoint(
-    previous: string | undefined,
-    incoming: string
-): string {
-    if (previous === undefined || incoming === previous) {
-        return incoming;
-    }
-
-    return Number(incoming.split(":")[0]) >= Number(previous.split(":")[0])
-        ? incoming
-        : previous;
+interface RequestOptions<T> {
+    body?: PutDocument;
+    headers?: Record<string, string>;
+    sessionBound?: boolean;
+    decode?: (response: Response) => Promise<T>;
 }
 
 export class SyncService {
     private readonly fetchImplementation: typeof fetch;
     private session = new AbortController();
-    private latestCheckpoint?: string;
+    private cachedConfig: Promise<ServerConfigResponse> | undefined;
 
     public constructor(
         private readonly deviceId: string,
-        private readonly settings: Settings,
-        fetchImplementation: typeof fetch | undefined,
-        private readonly getStoredCheckpoint: () => string | undefined = () =>
-            undefined
+        private readonly getSettings: () => SyncSettings,
+        fetchImplementation?: typeof fetch
     ) {
         this.fetchImplementation = fetchImplementation ?? globalThis.fetch;
         this.pause();
-    }
-
-    public get historyCheckpoint(): string | undefined {
-        const stored = this.getStoredCheckpoint();
-        if (this.latestCheckpoint === undefined) {
-            return stored;
-        }
-
-        return mergeHistoryCheckpoint(stored, this.latestCheckpoint);
     }
 
     public pause(): void {
@@ -63,44 +44,68 @@ export class SyncService {
         this.session = new AbortController();
     }
 
-    public resetHistory(): void {
-        this.latestCheckpoint = undefined;
+    public resetConfig(): void {
+        this.cachedConfig = undefined;
     }
 
-    public async getServerConfig(
-        ignoreAborts = true
-    ): Promise<ServerConfigResponse> {
-        return this.request("/config", {
-            ignoreAborts,
-            recordCheckpoint: false
+    public async getConfig(): Promise<ServerConfigResponse> {
+        if (!this.cachedConfig) {
+            const pending = this.request<ServerConfigResponse>("/config")
+                .then((config) => {
+                    validateServerConfig(config);
+                    return config;
+                })
+                .catch((error: unknown) => {
+                    if (this.cachedConfig === pending) {
+                        this.cachedConfig = undefined;
+                    }
+
+                    throw error;
+                });
+            this.cachedConfig = pending;
+        }
+
+        return this.cachedConfig;
+    }
+
+    public async checkConnection(): Promise<{
+        isSuccessful: boolean;
+        message: string;
+    }> {
+        try {
+            const result = await this.request<ServerConfigResponse>("/config", {
+                sessionBound: false
+            });
+            validateServerConfig(result);
+            return {
+                isSuccessful: true,
+                message: `Successfully connected to server (version: ${result.serverVersion}) and authenticated`
+            };
+        } catch (error) {
+            return {
+                isSuccessful: false,
+                message: `Failed to connect to server: ${error}`
+            };
+        }
+    }
+
+    public async getVaultSnapshot(
+        ifNoneMatch?: string
+    ): Promise<VaultSnapshot | undefined> {
+        return this.request<VaultSnapshot>("/vault-snapshot", {
+            headers:
+                ifNoneMatch === undefined
+                    ? {}
+                    : { "If-None-Match": `"${ifNoneMatch}"` },
+            allowNotModified: true
         });
     }
 
-    public async getVaultSnapshot(): Promise<VaultSnapshot> {
-        return this.request("/vault-snapshot");
-    }
-
-    public async getEvents(after: VaultUpdateId): Promise<EventBatch> {
-        return this.request(`/events-since?after=${after}`);
-    }
-
-    public async pushFileManifest(
-        request: PushFileManifest
-    ): Promise<FileManifestUpdateResponse> {
-        return this.request("/file-manifest", { body: request });
-    }
-
-    public async putFileContent(
+    public async putDocument(
         id: DocumentId,
-        request: PutFileContent
+        request: PutDocument
     ): Promise<DocumentUpdateResponse> {
         return this.request(`/documents/${id}`, { body: request });
-    }
-
-    public async getDocumentMetadata(
-        id: DocumentId
-    ): Promise<DocumentVersionWithoutContent> {
-        return this.request(`/documents/${id}/metadata`);
     }
 
     public async getDocumentVersionContent({
@@ -119,108 +124,103 @@ export class SyncService {
         );
     }
 
-    private recordHistory(response: Response): void {
-        const checkpoint = response.headers.get(HISTORY_HEADER);
-        if (checkpoint === null || checkpoint === "") {
-            throw new PermanentSyncError(
-                "Missing server history checkpoint HTTP header"
-            );
-        }
-
-        this.latestCheckpoint = mergeHistoryCheckpoint(
-            this.historyCheckpoint,
-            checkpoint
-        );
-    }
-
+    private request<T>(
+        path: string,
+        options: RequestOptions<T> & { allowNotModified: true }
+    ): Promise<T | undefined>;
+    private request<T>(path: string, options?: RequestOptions<T>): Promise<T>;
     private async request<T>(
         path: string,
         {
             body,
-            ignoreAborts = false,
-            recordCheckpoint = true,
+            headers,
+            sessionBound = true,
+            allowNotModified = false,
             decode = async (response): Promise<T> =>
                 // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Endpoint methods supply the generated protocol response type.
                 response.json() as Promise<T>
-        }: {
-            body?: unknown;
-            ignoreAborts?: boolean;
-            recordCheckpoint?: boolean;
-            decode?: (response: Response) => Promise<T>;
-        } = {}
-    ): Promise<T> {
+        }: RequestOptions<T> & { allowNotModified?: boolean } = {}
+    ): Promise<T | undefined> {
         const { remoteUri, vaultName, token, requestTimeoutMs } =
-            this.settings.getSettings();
+            this.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
-        const checkpoint = ignoreAborts ? undefined : this.historyCheckpoint;
-
         const timeout = AbortSignal.timeout(requestTimeoutMs);
-        const signal = ignoreAborts
-            ? timeout
-            : AbortSignal.any([timeout, this.session.signal]);
+        const signal = sessionBound
+            ? AbortSignal.any([timeout, this.session.signal])
+            : timeout;
 
-        const response = await abortable(signal, async () =>
-            this.fetchImplementation(url, {
-                method: body === undefined ? "GET" : "PUT",
-                body: body === undefined ? undefined : JSON.stringify(body),
+        signal.throwIfAborted();
+        let response: Response;
+        try {
+            response = await this.fetchImplementation(url, {
+                ...(body === undefined
+                    ? { method: "GET" }
+                    : { method: "PUT", body: JSON.stringify(body) }),
                 signal,
                 headers: {
-                    ...(checkpoint === undefined
-                        ? {}
-                        : { [HISTORY_HEADER]: checkpoint }),
+                    ...headers,
                     Authorization: `Bearer ${token}`,
                     "Device-Id": this.deviceId,
                     "Content-Type": "application/json"
                 }
-            })
-        );
+            });
+        } catch (error) {
+            signal.throwIfAborted();
+            throw error;
+        }
 
         signal.throwIfAborted();
-        if (response.headers.get(HISTORY_MISMATCH_HEADER) === "1") {
-            const problem: unknown = await abortable(
-                signal,
-                async (): Promise<unknown> =>
-                    response.json().catch(() => undefined)
-            );
-            throw new ServerHistoryChangedError(
-                typeof problem === "object" &&
-                problem !== null &&
-                "message" in problem &&
-                typeof problem.message === "string" &&
-                problem.message.trim() !== ""
-                    ? problem.message
-                    : "The server cannot resume from the saved sync position. Fetch a fresh vault snapshot and reconcile pending local changes."
-            );
+        if (allowNotModified && response.status === 304) {
+            return undefined;
         }
 
         if (!response.ok) {
-            this.throwForErrorResponse(
-                response,
-                `HTTP ${response.status}: ${await abortable(signal, async () => response.text())}`
-            );
+            const text = await response.text().catch(() => "");
+            signal.throwIfAborted();
+            const message = `HTTP ${response.status}: ${text}`;
+            if (response.status === 401 || response.status === 403) {
+                throw new AuthenticationError(message);
+            }
+
+            if (
+                response.status >= 400 &&
+                response.status < 500 &&
+                response.status !== 408 &&
+                response.status !== 429
+            ) {
+                throw new PermanentSyncError(message);
+            }
+
+            throw new Error(message);
         }
 
-        if (!ignoreAborts && recordCheckpoint) {
-            this.recordHistory(response);
+        let result: T;
+        try {
+            result = await decode(response);
+        } catch (error) {
+            signal.throwIfAborted();
+            throw error;
         }
 
-        return abortable(signal, async () => decode(response));
+        signal.throwIfAborted();
+        return result;
+    }
+}
+
+function validateServerConfig(config: ServerConfigResponse): void {
+    if (config.supportedApiVersion !== SUPPORTED_API_VERSION) {
+        const shouldUpgradeClient =
+            config.supportedApiVersion > SUPPORTED_API_VERSION;
+        throw new ServerVersionMismatchError(
+            `Unsupported API version: ${config.supportedApiVersion}. Consider upgrading the ${
+                shouldUpgradeClient ? "client" : "sync-server"
+            } to ensure compatibility`
+        );
     }
 
-    private throwForErrorResponse(response: Response, message: string): never {
-        if (response.status === 401 || response.status === 403) {
-            throw new AuthenticationError(message);
-        }
-
-        if (
-            response.status >= 400 &&
-            response.status < 500 &&
-            response.status !== 408 &&
-            response.status !== 429
-        ) {
-            throw new PermanentSyncError(message);
-        }
-
-        throw new Error(message);
+    if (!config.isAuthenticated) {
+        throw new AuthenticationError(
+            "Failed to authenticate with the sync-server"
+        );
     }
 }

@@ -29,11 +29,13 @@ export class ConflictingPathError extends Error {
 export class PermanentSyncError extends Error {}
 
 /**
- * Retry reconciliation against fresh local state. Raised for stale identity plans
- * and local files that change during history recovery. Syncer schedules another
+ * Retry reconciliation against fresh local state. Raised when a local file
+ * changes concurrently during planning or apply. Syncer schedules another
  * pass without reporting this as a sync failure.
  */
-export class LocalChangesDuringReconciliation extends Error {}
-
-// The server rejected a checkpoint from a discarded/restored history.
-export class ServerHistoryChangedError extends Error {}
+export class LocalChangesDuringReconciliation extends Error {
+    // A detected edit must be re-read even if the adapter reports the old fingerprint.
+    public constructor(public readonly path?: string) {
+        super(path);
+    }
+}

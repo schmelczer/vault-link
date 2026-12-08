@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodeText } from "../../src/utils/decode-text";
-import { isBinary } from "../../src/utils/is-binary";
+import { decodeText, isBinary } from "../../src/utils/content-utils";
 
 test("text decoding preserves BOMs and line endings across successive files", () => {
     for (const text of ["\uFEFFfirst\r\n", "plain\n", "\uFEFFé🙂\r\n"]) {

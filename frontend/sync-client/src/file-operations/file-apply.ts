@@ -1,397 +1,330 @@
+import equal from "fast-deep-equal";
+import { posix } from "path";
+import { reconcile } from "reconcile-text";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
 import type {
     ClientStore,
+    DocState,
     DocumentId,
     RelativePath,
     SyncState
 } from "../persistence/store";
-import type { ServerConfig } from "../services/server-config";
-import {
-    toHashedSnapshot,
-    type FileSnapshot,
-    type HashedSnapshot
-} from "../snapshot";
+import { decodeText, type HashedSnapshot } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
-import { FileRenamer, type RenameGuard } from "./file-renamer";
-import { mergeContent } from "../sync-operations/content";
-import { createTextMerger } from "../utils/text-merge";
-import { decodeText } from "../utils/decode-text";
-import { hash } from "../utils/hash";
+import { pathsConflict } from "../utils/portable-path";
+import {
+    allocateFreePath,
+    createParentDirectory,
+    removeEmptyParents,
+    resolveDestination
+} from "./file-paths";
 
 export interface PlannedContentWrite {
-    // Rebase edits made after planning against the observed local bytes.
+    // The replacement is valid only while the observed bytes still match.
     expected?: HashedSnapshot;
     replacement: HashedSnapshot;
-    // Reconcile live edits against server inputs, not an already merged replacement.
-    reconciliation?: { base?: HashedSnapshot; remote: HashedSnapshot };
+    mergeableText?: boolean;
 }
 
-export interface FileApplyOptions {
-    fs: FileSystemOperations;
-    store: ClientStore;
-    serverConfig: Pick<ServerConfig, "getConfig">;
-    isProtectedFile: (path: RelativePath, size: number) => boolean;
-    onPathsChanged?: (paths: readonly RelativePath[]) => void;
-    onPathMutated?: (path: RelativePath) => void;
-}
+export type PrepareContentWrite = (
+    doc: DocState
+) => Promise<PlannedContentWrite | undefined>;
 
-export interface ApplyPlanInput {
-    target: SyncState;
-    writes: Readonly<Partial<Record<DocumentId, PlannedContentWrite>>>;
-    consumedEventIds?: ReadonlySet<string>;
-    assertRevision: () => void;
-    skipCommitIfUnchanged?: boolean;
+interface PendingMove {
+    id: DocumentId;
+    from: RelativePath;
+    to: RelativePath;
 }
 
 /**
- * Applies a planned SyncState to disk safely (deletes before renames,
- * no-replace swaps via FileRenamer, live atomic text merging) and commits
- * metadata atomically. Any host identity event aborts execution cleanly,
- * committing completed physical progress with the old remote cursor.
+ * Updates existing files in place, then deletes, renames, and creates files.
+ * Each content write is prepared and applied before loading another document.
  */
 export async function applyFilePlan(
-    options: FileApplyOptions,
-    input: ApplyPlanInput
-): Promise<void> {
-    const { fs, store, serverConfig, isProtectedFile } = options;
-    const { target, writes, consumedEventIds, assertRevision } = input;
-    assertRevision();
-
-    const current = store.cloneSync();
-    await saveConflictingMergeReceipts(store, current, target, writes);
-
-    const working = store.cloneSync();
+    fs: FileSystemOperations,
+    store: ClientStore,
+    target: SyncState,
+    writes: ReadonlyMap<DocumentId, PrepareContentWrite> = new Map(),
+    skipCommitIfUnchanged = false,
+    onPathsChanged?: (paths: readonly RelativePath[]) => void
+): Promise<ReadonlySet<DocumentId>> {
+    const current = store.state;
     const result = structuredClone(target);
-    for (const doc of Object.values(result.docs)) {
-        delete doc.pendingMerge;
-    }
-
-    const affectedPaths = new Set<RelativePath>();
-    const renamer = new FileRenamer(fs, isProtectedFile);
-    const mutations = { started: false };
-
-    const markTouched = (path: RelativePath): void => {
-        affectedPaths.add(path);
-        options.onPathMutated?.(path);
-    };
-
-    const guard: RenameGuard = {
-        working,
-        target: result,
-        abortIfStale: assertRevision,
-        beforeMutation: () => {
-            assertRevision();
-            mutations.started = true;
-        },
-        onPathTouched: markTouched
-    };
+    const touched = new Set<RelativePath>();
+    const written = new Set<DocumentId>();
 
     try {
-        const extensions = Object.keys(writes).length
-            ? (await serverConfig.getConfig()).mergeableFileExtensions
-            : [];
+        // Validate existing materialized files before touching disk.
+        const pendingMoves = new Map<DocumentId, PendingMove>();
+        const existingWrites: {
+            id: DocumentId;
+            path: RelativePath;
+            prepare: PrepareContentWrite;
+        }[] = [];
 
-        // Free obsolete empty directories before a file takes their place.
-        await pruneObsoleteDirectories(fs, guard);
+        for (const [id, currentDoc] of Object.entries(current.docs)) {
+            const from =
+                currentDoc.observedHash !== undefined
+                    ? currentDoc.path
+                    : undefined;
+            const to = result.docs[id]?.path;
+            const prepare = writes.get(id);
+            if (from === undefined) {
+                continue;
+            }
 
-        const allIds = [
-            ...new Set([
-                ...Object.keys(working.docs),
-                ...Object.keys(result.docs)
-            ])
-        ];
-        // Run deletions before renames/writes so deleted occupants don't trigger temp relocations.
-        const deletions: DocumentId[] = [];
-        const updates: DocumentId[] = [];
-        for (const id of allIds) {
-            if (result.docs[id]?.path === undefined) {
-                deletions.push(id);
-            } else {
-                updates.push(id);
+            const needsMove = to !== undefined && from !== to;
+            if (!needsMove && prepare === undefined) {
+                continue;
+            }
+
+            const info = await fs.stat(from);
+            if (info?.kind !== FileKind.File) {
+                throw new LocalChangesDuringReconciliation(from);
+            }
+
+            if (store.isProtected(from, info.size)) {
+                if (prepare !== undefined) {
+                    throw new LocalChangesDuringReconciliation(from);
+                }
+
+                result.docs[id] = structuredClone(currentDoc);
+                continue;
+            }
+
+            if (prepare !== undefined) {
+                existingWrites.push({ id, path: from, prepare });
+            }
+
+            if (needsMove) {
+                pendingMoves.set(id, { id, from, to });
             }
         }
 
-        for (const id of [...deletions, ...updates]) {
-            await applyDocument(
-                id,
+        // Phase 1: Load and update one existing file at its current path.
+        for (const { id, path, prepare } of existingWrites) {
+            const doc = (result.docs[id] ??= {});
+            const write = await prepare(doc);
+            if (write === undefined) {
+                continue;
+            }
+
+            const base = doc.baseContent;
+            if (
+                write.expected &&
+                base &&
+                write.replacement.hash !== base.hash
+            ) {
+                // Save the merge receipt before writing so retries won't merge the result twice.
+                const withReceipt = store.cloneSync();
+                (withReceipt.docs[id] ??= {}).pendingMerge = {
+                    base: { ...base },
+                    ...(doc.baseVersion === undefined
+                        ? {}
+                        : { baseVersion: doc.baseVersion }),
+                    resultHash: write.replacement.hash
+                };
+                await store.commitSync(withReceipt);
+            }
+
+            await writePlannedContent(fs, path, write);
+            touched.add(path);
+            written.add(id);
+
+            doc.observedHash = write.replacement.hash;
+            delete doc.fingerprint;
+            delete doc.pendingMerge;
+        }
+
+        // Phase 2: Delete removed files.
+        for (const [id, currentDoc] of Object.entries(current.docs)) {
+            if (
+                currentDoc.observedHash === undefined ||
+                currentDoc.path === undefined ||
+                result.docs[id]?.path !== undefined
+            ) {
+                continue;
+            }
+
+            const from = currentDoc.path;
+            const info = await fs.stat(from);
+            if (info?.kind !== FileKind.File) {
+                const doc = result.docs[id];
+                if (doc) {
+                    delete doc.path;
+                    delete doc.observedHash;
+                    delete doc.fingerprint;
+                }
+
+                continue;
+            }
+
+            if (store.isProtected(from, info.size)) {
+                result.docs[id] = structuredClone(currentDoc);
+                continue;
+            }
+
+            await fs.deleteFile(from);
+            touched.add(from);
+            await removeEmptyParents(fs, from);
+        }
+
+        // Phase 3: Execute cycle-safe renames.
+        while (pendingMoves.size > 0) {
+            let ready: PendingMove | undefined = undefined;
+            for (const move of pendingMoves.values()) {
+                let blocked = false;
+                for (const other of pendingMoves.values()) {
+                    if (
+                        other.id !== move.id &&
+                        pathsConflict(move.to, other.from)
+                    ) {
+                        blocked = true;
+                        break;
+                    }
+                }
+
+                if (!blocked) {
+                    ready = move;
+                    break;
+                }
+            }
+
+            if (ready === undefined) {
+                // Break a rename cycle (e.g. a.md <-> b.md) by parking one source temporarily.
+                const park = [...pendingMoves.values()].at(-1);
+                if (!park) {
+                    break;
+                }
+
+                const temp = await allocateFreePath(
+                    fs,
+                    result,
+                    park.id,
+                    posix.basename(park.from)
+                );
+                await fs.rename(park.from, temp);
+                touched.add(park.from);
+                touched.add(temp);
+                await removeEmptyParents(fs, park.from);
+                park.from = temp;
+                continue;
+            }
+
+            pendingMoves.delete(ready.id);
+            const destination = await resolveDestination(
                 fs,
-                store,
-                renamer,
-                guard,
-                writes[id],
-                extensions,
-                isProtectedFile,
-                markTouched
+                result,
+                ready.id,
+                ready.to
             );
+            const doc = (result.docs[ready.id] ??= {});
+            doc.path = destination;
+
+            await createParentDirectory(fs, destination);
+            delete doc.fingerprint;
+            await fs.rename(ready.from, destination);
+            touched.add(ready.from);
+            touched.add(destination);
+            await removeEmptyParents(fs, ready.from);
         }
 
-        // Create explicit empty directories that do not yet exist.
-        for (const dir of result.directories) {
-            if ((await fs.stat(dir)) === undefined) {
-                guard.beforeMutation();
-                await fs.createDirectory(dir);
-                markTouched(dir);
+        // Phase 4: Download and create new files one at a time.
+        for (const [id, prepare] of writes) {
+            const before = current.docs[id];
+            if (
+                before?.observedHash !== undefined &&
+                before.path !== undefined
+            ) {
+                continue;
             }
+
+            const doc = result.docs[id];
+            if (doc?.path === undefined) {
+                continue;
+            }
+
+            let write: PlannedContentWrite | undefined;
+            try {
+                write = await prepare(doc);
+            } catch (error) {
+                // A new download can fail after disk changes have already succeeded.
+                // Save those paths so the next scan keeps their document identities.
+                if (touched.size > 0) {
+                    await store.commitSync(result);
+                }
+
+                throw error;
+            }
+
+            if (write === undefined) {
+                continue;
+            }
+
+            const destination = await resolveDestination(
+                fs,
+                result,
+                id,
+                doc.path
+            );
+            await createParentDirectory(fs, destination);
+            await writePlannedContent(fs, destination, write);
+            touched.add(destination);
+            written.add(id);
+
+            doc.path = destination;
+            doc.observedHash = write.replacement.hash;
+            delete doc.fingerprint;
+            delete doc.pendingMerge;
         }
 
-        assertRevision();
         if (
-            input.skipCommitIfUnchanged === true &&
-            !mutations.started &&
-            (consumedEventIds?.size ?? 0) === 0 &&
-            JSON.stringify(current) === JSON.stringify(result)
+            !skipCommitIfUnchanged ||
+            touched.size > 0 ||
+            !equal(current, result)
         ) {
-            return;
+            await store.commitSync(result);
         }
 
-        await store.commitSync(result, consumedEventIds);
-    } catch (error) {
-        if (
-            error instanceof LocalChangesDuringReconciliation &&
-            mutations.started
-        ) {
-            // Preserve completed physical progress with the OLD remote cursor for retry.
-            await store.commitSync(working);
-        }
-
-        throw error;
+        return written;
     } finally {
-        if (affectedPaths.size > 0) {
-            options.onPathsChanged?.([...affectedPaths]);
+        if (touched.size > 0) {
+            onPathsChanged?.([...touched]);
         }
     }
 }
 
-/**
- * Only persist a pre-write crash receipt for true 3-way conflicting text merges
- * (where repeating the merge after an interrupted final save could duplicate a hunk).
- * Clean downloads, new files, and binary overwrites are already idempotent without receipts.
- */
-async function saveConflictingMergeReceipts(
-    store: ClientStore,
-    current: Readonly<SyncState>,
-    target: Readonly<SyncState>,
-    writes: Readonly<Partial<Record<DocumentId, PlannedContentWrite>>>
-): Promise<void> {
-    let changed = false;
-    const withReceipts = structuredClone(current);
-    for (const [id, write] of Object.entries(writes)) {
-        if (
-            !write?.expected ||
-            !write.reconciliation ||
-            write.replacement.hash === write.reconciliation.remote.hash ||
-            write.replacement.hash === write.expected.hash
-        ) {
-            continue;
-        }
-
-        const base = target.docs[id]?.baseContent;
-        if (base !== undefined) {
-            (withReceipts.docs[id] ??= {}).pendingMerge = {
-                base: { ...base },
-                resultHash: write.replacement.hash
-            };
-            changed = true;
-        }
-    }
-
-    if (changed) {
-        await store.commitSync(withReceipts);
-    }
-}
-
-async function pruneObsoleteDirectories(
-    fs: FileSystemOperations,
-    guard: RenameGuard
-): Promise<void> {
-    const wanted = new Set(guard.target.directories);
-    for (const dir of [...guard.working.directories].sort().reverse()) {
-        if (
-            !wanted.has(dir) &&
-            (await fs.stat(dir))?.kind === FileKind.Directory
-        ) {
-            guard.beforeMutation();
-            if (await fs.removeEmptyDirectory(dir)) {
-                guard.onPathTouched(dir);
-            }
-        }
-    }
-}
-
-async function applyDocument(
-    id: DocumentId,
-    fs: FileSystemOperations,
-    store: ClientStore,
-    renamer: FileRenamer,
-    guard: RenameGuard,
-    plannedWrite: PlannedContentWrite | undefined,
-    extensions: readonly string[],
-    isProtectedFile: (path: RelativePath, size: number) => boolean,
-    markTouched: (path: RelativePath) => void
-): Promise<void> {
-    const { working, target } = guard;
-    const workingDoc = working.docs[id];
-    const targetDoc = target.docs[id];
-    let from =
-        workingDoc?.observedHash !== undefined ? workingDoc.path : undefined;
-    let to = targetDoc?.path;
-
-    if (!plannedWrite && (from === undefined || from === to)) {
-        return;
-    }
-
-    if (from !== undefined) {
-        const info = await fs.stat(from);
-        guard.abortIfStale();
-        if (info?.kind !== FileKind.File) {
-            if (targetDoc) {
-                delete targetDoc.path;
-                delete targetDoc.observedHash;
-            }
-
-            return;
-        }
-
-        if (isProtectedFile(from, info.size)) {
-            // File became ignored/oversized right before mutation: freeze its path and basePath.
-            target.docs[id] = structuredClone(workingDoc ?? { path: from });
-            target.docs[id].path = from;
-            return;
-        }
-    }
-
-    if (to === undefined) {
-        if (from !== undefined) {
-            const source = from;
-            guard.beforeMutation();
-            if (workingDoc) {
-                delete workingDoc.path;
-                delete workingDoc.observedHash;
-            }
-
-            await fs.deleteFile(source);
-            markTouched(source);
-            await renamer.removeEmptyParents(source, target.directories);
-        }
-
-        return;
-    }
-
-    if (from !== to) {
-        to = await renamer.ensureClearPath(guard, id, to);
-        (target.docs[id] ??= {}).path = to;
-        const latestWorking = working.docs[id];
-        from =
-            latestWorking?.observedHash !== undefined
-                ? latestWorking.path
-                : undefined;
-        if (from !== undefined) {
-            const source = from;
-            const destination = to;
-            guard.beforeMutation();
-            (working.docs[id] ??= {}).path = destination;
-            await fs.rename(source, destination);
-            markTouched(source);
-            markTouched(destination);
-            await renamer.removeEmptyParents(source, target.directories);
-        }
-    }
-
-    if (plannedWrite) {
-        const snapshot = from === undefined ? undefined : await fs.read(to);
-        if (from !== undefined && !snapshot) {
-            if (target.docs[id]) {
-                delete target.docs[id].path;
-                delete target.docs[id].observedHash;
-            }
-
-            return;
-        }
-
-        const destination = to;
-        // If durable metadata still assigns another document to `destination`
-        // (vacated earlier in this plan), commit that relocation before writing
-        // a different document into `destination` so a crash cannot alias them.
-        if (
-            from === undefined &&
-            Object.entries(store.state.docs).some(
-                ([otherId, otherDoc]) =>
-                    otherId !== id && otherDoc.path === destination
-            )
-        ) {
-            await store.commitSync(working);
-        }
-
-        const writtenHash = await mergeAndWriteContent(
-            fs,
-            destination,
-            snapshot,
-            plannedWrite,
-            [...extensions],
-            () => {
-                guard.beforeMutation();
-                const entry = (working.docs[id] ??= {});
-                entry.path = destination;
-                entry.observedHash = "";
-            }
-        );
-        markTouched(destination);
-        (target.docs[id] ??= {}).observedHash = writtenHash;
-    }
-
-    working.docs[id] = structuredClone(target.docs[id] ?? {});
-    working.docs[id].path = to;
-}
-
-async function mergeAndWriteContent(
+async function writePlannedContent(
     fs: FileSystemOperations,
     path: RelativePath,
-    current: FileSnapshot | undefined,
-    plannedWrite: PlannedContentWrite,
-    extensions: string[],
-    beforeMutation: () => void
-): Promise<string> {
-    const { replacement, reconciliation } = plannedWrite;
-    const base = reconciliation ? reconciliation.base : plannedWrite.expected;
-    const incoming = reconciliation?.remote ?? replacement;
-    const canReconcile =
-        current !== undefined &&
-        (reconciliation !== undefined || base !== undefined);
-    const mergeText = canReconcile
-        ? createTextMerger(path, base, current, incoming, extensions)
-        : undefined;
-    if (mergeText && current !== undefined) {
-        beforeMutation();
-        if (fs.atomicUpdateText) {
-            const text = await fs.atomicUpdateText(path, mergeText);
-            return hash(new TextEncoder().encode(text));
-        }
+    { expected, replacement, mergeableText }: PlannedContentWrite
+): Promise<void> {
+    if (mergeableText === true && expected && fs.atomicUpdateText) {
+        const original = decodeText(expected.content);
+        const updated = decodeText(replacement.content);
+        await fs.atomicUpdateText(path, (live) => {
+            if (live.text !== original) {
+                throw new LocalChangesDuringReconciliation(path);
+            }
 
-        const merged = mergeText({
-            text: decodeText(current.content),
-            cursors: current.cursors
+            const cursors =
+                live.cursors.length === 0
+                    ? []
+                    : reconcile(live.text, live, updated).cursors;
+            return { text: updated, cursors };
         });
-        const content = new TextEncoder().encode(merged.text);
-        await fs.write(path, {
-            content,
-            cursors: current.cursors ? merged.cursors : undefined
-        });
-        return hash(content);
+        return;
     }
 
-    const result = canReconcile
-        ? await mergeContent(
-              path,
-              base,
-              await toHashedSnapshot(current),
-              incoming,
-              extensions
-          )
-        : replacement;
-    beforeMutation();
-    await fs.write(path, {
-        content: result.content,
-        cursors: result.cursors
-    });
-    return result.hash;
+    const current = await fs.read(path);
+    if (
+        current?.content.length !== expected?.content.length ||
+        (current &&
+            expected &&
+            current.content.some((byte, i) => byte !== expected.content[i]))
+    ) {
+        throw new LocalChangesDuringReconciliation(path);
+    }
+
+    await fs.write(path, { content: replacement.content });
 }

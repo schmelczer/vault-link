@@ -1,6 +1,6 @@
 import type { TextWithCursors } from "reconcile-text";
 import type { RelativePath } from "../persistence/store";
-import type { FileSnapshot } from "../snapshot";
+import type { FileSnapshot } from "../utils/content-utils";
 
 export enum FileKind {
     File = "file",
@@ -19,11 +19,7 @@ export interface FileStat {
  * Only independent regular files are supported; reject hardlinks/special files.
  */
 export interface FileSystemOperations {
-    // Reports every subdirectory, including empty ones, during the same traversal.
-    listFilesRecursively: (
-        root?: RelativePath,
-        onDirectory?: (path: RelativePath) => void
-    ) => Promise<RelativePath[]>;
+    listFilesRecursively: (root?: RelativePath) => Promise<RelativePath[]>;
 
     // Return undefined on missing file.
     read: (path: RelativePath) => Promise<FileSnapshot | undefined>;

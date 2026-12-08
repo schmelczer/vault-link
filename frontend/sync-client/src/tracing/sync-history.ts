@@ -1,55 +1,8 @@
-import {
-    MAX_HISTORY_ENTRY_COUNT,
-    TIMEOUT_FOR_MERGING_HISTORY_ENTRIES_IN_SECONDS
-} from "../consts";
 import type { DocumentId, RelativePath } from "../persistence/store";
 import type { UserId } from "../services/types/UserId";
-import type { FileManifestEntries } from "../types/file-manifest-entries";
-import type { PlannedContentWrite } from "../file-operations/file-apply";
+import type { FileManifestEntries } from "../sync-operations/manifest";
 import type { Logger } from "./logger";
-import { removeFromArray } from "../utils/remove-from-array";
 import { EventListeners } from "../utils/data-structures/event-listeners";
-
-export interface SyncCreateDetails {
-    type: SyncType.CREATE;
-    relativePath: RelativePath;
-}
-
-export interface SyncUpdateDetails {
-    type: SyncType.UPDATE;
-    relativePath: RelativePath;
-}
-
-export interface SyncMovedDetails {
-    type: SyncType.MOVE;
-    relativePath: RelativePath;
-    movedFrom: RelativePath;
-}
-
-export interface SyncDeleteDetails {
-    type: SyncType.DELETE;
-    relativePath: RelativePath;
-}
-
-export interface SyncSkippedDetails {
-    type: SyncType.SKIPPED;
-    relativePath: RelativePath;
-}
-
-export type SyncDetails =
-    | SyncCreateDetails
-    | SyncUpdateDetails
-    | SyncDeleteDetails
-    | SyncMovedDetails
-    | SyncSkippedDetails;
-
-export interface CommonHistoryEntry {
-    status: SyncStatus;
-    message: string;
-    details: SyncDetails;
-    author?: UserId;
-    timestamp?: Date;
-}
 
 export enum SyncType {
     CREATE = "CREATE",
@@ -61,11 +14,27 @@ export enum SyncType {
 
 export enum SyncStatus {
     SUCCESS = "SUCCESS",
-    ERROR = "ERROR",
-    SKIPPED = "SKIPPED"
+    ERROR = "ERROR"
 }
 
-export type HistoryEntry = CommonHistoryEntry & { timestamp: Date };
+export type SyncDetails =
+    | { type: SyncType.CREATE; relativePath: RelativePath }
+    | { type: SyncType.UPDATE; relativePath: RelativePath }
+    | {
+          type: SyncType.MOVE;
+          relativePath: RelativePath;
+          movedFrom: RelativePath;
+      }
+    | { type: SyncType.DELETE; relativePath: RelativePath }
+    | { type: SyncType.SKIPPED; relativePath: RelativePath };
+
+export interface HistoryEntry {
+    status: SyncStatus;
+    message: string;
+    details: SyncDetails;
+    author?: UserId;
+    timestamp: Date;
+}
 
 export interface HistoryStats {
     success: number;
@@ -73,16 +42,15 @@ export interface HistoryStats {
 }
 
 export class SyncHistory {
+    public timeoutForMergingHistoryEntriesInSeconds = 60;
+    public maxHistoryEntryCount = 5000;
+
     public readonly onHistoryUpdated = new EventListeners<
-        (status: HistoryStats) => unknown
+        [status: HistoryStats]
     >();
 
     private readonly _entries: HistoryEntry[] = [];
-
-    private status: HistoryStats = {
-        success: 0,
-        error: 0
-    };
+    private readonly stats: HistoryStats = { success: 0, error: 0 };
 
     public constructor(private readonly logger: Logger) {}
 
@@ -90,37 +58,53 @@ export class SyncHistory {
         return this._entries;
     }
 
-    /**
-     * Insert the entry at the beginning of the history list. If the entry
-     * already in the list, it will get moved to the beginning and updated.
-     *
-     * If the entry list is too long, the oldest entry will be removed.
-     */
-    public addHistoryEntry(entry: CommonHistoryEntry): void {
-        const historyEntry = {
+    public addHistoryEntry(
+        entry: Omit<HistoryEntry, "timestamp"> & { timestamp?: Date }
+    ): void {
+        const historyEntry: HistoryEntry = {
             ...entry,
             timestamp: entry.timestamp ?? new Date()
         };
 
-        const candidate = this.findSimilarRecentUpdateEntry(historyEntry);
-        if (candidate !== undefined) {
-            removeFromArray(this._entries, candidate);
+        if (historyEntry.details.type === SyncType.UPDATE) {
+            const existingIndex = this._entries.findIndex(
+                (item, index) =>
+                    item.details.type === SyncType.UPDATE &&
+                    item.details.relativePath ===
+                        historyEntry.details.relativePath &&
+                    (index === 0 ||
+                        item.timestamp.getTime() +
+                            this.timeoutForMergingHistoryEntriesInSeconds *
+                                1000 >
+                            historyEntry.timestamp.getTime())
+            );
+            if (existingIndex !== -1) {
+                // eslint-disable-next-line no-restricted-syntax -- Replacing an existing recent update entry in place.
+                this._entries.splice(existingIndex, 1);
+            }
         }
 
-        // Insert the entry at the beginning
         this._entries.unshift(historyEntry);
-
-        if (this._entries.length > MAX_HISTORY_ENTRY_COUNT) {
-            this._entries.pop();
+        if (this._entries.length > this.maxHistoryEntryCount) {
+            this._entries.splice(Math.max(0, this.maxHistoryEntryCount));
         }
 
-        this.updateSuccessCount(historyEntry);
+        const label = `${historyEntry.details.relativePath} - ${historyEntry.message} (${historyEntry.details.type.toLocaleLowerCase()})`;
+        if (historyEntry.status === SyncStatus.SUCCESS) {
+            this.stats.success++;
+            this.logger.info(`History entry: ${label}`);
+        } else {
+            this.stats.error++;
+            this.logger.error(`Cannot sync file: ${label}`);
+        }
+
+        this.onHistoryUpdated.trigger(this.stats);
     }
 
     public recordManifestApplication(
         before: Readonly<FileManifestEntries>,
         after: Readonly<FileManifestEntries>,
-        writes: Readonly<Record<DocumentId, PlannedContentWrite>>,
+        written: ReadonlySet<DocumentId>,
         message: string
     ): void {
         for (const id of new Set([
@@ -129,11 +113,24 @@ export class SyncHistory {
         ])) {
             const from = before[id];
             const to = after[id];
-            if (from === to && writes[id] === undefined) {
+            if (from === to && !written.has(id)) {
                 continue;
             }
 
-            const details = this.describeFileChange(from, to);
+            const details: SyncDetails | undefined =
+                from !== undefined && to !== undefined
+                    ? from === to
+                        ? { type: SyncType.UPDATE, relativePath: to }
+                        : {
+                              type: SyncType.MOVE,
+                              relativePath: to,
+                              movedFrom: from
+                          }
+                    : to !== undefined
+                      ? { type: SyncType.CREATE, relativePath: to }
+                      : from !== undefined
+                        ? { type: SyncType.DELETE, relativePath: from }
+                        : undefined;
             if (details !== undefined) {
                 this.addHistoryEntry({
                     status: SyncStatus.SUCCESS,
@@ -142,77 +139,5 @@ export class SyncHistory {
                 });
             }
         }
-    }
-
-    public reset(): void {
-        this._entries.length = 0;
-        this.status = {
-            success: 0,
-            error: 0
-        };
-        this.onHistoryUpdated.trigger(this.status);
-    }
-
-    private describeFileChange(
-        from: RelativePath | undefined,
-        to: RelativePath | undefined
-    ): SyncDetails | undefined {
-        if (from !== undefined && to !== undefined) {
-            return from === to
-                ? { type: SyncType.UPDATE, relativePath: to }
-                : { type: SyncType.MOVE, relativePath: to, movedFrom: from };
-        }
-
-        if (to !== undefined) {
-            return { type: SyncType.CREATE, relativePath: to };
-        }
-
-        if (from !== undefined) {
-            return { type: SyncType.DELETE, relativePath: from };
-        }
-
-        return undefined;
-    }
-
-    private findSimilarRecentUpdateEntry(
-        entry: HistoryEntry
-    ): HistoryEntry | undefined {
-        if (entry.details.type !== SyncType.UPDATE) {
-            return;
-        }
-
-        const candidate = this._entries.find(
-            (e) =>
-                e.details.type === SyncType.UPDATE &&
-                e.details.relativePath === entry.details.relativePath
-        );
-        if (
-            candidate !== undefined &&
-            (this._entries[0] === candidate ||
-                candidate.timestamp.getTime() +
-                    TIMEOUT_FOR_MERGING_HISTORY_ENTRIES_IN_SECONDS * 1000 >
-                    entry.timestamp.getTime())
-        ) {
-            return candidate;
-        }
-    }
-
-    private updateSuccessCount(entry: HistoryEntry): void {
-        const message = `${entry.details.relativePath} - ${entry.message} (${entry.details.type.toLocaleLowerCase()})`;
-        switch (entry.status) {
-            case SyncStatus.SUCCESS:
-                this.status.success++;
-                this.logger.info(`History entry: ${message}`);
-                break;
-            case SyncStatus.ERROR:
-                this.status.error++;
-                this.logger.error(`Cannot sync file: ${message}`);
-                break;
-            case SyncStatus.SKIPPED:
-                this.logger.warn(`Skipping file: ${message}`);
-                break;
-        }
-
-        this.onHistoryUpdated.trigger(this.status);
     }
 }

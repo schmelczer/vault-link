@@ -3,7 +3,7 @@ type ResolvedTuple<T extends readonly unknown[]> = {
 };
 
 // Await every operation before returning results or throwing the first error.
-export async function awaitAll<T extends readonly unknown[] | []>(
+export async function awaitAll<const T extends readonly unknown[]>(
     promises: T
 ): Promise<ResolvedTuple<T>> {
     // eslint-disable-next-line no-restricted-properties

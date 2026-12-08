@@ -1,65 +1,81 @@
-import type { NetworkConnectionStatus } from "./types/network-connection-status";
 import {
     ClientStore,
-    isSyncStateEmpty,
     type MetadataPersistenceProvider,
-    type RelativePath
-} from "./persistence/store";
-import {
-    Settings,
-    DEFAULT_SETTINGS,
-    getVaultKey,
+    type RelativePath,
     type SyncSettings
-} from "./persistence/settings";
+} from "./persistence/store";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
 import { Logger } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
 import { SyncService } from "./services/sync-service";
-import { ServerConfig } from "./services/server-config";
-import { WebSocketManager } from "./services/websocket-manager";
-import { SyncLoop } from "./sync-operations/sync-loop";
+import {
+    WebSocketManager,
+    type WebSocketConstructor
+} from "./services/websocket-manager";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
+import {
+    Syncer,
+    type DocumentSyncStatus,
+    type SyncAttemptStatus
+} from "./sync-operations/syncer";
 import { EventListeners } from "./utils/data-structures/event-listeners";
-import { createClientId } from "./utils/create-client-id";
-import { ClientPhase } from "./types/client-phase";
-import { DocumentSyncStatus } from "./types/document-sync-status";
 import type { CursorSpan } from "./services/types/CursorSpan";
-import { isInternalPath } from "./utils/portable-path";
-import { FixedSizeDocumentCache } from "./utils/data-structures/fix-sized-cache";
 import { Lock } from "./utils/data-structures/locks";
+import { createClientId } from "./utils/create-client-id";
+
+export {
+    DocumentSyncStatus,
+    SyncAttemptStatus
+} from "./sync-operations/syncer";
+
+export interface NetworkConnectionStatus {
+    isSuccessful: boolean;
+    serverMessage: string;
+    isWebSocketConnected: boolean;
+}
+
+enum ClientPhase {
+    CREATED = "created",
+    STARTED = "started",
+    DESTROYED = "destroyed"
+}
 
 export class SyncClient {
+    public readonly onSettingsChanged = new EventListeners<
+        [newSettings: SyncSettings, oldSettings: SyncSettings]
+    >();
+
     private readonly lifecycle = new Lock();
-    private destroying?: Promise<void>;
-    private phase = ClientPhase.Created;
+    private destroying: Promise<void> | undefined;
+    private phase = ClientPhase.CREATED;
+
+    private readonly syncer: Syncer;
+    private readonly cursorTracker: CursorTracker;
 
     private constructor(
         public readonly logger: Logger,
-        private readonly history: SyncHistory,
-        private readonly settingsStore: Settings,
+        public readonly history: SyncHistory,
         private readonly store: ClientStore,
-        private readonly loop: SyncLoop,
+        fs: FileSystemOperations,
         private readonly webSocketManager: WebSocketManager,
-        private readonly service: SyncService,
-        private readonly serverConfig: ServerConfig,
-        private readonly cursorTracker: CursorTracker,
-        private readonly fileChanges: EventListeners<
-            (path: RelativePath) => unknown
-        >,
-        private readonly contentCache: FixedSizeDocumentCache,
-        private readonly persistence: MetadataPersistenceProvider
+        private readonly service: SyncService
     ) {
-        loop.onServerHistoryChanged.add(() => {
-            cursorTracker.reset();
+        this.syncer = new Syncer(store, service, fs, history, logger, {
+            onServerConfigReady: () => webSocketManager.start(),
+            onPathsChanged: () => this.cursorTracker.refresh(),
+            onHistoryReset: () => this.cursorTracker.reset()
         });
+        this.cursorTracker = new CursorTracker(
+            store,
+            webSocketManager,
+            (path) => this.syncer.isPathDirty(path)
+        );
 
-        loop.onReadyForEvents.add(() => {
-            if (
-                this.phase === ClientPhase.Started &&
-                settingsStore.getSettings().isSyncEnabled
-            ) {
-                webSocketManager.start();
-            }
+        webSocketManager.onWebSocketStatusChanged.add(() => {
+            this.requestSync();
+        });
+        webSocketManager.onRemoteVaultUpdateReceived.add((headEventId) => {
+            this.syncer.remoteVaultChanged(headEventId);
         });
     }
 
@@ -75,12 +91,12 @@ export class SyncClient {
         return this.history.onHistoryUpdated;
     }
 
-    public get onSettingsChanged(): Settings["onSettingsChanged"] {
-        return this.settingsStore.onSettingsChanged;
+    public get syncAttemptStatus(): SyncAttemptStatus {
+        return this.syncer.syncAttemptStatus;
     }
 
-    public get onRemainingOperationsCountChanged(): SyncLoop["onRemainingOperationsCountChanged"] {
-        return this.loop.onRemainingOperationsCountChanged;
+    public get onSyncAttemptStatusChanged(): Syncer["onSyncAttemptStatusChanged"] {
+        return this.syncer.onSyncAttemptStatusChanged;
     }
 
     public get onWebSocketStatusChanged(): WebSocketManager["onWebSocketStatusChanged"] {
@@ -96,7 +112,7 @@ export class SyncClient {
     }
 
     public get settings(): SyncSettings {
-        return this.settingsStore.getSettings();
+        return this.store.settings;
     }
 
     public static async create({
@@ -108,92 +124,32 @@ export class SyncClient {
         fs: FileSystemOperations;
         persistence: MetadataPersistenceProvider;
         fetch?: typeof globalThis.fetch;
-        webSocket?: typeof globalThis.WebSocket;
+        webSocket?: WebSocketConstructor;
     }): Promise<SyncClient> {
         const logger = new Logger();
-        const store = await ClientStore.load(persistence, getVaultKey);
-
-        const settings = new Settings(
-            logger,
-            store.initialSettings,
-            async (data) => store.saveSettings(data)
-        );
-
+        const store = await ClientStore.load(persistence, logger);
         const deviceId = createClientId();
-        const service = new SyncService(
-            deviceId,
-            settings,
-            fetch,
-            (): string | undefined => store.state.historyCheckpoint
-        );
+        const getSettings = (): SyncSettings => store.settings;
 
-        const serverConfig = new ServerConfig(service);
-        const notifier = new EventListeners<(path: RelativePath) => unknown>();
+        const service = new SyncService(deviceId, getSettings, fetch);
         const websocket = new WebSocketManager(
             deviceId,
             logger,
-            settings,
+            getSettings,
             webSocket
         );
         const history = new SyncHistory(logger);
-        const contentCache = new FixedSizeDocumentCache(
-            settings.getSettings().diffCacheSizeMB * 1024 * 1024
-        );
-
-        const loop = new SyncLoop({
-            logger,
-            store,
-            settings,
-            service,
-            websocket,
-            fs,
-            serverConfig,
-            history,
-            contentCache,
-            onPathsChanged: (paths): void => {
-                for (const path of paths) {
-                    notifier.trigger(path);
-                }
-            }
-        });
-
-        const cursors = new CursorTracker(store, websocket, fs, notifier);
-
-        return new SyncClient(
-            logger,
-            history,
-            settings,
-            store,
-            loop,
-            websocket,
-            service,
-            serverConfig,
-            cursors,
-            notifier,
-            contentCache,
-            persistence
-        );
+        return new SyncClient(logger, history, store, fs, websocket, service);
     }
 
     public async start(): Promise<void> {
         await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
-            if (this.phase === ClientPhase.Started) {
+            if (this.phase !== ClientPhase.CREATED) {
                 throw new Error("SyncClient has already been started");
             }
 
-            await this.loop.reloadLocalState();
-            await this.store.bindVault(
-                getVaultKey(this.settingsStore.getSettings())
-            );
-
-            // destroy() can interrupt the metadata work above before acquiring
-            // the lifecycle lock. Its terminal state must not be overwritten.
-            if (this.phase === ClientPhase.Destroyed) {
-                return;
-            }
-
-            this.phase = ClientPhase.Started;
+            this.phase = ClientPhase.STARTED;
             await this.resume();
         });
     }
@@ -203,7 +159,7 @@ export class SyncClient {
         await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
             await this.pause();
-            this.serverConfig.reset();
+            this.service.resetConfig();
             this.cursorTracker.reset();
             await this.resume();
         });
@@ -211,37 +167,20 @@ export class SyncClient {
 
     public async setSettings(change: Partial<SyncSettings>): Promise<void> {
         const update = structuredClone(change);
-
         const notification = await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
-            const old = this.settingsStore.getSettings();
-            const next = { ...old, ...update };
-            if (
-                getVaultKey(next) !== getVaultKey(old) &&
-                (!isSyncStateEmpty(this.store.state) ||
-                    this.store.hasPendingEvents)
-            ) {
-                throw new Error(
-                    "Changing vaults requires a separate state store and client; existing sync state must not be reset"
-                );
-            }
-
+            let saved: { current: SyncSettings; previous: SyncSettings };
             try {
-                if (this.phase === ClientPhase.Started) {
+                if (
+                    this.phase === ClientPhase.STARTED &&
+                    this.store.settings.isSyncEnabled
+                ) {
                     await this.pause();
                 }
 
-                await this.store.reloadIfUncertain();
-                await this.settingsStore.setSettings(update, false);
-                this.contentCache.resize(next.diffCacheSizeMB * 1024 * 1024);
-                await this.store.bindVault(getVaultKey(next));
+                saved = await this.store.saveSettings(update);
             } catch (error) {
-                this.serverConfig.reset();
-                this.contentCache.resize(
-                    this.settingsStore.getSettings().diffCacheSizeMB *
-                        1024 *
-                        1024
-                );
+                this.service.resetConfig();
                 await this.resume().catch((resumeError: unknown) => {
                     this.logger.error(
                         `Settings recovery could not resume sync: ${String(resumeError)}`
@@ -250,13 +189,11 @@ export class SyncClient {
                 throw error;
             }
 
-            this.serverConfig.reset();
+            this.service.resetConfig();
             await this.resume();
-            return [this.settingsStore.getSettings(), old] as const;
+            return [saved.current, saved.previous] as const;
         });
-        await this.settingsStore.onSettingsChanged.triggerAsync(
-            ...notification
-        );
+        await this.onSettingsChanged.triggerAsync(...notification);
     }
 
     public async setSetting<K extends keyof SyncSettings>(
@@ -266,13 +203,8 @@ export class SyncClient {
         await this.setSettings({ [key]: value });
     }
 
-    public async reloadSettings(): Promise<void> {
-        const stored = await this.persistence.load();
-        await this.setSettings({ ...DEFAULT_SETTINGS, ...stored?.settings });
-    }
-
     public async checkConnection(): Promise<NetworkConnectionStatus> {
-        const result = await this.serverConfig.checkConnection();
+        const result = await this.service.checkConnection();
         return {
             isSuccessful: result.isSuccessful,
             serverMessage: result.message,
@@ -280,25 +212,8 @@ export class SyncClient {
         };
     }
 
-    // Notifications enqueue work. Use waitUntilFinished() to await convergence.
-    public async syncLocallyCreatedFile(path: RelativePath): Promise<void> {
-        this.assertNotDestroyed();
-        if (isInternalPath(path)) {
-            return;
-        }
-
-        this.fileChanges.trigger(path);
-        await this.loop.syncLocallyCreatedFile(path);
-    }
-
-    public async syncLocallyDeletedFile(path: RelativePath): Promise<void> {
-        this.assertNotDestroyed();
-        if (isInternalPath(path)) {
-            return;
-        }
-
-        this.fileChanges.trigger(path);
-        await this.loop.syncLocallyDeletedFile(path);
+    public requestSync(): void {
+        this.syncer.requestSync();
     }
 
     public async syncLocallyUpdatedFile(change: {
@@ -306,40 +221,24 @@ export class SyncClient {
         relativePath: RelativePath;
     }): Promise<void> {
         this.assertNotDestroyed();
-        if (
-            isInternalPath(change.relativePath) ||
-            (change.oldPath !== undefined &&
-                change.oldPath !== "" &&
-                isInternalPath(change.oldPath))
-        ) {
-            return;
-        }
-
-        this.fileChanges.trigger(change.relativePath);
-        await this.loop.syncLocallyUpdatedFile(change);
+        this.syncer.localFileChanged(change.relativePath, change.oldPath);
     }
 
     public async updateLocalCursors(
         cursors: Record<RelativePath, CursorSpan[]>
     ): Promise<void> {
         this.assertNotDestroyed();
-        await this.cursorTracker.sendLocalCursorsToServer(cursors);
+        this.cursorTracker.sendLocalCursorsToServer(cursors);
     }
 
     public getDocumentSyncingStatus(path: RelativePath): DocumentSyncStatus {
         this.assertNotDestroyed();
-        if (!this.settingsStore.getSettings().isSyncEnabled) {
-            return DocumentSyncStatus.SYNCING_IS_DISABLED;
-        }
-
-        return this.loop.isDocumentUpToDate(path)
-            ? DocumentSyncStatus.UP_TO_DATE
-            : DocumentSyncStatus.SYNCING;
+        return this.syncer.getDocumentSyncingStatus(path);
     }
 
     public async waitUntilFinished(): Promise<void> {
         this.assertNotDestroyed();
-        await this.loop.waitUntilFinished();
+        await this.syncer.waitUntilFinished();
     }
 
     public async destroy(): Promise<void> {
@@ -347,14 +246,13 @@ export class SyncClient {
             return this.destroying;
         }
 
-        this.phase = ClientPhase.Destroyed;
+        this.phase = ClientPhase.DESTROYED;
+        const stopped = this.syncer.pause();
         this.service.pause();
-        const stopped = this.loop.stop();
         this.destroying = this.lifecycle.withLock(async () => {
             try {
-                await this.webSocketManager.stop();
+                this.webSocketManager.stop();
                 await stopped;
-                await this.loop.flushLocalEvents();
             } finally {
                 this.cursorTracker.reset();
             }
@@ -363,31 +261,26 @@ export class SyncClient {
     }
 
     private assertNotDestroyed(): void {
-        if (this.phase === ClientPhase.Destroyed) {
+        if (this.phase === ClientPhase.DESTROYED) {
             throw new Error("SyncClient has been destroyed");
         }
     }
 
     private async resume(): Promise<void> {
         if (
-            this.phase !== ClientPhase.Started ||
-            !this.settingsStore.getSettings().isSyncEnabled
+            this.phase === ClientPhase.STARTED &&
+            this.store.settings.isSyncEnabled
         ) {
-            return;
+            this.service.resume();
+            this.syncer.resume();
+            await this.waitUntilFinished();
         }
-
-        await this.store.bindVault(
-            getVaultKey(this.settingsStore.getSettings())
-        );
-        this.service.resume();
-        this.loop.start();
-        await this.loop.waitUntilFinished();
     }
 
     private async pause(): Promise<void> {
-        const stopped = this.loop.stop();
+        const stopped = this.syncer.pause();
         this.service.pause();
-        await this.webSocketManager.stop();
+        this.webSocketManager.stop();
         await stopped;
     }
 }

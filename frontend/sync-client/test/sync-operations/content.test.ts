@@ -1,28 +1,28 @@
-/* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { toHashedSnapshot, type HashedSnapshot } from "../../src/snapshot";
-import { ContentSync, mergeContent } from "../../src/sync-operations/content";
-import { FixedSizeDocumentCache } from "../../src/utils/data-structures/fix-sized-cache";
-import { Settings } from "../../src/persistence/settings";
-import { Logger } from "../../src/tracing/logger";
-import type { SyncService } from "../../src/services/sync-service";
-import type { FileSystemOperations } from "../../src/file-operations/filesystem-operations";
-import type { ServerConfig } from "../../src/services/server-config";
+import {
+    toHashedSnapshot,
+    type HashedSnapshot
+} from "../../src/utils/content-utils";
+import {
+    createUploadPayload,
+    planContentWrite
+} from "../../src/sync-operations/content";
+import { undiff } from "reconcile-text";
 
 const extensions = ["md"];
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
     toHashedSnapshot({ content: new TextEncoder().encode(text) });
 
 describe("content reconciliation without file timestamps", () => {
-    it("hashes snapshots without changing bytes or editor selections", async () => {
+    it("copies bytes into cursor-free hashed snapshots", async () => {
         const original = {
             content: new Uint8Array([0, 255, 13, 10]),
             cursors: []
         };
         const snapshot = await toHashedSnapshot(original);
         assert.deepEqual(snapshot.content, original.content);
-        assert.deepEqual(snapshot.cursors, original.cursors);
+        assert.equal("cursors" in snapshot, false);
         original.content.fill(1);
         assert.deepEqual(snapshot.content, new Uint8Array([0, 255, 13, 10]));
     });
@@ -30,27 +30,27 @@ describe("content reconciliation without file timestamps", () => {
     it("keeps local binary edits when the server content is unchanged", async () => {
         const base = await createSnapshot("\0base");
         const local = await createSnapshot("\0local");
-        const merged = await mergeContent(
+        const merged = await planContentWrite(
             "file.bin",
             base,
             local,
             base,
             extensions
         );
-        assert.deepEqual(merged.content, local.content);
+        assert.equal(merged, undefined);
     });
 
     it("incorporates server binary edits when local content is unchanged", async () => {
         const base = await createSnapshot("\0base");
         const remote = await createSnapshot("\0remote");
-        const merged = await mergeContent(
+        const merged = await planContentWrite(
             "file.bin",
             base,
             base,
             remote,
             extensions
         );
-        assert.deepEqual(merged.content, remote.content);
+        assert.deepEqual(merged?.replacement.content, remote.content);
     });
 
     it("keeps the server on concurrent binary or unmergeable text edits", async () => {
@@ -62,32 +62,32 @@ describe("content reconciliation without file timestamps", () => {
             const base = await createSnapshot(`${prefix}base`);
             const local = await createSnapshot(`${prefix}local`);
             const remote = await createSnapshot(`${prefix}remote`);
-            const merged = await mergeContent(
+            const merged = await planContentWrite(
                 path,
                 base,
                 local,
                 remote,
                 extensions
             );
-            assert.deepEqual(merged.content, remote.content, path);
+            assert.deepEqual(merged?.replacement.content, remote.content, path);
         }
     });
 
     it("keeps the server for differing binary content without a common base", async () => {
         const local = await createSnapshot("\0local");
         const remote = await createSnapshot("\0remote");
-        const merged = await mergeContent(
+        const merged = await planContentWrite(
             "file.bin",
             undefined,
             local,
             remote,
             extensions
         );
-        assert.deepEqual(merged.content, remote.content);
+        assert.deepEqual(merged?.replacement.content, remote.content);
     });
 
     it("still merges independent text edits from both sides", async () => {
-        const merged = await mergeContent(
+        const merged = await planContentWrite(
             "note.md",
             await createSnapshot("First paragraph.\n\nLast paragraph.\n"),
             await createSnapshot(
@@ -99,42 +99,27 @@ describe("content reconciliation without file timestamps", () => {
             extensions
         );
         assert.equal(
-            new TextDecoder().decode(merged.content),
+            new TextDecoder().decode(merged?.replacement.content),
             "Updated first paragraph.\n\nUpdated last paragraph.\n"
         );
     });
 
-    it("builds PushContent::Diff payloads when the base version is cached in FixedSizeDocumentCache", async () => {
-        const cache = new FixedSizeDocumentCache(4096);
-        const contentSync = new ContentSync(
-            new Settings(new Logger(), {}, async () => undefined),
-            {} as SyncService,
-            {} as FileSystemOperations,
-            {
-                getConfig: async () => ({ mergeableFileExtensions: ["md"] })
-            } as unknown as ServerConfig,
-            cache
-        );
-
-        const baseText = `${"alpha\n".repeat(40)}middle\n${"omega\n".repeat(40)}`;
-        const nextText = `${"alpha\n".repeat(40)}changed\n${"omega\n".repeat(40)}`;
-        await contentSync.cacheContent(
-            1,
-            "note.md",
-            new TextEncoder().encode(baseText)
-        );
-        const payload = await contentSync.createUploadPayload(
-            "note.md",
-            1,
-            await createSnapshot(nextText)
+    it("encodes a diff against the supplied base and uses a snapshot when the base is absent", () => {
+        const baseText = "alpha\nmiddle\nomega\n";
+        const nextText = "alpha\nchanged\nomega\n";
+        const encoder = new TextEncoder();
+        const payload = createUploadPayload(
+            encoder.encode(nextText),
+            encoder.encode(baseText)
         );
         assert.equal(payload.type, "Diff");
+        assert.equal(undiff(baseText, payload.value), nextText);
 
-        const binaryPayload = await contentSync.createUploadPayload(
-            "file.bin",
-            1,
-            await createSnapshot("\0binary")
+        const snapshot = createUploadPayload(encoder.encode(nextText));
+        assert.equal(snapshot.type, "Snapshot");
+        assert.equal(
+            Buffer.from(snapshot.value, "base64").toString(),
+            nextText
         );
-        assert.equal(binaryPayload.type, "Snapshot");
     });
 });

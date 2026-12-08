@@ -1,14 +1,17 @@
-/* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MemoryDisk, MemoryPersistence } from "../../../test-support/storage";
-import { ClientStore, createEmptySyncState } from "../../src/persistence/store";
-import type { ServerConfig } from "../../src/services/server-config";
+import { MemoryDisk, MemoryPersistence } from "../test-helpers";
+import {
+    ClientStore,
+    createEmptySyncState,
+    getVaultKey
+} from "../../src/persistence/store";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
-import { toHashedSnapshot } from "../../src/snapshot";
+import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+const defaultKey = getVaultKey(undefined);
 
 describe("applyFilePlan", () => {
     it("persists pendingMerge only for true conflicting 3-way text merges and commits cleanly", async () => {
@@ -27,16 +30,17 @@ describe("applyFilePlan", () => {
         });
         await disk.userWrite("note.md", local.content);
 
-        const initial = createEmptySyncState("test");
-        initial.cursor = 1;
+        const initial = createEmptySyncState(defaultKey);
+        initial.headEventId = 1;
         initial.docs.a = {
             path: "note.md",
             basePath: "note.md",
+            baseVersion: 1,
             observedHash: local.hash,
             baseContent: { version: 1, hash: base.hash }
         };
         const persistence = new MemoryPersistence({ sync: initial });
-        const store = await ClientStore.load(persistence, () => "test");
+        const store = await ClientStore.load(persistence);
 
         const savedPendingMerges: boolean[] = [];
         persistence.boundary = (label): void => {
@@ -49,34 +53,35 @@ describe("applyFilePlan", () => {
         };
 
         const target = store.cloneSync();
-        target.cursor = 2;
+        target.headEventId = 2;
         assert.ok(target.docs.a);
+        target.docs.a.baseVersion = 2;
         target.docs.a.baseContent = { version: 2, hash: remote.hash };
 
+        // The selection has moved since the local snapshot was planned.
+        await disk.write("note.md", {
+            content: local.content,
+            cursors: [{ id: 10, position: local.content.length }]
+        });
         await applyFilePlan(
-            {
-                fs: disk,
-                store,
-                isProtectedFile: () => false,
-                serverConfig: {
-                    getConfig: async () => ({
-                        mergeableFileExtensions: ["md"]
-                    })
-                } as unknown as ServerConfig
-            },
-            {
-                target,
-                writes: {
-                    a: {
+            disk,
+            store,
+            target,
+            new Map([
+                [
+                    "a",
+                    async () => ({
                         expected: local,
                         replacement: merged,
-                        reconciliation: { base, remote }
-                    }
-                },
-                assertRevision: () => undefined
-            }
+                        mergeableText: true
+                    })
+                ]
+            ])
         );
 
+        assert.deepEqual((await disk.read("note.md"))?.cursors, [
+            { id: 10, position: merged.content.length }
+        ]);
         assert.equal(savedPendingMerges[0], true);
         assert.equal(savedPendingMerges.at(-1), false);
         assert.equal(store.state.docs.a?.pendingMerge, undefined);
@@ -95,14 +100,14 @@ describe("applyFilePlan", () => {
             content: bytes("hello\nremote\n")
         });
         await disk.userWrite("note.md", base.content);
-        const initial = createEmptySyncState("test");
+        const initial = createEmptySyncState(defaultKey);
         initial.docs.a = {
             path: "note.md",
             observedHash: base.hash,
             baseContent: { version: 1, hash: base.hash }
         };
         const persistence = new MemoryPersistence({ sync: initial });
-        const store = await ClientStore.load(persistence, () => "test");
+        const store = await ClientStore.load(persistence);
 
         const minimalFs = {
             stat: disk.stat.bind(disk),
@@ -118,98 +123,99 @@ describe("applyFilePlan", () => {
         const target = store.cloneSync();
         assert.ok(target.docs.a);
         target.docs.a.baseContent = { version: 2, hash: remote.hash };
-        await applyFilePlan(
-            {
-                fs: minimalFs,
+        const apply = () =>
+            applyFilePlan(
+                minimalFs,
                 store,
-                isProtectedFile: () => false,
-                serverConfig: {
-                    getConfig: async () => ({
-                        mergeableFileExtensions: ["md"]
-                    })
-                } as unknown as ServerConfig
-            },
-            {
                 target,
-                writes: {
-                    a: {
-                        expected: base,
-                        replacement: remote,
-                        reconciliation: { base, remote }
-                    }
-                },
-                assertRevision: () => undefined
-            }
-        );
+                new Map([
+                    [
+                        "a",
+                        async () => ({
+                            expected: base,
+                            replacement: remote,
+                            mergeableText: true
+                        })
+                    ]
+                ])
+            );
 
+        await disk.userWrite("note.md", bytes("new local edit"));
+        await assert.rejects(apply(), LocalChangesDuringReconciliation);
+        assert.deepEqual(
+            disk.userFiles().get("note.md"),
+            bytes("new local edit")
+        );
+        await disk.userWrite("note.md", base.content);
+        await apply();
         assert.equal(
             new TextDecoder().decode(disk.userFiles().get("note.md")),
             "hello\nremote\n"
         );
     });
 
-    it("commits completed mutations with the old cursor when interrupted by local edits", async () => {
+    it("rejects concurrent edits in Phase 1 before executing deletes or renames", async () => {
         const disk = new MemoryDisk();
         const gone = await toHashedSnapshot({ content: bytes("gone") });
-        const added = await toHashedSnapshot({ content: bytes("created") });
+        const oldNote = await toHashedSnapshot({ content: bytes("old") });
+        const remoteNote = await toHashedSnapshot({
+            content: bytes("remote")
+        });
         await disk.userWrite("delete-me.md", gone.content);
-        const initial = createEmptySyncState("test");
-        initial.cursor = 1;
+        await disk.userWrite("note.md", oldNote.content);
+        const initial = createEmptySyncState(defaultKey);
+        initial.headEventId = 1;
         initial.docs = {
             del: {
                 path: "delete-me.md",
                 observedHash: gone.hash
             },
-            add: {
-                path: "new.md",
-                basePath: "new.md"
+            note: {
+                path: "note.md",
+                basePath: "note.md",
+                baseVersion: 1,
+                observedHash: oldNote.hash,
+                baseContent: { version: 1, hash: oldNote.hash }
             }
         };
         const persistence = new MemoryPersistence({ sync: initial });
-        const store = await ClientStore.load(persistence, () => "test");
+        const store = await ClientStore.load(persistence);
 
-        let interrupted = false;
-        disk.boundary = (label): void => {
-            if (label === "durable:unlink:delete-me.md") {
-                interrupted = true;
+        disk.boundary = async (label): Promise<void> => {
+            if (label === "before:write:note.md") {
+                await disk.userWrite("note.md", bytes("edited concurrently"));
             }
         };
 
         const target = store.cloneSync();
-        target.cursor = 2;
+        target.headEventId = 2;
         Reflect.deleteProperty(target.docs, "del");
         await assert.rejects(
             applyFilePlan(
-                {
-                    fs: disk,
-                    store,
-                    isProtectedFile: () => false,
-                    serverConfig: {
-                        getConfig: async () => ({
-                            mergeableFileExtensions: ["md"]
+                disk,
+                store,
+                target,
+                new Map([
+                    [
+                        "note",
+                        async () => ({
+                            expected: oldNote,
+                            replacement: remoteNote,
+                            mergeableText: true
                         })
-                    } as unknown as ServerConfig
-                },
-                {
-                    target,
-                    writes: {
-                        add: {
-                            replacement: added
-                        }
-                    },
-                    assertRevision: () => {
-                        if (interrupted) {
-                            throw new LocalChangesDuringReconciliation();
-                        }
-                    }
-                }
+                    ]
+                ])
             ),
             LocalChangesDuringReconciliation
         );
 
-        assert.equal(store.state.cursor, 1);
-        assert.equal(store.state.docs.del?.path, undefined);
-        assert.equal(disk.userFiles().has("delete-me.md"), false);
-        assert.equal(disk.userFiles().has("new.md"), false);
+        // Neither metadata nor deletes were touched before Phase 1 rejected the concurrent edit.
+        assert.equal(store.state.headEventId, 1);
+        assert.equal(store.state.docs.del?.path, "delete-me.md");
+        assert.equal(disk.userFiles().has("delete-me.md"), true);
+        assert.deepEqual(
+            disk.userFiles().get("note.md"),
+            bytes("edited concurrently")
+        );
     });
 });

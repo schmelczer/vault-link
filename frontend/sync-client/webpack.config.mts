@@ -1,7 +1,8 @@
-const path = require("path");
-const { merge } = require("webpack-merge");
-const webpack = require("webpack");
-const packageJson = require("./package.json");
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import webpack, { type Configuration } from "webpack";
+import { merge } from "webpack-merge";
+import packageJson from "./package.json" with { type: "json" };
 
 const common = {
     entry: "./src/index.ts",
@@ -13,6 +14,9 @@ const common = {
                     {
                         loader: "ts-loader",
                         options: {
+                            compiler: fileURLToPath(
+                                import.meta.resolve("typescript")
+                            ),
                             configFile: "tsconfig.build.json",
                             onlyCompileBundledFiles: true
                         }
@@ -37,20 +41,20 @@ const common = {
     resolve: {
         extensions: [".ts", ".js"],
         alias: {
-            root: __dirname,
-            src: path.resolve(__dirname, "src")
+            root: import.meta.dirname,
+            src: path.resolve(import.meta.dirname, "src")
         }
     },
     performance: {
         hints: false // it's a library, no need to warn about its size
     }
-};
+} satisfies Configuration;
 
-module.exports = [
-    merge(common, {
+export default [
+    merge<Configuration>(common, {
         target: "web",
         output: {
-            path: path.resolve(__dirname, "dist"),
+            path: path.resolve(import.meta.dirname, "dist"),
             filename: "sync-client.web.js",
             library: {
                 name: "SyncClient",
@@ -60,17 +64,17 @@ module.exports = [
         },
         resolve: {
             fallback: {
-                path: require.resolve("path-browserify"),
+                path: fileURLToPath(import.meta.resolve("path-browserify")),
                 ws: false // Exclude `ws` from the browser bundle
             }
         }
     }),
-    merge(common, {
+    merge<Configuration>(common, {
         target: "node",
         output: {
-            path: path.resolve(__dirname, "dist"),
+            path: path.resolve(import.meta.dirname, "dist"),
             filename: "sync-client.node.js",
-            libraryTarget: "commonjs2"
+            library: { type: "commonjs2" }
         },
         externals: {
             bufferutil: "bufferutil",

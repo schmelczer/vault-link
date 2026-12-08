@@ -1,15 +1,15 @@
-/* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- No filesystem operation is reached before initialization. */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SUPPORTED_API_VERSION } from "../src/consts";
 import { SyncClient } from "../src/sync-client";
-import type { FileSystemOperations } from "../src/file-operations/filesystem-operations";
+import { MemoryDisk } from "./test-helpers";
 import { awaitAll } from "../src/utils/await-all";
 
 test("destroy cancels startup's stalled configuration request", async () => {
     const entered = Promise.withResolvers<AbortSignal>();
     const response = Promise.withResolvers<Response>();
     const client = await SyncClient.create({
-        fs: {} as FileSystemOperations,
+        fs: new MemoryDisk(),
         persistence: {
             load: async () => ({
                 settings: { isSyncEnabled: true, remoteUri: "http://test" }
@@ -17,9 +17,23 @@ test("destroy cancels startup's stalled configuration request", async () => {
             save: async () => undefined
         },
         fetch: async (_, init) => {
-            assert.ok(init?.signal);
-            entered.resolve(init.signal);
-            return response.promise;
+            const signal = init?.signal;
+            assert.ok(signal);
+            entered.resolve(signal);
+            return new Promise<Response>((resolve, reject) => {
+                signal.addEventListener(
+                    "abort",
+                    () => {
+                        reject(
+                            new Error("Request aborted", {
+                                cause: signal.reason
+                            })
+                        );
+                    },
+                    { once: true }
+                );
+                void response.promise.then(resolve, reject);
+            });
         }
     });
     const starting = client.start();
@@ -31,7 +45,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
     } finally {
         response.resolve(
             Response.json({
-                supportedApiVersion: 4,
+                supportedApiVersion: SUPPORTED_API_VERSION,
                 isAuthenticated: true,
                 mergeableFileExtensions: []
             })
@@ -44,7 +58,7 @@ test("destroy during startup metadata work cannot restart the client", async () 
     const saving = Promise.withResolvers<undefined>();
     const release = Promise.withResolvers<undefined>();
     const client = await SyncClient.create({
-        fs: {} as FileSystemOperations,
+        fs: new MemoryDisk(),
         persistence: {
             load: async () => ({
                 settings: {
@@ -62,14 +76,12 @@ test("destroy during startup metadata work cannot restart the client", async () 
         }
     });
 
-    const notification = client.syncLocallyCreatedFile("note.md");
+    const updating = client.setSetting("vaultName", "other");
     await saving.promise;
     const starting = client.start();
-    // Let start acquire the lifecycle lock and begin draining notification saves.
-    await Promise.resolve();
     const destroying = client.destroy();
     release.resolve(undefined);
-    await awaitAll([notification, starting, destroying]);
+    await awaitAll([updating, starting.catch(() => undefined), destroying]);
 
     await assert.rejects(client.start(), /destroyed/u);
 });

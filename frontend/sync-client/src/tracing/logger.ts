@@ -1,5 +1,6 @@
-import { MAX_LOG_MESSAGE_COUNT } from "../consts";
 import { EventListeners } from "../utils/data-structures/event-listeners";
+
+const MAX_LOG_MESSAGE_COUNT = 100_000;
 
 export enum LogLevel {
     DEBUG = "DEBUG",
@@ -24,9 +25,7 @@ export class LogLine {
 }
 
 export class Logger {
-    public readonly onLogEmitted = new EventListeners<
-        (message: LogLine) => unknown
-    >();
+    public readonly onLogEmitted = new EventListeners<[message: LogLine]>();
 
     private readonly messages: LogLine[] = [];
 
@@ -52,11 +51,6 @@ export class Logger {
                 LOG_LEVEL_ORDER[message.level] >=
                 LOG_LEVEL_ORDER[mininumSeverity]
         );
-    }
-
-    public reset(): void {
-        this.messages.length = 0;
-        this.debug("Logger has been reset");
     }
 
     private pushMessage(message: string, level: LogLevel): void {

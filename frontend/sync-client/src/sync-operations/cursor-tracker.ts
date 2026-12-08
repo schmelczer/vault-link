@@ -1,46 +1,45 @@
-import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import type {
     ClientStore,
     DocumentId,
-    RelativePath
+    RelativePath,
+    VaultUpdateId
 } from "../persistence/store";
 import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
 import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
 import type { WebSocketManager } from "../services/websocket-manager";
-import type { MaybeOutdatedClientCursors } from "../types/maybe-outdated-client-cursors";
-import { DocumentUpToDateness } from "../types/document-up-to-dateness";
-import { hash } from "../utils/hash";
-import { Lock } from "../utils/data-structures/locks";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { CURSOR_HEARTBEAT_INTERVAL_MS } from "../consts";
 
-// Lazy collaborative cursor tracker: stays completely idle (zero disk hashes,
-// zero heartbeats) when no local cursors are active and no remote listeners exist.
+export interface MaybeOutdatedClientCursors extends ClientCursors {
+    isOutdated: boolean;
+}
+
+/**
+ * Synchronous, in-memory collaborative cursor tracker.
+ * Stays idle (no timers or work) when no local cursors or remote listeners exist.
+ */
 export class CursorTracker {
     public readonly onRemoteCursorsUpdated = new EventListeners<
-        (cursors: MaybeOutdatedClientCursors[]) => unknown
+        [cursors: MaybeOutdatedClientCursors[]]
     >();
 
-    private readonly updateLock = new Lock();
-    private sessionRevision = 0;
-
-    private knownRemoteCursors: (ClientCursors & {
-        upToDateness: DocumentUpToDateness;
-    })[] = [];
-
-    private lastCursorInput = "[]";
+    private latestRemoteCursors: ClientCursors[] = [];
     private lastCursorMessage = "[]";
     private localCursors: Record<RelativePath, CursorSpan[]> = {};
-    private localCursorDocuments: Record<RelativePath, DocumentId> = {};
-    private cursorTimer?: ReturnType<typeof setInterval>;
-    private readonly sendLock = new Lock();
+    private cursorTimer: ReturnType<typeof setInterval> | undefined;
 
     public constructor(
         private readonly store: Pick<ClientStore, "state" | "findDocumentId">,
-        private readonly webSocketManager: WebSocketManager,
-        private readonly fs: Pick<FileSystemOperations, "read">,
-        fileChanges: EventListeners<(path: RelativePath) => unknown>
+        private readonly webSocketManager: Pick<
+            WebSocketManager,
+            | "isWebSocketConnected"
+            | "onWebSocketStatusChanged"
+            | "onRemoteCursorsUpdateReceived"
+            | "updateLocalCursors"
+        >,
+        private readonly isPathDirty: (path: RelativePath) => boolean = () =>
+            false
     ) {
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
             if (!connected) {
@@ -50,103 +49,26 @@ export class CursorTracker {
 
             this.resetSession();
             if (this.hasLocalCursors()) {
-                this.startHeartbeat();
+                this.startHeartbeat(true);
             }
         });
 
         this.webSocketManager.onRemoteCursorsUpdateReceived.add(
-            async (clientCursors) => {
+            (clientCursors) => {
                 if (this.onRemoteCursorsUpdated.count === 0) {
                     return;
                 }
 
-                const { sessionRevision } = this;
-                await this.updateLock.withLock(async () => {
-                    if (sessionRevision !== this.sessionRevision) {
-                        return;
-                    }
-
-                    const allIds = new Set(
-                        clientCursors.map((c) => c.deviceId)
-                    );
-                    const updatedKnownRemoteCursors =
-                        this.knownRemoteCursors.filter((c) =>
-                            allIds.has(c.deviceId)
-                        );
-
-                    for (const cursor of clientCursors) {
-                        updatedKnownRemoteCursors.push({
-                            ...cursor,
-                            upToDateness:
-                                await this.getDocumentsUpToDateness(cursor)
-                        });
-                    }
-
-                    if (sessionRevision !== this.sessionRevision) {
-                        return;
-                    }
-
-                    this.knownRemoteCursors = updatedKnownRemoteCursors;
-                    this.onRemoteCursorsUpdated.trigger(
-                        this.getRelevantAndPruneKnownClientCursors()
-                    );
-                });
+                this.latestRemoteCursors = clientCursors;
+                this.emitVisibleRemoteCursors();
             }
         );
-
-        fileChanges.add(async (relativePath) => {
-            if (
-                !this.hasLocalCursors() &&
-                this.onRemoteCursorsUpdated.count === 0
-            ) {
-                return;
-            }
-
-            const { sessionRevision } = this;
-            if (this.hasLocalCursors()) {
-                await this.publishLocalCursors(true);
-            }
-
-            if (this.onRemoteCursorsUpdated.count === 0) {
-                return;
-            }
-
-            const cursors = await this.updateLock.withLock(async () => {
-                if (sessionRevision !== this.sessionRevision) {
-                    return [];
-                }
-
-                for (const clientCursor of this.knownRemoteCursors) {
-                    if (
-                        clientCursor.documentsWithCursors.some(
-                            (document) =>
-                                document.relativePath === relativePath ||
-                                this.store.state.docs[document.documentId]
-                                    ?.path === relativePath
-                        )
-                    ) {
-                        clientCursor.upToDateness =
-                            await this.getDocumentsUpToDateness(clientCursor);
-                    }
-                }
-
-                return sessionRevision === this.sessionRevision
-                    ? this.getRelevantAndPruneKnownClientCursors()
-                    : [];
-            });
-
-            if (sessionRevision === this.sessionRevision) {
-                this.onRemoteCursorsUpdated.trigger(cursors);
-            }
-        });
     }
 
-    // Publish changed editor selections; heartbeats refresh active selections only.
-    public async sendLocalCursorsToServer(
+    public sendLocalCursorsToServer(
         documentToCursors: Record<RelativePath, CursorSpan[]>
-    ): Promise<void> {
+    ): void {
         this.localCursors = structuredClone(documentToCursors);
-        this.localCursorDocuments = {};
         if (this.hasLocalCursors()) {
             if (
                 this.webSocketManager.isWebSocketConnected &&
@@ -159,12 +81,28 @@ export class CursorTracker {
             this.cursorTimer = undefined;
         }
 
-        await this.publishLocalCursors(false);
+        this.publishLocalCursors(false);
+    }
+
+    public refresh(): void {
+        if (
+            this.hasLocalCursors() &&
+            this.webSocketManager.isWebSocketConnected
+        ) {
+            this.publishLocalCursors(true);
+        }
+
+        if (
+            this.onRemoteCursorsUpdated.count > 0 &&
+            this.latestRemoteCursors.length > 0
+        ) {
+            this.emitVisibleRemoteCursors();
+        }
     }
 
     public reset(): void {
         this.resetSession();
-        this.knownRemoteCursors = [];
+        this.latestRemoteCursors = [];
         this.onRemoteCursorsUpdated.trigger([]);
     }
 
@@ -172,127 +110,109 @@ export class CursorTracker {
         return Object.keys(this.localCursors).length > 0;
     }
 
-    private startHeartbeat(publishImmediately = true): void {
+    private resetSession(): void {
         clearInterval(this.cursorTimer);
-        const refresh = (): void => {
+        this.cursorTimer = undefined;
+        this.lastCursorMessage = "[]";
+    }
+
+    private startHeartbeat(publishImmediately: boolean): void {
+        clearInterval(this.cursorTimer);
+        const tick = (): void => {
             if (!this.hasLocalCursors()) {
                 clearInterval(this.cursorTimer);
                 this.cursorTimer = undefined;
                 return;
             }
 
-            void this.publishLocalCursors(true).catch(() => {
-                // A concurrent move/deletion can invalidate an editor view;
-                // the next notification or heartbeat retries the snapshot.
-            });
+            this.publishLocalCursors(true);
         };
 
         if (publishImmediately) {
-            refresh();
+            tick();
         }
 
-        this.cursorTimer = setInterval(refresh, CURSOR_HEARTBEAT_INTERVAL_MS);
+        this.cursorTimer = setInterval(tick, CURSOR_HEARTBEAT_INTERVAL_MS);
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
         this.cursorTimer.unref?.();
     }
 
-    private async publishLocalCursors(force: boolean): Promise<void> {
-        const { sessionRevision } = this;
-        await this.sendLock.withLock(async () => {
-            if (sessionRevision !== this.sessionRevision) {
-                return;
-            }
-
-            const documentsWithCursors: DocumentWithCursors[] = [];
-
-            for (const [editorPath, cursors] of Object.entries(
-                this.localCursors
-            )) {
-                const id =
-                    this.localCursorDocuments[editorPath] ??
-                    this.store.findDocumentId(editorPath);
-                if (id === undefined) {
-                    continue;
-                }
-
-                this.localCursorDocuments[editorPath] = id;
-                const doc = this.store.state.docs[id];
-                const relativePath = doc?.path;
-                const base = doc?.baseContent;
-                if (relativePath === undefined || base === undefined) {
-                    continue;
-                }
-
-                documentsWithCursors.push({
-                    relativePath,
-                    documentId: id,
-                    vaultUpdateId: base.version,
-                    cursors: cursors.map(({ start, end }) => ({
-                        start: Math.min(start, end),
-                        end: Math.max(start, end)
-                    }))
-                });
-            }
-
-            const input = JSON.stringify(documentsWithCursors);
-            if (!force && this.lastCursorInput === input) {
-                return;
-            }
-
-            this.lastCursorInput = input;
-
-            for (const doc of documentsWithCursors) {
-                if (!(await this.matchesLocalVersion(doc))) {
-                    doc.vaultUpdateId = null;
-                }
-            }
-
-            if (sessionRevision !== this.sessionRevision) {
-                return;
-            }
-
-            const message = JSON.stringify(documentsWithCursors);
-            if (!force && this.lastCursorMessage === message) {
-                return;
-            }
-
-            this.lastCursorMessage = message;
-
-            this.webSocketManager.updateLocalCursors({ documentsWithCursors });
-        });
-    }
-
-    private resetSession(): void {
-        this.sessionRevision++;
-        clearInterval(this.cursorTimer);
-        this.cursorTimer = undefined;
-        this.lastCursorInput = "[]";
-        this.lastCursorMessage = "[]";
-    }
-
-    private getRelevantAndPruneKnownClientCursors(): MaybeOutdatedClientCursors[] {
-        const result: MaybeOutdatedClientCursors[] = [];
-        const included = new Set<string>();
-
-        const retainedCursors = [];
-        const retainedFuture = new Set<string>();
-        for (const clientCursors of [...this.knownRemoteCursors].reverse()) {
-            if (clientCursors.upToDateness === DocumentUpToDateness.Later) {
-                if (!retainedFuture.has(clientCursors.deviceId)) {
-                    retainedCursors.unshift(clientCursors);
-                    retainedFuture.add(clientCursors.deviceId);
-                }
-
+    private publishLocalCursors(force: boolean): void {
+        const documentsWithCursors: DocumentWithCursors[] = [];
+        for (const [path, cursors] of Object.entries(this.localCursors)) {
+            const id = this.store.findDocumentId(path);
+            if (id === undefined) {
                 continue;
             }
 
-            if (included.has(clientCursors.deviceId)) {
+            const doc = this.store.state.docs[id];
+            const relativePath = doc?.path;
+            const base = doc?.baseContent;
+            if (relativePath === undefined || base === undefined) {
                 continue;
             }
 
-            result.push({
-                ...clientCursors,
-                documentsWithCursors: clientCursors.documentsWithCursors.map(
+            documentsWithCursors.push({
+                relativePath,
+                documentId: id,
+                vaultUpdateId: this.isCleanAtVersion(id, base.version)
+                    ? base.version
+                    : null,
+                cursors: cursors.map(({ start, end }) => ({
+                    start: Math.min(start, end),
+                    end: Math.max(start, end)
+                }))
+            });
+        }
+
+        const message = JSON.stringify(documentsWithCursors);
+        if (!force && this.lastCursorMessage === message) {
+            return;
+        }
+
+        this.lastCursorMessage = message;
+        this.webSocketManager.updateLocalCursors({ documentsWithCursors });
+    }
+
+    private emitVisibleRemoteCursors(): void {
+        const visible: MaybeOutdatedClientCursors[] = [];
+        for (const client of this.latestRemoteCursors) {
+            let isAhead = false;
+            let isOutdated = false;
+            for (const document of client.documentsWithCursors) {
+                if (document.vaultUpdateId === null) {
+                    isOutdated = true;
+                    continue;
+                }
+
+                const doc = this.store.state.docs[document.documentId];
+                const version = doc?.baseContent?.version ?? 0;
+                if (
+                    doc?.path === undefined ||
+                    version < document.vaultUpdateId
+                ) {
+                    isAhead = true;
+                    break;
+                }
+
+                if (
+                    version > document.vaultUpdateId ||
+                    !this.isCleanAtVersion(
+                        document.documentId,
+                        document.vaultUpdateId
+                    )
+                ) {
+                    isOutdated = true;
+                }
+            }
+
+            if (isAhead) {
+                continue;
+            }
+
+            visible.push({
+                ...client,
+                documentsWithCursors: client.documentsWithCursors.map(
                     (document) => ({
                         ...document,
                         relativePath:
@@ -300,83 +220,23 @@ export class CursorTracker {
                             document.relativePath
                     })
                 ),
-                isOutdated:
-                    clientCursors.upToDateness === DocumentUpToDateness.Prior
+                isOutdated
             });
-
-            included.add(clientCursors.deviceId);
-            retainedCursors.unshift(clientCursors);
         }
 
-        this.knownRemoteCursors = retainedCursors;
-        return result;
+        this.onRemoteCursorsUpdated.trigger(visible);
     }
 
-    private async getDocumentsUpToDateness(
-        clientCursor: ClientCursors
-    ): Promise<DocumentUpToDateness> {
-        let result = DocumentUpToDateness.UpToDate;
-        for (const document of clientCursor.documentsWithCursors) {
-            const status = await this.getDocumentUpToDateness(document);
-            if (status === DocumentUpToDateness.Later) {
-                return status;
-            }
-
-            if (status === DocumentUpToDateness.Prior) {
-                result = status;
-            }
-        }
-
-        return result;
-    }
-
-    private async getDocumentUpToDateness(
-        document: DocumentWithCursors
-    ): Promise<DocumentUpToDateness> {
-        if (document.vaultUpdateId === null) {
-            return DocumentUpToDateness.Prior;
-        }
-
-        const doc = this.store.state.docs[document.documentId];
-        if (doc?.path === undefined) {
-            return DocumentUpToDateness.Later;
-        }
-
-        const version = doc.baseContent?.version ?? 0;
-        if (version < document.vaultUpdateId) {
-            return DocumentUpToDateness.Later;
-        }
-
-        if (version > document.vaultUpdateId) {
-            return DocumentUpToDateness.Prior;
-        }
-
-        return (await this.matchesLocalVersion({
-            ...document,
-            relativePath: doc.path
-        }))
-            ? DocumentUpToDateness.UpToDate
-            : DocumentUpToDateness.Prior;
-    }
-
-    private async matchesLocalVersion({
-        documentId,
-        relativePath,
-        vaultUpdateId
-    }: DocumentWithCursors): Promise<boolean> {
-        const snapshot = await this.fs
-            .read(relativePath)
-            .catch(() => undefined);
-        if (!snapshot) {
-            return false;
-        }
-
-        const digest = await hash(snapshot.content);
+    private isCleanAtVersion(
+        documentId: DocumentId,
+        version: VaultUpdateId
+    ): boolean {
         const doc = this.store.state.docs[documentId];
         return (
-            doc?.baseContent?.version === vaultUpdateId &&
-            doc.path === relativePath &&
-            doc.baseContent.hash === digest
+            doc?.path !== undefined &&
+            doc.baseContent?.version === version &&
+            doc.observedHash === doc.baseContent.hash &&
+            !this.isPathDirty(doc.path)
         );
     }
 }

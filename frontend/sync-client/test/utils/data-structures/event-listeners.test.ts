@@ -5,7 +5,7 @@ import { EventListeners } from "../../../src/utils/data-structures/event-listene
 describe("EventListeners", () => {
     it("isolates throwing and rejecting observers and still notifies later listeners", async () => {
         const failures: unknown[] = [];
-        const listeners = new EventListeners<() => unknown>((error) =>
+        const listeners = new EventListeners<[]>((error) =>
             failures.push(error)
         );
         const syncError = new Error("sync observer");
@@ -28,7 +28,7 @@ describe("EventListeners", () => {
         assert.deepEqual(failures, [syncError, asyncError]);
     });
     it("should add & remove listeners", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -42,7 +42,7 @@ describe("EventListeners", () => {
     });
 
     it("should remove listeners using unsubscribe function", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -53,7 +53,7 @@ describe("EventListeners", () => {
     });
 
     it("should return false when removing non-existent listener", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -63,7 +63,7 @@ describe("EventListeners", () => {
     });
 
     it("should handle multiple listeners", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener1 = (): void => {};
 
@@ -85,7 +85,7 @@ describe("EventListeners", () => {
     });
 
     it("should trigger all listeners synchronously", () => {
-        const listeners = new EventListeners<(value: string) => void>();
+        const listeners = new EventListeners<[value: string]>();
         const calls: string[] = [];
 
         listeners.add((value) => calls.push(`listener1-${value}`));
@@ -98,7 +98,7 @@ describe("EventListeners", () => {
 
     it("should trigger listeners with multiple arguments", () => {
         const listeners = new EventListeners<
-            (a: number, b: string, c: boolean) => void
+            [a: number, b: string, c: boolean]
         >();
         const calls: [number, string, boolean][] = [];
 
@@ -109,7 +109,7 @@ describe("EventListeners", () => {
     });
 
     it("should not trigger removed listeners", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         let count1 = 0;
         let count2 = 0;
 
@@ -132,9 +132,7 @@ describe("EventListeners", () => {
     });
 
     it("should trigger all listeners and await promises", async () => {
-        const listeners = new EventListeners<
-            (value: string) => Promise<void> | void
-        >();
+        const listeners = new EventListeners<[value: string]>();
         const results: string[] = [];
 
         listeners.add(async (value) => {
@@ -160,7 +158,7 @@ describe("EventListeners", () => {
     });
 
     it("awaits every async listener even when another listener throws synchronously", async () => {
-        const listeners = new EventListeners<() => unknown>();
+        const listeners = new EventListeners<[]>();
         const release = Promise.withResolvers<undefined>();
         const error = new Error("observer failed");
         let completed = false;
@@ -191,7 +189,7 @@ describe("EventListeners", () => {
     });
 
     it("should not trigger cleared listeners", () => {
-        const listeners = new EventListeners<() => void>();
+        const listeners = new EventListeners<[]>();
         let called = false;
         const listener = (): void => {
             called = true;

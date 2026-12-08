@@ -1,12 +1,9 @@
-import { removeFromArray } from "../remove-from-array";
 import { awaitAll } from "../await-all";
 
-/**
- * A utility class for managing event listeners with type-safe add/remove operations.
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export class EventListeners<TListener extends (...args: any[]) => any> {
-    private readonly listeners: TListener[] = [];
+type Listener<Args extends unknown[]> = (...args: Args) => unknown;
+
+export class EventListeners<Args extends unknown[]> {
+    private readonly listeners = new Set<Listener<Args>>();
 
     public constructor(
         private readonly onError: (error: unknown) => void = (error) => {
@@ -15,38 +12,19 @@ export class EventListeners<TListener extends (...args: any[]) => any> {
     ) {}
 
     public get count(): number {
-        return this.listeners.length;
+        return this.listeners.size;
     }
 
-    /**
-     * Adds a new listener to the collection.
-     *
-     * @param listener The listener callback to add
-     * @returns An unsubscribe function that removes this listener when called
-     */
-    public add(listener: TListener): () => void {
-        this.listeners.push(listener);
+    public add(listener: Listener<Args>): () => void {
+        this.listeners.add(listener);
         return () => this.remove(listener);
     }
 
-    /**
-     * Removes a listener from the collection.
-     *
-     * @param listener The listener callback to remove
-     * @returns true if the listener was found and removed, false otherwise
-     */
-    public remove(listener: TListener): boolean {
-        return removeFromArray(this.listeners, listener);
+    public remove(listener: Listener<Args>): boolean {
+        return this.listeners.delete(listener);
     }
 
-    /**
-     * Triggers all listeners synchronously with the provided arguments.
-     * Observer failures are reported without interrupting delivery or background
-     * work. Returned promises are observed; use triggerAsync() to await them.
-     *
-     * @param args The arguments to pass to each listener
-     */
-    public trigger(...args: Parameters<TListener>): void {
+    public trigger(...args: Args): void {
         for (const listener of [...this.listeners]) {
             try {
                 void Promise.resolve(listener(...args)).catch(
@@ -60,14 +38,7 @@ export class EventListeners<TListener extends (...args: any[]) => any> {
         }
     }
 
-    /**
-     * Triggers all listeners and awaits any promises they return.
-     * Synchronous listeners are called immediately, and any async listeners
-     * are awaited in parallel.
-     *
-     * @param args The arguments to pass to each listener
-     */
-    public async triggerAsync(...args: Parameters<TListener>): Promise<void> {
+    public async triggerAsync(...args: Args): Promise<void> {
         await awaitAll(
             [...this.listeners].map(async (listener) => {
                 await listener(...args);
@@ -76,7 +47,7 @@ export class EventListeners<TListener extends (...args: any[]) => any> {
     }
 
     public clear(): void {
-        this.listeners.length = 0;
+        this.listeners.clear();
     }
 
     private reportFailure(error: unknown): void {
