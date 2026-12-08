@@ -1,60 +1,65 @@
+import { writeFile } from "node:fs/promises"
+import { join } from "node:path"
 import { defineConfig } from "vitepress"
+
+const repository = "https://git.schmelczer.dev/andras/vault-link"
+const revision = process.env.FORGEJO_SHA || process.env.GITHUB_SHA
+const source = revision ? `${repository}/src/commit/${revision}` : repository
+
+// Keep published bookmarks working without indexing duplicate pages.
+const redirects = {
+    "guide/getting-started": "server-setup.html",
+    "guide/what-is-vaultlink": "../",
+    "guide/alternatives": "../",
+    "guide/limitations": "../architecture/#when-two-devices-edit-the-same-file",
+    "config/authentication": "server.html#give-someone-access",
+    "config/advanced": "server.html#common-settings",
+    "architecture/data-flow": "./#how-a-rename-reaches-another-device",
+    "architecture/sync-algorithm": "./#when-two-devices-edit-the-same-file",
+    "architecture/sync-client": "./",
+    README: "./"
+}
 
 export default defineConfig({
     title: "VaultLink",
-    description: "Self-hosted real-time synchronisation for Obsidian",
+    description: "Set up a self-hosted VaultLink server and sync your Obsidian vault or a local folder.",
     base: "/vault-link/",
+    srcExclude: ["README.md"],
     themeConfig: {
         logo: "/logo.svg",
         nav: [
-            { text: "Home", link: "/" },
-            { text: "Guide", link: "/guide/getting-started" },
+            { text: "Setup", link: "/guide/server-setup", activeMatch: "^/guide/" },
             { text: "Architecture", link: "/architecture/" },
-            { text: "GitHub", link: "https://github.com/schmelczer/vault-link" }
+            { text: "Source", link: source }
         ],
         sidebar: [
             {
-                text: "Introduction",
-                items: [
-                    { text: "What is VaultLink?", link: "/guide/what-is-vaultlink" },
-                    { text: "Getting Started", link: "/guide/getting-started" },
-                    { text: "Limitations", link: "/guide/limitations" },
-                    { text: "Comparison with Alternatives", link: "/guide/alternatives" }
-                ]
-            },
-            {
                 text: "Setup",
                 items: [
-                    { text: "Server Setup", link: "/guide/server-setup" },
-                    { text: "Obsidian Plugin", link: "/guide/obsidian-plugin" },
-                    { text: "CLI Client", link: "/guide/cli-client" }
+                    { text: "Run the server", link: "/guide/server-setup" },
+                    { text: "Connect Obsidian", link: "/guide/obsidian-plugin" },
+                    { text: "Sync a folder with the CLI", link: "/guide/cli-client" }
                 ]
             },
             {
-                text: "Configuration",
+                text: "Reference",
                 items: [
-                    { text: "Server Configuration", link: "/config/server" },
-                    { text: "Authentication", link: "/config/authentication" },
-                    { text: "Advanced Options", link: "/config/advanced" }
-                ]
-            },
-            {
-                text: "Architecture",
-                items: [
-                    { text: "Overview", link: "/architecture/" },
-                    { text: "Sync Algorithm", link: "/architecture/sync-algorithm" },
-                    { text: "Data Flow", link: "/architecture/data-flow" }
+                    { text: "Server configuration", link: "/config/server" },
+                    { text: "Architecture", link: "/architecture/" }
                 ]
             }
         ],
-        socialLinks: [{ icon: "github", link: "https://github.com/schmelczer/vault-link" }],
-        footer: {
-            message: "Released under the MIT License.",
-            copyright: "Copyright © 2024-present Andras Schmelczer"
-        },
-        search: {
-            provider: "local"
-        }
+        search: { provider: "local" }
     },
-    head: [["link", { rel: "icon", type: "image/svg+xml", href: "/vault-link/logo.svg" }]]
+    head: [["link", { rel: "icon", type: "image/svg+xml", href: "/vault-link/logo.svg" }]],
+    async buildEnd({ outDir }) {
+        await Promise.all(
+            Object.entries(redirects).map(([from, to]) =>
+                writeFile(
+                    join(outDir, from + ".html"),
+                    `<!doctype html><html lang="en"><meta charset="utf-8"><title>Page moved · VaultLink</title><meta name="robots" content="noindex"><meta http-equiv="refresh" content="0;url=${to}"><a href="${to}">Continue to the VaultLink documentation</a></html>\n`
+                )
+            )
+        )
+    }
 })

@@ -1,0 +1,206 @@
+/* Diagram labels wrap at the reader's font size. */
+.vp-doc .arch-figure {
+    --arch-ink: var(--vp-c-brand-1);
+    --arch-tint: var(--vp-c-brand-soft);
+    margin: 24px 0;
+    font-size: 14px;
+    line-height: 1.5;
+}
+
+.arch-figure .arch-server,
+.vp-doc .arch-schema {
+    --arch-ink: var(--vp-c-green-1);
+    --arch-tint: var(--vp-c-green-soft);
+}
+
+.arch-pair {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.arch-layer,
+.arch-record {
+    padding: 16px;
+    border: 1px solid var(--vp-c-divider);
+    border-radius: 12px;
+    background: var(--vp-c-bg-soft);
+}
+
+.arch-label {
+    margin-bottom: 8px;
+    color: var(--arch-ink);
+    font-size: 12px;
+    font-weight: 650;
+}
+
+.arch-node {
+    padding: 10px 12px;
+    border: 1px solid var(--vp-c-divider);
+    border-radius: 7px;
+    background: var(--vp-c-bg);
+}
+
+.arch-figure strong,
+.arch-figure span {
+    display: block;
+}
+
+.arch-figure span,
+.arch-figure figcaption {
+    color: var(--vp-c-text-2);
+}
+
+.arch-fork {
+    position: relative;
+    width: 50%;
+    height: 11px;
+    margin: 0 auto 9px;
+    border: solid var(--vp-c-text-3);
+    border-width: 0 1px 1px;
+}
+
+.arch-fork::after {
+    position: absolute;
+    top: 100%;
+    left: 50%;
+    height: 10px;
+    border-left: 1px solid var(--vp-c-text-3);
+    content: "";
+}
+
+.arch-core,
+.arch-live {
+    background: var(--arch-tint);
+    text-align: center;
+}
+
+.arch-wire {
+    padding: 12px 16px;
+}
+
+.arch-wire > div {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.arch-wire b,
+.arch-keys b {
+    color: var(--vp-c-text-2);
+    font-size: 22px;
+    line-height: 1;
+}
+
+.arch-wire strong {
+    color: var(--vp-c-text-1);
+}
+
+.arch-keys {
+    text-align: center;
+    padding: 12px 0 2px;
+}
+
+.arch-schema .arch-record > strong {
+    font-family: var(--vp-font-family-mono);
+    font-size: 1em;
+}
+
+.arch-schema code {
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.arch-figure figcaption {
+    margin-top: 10px;
+}
+
+.arch-actors {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    text-align: center;
+}
+
+.arch-actors strong {
+    width: 66px;
+    padding: 5px 0;
+    border-radius: 6px;
+    color: var(--arch-ink);
+    background: var(--arch-tint);
+}
+
+.vp-doc .arch-trace {
+    margin: 0 32px;
+    padding: 8px 0 12px;
+    list-style: none;
+    border-inline: 1px dashed var(--vp-c-divider);
+    background: linear-gradient(var(--vp-c-divider), var(--vp-c-divider)) center / 1px 100% no-repeat;
+}
+
+.vp-doc .arch-trace li {
+    margin: 0;
+    text-align: center;
+}
+
+.arch-trace .arch-hop {
+    position: relative;
+    width: 50%;
+    padding: 8px 5px 5px;
+    border-bottom: 1px solid var(--arch-ink);
+}
+
+.arch-hop::after {
+    position: absolute;
+    right: 0;
+    bottom: -4px;
+    width: 7px;
+    height: 7px;
+    border: solid var(--arch-ink);
+    border-width: 1px 1px 0 0;
+    transform: rotate(45deg);
+    content: "";
+}
+
+.arch-hop.arch-back::after {
+    right: auto;
+    left: 0;
+    transform: rotate(-135deg);
+}
+
+.vp-doc .arch-trace .arch-right {
+    margin-left: 50%;
+}
+
+.vp-doc .arch-trace .arch-commit {
+    width: fit-content;
+    margin: 14px auto 2px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    color: var(--vp-c-green-1);
+    background: var(--vp-c-bg-soft);
+}
+
+.arch-trace code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 540px) {
+    .arch-layer,
+    .arch-record {
+        padding: 12px;
+    }
+
+    .arch-pair {
+        gap: 8px;
+    }
+
+    .arch-wire {
+        padding-inline: 4px;
+    }
+
+    .arch-node {
+        padding: 8px;
+    }
+}

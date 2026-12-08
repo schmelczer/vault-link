@@ -5,6 +5,7 @@
     "ignorePaths": ["node_modules", ".vitepress/dist", ".vitepress/cache", "package-lock.json"],
     "words": [
         "VaultLink",
+        "armv",
         "Obsidian",
         "WebSocket",
         "SQLite",
