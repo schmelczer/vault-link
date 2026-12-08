@@ -1,13 +1,52 @@
 use anyhow::Result;
 
-use super::{
-    AllocatedEvent, Database, EMPTY_STATE_TAG, Transaction, format_state_tag,
-    models::{
-        DocumentId, DocumentVersionWithoutContent, VaultDocument, VaultSnapshot, VaultUpdateId,
-    },
+use super::{AllocatedEvent, Database, EMPTY_STATE_TAG, Transaction, format_state_tag};
+use crate::{
+    ids::{DocumentId, VaultUpdateId},
+    portable_path::{path_sort_key, validate_neighbor},
+    protocol::documents::{DocumentVersionWithoutContent, VaultDocument, VaultSnapshot},
 };
 
+#[derive(Debug)]
+pub enum PathMutationError {
+    Conflict,
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for PathMutationError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
 impl Database {
+    pub async fn check_path_available(
+        tx: &mut Transaction<'_>,
+        path: &str,
+        exclude_document_id: &DocumentId,
+    ) -> Result<String, PathMutationError> {
+        let key = path_sort_key(path);
+        let exclude = exclude_document_id.hyphenated();
+        let neighbors: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM (SELECT path FROM current_documents
+                WHERE path_key < ?1 AND document_id != ?2 ORDER BY path_key DESC LIMIT 1)
+             UNION ALL SELECT path FROM (SELECT path FROM current_documents
+                WHERE path_key >= ?1 AND document_id != ?2 ORDER BY path_key LIMIT 1)",
+        )
+        .bind(&key)
+        .bind(exclude)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        for neighbor in neighbors {
+            if validate_neighbor(path, &neighbor).is_err() {
+                return Err(PathMutationError::Conflict);
+            }
+        }
+
+        Ok(key)
+    }
+
     pub async fn find_event_by_request_id(
         tx: &mut Transaction<'_>,
         request_id: uuid::Uuid,

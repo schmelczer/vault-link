@@ -19,17 +19,16 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
 
 use crate::{
-    app_state::{
-        AppState,
-        database::{
-            Database,
-            models::{DocumentVersionWithoutContent, VaultUpdateId},
-        },
-    },
+    app_state::{AppState, database::Database},
     consts::{DEFAULT_HISTORY_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE},
+    document_update::DocumentUpload,
     errors::SyncServerError,
-    ids::CanonicalUuid,
-    server::{auth::VaultContext, requests::ValidatedPath},
+    ids::{CanonicalUuid, VaultUpdateId},
+    protocol::documents::{DocumentUpdateResponse, DocumentVersionWithoutContent, PutDocument},
+    server::{
+        auth::{DeviceIdHeader, VaultContext},
+        extractors::{ValidatedJson, ValidatedPath},
+    },
 };
 
 #[derive(Deserialize)]
@@ -66,6 +65,30 @@ impl Stream for PermitBytesStream {
         let len = self.bytes.len().min(CHUNK_SIZE);
         Poll::Ready(Some(Ok(self.bytes.split_to(len))))
     }
+}
+
+#[axum::debug_handler]
+pub async fn put_document(
+    Extension(ctx): Extension<VaultContext>,
+    ValidatedPath(DocumentParam {
+        document_id: CanonicalUuid(document_id),
+    }): ValidatedPath<DocumentParam>,
+    DeviceIdHeader(device_id): DeviceIdHeader,
+    State(state): State<Arc<AppState>>,
+    upload: DocumentUpload,
+    ValidatedJson(push): ValidatedJson<PutDocument>,
+) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
+    let response = upload
+        .apply(
+            &state,
+            ctx.vault_id,
+            document_id,
+            ctx.user_id,
+            device_id,
+            push,
+        )
+        .await?;
+    Ok(Json(response))
 }
 
 #[axum::debug_handler]

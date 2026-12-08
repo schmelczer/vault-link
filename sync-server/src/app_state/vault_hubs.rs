@@ -3,53 +3,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
-    app_state::database::models::{DeviceId, DocumentId, VaultUpdateId},
-    ids::{UserId, VaultId},
+    ids::{DeviceId, UserId, VaultId, VaultUpdateId},
+    protocol::websocket::{ClientCursors, CursorPositionFromServer, DocumentWithCursors},
 };
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DocumentWithCursors {
-    // None when the document is locally dirty; clients still render presence
-    // and interpolate cursors, while the exact offset is provisional.
-    #[cfg_attr(test, ts(as = "Option<f64>"))]
-    pub vault_update_id: Option<VaultUpdateId>,
-
-    #[serde(deserialize_with = "crate::ids::deserialize_uuid")]
-    pub document_id: DocumentId,
-    pub relative_path: String,
-    pub cursors: Vec<CursorSpan>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CursorSpan {
-    pub start: u64,
-    pub end: u64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct ClientCursors {
-    pub user_name: UserId,
-    pub device_id: DeviceId,
-    pub documents_with_cursors: Vec<DocumentWithCursors>,
-}
-
-#[derive(Serialize, Clone, Debug, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "camelCase")]
-pub struct CursorPositionFromServer {
-    pub clients: Vec<Arc<ClientCursors>>,
-}
 
 #[derive(Debug, Clone)]
 pub struct CursorBroadcast {
@@ -470,56 +430,6 @@ mod tests {
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.origin_session, None);
         assert_eq!(update.positions.clients, []);
-    }
-
-    #[test]
-    fn document_with_cursors_uses_camel_case_wire_fields() {
-        let document_id = Uuid::nil();
-        let document = DocumentWithCursors {
-            vault_update_id: Some(7),
-            document_id,
-            relative_path: "note.md".to_owned(),
-            cursors: vec![CursorSpan { start: 1, end: 3 }],
-        };
-
-        let serialized = serde_json::to_value(&document).unwrap();
-        assert_eq!(
-            serialized,
-            serde_json::json!({
-                "vaultUpdateId": 7,
-                "documentId": document_id,
-                "relativePath": "note.md",
-                "cursors": [{ "start": 1, "end": 3 }],
-            })
-        );
-
-        let deserialized: DocumentWithCursors = serde_json::from_value(serialized).unwrap();
-        assert_eq!(deserialized, document);
-
-        let snake_case = serde_json::json!({
-            "vault_update_id": 7,
-            "document_id": document_id,
-            "relative_path": "note.md",
-            "cursors": [],
-        });
-        assert!(serde_json::from_value::<DocumentWithCursors>(snake_case).is_err());
-
-        let extra_doc_field = serde_json::json!({
-            "vaultUpdateId": 7,
-            "documentId": document_id,
-            "relativePath": "note.md",
-            "cursors": [],
-            "extra": true,
-        });
-        assert!(serde_json::from_value::<DocumentWithCursors>(extra_doc_field).is_err());
-
-        let extra_span_field = serde_json::json!({
-            "vaultUpdateId": 7,
-            "documentId": document_id,
-            "relativePath": "note.md",
-            "cursors": [{ "start": 1, "end": 2, "extra": 3 }],
-        });
-        assert!(serde_json::from_value::<DocumentWithCursors>(extra_span_field).is_err());
     }
 
     #[test]

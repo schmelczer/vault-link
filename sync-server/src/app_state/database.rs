@@ -16,17 +16,17 @@ pub mod models;
 mod mutations;
 mod queries;
 
-pub use mutations::PathMutationError;
+pub use queries::PathMutationError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocatedEvent {
-    pub event_id: models::VaultUpdateId,
+    pub event_id: VaultUpdateId,
     pub state_tag: String,
 }
 
 pub const EMPTY_STATE_TAG: &str = "0:empty";
 
-pub fn format_state_tag(event_id: models::VaultUpdateId, token: &str) -> String {
+pub fn format_state_tag(event_id: VaultUpdateId, token: &str) -> String {
     format!("{event_id}:{token}")
 }
 
@@ -36,7 +36,7 @@ mod tests;
 use crate::{
     config::DatabaseConfig,
     consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT},
-    ids::VaultId,
+    ids::{VaultId, VaultUpdateId},
 };
 
 const VAULT_DATABASE_DIRECTORY: &str = "vaults";

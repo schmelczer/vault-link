@@ -1,8 +1,6 @@
 pub mod auth;
 mod endpoints;
-pub(crate) mod portable_path;
-mod requests;
-pub(crate) mod responses;
+mod extractors;
 
 #[cfg(test)]
 mod tests;
@@ -122,7 +120,7 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}",
-            put(endpoints::put_file_content::put_document),
+            put(endpoints::documents::put_document),
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}/history",

@@ -13,10 +13,8 @@ use crate::{
     consts::SUPPORTED_API_VERSION,
     errors::SyncServerError,
     ids::VaultId,
-    server::{
-        auth::{VaultContext, authenticate_user, extract_bearer_token},
-        responses::ServerConfigResponse,
-    },
+    protocol::ServerConfigResponse,
+    server::auth::{VaultContext, authenticate_user, extract_bearer_token},
 };
 
 #[axum::debug_handler]

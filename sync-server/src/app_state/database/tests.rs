@@ -1,6 +1,9 @@
 use super::*;
-use crate::{ids::UserId, server::portable_path::manifest_sort_key};
-use models::{DocumentId, StoredDocumentVersion};
+use crate::{
+    ids::{DocumentId, UserId},
+    portable_path::path_sort_key,
+};
+use models::StoredDocumentVersion;
 
 fn config(directory: &tempfile::TempDir) -> DatabaseConfig {
     DatabaseConfig {
@@ -22,9 +25,7 @@ async fn insert_document(
 ) -> (AllocatedEvent, StoredDocumentVersion) {
     let mut tx = database.create_write_transaction(vault).await.unwrap();
     let request_id = uuid::Uuid::new_v4();
-    let event = Database::allocate_event(&mut tx, request_id, b"test")
-        .await
-        .unwrap();
+    let event = tx.allocate_event(request_id, b"test").await.unwrap();
     let version = StoredDocumentVersion {
         vault_update_id: event.event_id,
         document_id,
@@ -33,14 +34,11 @@ async fn insert_document(
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
     };
-    Database::insert_document_version(&mut tx, &version)
-        .await
-        .unwrap();
-    Database::upsert_current_document(
-        &mut tx,
+    tx.insert_document_version(&version).await.unwrap();
+    tx.upsert_current_document(
         &document_id,
         path,
-        &manifest_sort_key(path),
+        &path_sort_key(path),
         event.event_id,
         event.event_id,
     )
@@ -139,10 +137,9 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
     insert_document(&database, &v, deleted_id, "gone.md", b"deleted").await;
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
-    Database::delete_current_document(&mut tx, &deleted_id)
-        .await
-        .unwrap();
-    let head = Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"delete")
+    tx.delete_current_document(&deleted_id).await.unwrap();
+    let head = tx
+        .allocate_event(uuid::Uuid::new_v4(), b"delete")
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -434,7 +431,7 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
     let v = vault("rollback");
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
-    Database::allocate_event(&mut tx, uuid::Uuid::new_v4(), b"aborted")
+    tx.allocate_event(uuid::Uuid::new_v4(), b"aborted")
         .await
         .unwrap();
     tx.rollback().await.unwrap();

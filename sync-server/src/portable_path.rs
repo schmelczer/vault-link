@@ -29,7 +29,7 @@ pub fn validate_path(path: &str) -> Result<()> {
 
 // The separator sorts before every permitted component character. Sorting these
 // keys groups an entire directory subtree immediately after its directory.
-pub fn manifest_sort_key(path: &str) -> String {
+pub fn path_sort_key(path: &str) -> String {
     get_path_key(path).replace('/', "\x01")
 }
 
@@ -89,11 +89,11 @@ fn is_reserved_windows_name(stem: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_path_key, manifest_sort_key, validate_neighbor, validate_path};
+    use super::{get_path_key, path_sort_key, validate_neighbor, validate_path};
 
     fn validate_file_paths(paths: &[&str]) -> anyhow::Result<()> {
         let mut sorted: Vec<_> = paths.to_vec();
-        sorted.sort_by_cached_key(|path| manifest_sort_key(path));
+        sorted.sort_by_cached_key(|path| path_sort_key(path));
         for path in &sorted {
             validate_path(path)?;
         }

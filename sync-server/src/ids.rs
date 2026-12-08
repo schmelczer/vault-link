@@ -4,6 +4,10 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use uuid::Uuid;
 
+pub type VaultUpdateId = i64;
+pub type DocumentId = uuid::Uuid;
+pub type DeviceId = String;
+
 /// A validated, normalized vault identifier (trimmed and lowercased; distinct
 /// Unicode normalizations remain separate identities).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]

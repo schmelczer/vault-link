@@ -20,14 +20,57 @@ use crate::{
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ConfigFile")]
 pub struct Config {
-    #[serde(default)]
     pub database: DatabaseConfig,
-    #[serde(default)]
     pub server: ServerConfig,
-    #[serde(deserialize_with = "validate_users")]
     pub users: Vec<User>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigFile {
+    #[serde(default)]
+    database: FileSection<DatabaseConfig>,
+    #[serde(default)]
+    server: FileSection<ServerConfig>,
+    #[serde(deserialize_with = "validate_users")]
+    users: Vec<User>,
+}
+
+// Older configuration files put cursor_timeout under database. Resolve its
+// location on input so the database and socket code see only their own settings.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct FileSection<T: Default> {
+    #[serde(deserialize_with = "read_cursor_timeout")]
+    cursor_timeout: Option<Duration>,
+    #[serde(flatten)]
+    settings: T,
+}
+
+fn read_cursor_timeout<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    config_duration::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<ConfigFile> for Config {
+    type Error = anyhow::Error;
+
+    fn try_from(file: ConfigFile) -> Result<Self> {
+        let mut server = file.server.settings;
+        match (file.server.cursor_timeout, file.database.cursor_timeout) {
+            (Some(_), Some(_)) => anyhow::bail!("Set cursor_timeout in only one section"),
+            (Some(duration), None) | (None, Some(duration)) => server.cursor_timeout = duration,
+            (None, None) => {}
+        }
+        Ok(Self {
+            database: file.database.settings,
+            server,
+            users: file.users,
+        })
+    }
 }
 
 impl Default for Config {
@@ -49,8 +92,6 @@ impl Default for Config {
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
     pub max_connections_per_vault: u32,
-    #[serde(with = "config_duration")]
-    pub cursor_timeout: Duration,
 }
 
 impl Default for DatabaseConfig {
@@ -58,7 +99,6 @@ impl Default for DatabaseConfig {
         Self {
             databases_directory_path: PathBuf::from("databases"),
             max_connections_per_vault: 12,
-            cursor_timeout: Duration::from_mins(1),
         }
     }
 }
@@ -115,6 +155,8 @@ pub struct ServerConfig {
     pub max_concurrent_uploads: usize,
     pub max_clients_per_vault: usize,
     #[serde(with = "config_duration")]
+    pub cursor_timeout: Duration,
+    #[serde(with = "config_duration")]
     pub response_timeout: Duration,
     #[serde(with = "config_duration")]
     pub websocket_send_timeout: Duration,
@@ -135,6 +177,7 @@ impl Default for ServerConfig {
             max_body_size_mb: 512,
             max_concurrent_uploads: 4,
             max_clients_per_vault: 256,
+            cursor_timeout: Duration::from_mins(1),
             response_timeout: Duration::from_mins(30),
             websocket_send_timeout: Duration::from_secs(10),
             websocket_handshake_timeout: Duration::from_secs(5),
@@ -232,7 +275,7 @@ impl Config {
             "server.max_concurrent_uploads is out of range"
         );
         for (key, duration) in [
-            ("database.cursor_timeout", config.database.cursor_timeout),
+            ("server.cursor_timeout", config.server.cursor_timeout),
             ("server.response_timeout", config.server.response_timeout),
             (
                 "server.websocket_send_timeout",
@@ -436,7 +479,7 @@ mod tests {
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 12);
-            assert_eq!(config.database.cursor_timeout, Duration::from_mins(1));
+            assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(
                 config.server.websocket_send_timeout,
@@ -473,14 +516,14 @@ mod tests {
     #[test]
     fn connection_settings_accept_custom_limits_and_durations() {
         let config = Config::parse(
-            "database: { max_connections_per_vault: 3, cursor_timeout: 2m }\n\
-             server: { response_timeout: 4m, websocket_send_timeout: 250ms,
+            "database: { max_connections_per_vault: 3 }\n\
+             server: { cursor_timeout: 2m, response_timeout: 4m, websocket_send_timeout: 250ms,
                        websocket_handshake_timeout: 2s, websocket_ping_interval: 15s }\n\
              users: []",
         )
         .unwrap();
         assert_eq!(config.database.max_connections_per_vault, 3);
-        assert_eq!(config.database.cursor_timeout, Duration::from_mins(2));
+        assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(
             config.server.websocket_send_timeout,
@@ -497,9 +540,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_cursor_timeout_loads_and_serializes_in_the_server_section() {
+        let config = Config::parse("database: { cursor_timeout: 13s }\nusers: []").unwrap();
+        assert_eq!(config.server.cursor_timeout, Duration::from_secs(13));
+        let yaml = yaml_serde::to_value(&config).unwrap();
+        assert!(yaml["database"].get("cursor_timeout").is_none());
+        assert_eq!(yaml["server"]["cursor_timeout"].as_str(), Some("13s"));
+        assert!(
+            Config::parse(
+                "database: { cursor_timeout: 1m }\nserver: { cursor_timeout: 5s }\nusers: []"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_unusable_connection_limits_and_intervals() {
         for settings in [
             "database: { max_connections_per_vault: 0 }",
+            "database: { unknown: 1 }",
+            "database: { cursor_timeout: null }",
+            "server: { cursor_timeout: 0s }",
             "database: { cursor_timeout: 0s }",
             "database: { cursor_timeout: 18446744073709551615s }",
             "server: { max_body_size_mb: 0 }",
