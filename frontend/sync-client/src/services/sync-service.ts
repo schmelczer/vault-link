@@ -1,3 +1,4 @@
+import { systemClock, type SyncClock } from "./clock";
 import { SUPPORTED_API_VERSION } from "../consts";
 import type {
     DocumentId,
@@ -30,7 +31,8 @@ export class SyncService {
     public constructor(
         private readonly deviceId: string,
         private readonly getSettings: () => SyncSettings,
-        fetchImplementation?: typeof fetch
+        fetchImplementation?: typeof fetch,
+        private readonly clock: SyncClock = systemClock
     ) {
         this.fetchImplementation =
             fetchImplementation ?? globalThis.fetch.bind(globalThis);
@@ -91,9 +93,14 @@ export class SyncService {
     }
 
     public async getVaultSnapshot(
-        ifNoneMatch?: string
+        ifNoneMatch?: string,
+        baseStateTag = ifNoneMatch
     ): Promise<VaultSnapshot | undefined> {
-        return this.request<VaultSnapshot>("/vault-snapshot", {
+        const query =
+            baseStateTag === undefined
+                ? ""
+                : `?baseStateTag=${encodeURIComponent(baseStateTag)}`;
+        return this.request<VaultSnapshot>(`/vault-snapshot${query}`, {
             headers:
                 ifNoneMatch === undefined
                     ? {}
@@ -145,7 +152,7 @@ export class SyncService {
         const { remoteUri, vaultName, token, requestTimeoutMs } =
             this.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
-        const timeout = AbortSignal.timeout(requestTimeoutMs);
+        const timeout = this.clock.timeoutSignal(requestTimeoutMs);
         const signal = sessionBound
             ? AbortSignal.any([timeout, this.session.signal])
             : timeout;

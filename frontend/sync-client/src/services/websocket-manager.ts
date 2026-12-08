@@ -1,3 +1,4 @@
+import { systemClock, type SyncClock } from "./clock";
 import NodeWebSocket from "ws";
 import type { Logger } from "../tracing/logger";
 import type { SyncSettings } from "../persistence/store";
@@ -43,9 +44,9 @@ export class WebSocketManager {
     >();
 
     private isStopped = true;
-    private receiveTimeoutId: ReturnType<typeof setTimeout> | undefined;
-    private pingIntervalId: ReturnType<typeof setInterval> | undefined;
-    private reconnectTimeoutId: ReturnType<typeof setTimeout> | undefined;
+    private cancelReceiveTimeout: (() => void) | undefined;
+    private cancelPing: (() => void) | undefined;
+    private cancelReconnect: (() => void) | undefined;
     private webSocket: ManagedSocket | undefined;
     private readonly WebSocketImpl: WebSocketConstructor | typeof NodeWebSocket;
 
@@ -53,7 +54,8 @@ export class WebSocketManager {
         private readonly deviceId: string,
         private readonly logger: Logger,
         private readonly getSettings: () => SyncSettings,
-        webSocketImplementation?: WebSocketConstructor
+        webSocketImplementation?: WebSocketConstructor,
+        private readonly clock: SyncClock = systemClock
     ) {
         this.WebSocketImpl =
             webSocketImplementation ??
@@ -80,8 +82,8 @@ export class WebSocketManager {
 
     public stop(): void {
         this.isStopped = true;
-        clearTimeout(this.reconnectTimeoutId);
-        this.reconnectTimeoutId = undefined;
+        this.cancelReconnect?.();
+        this.cancelReconnect = undefined;
         this.closeSocket();
     }
 
@@ -113,44 +115,48 @@ export class WebSocketManager {
     }
 
     private resetReceiveDeadline(socket: ManagedSocket): void {
-        clearTimeout(this.receiveTimeoutId);
-        this.receiveTimeoutId = setTimeout(() => {
-            if (this.webSocket === socket && !this.isStopped) {
-                this.logger.warn("WebSocket receive deadline expired");
-                this.reconnect(socket);
-            }
-        }, WEBSOCKET_RECEIVE_TIMEOUT_MS);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
-        this.receiveTimeoutId.unref?.();
+        this.cancelReceiveTimeout?.();
+        this.cancelReceiveTimeout = this.clock.after(
+            WEBSOCKET_RECEIVE_TIMEOUT_MS,
+            () => {
+                if (this.webSocket === socket && !this.isStopped) {
+                    this.logger.warn("WebSocket receive deadline expired");
+                    this.reconnect(socket);
+                }
+            },
+            true
+        );
     }
 
     private startPing(socket: ManagedSocket): void {
-        clearInterval(this.pingIntervalId);
-        this.pingIntervalId = setInterval(() => {
-            if (
-                this.webSocket !== socket ||
-                this.isStopped ||
-                socket.readyState !== this.WebSocketImpl.OPEN
-            ) {
-                return;
-            }
+        this.cancelPing?.();
+        this.cancelPing = this.clock.every(
+            WEBSOCKET_PING_INTERVAL_MS,
+            () => {
+                if (
+                    this.webSocket !== socket ||
+                    this.isStopped ||
+                    socket.readyState !== this.WebSocketImpl.OPEN
+                ) {
+                    return;
+                }
 
-            try {
-                this.send(socket, { type: "ping" });
-            } catch (error) {
-                this.logger.warn(`WebSocket ping failed: ${String(error)}`);
-                this.reconnect(socket);
-            }
-        }, WEBSOCKET_PING_INTERVAL_MS);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
-        this.pingIntervalId.unref?.();
+                try {
+                    this.send(socket, { type: "ping" });
+                } catch (error) {
+                    this.logger.warn(`WebSocket ping failed: ${String(error)}`);
+                    this.reconnect(socket);
+                }
+            },
+            true
+        );
     }
 
     private closeSocket(): void {
-        clearTimeout(this.receiveTimeoutId);
-        clearInterval(this.pingIntervalId);
-        this.receiveTimeoutId = undefined;
-        this.pingIntervalId = undefined;
+        this.cancelReceiveTimeout?.();
+        this.cancelPing?.();
+        this.cancelReceiveTimeout = undefined;
+        this.cancelPing = undefined;
 
         const socket = this.webSocket;
         if (!socket) {
@@ -187,11 +193,14 @@ export class WebSocketManager {
             return;
         }
 
-        clearTimeout(this.reconnectTimeoutId);
-        this.reconnectTimeoutId = setTimeout(() => {
-            this.reconnectTimeoutId = undefined;
-            this.connect();
-        }, this.getSettings().webSocketRetryIntervalMs);
+        this.cancelReconnect?.();
+        this.cancelReconnect = this.clock.after(
+            this.getSettings().webSocketRetryIntervalMs,
+            () => {
+                this.cancelReconnect = undefined;
+                this.connect();
+            }
+        );
     }
 
     private connect(): void {

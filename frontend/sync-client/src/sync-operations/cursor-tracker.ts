@@ -1,3 +1,4 @@
+import { systemClock, type SyncClock } from "../services/clock";
 import type {
     ClientStore,
     DocumentId,
@@ -27,7 +28,7 @@ export class CursorTracker {
     private latestRemoteCursors: ClientCursors[] = [];
     private lastCursorMessage = "[]";
     private localCursors: Record<RelativePath, CursorSpan[]> = {};
-    private cursorTimer: ReturnType<typeof setInterval> | undefined;
+    private cancelHeartbeat: (() => void) | undefined;
 
     public constructor(
         private readonly store: Pick<ClientStore, "state" | "findDocumentId">,
@@ -39,7 +40,8 @@ export class CursorTracker {
             | "updateLocalCursors"
         >,
         private readonly isPathDirty: (path: RelativePath) => boolean = () =>
-            false
+            false,
+        private readonly clock: SyncClock = systemClock
     ) {
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
             if (!connected) {
@@ -72,13 +74,13 @@ export class CursorTracker {
         if (this.hasLocalCursors()) {
             if (
                 this.webSocketManager.isWebSocketConnected &&
-                this.cursorTimer === undefined
+                this.cancelHeartbeat === undefined
             ) {
                 this.startHeartbeat(false);
             }
         } else {
-            clearInterval(this.cursorTimer);
-            this.cursorTimer = undefined;
+            this.cancelHeartbeat?.();
+            this.cancelHeartbeat = undefined;
         }
 
         this.publishLocalCursors(false);
@@ -111,17 +113,17 @@ export class CursorTracker {
     }
 
     private resetSession(): void {
-        clearInterval(this.cursorTimer);
-        this.cursorTimer = undefined;
+        this.cancelHeartbeat?.();
+        this.cancelHeartbeat = undefined;
         this.lastCursorMessage = "[]";
     }
 
     private startHeartbeat(publishImmediately: boolean): void {
-        clearInterval(this.cursorTimer);
+        this.cancelHeartbeat?.();
         const tick = (): void => {
             if (!this.hasLocalCursors()) {
-                clearInterval(this.cursorTimer);
-                this.cursorTimer = undefined;
+                this.cancelHeartbeat?.();
+                this.cancelHeartbeat = undefined;
                 return;
             }
 
@@ -132,9 +134,11 @@ export class CursorTracker {
             tick();
         }
 
-        this.cursorTimer = setInterval(tick, CURSOR_HEARTBEAT_INTERVAL_MS);
-        // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Browser timers have no unref method.
-        this.cursorTimer.unref?.();
+        this.cancelHeartbeat = this.clock.every(
+            CURSOR_HEARTBEAT_INTERVAL_MS,
+            tick,
+            true
+        );
     }
 
     private publishLocalCursors(force: boolean): void {

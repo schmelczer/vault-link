@@ -161,8 +161,13 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
         "device",
         getSettings,
         async (input, init) => {
-            assert.equal(input, "http://test/vaults/test/vault-snapshot");
             const header = new Headers(init?.headers).get("If-None-Match");
+            const url = new URL(String(input));
+            assert.equal(url.pathname, "/vaults/test/vault-snapshot");
+            assert.equal(
+                url.searchParams.get("baseStateTag"),
+                header === null ? null : "2:tag"
+            );
             seenHeaders.push(header);
             if (header === '"2:tag"') {
                 return new Response(null, {
@@ -221,5 +226,14 @@ test("connection checks use GET /config even when paused", async () => {
             return Response.json(validConfig);
         }
     );
+    assert.equal((await service.checkConnection()).isSuccessful, true);
+});
+
+test("browser fetch uses its global receiver", async (t) => {
+    t.mock.method(globalThis, "fetch", function (this: unknown) {
+        assert.equal(this, globalThis);
+        return Promise.resolve(Response.json(validConfig));
+    });
+    const service = new SyncService("device", getSettings);
     assert.equal((await service.checkConnection()).isSuccessful, true);
 });

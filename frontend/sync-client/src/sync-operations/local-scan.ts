@@ -50,11 +50,16 @@ export async function scanLocal(
         }
     }
 
-    const reportedFiles = await fs.listFilesRecursively("");
+    const ignoredFiles = new Set<RelativePath>();
+    const reportedFiles = await fs.listFilesRecursively("", (path) => {
+        if (isInternalPath(path)) return true;
+        if (!isIgnored(path)) return false;
+        ignoredFiles.add(path);
+        return true;
+    });
     const present = new Set<RelativePath>();
     const hashes = new Map<RelativePath, string>();
     const fingerprints = new Map<RelativePath, string>();
-    const ignoredFiles = new Set<RelativePath>();
 
     for (const path of reportedFiles) {
         if (isInternalPath(path)) {

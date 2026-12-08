@@ -50,3 +50,29 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         ])
     );
 });
+
+test("a case-only remote move retains its spelling when the source occupies the destination", async (t) => {
+    const disk = new MemoryDisk();
+    await disk.userWrite("note.md", bytes("edited"));
+    const stat = disk.stat.bind(disk);
+    t.mock.method(
+        disk,
+        "stat",
+        async (path: string) =>
+            (await stat(path)) ??
+            (path === "Note.md" ? stat("note.md") : undefined)
+    );
+    const initial = createEmptySyncState(getVaultKey(undefined));
+    initial.docs.one = {
+        path: "note.md",
+        observedHash: await hash(bytes("edited"))
+    };
+    const store = await ClientStore.load(
+        new MemoryPersistence({ sync: initial })
+    );
+    const next = store.cloneSync();
+    next.docs.one!.path = "Note.md";
+    await applyFilePlan(disk, store, next);
+    assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
+    assert.equal(store.state.docs.one?.path, "Note.md");
+});

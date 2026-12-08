@@ -46,7 +46,10 @@ export async function runSyncPass(
     onHistoryReset: () => void
 ): Promise<boolean> {
     const current = store.state;
-    const snapshot = await service.getVaultSnapshot(current.stateTag);
+    const snapshot = await service.getVaultSnapshot(
+        current.pendingStateTag === undefined ? current.stateTag : undefined,
+        current.pendingStateTag ?? current.stateTag
+    );
 
     let baseState: Readonly<SyncState> = current;
     let initial = current.headEventId === undefined;
@@ -66,11 +69,12 @@ export async function runSyncPass(
         validatePortablePaths(Object.values(remoteDocPaths(remoteDocs)));
 
         const isHistoryReset =
-            current.headEventId !== undefined &&
-            (snapshot.headEventId < current.headEventId ||
-                (snapshot.headEventId === current.headEventId &&
-                    current.stateTag !== undefined &&
-                    snapshot.stateTag !== current.stateTag));
+            snapshot.historyReset === true ||
+            (current.headEventId !== undefined &&
+                (current.stateTag === undefined ||
+                    snapshot.headEventId < current.headEventId ||
+                    (snapshot.headEventId === current.headEventId &&
+                        snapshot.stateTag !== current.stateTag)));
         if (isHistoryReset) {
             logger.warn(
                 "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
@@ -101,6 +105,7 @@ export async function runSyncPass(
     if (snapshot !== undefined) {
         next.headEventId = snapshot.headEventId;
         next.stateTag = snapshot.stateTag;
+        delete next.pendingStateTag;
     }
 
     const writes = new Map<DocumentId, PrepareContentWrite>();

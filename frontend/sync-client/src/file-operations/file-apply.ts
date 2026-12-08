@@ -117,6 +117,12 @@ export async function applyFilePlan(
             ) {
                 // Save the merge receipt before writing so retries won't merge the result twice.
                 const withReceipt = store.cloneSync();
+                if (
+                    result.stateTag !== undefined &&
+                    result.stateTag !== withReceipt.stateTag
+                ) {
+                    withReceipt.pendingStateTag = result.stateTag;
+                }
                 (withReceipt.docs[id] ??= {}).pendingMerge = {
                     base: { ...base },
                     ...(doc.baseVersion === undefined
@@ -170,6 +176,26 @@ export async function applyFilePlan(
         }
 
         // Phase 3: Execute cycle-safe renames.
+        const parkSource = async (move: PendingMove): Promise<void> => {
+            const temp = await allocateFreePath(
+                fs,
+                result,
+                move.id,
+                posix.basename(move.from)
+            );
+            await fs.rename(move.from, temp);
+            touched.add(move.from);
+            touched.add(temp);
+            await removeEmptyParents(fs, move.from);
+            move.from = temp;
+        };
+
+        // Vacate aliased source names and directories before resolving destinations.
+        // A genuine second file on a case-sensitive disk still occupies its path.
+        for (const move of pendingMoves.values()) {
+            if (pathsConflict(move.from, move.to)) await parkSource(move);
+        }
+
         while (pendingMoves.size > 0) {
             let ready: PendingMove | undefined = undefined;
             for (const move of pendingMoves.values()) {
@@ -197,17 +223,7 @@ export async function applyFilePlan(
                     break;
                 }
 
-                const temp = await allocateFreePath(
-                    fs,
-                    result,
-                    park.id,
-                    posix.basename(park.from)
-                );
-                await fs.rename(park.from, temp);
-                touched.add(park.from);
-                touched.add(temp);
-                await removeEmptyParents(fs, park.from);
-                park.from = temp;
+                await parkSource(park);
                 continue;
             }
 

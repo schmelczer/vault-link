@@ -255,7 +255,8 @@ export class MemoryPersistence implements MetadataPersistenceProvider {
 
 export interface FakeServerHandlers {
     getVaultSnapshot?: (
-        ifNoneMatch: string | null
+        ifNoneMatch: string | null,
+        baseStateTag: string | null
     ) => Promise<VaultSnapshot | Response | undefined>;
     getDocumentVersionContent?: (params: {
         documentId: string;
@@ -376,7 +377,10 @@ export async function createClientFixture(
         if (suffix === "/vault-snapshot") {
             const ifNoneMatch = headers.get("If-None-Match");
             if (handlers.getVaultSnapshot) {
-                const result = await handlers.getVaultSnapshot(ifNoneMatch);
+                const result = await handlers.getVaultSnapshot(
+                    ifNoneMatch,
+                    url.searchParams.get("baseStateTag")
+                );
                 if (result instanceof Response) {
                     return result;
                 }

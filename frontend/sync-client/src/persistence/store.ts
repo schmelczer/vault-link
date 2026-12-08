@@ -1,7 +1,11 @@
-import { makeRe } from "minimatch";
+import { Minimatch } from "minimatch";
 import type { PushContent } from "../services/types/PushContent";
 import type { Logger } from "../tracing/logger";
-import { isInternalPath } from "../utils/portable-path";
+import {
+    getPathKey,
+    isInternalPath,
+    isWriteTemporaryPath
+} from "../utils/portable-path";
 import { Lock } from "../utils/data-structures/locks";
 
 export type VaultUpdateId = number;
@@ -22,6 +26,8 @@ export interface SyncSettings {
     networkRetryIntervalMs: number;
     syncIntervalMs?: number | undefined;
 }
+
+export const CLIENT_DATA_FILENAME = "data.json";
 
 export const DEFAULT_SETTINGS: SyncSettings = {
     remoteUri: "",
@@ -79,6 +85,7 @@ export interface DocState {
 
 export interface InFlightDoc {
     requestId: string;
+    baseStateTag?: string;
     parentVersion: VaultUpdateId | null;
     path: RelativePath | null;
     hash?: string;
@@ -89,6 +96,8 @@ export interface SyncState {
     readonly vaultKey: string;
     headEventId?: VaultUpdateId;
     stateTag?: string;
+    // A write acknowledgement or merge receipt newer than the last complete snapshot.
+    pendingStateTag?: string;
     remoteDocs: Record<DocumentId, RemoteDocMeta>;
     docs: Record<DocumentId, DocState>;
     inFlight?: Record<DocumentId, InFlightDoc>;
@@ -101,6 +110,8 @@ export interface StoredClient {
 
 // Replace the complete metadata value atomically.
 export interface MetadataPersistenceProvider {
+    // Also protect metadata in a host-specific installation directory.
+    readonly vaultRelativePath?: RelativePath;
     load: () => Promise<StoredClient | undefined>;
     save: (data: StoredClient) => Promise<void>;
 }
@@ -131,25 +142,59 @@ export function redactSettings(value: Partial<SyncSettings>): object {
     };
 }
 
-export function compileIgnorePatterns(
+// Obsidian configuration directories can be renamed. Protect both clients' state
+// and its temporary/backup siblings independently of user-supplied ignore globs.
+const clientMetadata =
+    /^(?:\.vaultlink(?:\/|$)|(?:.*\/)?plugins\/vault-link\/data\.json(?:[./]|$))/iu;
+
+export function createIgnoreMatcher(
     globs: readonly string[],
     logger?: Logger
-): RegExp[] {
-    return (
-        globs
-            .map((pattern) => {
-                const result = makeRe(pattern, { dot: true });
-                if (result === false) {
-                    logger?.warn(
-                        `Failed to parse ${pattern}' as a glob pattern, skipping it`
-                    );
-                }
+): (path: RelativePath) => boolean {
+    const patterns = globs
+        .map((glob) => new Minimatch(glob, { dot: true }))
+        .filter((pattern) => {
+            if (pattern.makeRe() !== false) {
+                return true;
+            }
 
-                return result;
-            })
-            // eslint-disable-next-line no-restricted-syntax -- Filtering out false values, not removing a specific item
-            .filter((pattern) => pattern !== false)
-    );
+            logger?.warn(
+                `Failed to parse '${pattern.pattern}' as a glob pattern, skipping it`
+            );
+            return false;
+        });
+    return (path) => {
+        if (
+            isInternalPath(path) ||
+            isWriteTemporaryPath(path) ||
+            clientMetadata.test(path)
+        ) {
+            return true;
+        }
+
+        // An excluded directory excludes its descendants on scans and downloads.
+        let prefix = path;
+        while (prefix) {
+            const entry = prefix;
+            if (
+                patterns.some(
+                    (pattern) =>
+                        pattern.match(entry) || pattern.match(entry + "/")
+                )
+            ) {
+                return true;
+            }
+
+            const slash = prefix.lastIndexOf("/");
+            if (slash < 0) {
+                break;
+            }
+
+            prefix = prefix.slice(0, slash);
+        }
+
+        return false;
+    };
 }
 
 export function createEmptySyncState(vaultKey: string): SyncState {
@@ -191,7 +236,7 @@ export function pruneDeadDocuments(state: SyncState): void {
 export class ClientStore {
     private readonly lock = new Lock();
     private currentSettings: SyncSettings;
-    private ignorePatterns: RegExp[];
+    private matchesIgnore: (path: RelativePath) => boolean;
     private syncState: SyncState;
 
     private constructor(
@@ -200,7 +245,7 @@ export class ClientStore {
         private readonly logger?: Logger
     ) {
         this.currentSettings = resolveSettings(stored.settings);
-        this.ignorePatterns = compileIgnorePatterns(
+        this.matchesIgnore = createIgnoreMatcher(
             this.currentSettings.ignorePatterns,
             logger
         );
@@ -218,6 +263,22 @@ export class ClientStore {
             throw new Error(
                 "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
             );
+        }
+
+        // Older clients could save an acknowledgement or merge receipt past
+        // their snapshot without saving a checkpoint for that later revision.
+        const head = initial.headEventId;
+        if (
+            head !== undefined &&
+            initial.pendingStateTag === undefined &&
+            (Object.values(initial.remoteDocs).some(
+                (doc) => doc.version > head
+            ) ||
+                Object.values(initial.docs).some(
+                    (doc) => (doc.baseVersion ?? 0) > head || (doc.pendingMerge?.baseVersion ?? 0) > head
+                ))
+        ) {
+            delete initial.stateTag;
         }
 
         this.syncState = { ...initial, vaultKey };
@@ -254,10 +315,20 @@ export class ClientStore {
     }
 
     public isIgnored(path: RelativePath): boolean {
-        return (
-            isInternalPath(path) ||
-            this.ignorePatterns.some((pattern) => pattern.test(path))
-        );
+        const metadata = this.persistence.vaultRelativePath;
+        if (metadata !== undefined) {
+            const candidate = getPathKey(path);
+            const file = getPathKey(metadata);
+            if (
+                candidate === file ||
+                candidate.startsWith(file + ".") ||
+                candidate.startsWith(file + "/")
+            ) {
+                return true;
+            }
+        }
+
+        return this.matchesIgnore(path);
     }
 
     public isOversized(size: number): boolean {
@@ -315,7 +386,7 @@ export class ClientStore {
             });
             this.currentSettings = nextSettings;
             this.syncState = nextSync;
-            this.ignorePatterns = compileIgnorePatterns(
+            this.matchesIgnore = createIgnoreMatcher(
                 nextSettings.ignorePatterns,
                 this.logger
             );

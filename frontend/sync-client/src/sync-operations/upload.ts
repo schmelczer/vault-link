@@ -79,6 +79,11 @@ export async function uploadChanges(
             return true;
         }
 
+        if (next.headEventId !== undefined && version > next.headEventId) {
+            // Another document changed before this acknowledgement. On the next
+            // pass validate its history and fetch the complete vault snapshot.
+            next.pendingStateTag = stateTag;
+        }
         return false;
     };
 
@@ -131,10 +136,14 @@ export async function uploadChanges(
         }
 
         const parentVersionId = doc?.baseVersion ?? remote.version;
-        const { requestId, changed } = reuseOrCreateDocRequest(next, id, {
-            parentVersion: parentVersionId,
-            path: null
-        });
+        const { requestId, baseStateTag, changed } = reuseOrCreateDocRequest(
+            next,
+            id,
+            {
+                parentVersion: parentVersionId,
+                path: null
+            }
+        );
         if (changed || uncommittedProgress) {
             await store.commitSync(next);
             uncommittedProgress = false;
@@ -146,6 +155,7 @@ export async function uploadChanges(
             async () =>
                 service.putDocument(id, {
                     requestId,
+                    baseStateTag,
                     parentVersionId,
                     path: null
                 })
@@ -240,6 +250,7 @@ export async function uploadChanges(
                 async () =>
                     service.putDocument(park.id, {
                         requestId: uuid(),
+                        baseStateTag: requireStateTag(next),
                         parentVersionId,
                         path: tempPath
                     })
@@ -325,12 +336,16 @@ export async function uploadChanges(
             payload = createUploadPayload(snapshot.content, base);
         }
 
-        const { requestId, changed } = reuseOrCreateDocRequest(next, id, {
-            parentVersion: parentVersionId,
-            path: targetPath,
-            ...(contentHash !== undefined && { hash: contentHash }),
-            ...(payload && { payloadType: payload.type })
-        });
+        const { requestId, baseStateTag, changed } = reuseOrCreateDocRequest(
+            next,
+            id,
+            {
+                parentVersion: parentVersionId,
+                path: targetPath,
+                ...(contentHash !== undefined && { hash: contentHash }),
+                ...(payload && { payloadType: payload.type })
+            }
+        );
         if (changed || uncommittedProgress) {
             await store.commitSync(next);
             uncommittedProgress = false;
@@ -342,6 +357,7 @@ export async function uploadChanges(
             async () =>
                 service.putDocument(id, {
                     requestId,
+                    baseStateTag,
                     parentVersionId,
                     path: targetPath,
                     ...(payload === undefined ? {} : { content: payload })
@@ -398,26 +414,39 @@ export async function uploadChanges(
     return false;
 }
 
+function requireStateTag(state: SyncState): string {
+    if (state.stateTag === undefined) {
+        throw new PermanentSyncError("Missing vault snapshot checkpoint");
+    }
+    return state.stateTag;
+}
+
 function reuseOrCreateDocRequest(
     state: SyncState,
     id: DocumentId,
-    spec: Omit<InFlightDoc, "requestId">
-): { requestId: string; changed: boolean } {
+    spec: Omit<InFlightDoc, "requestId" | "baseStateTag">
+): { requestId: string; baseStateTag: string; changed: boolean } {
     state.inFlight ??= {};
     const existing = state.inFlight[id];
-    if (
+    const retry =
         existing !== undefined &&
         existing.parentVersion === spec.parentVersion &&
         existing.path === spec.path &&
         existing.hash === spec.hash &&
-        existing.payloadType === spec.payloadType
-    ) {
-        return { requestId: existing.requestId, changed: false };
+        existing.payloadType === spec.payloadType;
+    if (retry && existing.baseStateTag !== undefined) {
+        return {
+            requestId: existing.requestId,
+            baseStateTag: existing.baseStateTag,
+            changed: false
+        };
     }
 
-    const requestId = uuid();
-    state.inFlight[id] = { requestId, ...spec };
-    return { requestId, changed: true };
+    // Preserve the request ID when upgrading a receipt saved without a checkpoint.
+    const requestId = retry ? existing.requestId : uuid();
+    const baseStateTag = requireStateTag(state);
+    state.inFlight[id] = { requestId, baseStateTag, ...spec };
+    return { requestId, baseStateTag, changed: true };
 }
 
 function clearInFlightDoc(state: SyncState, id: DocumentId): void {

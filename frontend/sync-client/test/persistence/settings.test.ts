@@ -89,3 +89,31 @@ it("publishes saved settings and allows listeners to update them again", async (
     assert.deepEqual(persistence.snapshot().settings, client.settings);
     await client.destroy();
 });
+
+it("permanently excludes both clients' metadata across ignore edits and reloads", async () => {
+    const persistence = Object.assign(new MemoryPersistence(), {
+        vaultRelativePath: ".custom/plugins/development-build/data.json"
+    });
+    const store = await ClientStore.load(persistence);
+    await store.saveSettings({ ignorePatterns: [] });
+    for (const current of [store, await ClientStore.load(persistence)]) {
+        for (const path of [
+            ".vaultlink",
+            ".VAULTLINK/sync-data.json",
+            ".obsidian/plugins/vault-link/data.json",
+            ".custom/plugins/vault-link/data.json.backup",
+            ".custom/plugins/development-build/data.json",
+            ".custom/plugins/development-build/data.json.123.tmp"
+        ]) {
+            assert.equal(current.isIgnored(path), true, path);
+        }
+
+        for (const path of [
+            "notes/data.json",
+            ".custom/plugins/other/data.json",
+            ".custom/plugins/vault-link/styles.css"
+        ]) {
+            assert.equal(current.isIgnored(path), false, path);
+        }
+    }
+});

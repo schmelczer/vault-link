@@ -7,9 +7,10 @@ export {
 } from "./tracing/sync-history";
 export { Logger, LogLevel, LogLine } from "./tracing/logger";
 export {
+    CLIENT_DATA_FILENAME,
     DEFAULT_SETTINGS,
+    createIgnoreMatcher,
     type MetadataPersistenceProvider,
-    type MetadataPersistenceProvider as PersistenceProvider,
     type RelativePath,
     type StoredClient,
     type SyncSettings
@@ -31,3 +32,4 @@ export {
     type NetworkConnectionStatus
 } from "./sync-client";
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
+export type { SyncClock } from "./services/clock";

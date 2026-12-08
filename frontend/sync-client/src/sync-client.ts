@@ -1,3 +1,4 @@
+import { systemClock, type SyncClock } from "./services/clock";
 import {
     ClientStore,
     type MetadataPersistenceProvider,
@@ -58,17 +59,27 @@ export class SyncClient {
         private readonly store: ClientStore,
         fs: FileSystemOperations,
         private readonly webSocketManager: WebSocketManager,
-        private readonly service: SyncService
+        private readonly service: SyncService,
+        clock: SyncClock
     ) {
-        this.syncer = new Syncer(store, service, fs, history, logger, {
-            onServerConfigReady: () => webSocketManager.start(),
-            onPathsChanged: () => this.cursorTracker.refresh(),
-            onHistoryReset: () => this.cursorTracker.reset()
-        });
+        this.syncer = new Syncer(
+            store,
+            service,
+            fs,
+            history,
+            logger,
+            {
+                onServerConfigReady: () => webSocketManager.start(),
+                onPathsChanged: () => this.cursorTracker.refresh(),
+                onHistoryReset: () => this.cursorTracker.reset()
+            },
+            clock
+        );
         this.cursorTracker = new CursorTracker(
             store,
             webSocketManager,
-            (path) => this.syncer.isPathDirty(path)
+            (path) => this.syncer.isPathDirty(path),
+            clock
         );
 
         webSocketManager.onWebSocketStatusChanged.add(() => {
@@ -87,10 +98,6 @@ export class SyncClient {
         return this.webSocketManager.isWebSocketConnected;
     }
 
-    public get onSyncHistoryUpdated(): SyncHistory["onHistoryUpdated"] {
-        return this.history.onHistoryUpdated;
-    }
-
     public get syncAttemptStatus(): SyncAttemptStatus {
         return this.syncer.syncAttemptStatus;
     }
@@ -107,10 +114,6 @@ export class SyncClient {
         return this.cursorTracker.onRemoteCursorsUpdated;
     }
 
-    public get historyEntries(): SyncHistory["entries"] {
-        return this.history.entries;
-    }
-
     public get settings(): SyncSettings {
         return this.store.settings;
     }
@@ -119,27 +122,38 @@ export class SyncClient {
         fs,
         persistence,
         fetch,
-        webSocket
+        webSocket,
+        clock = systemClock
     }: {
         fs: FileSystemOperations;
         persistence: MetadataPersistenceProvider;
         fetch?: typeof globalThis.fetch;
         webSocket?: WebSocketConstructor;
+        clock?: SyncClock;
     }): Promise<SyncClient> {
         const logger = new Logger();
         const store = await ClientStore.load(persistence, logger);
         const deviceId = createClientId();
         const getSettings = (): SyncSettings => store.settings;
 
-        const service = new SyncService(deviceId, getSettings, fetch);
+        const service = new SyncService(deviceId, getSettings, fetch, clock);
         const websocket = new WebSocketManager(
             deviceId,
             logger,
             getSettings,
-            webSocket
+            webSocket,
+            clock
         );
         const history = new SyncHistory(logger);
-        return new SyncClient(logger, history, store, fs, websocket, service);
+        return new SyncClient(
+            logger,
+            history,
+            store,
+            fs,
+            websocket,
+            service,
+            clock
+        );
     }
 
     public async start(): Promise<void> {

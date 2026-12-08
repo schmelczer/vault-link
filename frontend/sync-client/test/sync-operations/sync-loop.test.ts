@@ -96,6 +96,7 @@ describe("SyncClient sync loop", () => {
                 getDocumentVersionContent: async ({ vaultUpdateId }) =>
                     bytes(vaultUpdateId === 1 ? v1 : v2),
                 putDocument: async (id, req) => {
+                    assert.equal(req.baseStateTag, "2:h");
                     assert.ok(req.content);
                     uploaded.push({
                         parentVersionId: req.parentVersionId,
@@ -809,6 +810,73 @@ describe("SyncClient sync loop", () => {
         assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("hello"));
     });
 
+    for (const saved of [
+        "complete snapshot",
+        "pending acknowledgement",
+        "legacy partial snapshot"
+    ]) {
+        it(`reconciles reused versions after a fork with a higher head and a ${saved}`, async (context) => {
+            const restored = "restored";
+            const f = await fixture(
+                { "a.bin": "discarded" },
+                {
+                    getVaultSnapshot: async (etag, checkpoint) => {
+                        if (checkpoint === "3:new") return undefined;
+                        assert.equal(
+                            etag,
+                            saved === "complete snapshot"
+                                ? '"2:discarded"'
+                                : null
+                        );
+                        assert.equal(
+                            checkpoint,
+                            saved === "legacy partial snapshot"
+                                ? null
+                                : "2:discarded"
+                        );
+                        return {
+                            headEventId: 3,
+                            stateTag: "3:new",
+                            ...(checkpoint !== null && { historyReset: true }),
+                            documents: [vaultDoc("a", "a.bin", 2, restored)]
+                        };
+                    },
+                    getDocumentVersionContent: async () => bytes(restored),
+                    putDocument: async () =>
+                        assert.fail("Stale bytes must never be uploaded")
+                },
+                (state) => {
+                    state.headEventId = saved === "complete snapshot" ? 2 : 1;
+                    state.stateTag =
+                        saved === "complete snapshot"
+                            ? "2:discarded"
+                            : "1:common";
+                    if (saved === "pending acknowledgement")
+                        state.pendingStateTag = "2:discarded";
+                    state.remoteDocs.a = {
+                        path: "a.bin",
+                        version: 2,
+                        contentVersion: 2,
+                        contentSize: 9
+                    };
+                    const doc = state.docs.a;
+                    assert.ok(doc?.observedHash);
+                    doc.baseVersion = 2;
+                    doc.baseContent = { version: 2, hash: doc.observedHash };
+                    doc.basePath = "a.bin";
+                }
+            );
+            context.after(async () => f.client.destroy());
+            await f.client.start();
+            assert.deepEqual(f.disk.userFiles().get("a.bin"), bytes(restored));
+            assert.equal(f.persistence.snapshot().sync?.stateTag, "3:new");
+            assert.equal(
+                f.persistence.snapshot().sync?.pendingStateTag,
+                undefined
+            );
+        });
+    }
+
     it("reports isDocumentUpToDate false while an inFlight receipt exists for the doc", () => {
         const state = createEmptySyncState("test");
         state.headEventId = 2;
@@ -841,13 +909,22 @@ describe("SyncClient sync loop", () => {
         );
     });
 
-    it("reuses the same inFlight requestId across repeated offline retries", async (context) => {
+    it("retries the original request ID and checkpoint after unrelated commits", async (context) => {
         const docRequestIds: string[] = [];
         let failDoc = 2;
         const f = await fixture(
             { "a.md": "hello" },
             {
+                getVaultSnapshot: async (etag) => {
+                    if (failDoc === 2 || etag === '"2:peer"') return undefined;
+                    return {
+                        headEventId: 2,
+                        stateTag: "2:peer",
+                        documents: []
+                    };
+                },
                 putDocument: async (id, request) => {
+                    assert.equal(request.baseStateTag, "0:empty");
                     docRequestIds.push(request.requestId);
                     if (failDoc > 0) {
                         failDoc--;
@@ -859,10 +936,10 @@ describe("SyncClient sync loop", () => {
                         document: vaultDoc(
                             id,
                             request.path ?? "a.md",
-                            1,
+                            3,
                             "hello"
                         ),
-                        stateTag: "1:h"
+                        stateTag: "3:h"
                     };
                 }
             }

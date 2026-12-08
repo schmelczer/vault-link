@@ -1,3 +1,4 @@
+import { systemClock, type SyncClock } from "../services/clock";
 import type {
     ClientStore,
     RelativePath,
@@ -44,7 +45,7 @@ export class Syncer {
 
     private active = false;
     private activeAttempt: Promise<void> | undefined;
-    private retryTimer: ReturnType<typeof setTimeout> | undefined;
+    private cancelRetry: (() => void) | undefined;
     private failure: Error | undefined;
 
     // An empty set queues a pass even when no specific path changed.
@@ -58,7 +59,8 @@ export class Syncer {
         private readonly fs: FileSystemOperations,
         private readonly history: SyncHistory,
         private readonly logger: Logger,
-        private readonly hooks: SyncerHooks
+        private readonly hooks: SyncerHooks,
+        private readonly clock: SyncClock = systemClock
     ) {}
 
     public get syncAttemptStatus(): SyncAttemptStatus {
@@ -79,8 +81,8 @@ export class Syncer {
 
     public async pause(): Promise<void> {
         this.active = false;
-        clearTimeout(this.retryTimer);
-        this.retryTimer = undefined;
+        this.cancelRetry?.();
+        this.cancelRetry = undefined;
         await this.activeAttempt;
     }
 
@@ -94,8 +96,8 @@ export class Syncer {
             return;
         }
 
-        clearTimeout(this.retryTimer);
-        this.retryTimer = undefined;
+        this.cancelRetry?.();
+        this.cancelRetry = undefined;
         this.failure = undefined;
         this.activeAttempt = Promise.resolve()
             .then(async () => {
@@ -201,9 +203,9 @@ export class Syncer {
                 ? syncIntervalMs
                 : networkRetryIntervalMs;
         if (intervalMs !== undefined && intervalMs !== 0) {
-            this.retryTimer = setTimeout(() => {
+            this.cancelRetry = this.clock.after(intervalMs, () => {
                 this.requestSync();
-            }, intervalMs);
+            });
         }
     }
 

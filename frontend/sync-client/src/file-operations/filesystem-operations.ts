@@ -19,7 +19,10 @@ export interface FileStat {
  * Only independent regular files are supported; reject hardlinks/special files.
  */
 export interface FileSystemOperations {
-    listFilesRecursively: (root?: RelativePath) => Promise<RelativePath[]>;
+    listFilesRecursively: (
+        root?: RelativePath,
+        skip?: (path: RelativePath) => boolean
+    ) => Promise<RelativePath[]>;
 
     // Return undefined on missing file.
     read: (path: RelativePath) => Promise<FileSnapshot | undefined>;

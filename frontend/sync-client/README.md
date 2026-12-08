@@ -1,4 +1,4 @@
-# Sync client (API v4)
+# Sync client (API v5)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
