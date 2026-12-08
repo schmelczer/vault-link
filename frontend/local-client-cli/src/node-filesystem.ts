@@ -90,20 +90,14 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             await handle.close();
         }
     }
-    public async listFilesRecursively(
-        root = "",
-        onDirectory?: (path: string) => void
-    ): Promise<string[]> {
+    public async listFilesRecursively(root = ""): Promise<string[]> {
         const result: string[] = [];
         for (const name of await fs.readdir(await this.resolve(root))) {
             const relative = root ? `${root}/${name}` : name;
             const entry = await this.stat(relative);
             assert(entry, `File changed during scan: ${relative}`);
             if (entry.kind === FileKind.Directory) {
-                onDirectory?.(relative);
-                result.push(
-                    ...(await this.listFilesRecursively(relative, onDirectory))
-                );
+                result.push(...(await this.listFilesRecursively(relative)));
             } else result.push(relative);
         }
         return result.sort();
@@ -161,7 +155,8 @@ export class NodeFileSystemOperations implements FileSystemOperations {
                 constants.O_WRONLY | constants.O_TRUNC | constants.O_NOFOLLOW
             );
             try {
-                writeFileSync(fd, result.text);
+                this.probes.checkpoint?.(`native:truncated:${relative}`);
+                (this.probes.write ?? writeFileSync)(fd, result.text);
             } finally {
                 closeSync(fd);
             }

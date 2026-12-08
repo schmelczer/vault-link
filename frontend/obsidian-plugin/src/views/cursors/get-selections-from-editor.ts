@@ -1,5 +1,5 @@
 import type { Editor } from "obsidian";
-import { utils } from "sync-client";
+import { lineAndColumnToPosition } from "../../utils/editor-utils";
 
 export interface Selection {
     id: number;
@@ -11,7 +11,7 @@ export function getSelectionsFromEditor(editor: Editor): Selection[] {
     const text = editor.getValue();
     return editor.listSelections().map(({ anchor, head }, i) => ({
         id: i,
-        start: utils.lineAndColumnToPosition(text, anchor.line, anchor.ch),
-        end: utils.lineAndColumnToPosition(text, head.line, head.ch)
+        start: lineAndColumnToPosition(text, anchor.line, anchor.ch),
+        end: lineAndColumnToPosition(text, head.line, head.ch)
     }));
 }

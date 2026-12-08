@@ -1,34 +1,35 @@
 import "./status-bar.scss";
 
-import type { HistoryStats, SyncClient } from "sync-client";
+import {
+    SyncAttemptStatus,
+    type HistoryStats,
+    type SyncClient
+} from "sync-client";
 import type VaultLinkPlugin from "../../vault-link-plugin";
 
 export class StatusBar {
     private readonly statusBarItem: HTMLElement;
 
     private lastHistoryStats: HistoryStats | undefined;
-    private lastRemaining: number | undefined;
 
     public constructor(
         private readonly plugin: VaultLinkPlugin,
         private readonly syncClient: SyncClient
     ) {
         this.statusBarItem = plugin.addStatusBarItem();
-        this.syncClient.onSyncHistoryUpdated.add((status) => {
+        this.syncClient.history.onHistoryUpdated.add((status) => {
             this.lastHistoryStats = status;
             this.updateStatus();
         });
 
-        this.syncClient.onRemainingOperationsCountChanged.add(
-            (remainingOperations) => {
-                this.lastRemaining = remainingOperations;
-                this.updateStatus();
-            }
-        );
+        this.syncClient.onSyncAttemptStatusChanged.add(() => {
+            this.updateStatus();
+        });
 
         this.syncClient.onSettingsChanged.add(() => {
             this.updateStatus();
         });
+        this.updateStatus();
     }
 
     private updateStatus(): void {
@@ -49,9 +50,15 @@ export class StatusBar {
 
         let hasShownMessage = false;
 
-        if ((this.lastRemaining ?? 0) > 0) {
+        const status = this.syncClient.syncAttemptStatus;
+        if (status !== SyncAttemptStatus.IDLE) {
             hasShownMessage = true;
-            container.createSpan({ text: `${this.lastRemaining} ⏳` });
+            container.createSpan({
+                text:
+                    status === SyncAttemptStatus.SYNCING
+                        ? "Syncing ⏳"
+                        : "Sync failed"
+            });
         }
 
         if ((this.lastHistoryStats?.success ?? 0) > 0) {

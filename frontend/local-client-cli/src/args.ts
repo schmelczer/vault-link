@@ -15,7 +15,7 @@ interface CliArgs {
     quiet: boolean;
 }
 
-const VALID_PROTOCOLS = ["http://", "https://", "ws://", "wss://"];
+const VALID_PROTOCOLS = ["http://", "https://"];
 
 const REQUIRED_OPTIONS = {
     localPath: {
@@ -64,7 +64,7 @@ export function parseArgs(argv: string[]): CliArgs {
         .addOption(
             new Option(
                 REQUIRED_OPTIONS.remoteUri.flags,
-                "Remote server URI"
+                "HTTP or HTTPS base URL of the sync server"
             ).env(REQUIRED_OPTIONS.remoteUri.env)
         )
         .addOption(

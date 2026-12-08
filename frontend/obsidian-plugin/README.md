@@ -15,18 +15,17 @@ The production bundle is in `obsidian-plugin/dist`: `main.js`, `manifest.json`
 and `styles.css`. Copy those files into the vault's plugin directory to install.
 
 Desktop Obsidian shares the CLI's Node filesystem and atomic metadata adapters.
-The complete client record remains in the plugin's `data.json`; it includes
-settings, sync state, queued logical notifications and the server history
-checkpoint. Mobile uses Obsidian's storage and plugin data APIs, writing files
+The plugin's `data.json` stores settings, document versions, the server snapshot
+checkpoint and pending upload receipts.
+Mobile uses Obsidian's storage and plugin data APIs, writing files
 directly and updating text through `DataAdapter.process`.
 
 Raw create/modify/delete events wake a fresh scan, including events caused by
-sync and editor replacements. Obsidian's logical rename event preserves file
-and directory move identities. Editor snapshots include unsaved text and
+sync and editor replacements. Rename events report both paths. The sync client
+recognizes a move when a missing file and a new file have a unique, matching
+nonempty content hash. Editor snapshots include unsaved text and
 selections. Atomic text updates apply synchronously to the active editor, whose
 normal save mechanism persists them; closed files use the storage adapter.
 
 Adapter tests cover unsaved text, cursor restoration, direct updates and
-storage failures. The repository E2E runner builds the plugin and tests its
-filesystem adapter against the server alongside real CLI processes. These tests
-do not launch Obsidian itself.
+storage failures on desktop and mobile adapters.

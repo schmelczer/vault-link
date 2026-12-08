@@ -24,7 +24,7 @@ export class HistoryView extends ItemView {
         super(leaf);
         this.icon = HistoryView.ICON;
 
-        this.client.onSyncHistoryUpdated.add(async () =>
+        this.client.history.onHistoryUpdated.add(async () =>
             this.updateView().catch((error: unknown) => {
                 this.client.logger.error(
                     `Failed to update history view: ${error}`
@@ -138,7 +138,7 @@ export class HistoryView extends ItemView {
         }
 
         // entries are newest first, but we prepend new ones
-        const entries = this.client.historyEntries.toReversed();
+        const entries = this.client.history.entries.toReversed();
 
         if (this.historyEntryToElement.size === 0 && entries.length > 0) {
             // Clear the "No update has happened yet" message

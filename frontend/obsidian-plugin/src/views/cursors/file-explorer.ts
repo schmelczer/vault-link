@@ -1,11 +1,8 @@
 import "./file-explorer.scss";
 
 import type { App, View } from "obsidian";
-import {
-    utils,
-    type MaybeOutdatedClientCursors,
-    type RelativePath
-} from "sync-client";
+import type { MaybeOutdatedClientCursors, RelativePath } from "sync-client";
+import { getRandomColor } from "../../utils/editor-utils";
 
 const REMOTE_USER_CONTAINER_CLASS = "remote-users";
 
@@ -41,7 +38,7 @@ export function renderCursorsInFileExplorer(
                                 createSpan({
                                     text: cursor.userName,
                                     attr: {
-                                        style: `border-color: ${utils.getRandomColor(cursor.userName)}`
+                                        style: `border-color: ${getRandomColor(cursor.userName)}`
                                     }
                                 })
                             );

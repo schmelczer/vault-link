@@ -18,12 +18,16 @@ import { LogsView } from "./views/logs/logs-view";
 import { StatusDescription } from "./views/status-description/status-description";
 import {
     SyncClient,
-    rateLimit,
     Logger,
-    debugging,
     type FileSystemOperations,
-    type PersistenceProvider
+    type MetadataPersistenceProvider
 } from "sync-client";
+import { rateLimit } from "./utils/editor-utils";
+import {
+    logToConsole,
+    slowFetchFactory,
+    slowWebSocketFactory
+} from "./utils/debugging";
 import { ObsidianFileSystemOperations } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 import { SyncSettingsTab } from "./views/settings/settings-tab";
@@ -49,35 +53,40 @@ export default class VaultLinkPlugin extends Plugin {
     private settingsTab: SyncSettingsTab | undefined;
 
     public async onload(): Promise<void> {
-        this.app.workspace.onLayoutReady(async () => {
+        this.app.workspace.onLayoutReady(() =>
+            this.startSyncClient().catch((error: unknown) => {
+                new Notice(`VaultLink could not start: ${String(error)}`);
+            })
+        );
+    }
+
+    private async startSyncClient(): Promise<void> {
+        // eslint-disable-next-line
+        if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
+            throw new Error(
+                "Another instance of VaultLink is already running. Please disable the duplicate instance."
+            );
+        }
+        // eslint-disable-next-line
+        (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = this;
+
+        this.register(() => {
             // eslint-disable-next-line
-            if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
-                new Notice(
-                    "Another instance of VaultLink is already running. Please disable the duplicate instance."
-                );
-                throw new Error("VaultLink instance already running");
-            }
-            // eslint-disable-next-line
-            (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = this;
-
-            this.register(() => {
-                // eslint-disable-next-line
-                (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = null;
-            });
-            const client = (this.syncClient = await this.createSyncClient());
-
-            this.registerObsidianExtensions(client);
-
-            this.registerEditorEvents(client);
-
-            this.register(async () => {
-                this.syncClient = undefined;
-                this.rateLimitedUpdatesPerFile.clear();
-                await client.destroy();
-            });
-
-            await client.start();
+            (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = null;
         });
+        const client = (this.syncClient = await this.createSyncClient());
+
+        this.registerObsidianExtensions(client);
+
+        this.registerEditorEvents(client);
+
+        this.register(async () => {
+            this.syncClient = undefined;
+            this.rateLimitedUpdatesPerFile.clear();
+            await client.destroy();
+        });
+
+        await client.start();
     }
 
     public onUserEnable(): void {
@@ -130,7 +139,7 @@ export default class VaultLinkPlugin extends Plugin {
     private async createSyncClient(): Promise<SyncClient> {
         const { vault, workspace } = this.app;
         let disk: FileSystemOperations;
-        let persistence: PersistenceProvider;
+        let persistence: MetadataPersistenceProvider;
         if (vault.adapter instanceof FileSystemAdapter) {
             // Keep Node modules unevaluated on mobile.
             const { NodeFileSystemOperations } =
@@ -180,14 +189,14 @@ export default class VaultLinkPlugin extends Plugin {
             },
             ...(IS_DEBUG_BUILD
                 ? {
-                      fetch: debugging.slowFetchFactory(1),
-                      webSocket: debugging.slowWebSocketFactory(1, new Logger())
+                      fetch: slowFetchFactory(1),
+                      webSocket: slowWebSocketFactory(1, new Logger())
                   }
                 : {})
         });
 
         if (IS_DEBUG_BUILD) {
-            debugging.logToConsole(client);
+            logToConsole(client);
         }
 
         return client;

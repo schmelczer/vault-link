@@ -1,11 +1,11 @@
 import { FileKind } from "sync-client";
 import type { Editor } from "obsidian";
-import {
-    utils,
-    type FileSystemOperations,
-    type FileSnapshot,
-    type TextWithCursors
+import type {
+    FileSystemOperations,
+    FileSnapshot,
+    TextWithCursors
 } from "sync-client";
+import { positionToLineAndColumn } from "./utils/editor-utils";
 import { getSelectionsFromEditor } from "./views/cursors/get-selections-from-editor";
 
 /** Editor contents and selections are one synchronous snapshot. Disk namespace
@@ -18,11 +18,8 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             | undefined
     ) {}
 
-    public async listFilesRecursively(
-        root?: string,
-        onDirectory?: (path: string) => void
-    ): Promise<string[]> {
-        return this.disk.listFilesRecursively(root, onDirectory);
+    public async listFilesRecursively(root?: string): Promise<string[]> {
+        return this.disk.listFilesRecursively(root);
     }
     public async createDirectory(path: string): Promise<void> {
         return this.disk.createDirectory(path);
@@ -99,7 +96,10 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             }
             const snapshot = await this.disk.read(path);
             if (!snapshot) throw new Error(`Missing text file: ${path}`);
-            const text = new TextDecoder().decode(snapshot.content);
+            const text = new TextDecoder("utf-8", {
+                ignoreBOM: true,
+                fatal: true
+            }).decode(snapshot.content);
             const result = updater({ text, cursors: [] });
             if (result.text !== text) {
                 await this.disk.write(path, {
@@ -131,14 +131,8 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         const cursors = [...positions].sort((a, b) => a.id - b.id);
         const selections = [];
         for (let i = 0; i + 1 < cursors.length; i += 2) {
-            const anchor = utils.positionToLineAndColumn(
-                text,
-                cursors[i].position
-            );
-            const head = utils.positionToLineAndColumn(
-                text,
-                cursors[i + 1].position
-            );
+            const anchor = positionToLineAndColumn(text, cursors[i].position);
+            const head = positionToLineAndColumn(text, cursors[i + 1].position);
             selections.push({
                 anchor: { line: anchor.line, ch: anchor.column },
                 head: { line: head.line, ch: head.column }

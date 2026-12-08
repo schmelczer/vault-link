@@ -1,33 +1,29 @@
 import "./status-description.scss";
 
-import type {
-    HistoryStats,
-    NetworkConnectionStatus,
-    SyncClient
+import {
+    SyncAttemptStatus,
+    type HistoryStats,
+    type NetworkConnectionStatus,
+    type SyncClient
 } from "sync-client";
-import { utils } from "sync-client";
 
 export class StatusDescription {
     private lastHistoryStats: HistoryStats | undefined;
-    private lastRemaining: number | undefined;
     private lastConnectionState: NetworkConnectionStatus | undefined;
 
-    private readonly statusChangeListeners: (() => unknown)[] = [];
+    private readonly statusChangeListeners = new Set<() => unknown>();
 
     public constructor(private readonly syncClient: SyncClient) {
         void this.updateConnectionState();
 
-        syncClient.onSyncHistoryUpdated.add((status) => {
+        syncClient.history.onHistoryUpdated.add((status) => {
             this.lastHistoryStats = status;
             this.updateDescription();
         });
 
-        this.syncClient.onRemainingOperationsCountChanged.add(
-            (remainingOperations) => {
-                this.lastRemaining = remainingOperations;
-                this.updateDescription();
-            }
-        );
+        this.syncClient.onSyncAttemptStatusChanged.add(() => {
+            this.updateDescription();
+        });
 
         this.syncClient.onWebSocketStatusChanged.add(async () =>
             this.updateConnectionState()
@@ -44,10 +40,11 @@ export class StatusDescription {
     }
 
     public addStatusChangeListener(listener: () => unknown): void {
-        this.statusChangeListeners.push(listener);
+        this.statusChangeListeners.add(listener);
     }
+
     public removeStatusChangeListener(listener: () => unknown): void {
-        utils.removeFromArray(this.statusChangeListeners, listener);
+        this.statusChangeListeners.delete(listener);
     }
 
     public renderStatusDescription(container: HTMLElement): void {
@@ -70,7 +67,10 @@ export class StatusDescription {
             return;
         }
 
-        if (!this.lastConnectionState.isWebSocketConnected) {
+        if (
+            this.syncClient.settings.isSyncEnabled &&
+            !this.lastConnectionState.isWebSocketConnected
+        ) {
             container.createSpan({
                 text: `${this.lastConnectionState.serverMessage} but the WebSocket connection could not be established.`,
                 cls: "error"
@@ -95,43 +95,40 @@ export class StatusDescription {
             text: ` documents. `
         });
 
-        if (
-            (this.lastRemaining ?? 0) === 0 &&
-            (this.lastHistoryStats?.success ?? 0) === 0 &&
-            (this.lastHistoryStats?.error ?? 0) === 0
-        ) {
-            if (this.syncClient.settings.isSyncEnabled) {
-                container.createSpan({
-                    text: "Syncing is enabled but VaultLink hasn't found anything to sync yet."
-                });
-            } else {
-                container.createSpan({
-                    text: "However, syncing is disabled right now.",
-                    cls: "warning"
-                });
-            }
+        if (!this.syncClient.settings.isSyncEnabled) {
+            container.createSpan({ text: "Sync is disabled.", cls: "warning" });
             return;
         }
 
+        const status = this.syncClient.syncAttemptStatus;
+        if (status === SyncAttemptStatus.FAILED) {
+            container.createSpan({
+                text: "The last sync attempt failed. ",
+                cls: "error"
+            });
+        } else {
+            container.createSpan({
+                text:
+                    status === SyncAttemptStatus.SYNCING
+                        ? "Sync is running. "
+                        : "Sync is idle. "
+            });
+        }
+
+        if (!this.lastHistoryStats) {
+            return;
+        }
+
+        container.createSpan({ text: "File operations have succeeded " });
         container.createSpan({
-            text: "The plugin has "
-        });
-        container.createSpan({
-            text: `${this.lastRemaining ?? 0}`,
-            cls: "number"
-        });
-        container.createSpan({
-            text: " outstanding operations while having succeeded "
-        });
-        container.createSpan({
-            text: `${this.lastHistoryStats?.success ?? 0}`,
+            text: `${this.lastHistoryStats.success}`,
             cls: ["number", "good"]
         });
         container.createSpan({
             text: " times and failed "
         });
         container.createSpan({
-            text: `${this.lastHistoryStats?.error ?? 0}`,
+            text: `${this.lastHistoryStats.error}`,
             cls: ["number", "bad"]
         });
         container.createSpan({

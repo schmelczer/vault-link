@@ -32,7 +32,8 @@ export class SyncService {
         private readonly getSettings: () => SyncSettings,
         fetchImplementation?: typeof fetch
     ) {
-        this.fetchImplementation = fetchImplementation ?? globalThis.fetch;
+        this.fetchImplementation =
+            fetchImplementation ?? globalThis.fetch.bind(globalThis);
         this.pause();
     }
 

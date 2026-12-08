@@ -10,11 +10,8 @@ import type {
 } from "@codemirror/view";
 import { RemoteCursorWidget } from "./remote-cursor-widget";
 import type { RelativePath, UserId } from "sync-client";
-import {
-    utils,
-    type CursorSpan,
-    type MaybeOutdatedClientCursors
-} from "sync-client";
+import type { CursorSpan, MaybeOutdatedClientCursors } from "sync-client";
+import { getRandomColor } from "../../utils/editor-utils";
 import type { App } from "obsidian";
 import { MarkdownView } from "obsidian";
 
@@ -189,7 +186,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
         RemoteCursorsPluginValue.cursors
             .filter(({ path }) => path == relative_path)
             .forEach(({ name, span: { start, end } }) => {
-                const color = utils.getRandomColor(name);
+                const color = getRandomColor(name);
                 const startLine = update.view.state.doc.lineAt(start);
                 const endLine = update.view.state.doc.lineAt(end);
 

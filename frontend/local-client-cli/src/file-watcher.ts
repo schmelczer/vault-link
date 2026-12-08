@@ -1,4 +1,5 @@
 import Watcher from "watcher";
+import { once } from "node:events";
 import * as path from "node:path";
 import type { SyncClient } from "sync-client";
 import { toUnixPath, matchesGlob } from "./path-utils";
@@ -14,7 +15,7 @@ export class FileWatcher {
         private readonly ignorePatterns: string[] = []
     ) {}
 
-    public start(): void {
+    public async start(): Promise<void> {
         if (this.watcher) return;
         this.watcher = new Watcher(this.basePath, {
             recursive: true,
@@ -39,6 +40,7 @@ export class FileWatcher {
         this.watcher.on("error", (error: Error) => {
             this.client.logger.error(`File watcher failed: ${error.message}`);
         });
+        await once(this.watcher, "ready");
         this.client.logger.info("File watcher started");
     }
 

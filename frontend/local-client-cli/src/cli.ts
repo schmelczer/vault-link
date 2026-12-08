@@ -46,7 +46,6 @@ function createLogHandler(minLevel: LogLevel): (logLine: LogLine) => void {
 }
 
 const HEALTH_CHECK_INTERVAL_MS = 30 * 1000;
-const PROGRESS_LOG_INTERVAL_MS = 2000;
 
 async function main(): Promise<void> {
     const args = parseArgs(process.argv);
@@ -147,32 +146,8 @@ async function main(): Promise<void> {
         );
     });
 
-    let syncBatchSize = 0;
-    let totalSyncOps = 0;
-    let lastProgressLogTime = 0;
-
-    client.onRemainingOperationsCountChanged.add((remaining) => {
-        if (remaining > syncBatchSize) {
-            syncBatchSize = remaining;
-        }
-
-        if (remaining === 0) {
-            if (syncBatchSize > 0) {
-                totalSyncOps += syncBatchSize;
-                client.logger.info(
-                    `Sync batch complete (${syncBatchSize} operations)`
-                );
-                syncBatchSize = 0;
-            }
-        } else {
-            const now = Date.now();
-            if (now - lastProgressLogTime >= PROGRESS_LOG_INTERVAL_MS) {
-                client.logger.info(
-                    `Syncing: ${remaining} operations remaining`
-                );
-                lastProgressLogTime = now;
-            }
-        }
+    client.onSyncAttemptStatusChanged.add((status) => {
+        client.logger.info(`Sync status: ${status}`);
     });
 
     let isShuttingDown = false;
@@ -187,13 +162,7 @@ async function main(): Promise<void> {
         fileWatcher.stop();
         await client.destroy();
 
-        if (totalSyncOps > 0) {
-            client.logger.info(
-                `Shutdown complete (${totalSyncOps} operations synced)`
-            );
-        } else {
-            client.logger.info("Shutdown complete");
-        }
+        client.logger.info("Shutdown complete");
         process.exit(0);
     };
 
@@ -217,8 +186,8 @@ async function main(): Promise<void> {
             client.logger.info("Server connection successful");
         }
 
+        await fileWatcher.start();
         await client.start();
-        fileWatcher.start();
     } catch (error) {
         client.logger.error(
             `Fatal error: ${error instanceof Error ? error.message : String(error)}`

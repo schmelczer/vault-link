@@ -24,17 +24,11 @@ export class MobileFileSystemOperations implements FileSystemOperations {
                   size: entry.size
               };
     }
-    public async listFilesRecursively(
-        root = "",
-        onDirectory?: (path: string) => void
-    ): Promise<string[]> {
+    public async listFilesRecursively(root = ""): Promise<string[]> {
         const entries = await this.adapter.list(this.check(root));
         const files = [...entries.files];
         for (const folder of entries.folders) {
-            onDirectory?.(folder);
-            files.push(
-                ...(await this.listFilesRecursively(folder, onDirectory))
-            );
+            files.push(...(await this.listFilesRecursively(folder)));
         }
         return files;
     }

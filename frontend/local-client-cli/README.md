@@ -12,7 +12,7 @@ docker pull ghcr.io/schmelczer/vault-link-cli:latest
 docker run -v /path/to/vault:/vault \
   ghcr.io/schmelczer/vault-link-cli:latest \
   -l /vault \
-  -r wss://sync.example.com \
+  -r https://sync.example.com \
   -t your-auth-token \
   -v default
 ```
@@ -27,10 +27,10 @@ vaultlink --help
 ### From Source
 
 ```bash
-cd frontend/local-client-cli
-npm install
-npm run build
-node dist/cli.js --help
+cd frontend
+npm ci
+npm run build -w sync-client -w local-client-cli
+node local-client-cli/dist/cli.js --help
 ```
 
 ## Usage
@@ -38,7 +38,7 @@ node dist/cli.js --help
 ```bash
 vaultlink \
   --local-path ./vault \
-  --remote-uri wss://sync.example.com \
+  --remote-uri https://sync.example.com \
   --token your-auth-token \
   --vault-name default
 ```
@@ -50,7 +50,7 @@ vaultlink \
 | Option                    | Description                                   |
 | ------------------------- | --------------------------------------------- |
 | `-l, --local-path <path>` | Local directory to sync                       |
-| `-r, --remote-uri <uri>`  | Remote server WebSocket URI (ws:// or wss://) |
+| `-r, --remote-uri <uri>`  | HTTP or HTTPS base URL of the sync server |
 | `-t, --token <token>`     | Authentication token                          |
 | `-v, --vault-name <name>` | Vault name on server                          |
 
@@ -76,13 +76,13 @@ vaultlink \
 Basic usage:
 
 ```bash
-vaultlink -l ./vault -r wss://sync.example.com -t token123 -v default
+vaultlink -l ./vault -r https://sync.example.com -t token123 -v default
 ```
 
 With ignore patterns:
 
 ```bash
-vaultlink -l ./vault -r wss://sync.example.com -t token123 -v default \
+vaultlink -l ./vault -r https://sync.example.com -t token123 -v default \
   --ignore-pattern "**/*.tmp" \
   --ignore-pattern ".DS_Store" \
   --ignore-pattern "node_modules/**"
@@ -91,7 +91,7 @@ vaultlink -l ./vault -r wss://sync.example.com -t token123 -v default \
 With debug logging and quiet startup:
 
 ```bash
-vaultlink -l ./vault -r wss://sync.example.com -t token123 -v default \
+vaultlink -l ./vault -r https://sync.example.com -t token123 -v default \
   --log-level DEBUG --quiet
 ```
 
@@ -108,7 +108,7 @@ docker run -d \
   -v $(pwd)/vault:/vault \
   ghcr.io/schmelczer/vault-link-cli:latest \
   -l /vault \
-  -r wss://your-server.com \
+  -r https://your-server.com \
   -t your-token \
   -v default
 ```
@@ -125,7 +125,7 @@ services:
       - "-l"
       - "/vault"
       - "-r"
-      - "wss://sync.example.com"
+      - "https://sync.example.com"
       - "-t"
       - "your-token"
       - "-v"
@@ -209,11 +209,8 @@ docker build -f local-client-cli/Dockerfile -t vault-link-cli:test .
 4. Syncs changes bidirectionally in real-time
 5. Handles graceful shutdown on SIGINT/SIGTERM
 
-The complete client record (database, settings, queued logical notifications and
-server history checkpoint) is saved atomically in `.vaultlink/sync-data.json`.
-Only this complete-record format is supported; database-only files are not
-converted. Invalid or unreadable JSON is reported instead of silently starting
-with empty state.
+The CLI saves settings, document versions, the server snapshot checkpoint and
+pending upload receipts atomically in `.vaultlink/sync-data.json`.
 
 File moves use an exclusive copy followed by deletion of the source. An
 interruption may leave both files; the next scan reconciles the visible files.

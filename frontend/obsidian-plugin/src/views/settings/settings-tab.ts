@@ -186,16 +186,16 @@ export class SyncSettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName(title)
             .setDesc(
-                "Your VaultLink server's URL including the protocol and full path."
+                "The HTTP or HTTPS base URL of your VaultLink server, including any path prefix."
             )
             .setTooltip("This is the URL of the server you want to sync with.")
             .addText((text) =>
                 text
                     .setPlaceholder("https://example.com:3000")
-                    .setValue(this.editedServerUri.toLowerCase().trim())
+                    .setValue(this.editedServerUri)
                     .onChange((value) => {
-                        this.editedServerUri = value.toLowerCase().trim();
-                        updateTitle(value.toLowerCase().trim());
+                        this.editedServerUri = value.trim();
+                        updateTitle(this.editedServerUri);
                     })
             );
 
@@ -293,7 +293,7 @@ export class SyncSettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName("Enable sync")
             .setDesc(
-                "Enable pulling and pushing changes to the remote server. The first time it's enabled, or after the sync state has been reset, all local files will be pushed to the server."
+                "Sync local files with the remote vault. The first sync compares files on both sides."
             )
             .setTooltip(
                 "Enable pulling and pushing changes to the remote server."
@@ -381,32 +381,36 @@ export class SyncSettingsTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
-            .setName("Danger zone")
+            .setName("Restart sync")
             .setDesc(
-                "Delete the local metadata database while leaving the local and remote files intact."
+                "Reconnect to the server and check for changes using the saved sync state."
             )
             .addButton((button) =>
                 button
-                    .setDisabled(this.isApplyingChanges)
+                    .setDisabled(
+                        this.isApplyingChanges ||
+                            !this.syncClient.settings.isSyncEnabled
+                    )
                     .setTooltip(
                         this.isApplyingChanges
                             ? "Waiting for applying changes to finish..."
-                            : "Reset sync state"
+                            : "Reconnect and sync now"
                     )
-                    .setButtonText("Reset sync state")
+                    .setButtonText("Restart sync")
                     .onClick(
                         () =>
                             void (async (): Promise<void> => {
                                 this.isApplyingChanges = true;
                                 try {
                                     await this.syncClient.reset();
+                                    new Notice("Sync restarted");
+                                } catch (error) {
+                                    new Notice(
+                                        `Could not restart sync: ${String(error)}`
+                                    );
                                 } finally {
                                     this.isApplyingChanges = false;
                                 }
-
-                                new Notice(
-                                    "Sync state has been reset, you will need to resync"
-                                );
                             })()
                     )
             );

@@ -2,13 +2,13 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type {
-    PersistenceProvider,
+    MetadataPersistenceProvider,
     StoredClient,
     SyncSettings
 } from "sync-client";
 
 // Only client metadata needs an atomic replacement; user files do not.
-export class ClientPersistence implements PersistenceProvider {
+export class ClientPersistence implements MetadataPersistenceProvider {
     public constructor(
         private readonly file: string,
         private readonly settings: Partial<SyncSettings>

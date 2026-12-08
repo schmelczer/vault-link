@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { ClientPersistence } from "./client-persistence";
-import { LocalEventType, type StoredClient } from "sync-client";
+import type { StoredClient } from "sync-client";
 
 test("CLI persistence retains the whole record and reports unreadable metadata", async (t) => {
     const directory = await fs.mkdtemp(
@@ -20,18 +20,33 @@ test("CLI persistence retains the whole record and reports unreadable metadata",
         settings: { token: "old-token", vaultName: "vault" },
         sync: {
             vaultKey: "vault",
-            cursor: 12,
-            historyCheckpoint: "12:incarnation",
-            remoteManifest: { fileManifestId: 0, entries: {} },
-            directories: [],
-            docs: {},
-            pendingEvents: [
-                {
-                    type: LocalEventType.Delete,
-                    path: "removed.md",
-                    changeId: "queued"
+            headEventId: 12,
+            stateTag: "12:incarnation",
+            remoteDocs: {
+                doc1: {
+                    path: "note.md",
+                    version: 12,
+                    contentVersion: 7,
+                    contentSize: 3
                 }
-            ]
+            },
+            docs: {
+                doc1: {
+                    path: "note.md",
+                    basePath: "note.md",
+                    baseVersion: 12,
+                    observedHash: "abc",
+                    baseContent: { version: 7, hash: "def" }
+                }
+            },
+            inFlight: {
+                doc1: {
+                    requestId: "retry",
+                    parentVersion: 12,
+                    path: "note.md",
+                    hash: "abc"
+                }
+            }
         }
     };
     await store.save(record);
@@ -59,26 +74,21 @@ for (const afterReplacement of [false, true]) {
         const old: StoredClient = {
             sync: {
                 vaultKey: "v",
-                historyCheckpoint: "1:old",
-                remoteManifest: { fileManifestId: 0, entries: {} },
-                directories: [],
+                headEventId: 1,
+                stateTag: "1:old",
+                remoteDocs: {},
                 docs: {}
             }
         };
         const next: StoredClient = {
             sync: {
                 vaultKey: "v",
-                historyCheckpoint: "1:old",
-                remoteManifest: { fileManifestId: 0, entries: {} },
-                directories: [],
-                docs: {},
-                pendingEvents: [
-                    {
-                        type: LocalEventType.Delete,
-                        path: "note.md",
-                        changeId: "new"
-                    }
-                ]
+                headEventId: 1,
+                stateTag: "1:old",
+                remoteDocs: {},
+                docs: {
+                    doc1: { path: "note.md", observedHash: "abc" }
+                }
             }
         };
         await store.save(old);
