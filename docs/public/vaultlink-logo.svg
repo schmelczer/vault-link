@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="358" height="71" viewBox="11 10 358 71" role="img" aria-labelledby="title">
+  <title id="title">VaultLink</title>
+  <style>
+    .ink { fill: #2a2538; }
+    .coral { fill: #ee6445; }
+    @media (prefers-color-scheme: dark) {
+      .ink { fill: #fff2e4; }
+      .coral { fill: #ff805d; }
+    }
+  </style>
+  <path class="ink" fill-rule="evenodd" transform="translate(45 62) rotate(-30)"
+    d="M-13-38Q-13-52 1-52h10q2 0 2 2V1a13 13 0 0 1-26 0Z M-5-38V1a5 5 0 0 0 10 0v-46H1q-6 0-6 7Z"/>
+  <path class="coral" transform="translate(51 66) rotate(30) scale(-1 1)"
+    d="M13-18.826V-50q0-2-2-2H1q-14 0-14 14V1a13 13 0 0 0 26 0V-9.588L5-4.970V1A5 5 0 0 1-5 1v-39q0-7 6-7h4v30.793Z"/>
+  <g class="ink" fill-rule="evenodd" transform="translate(97 22.5) scale(.49)">
+    <path d="M0 0h19l23 75L65 0h19L51 100H33Z"/>
+    <path transform="translate(80)" d="M5 47C7 34 18 26 36 26c19 0 29 9 29 27v47H49v-9c-5 7-13 11-24 11C11 102 2 94 2 81c0-13 9-20 25-22l21-3v-3c0-8-4-12-13-12-8 0-13 3-15 9z M48 68l-17 2c-8 1-12 4-12 10s4 9 11 9c10 0 18-7 18-17z"/>
+    <path transform="translate(153)" d="M3 28h17v42c0 11 4 16 13 16 10 0 16-7 16-18V28h17v72H50V89c-5 8-13 13-24 13C11 102 3 92 3 75Z"/>
+    <path transform="translate(228)" d="M4 -3h17v103H4Z"/>
+    <path transform="translate(257)" d="M10 10h17v18h17v14H27v34q0 10 9 10 4 0 8-1v14q-5 2-12 2-22 0-22-22V42H0V28h10Z"/>
+    <path transform="translate(309)" d="M5 0h18v84h43v16H5Z"/>
+    <path transform="translate(378)" d="M4 28h17v72H4Z M4 0q0-3 3-3h11q3 0 3 3v11q0 3-3 3H7q-3 0-3-3Z"/>
+    <path transform="translate(407)" d="M4 28h16v11c5-8 13-13 24-13 16 0 24 10 24 28v46H51V58c0-11-4-16-13-16-10 0-17 7-17 18v40H4Z"/>
+    <path transform="translate(483)" d="M4 -3h17v61l26-30h21L40 59l29 41H48L28 71l-7 8v21H4Z"/>
+  </g>
+</svg>
