@@ -5,14 +5,105 @@ use axum::{
     Json,
     body::Bytes,
     extract::{
-        FromRequest, FromRequestParts, Path, Request,
+        FromRequest, FromRequestParts, Path, Query, Request,
         rejection::{BytesRejection, JsonRejection},
     },
-    http::{HeaderMap, StatusCode, header, request::Parts},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
 };
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 
-use crate::{app_state::AppState, errors::SyncServerError, vault::document_update::DocumentUpload};
+use crate::{
+    app_state::AppState,
+    consts::DEVICE_ID_HEADER_NAME,
+    errors::SyncServerError,
+    vault::{
+        document_update::DocumentUpload,
+        ids::{DocumentId, VaultId, VaultUpdateId, deserialize_uuid},
+    },
+};
+
+#[derive(Debug)]
+pub struct DuplicateHeader;
+
+pub fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &HeaderName,
+) -> Result<Option<&'a HeaderValue>, DuplicateHeader> {
+    let mut values = headers.get_all(name).iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(DuplicateHeader);
+    }
+    Ok(first)
+}
+
+#[derive(Debug, Deserialize)]
+struct RawVaultParam {
+    vault_id: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for VaultId {
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state)
+            .await
+            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+
+        Self::parse(&raw.vault_id).map_err(SyncServerError::ClientError)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceIdHeader(pub String);
+
+impl DeviceIdHeader {
+    fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
+        let value = single_header(headers, &DEVICE_ID_HEADER_NAME)
+            .map_err(|DuplicateHeader| {
+                SyncServerError::ClientError(anyhow!(
+                    "Multiple {DEVICE_ID_HEADER_NAME} headers are not allowed"
+                ))
+            })?
+            .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
+
+        let id = value
+            .to_str()
+            .map_err(|_| SyncServerError::ClientError(anyhow!("Invalid Device-Id header")))?;
+
+        if id.trim().is_empty() {
+            return Err(SyncServerError::ClientError(anyhow!(
+                "Device-Id header must not be empty"
+            )));
+        }
+
+        Ok(Self(id.to_owned()))
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
+    type Rejection = SyncServerError;
+
+    fn from_request_parts(
+        parts: &mut Parts,
+        _: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(Self::parse(&parts.headers))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DocumentParam {
+    #[serde(deserialize_with = "deserialize_uuid")]
+    pub document_id: DocumentId,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DocumentVersionParam {
+    #[serde(deserialize_with = "deserialize_uuid")]
+    pub document_id: DocumentId,
+    pub vault_update_id: VaultUpdateId,
+}
 
 #[derive(Debug)]
 pub struct ValidatedPath<T>(pub T);
@@ -26,6 +117,24 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(value) = Path::<T>::from_request_parts(parts, state)
+            .await
+            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+        Ok(Self(value))
+    }
+}
+
+#[derive(Debug)]
+pub struct ValidatedQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ValidatedQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = SyncServerError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let Query(value) = Query::<T>::from_request_parts(parts, state)
             .await
             .map_err(|error| SyncServerError::ClientError(error.into()))?;
         Ok(Self(value))

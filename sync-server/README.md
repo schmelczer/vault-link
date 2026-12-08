@@ -1,149 +1,184 @@
 # Sync server
 
+For Raspberry Pi Zero 2 W binaries, Docker platforms, and memory settings, see the
+[Raspberry Pi setup instructions](../docs/guide/server-setup.md#raspberry-pi-zero-2-w).
+
 ## Code layout
 
-HTTP handlers live in `src/server/endpoints/`. Content and manifest writes check
-for an already accepted request, validate the parent version, write the new event
-and data in one transaction, then commit before notifying connected clients.
-`endpoints/utils.rs` shares request fingerprinting, replay checks, and commit/notify
-ordering. Infrastructure errors convert to `SyncServerError`; validation chooses
-client, authentication, or missing-resource errors explicitly.
+Each route has its own handler file in `src/server/endpoints/`. The document
+PUT handler acquires an upload slot before reading the body and passes the
+request to `src/vault/document_update.rs`. This file coordinates the initial
+checks, content decoding in `document_update/content.rs`, and the write in
+`document_update/mutation.rs`. The upload slot stays with the decoded content
+while it waits for the per-vault write lock. The write rechecks the
+preconditions and commits in a tracked task that notifies clients after success.
 
-`app_state/database.rs` manages per-vault connection pools. Its `queries`,
-`mutations`, and `history` modules own data reads, writes, and history checkpoints.
-`StoredDocumentVersion` describes database rows; the API response models remain
-separate. `utils/portable_path.rs` validates individual filenames and the manifest's
-file/directory relationships.
+`src/app_state/database.rs` manages per-vault SQLite pools. Database reads live
+on `ReadTransaction` in `database/queries.rs`, and `database/mutations.rs`
+defines the write operations on `WriteTransaction`. SQLx initializes new vaults
+with the bootstrap schema in `src/app_state/database/migrations/` and verifies
+its checksum on reopen.
+`src/vault/ids.rs` defines the identifiers shared by the protocol and storage.
+`src/vault/portable_path.rs` defines the filename and path collision rules used
+by document updates and the SQLite path index. HTTP request and response types
+live in `src/protocol/http.rs`. WebSocket messages live in
+`src/protocol/websocket.rs`.
 
-The WebSocket endpoint authenticates once, registers a cursor session, and forwards
-updates through `AuthenticatedConnection`. It separates durable-history checks,
-client-message handling, and cursor filtering, and always removes the registered
-session on exit. `app_state/cursors.rs` retains and expires cursor presence.
+`src/app_state/vault_hubs.rs` manages connection admission, change notifications,
+and cursor presence for each vault. After the handshake, `SocketSession` in
+`src/server/websocket.rs` drives each socket's keepalive and cursor expiry.
+Dropping its `AuthenticatedConnection` releases the slot and clears its
+presence.
 
-Run `cargo fmt --check`, `cargo clippy --all-targets`, and `cargo test` in this
-package. The Rust protocol models generate the client's `services/types/` files.
+Run `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`,
+and `cargo test --locked` in this package. The Rust protocol models generate the client's
+`services/types/` files.
+
+## 32 MB load and recovery test
+
+From the repository root, run this with Node 25 and a local Linux Docker engine
+with cgroup v2 and `memory.peak` support (including a Linux VM on macOS).
+
+```sh
+node scripts/server-load/run.mjs
+```
+
+By default, the suite runs three trials. Each starts with a fresh vault in the
+release image, the default server settings, a one-CPU quota, and swap disabled.
+Eight clients keep WebSockets open and edit 128 files. They send diffs for
+4 KiB notes, upload 64 KiB binary versions, read back the bytes, rename files,
+fetch snapshots, and follow events.
+Competing edits occasionally race on the same parent. The suite checks that
+exactly one commits. Each run sustains this load for at least 30 seconds and
+commits at least 40 MiB of document versions, whichever takes longer.
+
+The run fails below 50 mixed HTTP requests/s, above 250 ms p95 for any measured
+operation, or on a request timeout (5 s), protocol error, or data mismatch.
+Latency includes reading the response body. Throughput includes the whole timed
+client loop between seeding the vault and starting recovery.
+
+Docker enforces a 30,000,000-byte memory limit. The margin accounts for transient
+kernel charges above the configured limit. A sibling container reads the server
+cgroup's `memory.peak`, `memory.max`, `memory.swap.max`, and `memory.events`
+at startup, before the crash, and after recovery. The run fails if the peak
+exceeds **32,000,000 bytes** or the kernel reports an out-of-memory event.
+The high-water mark includes charged file cache. The load generator runs on the host.
+
+Once every socket observes the final event, the suite sends `SIGKILL`, restarts
+from the same volume, and checks the manifest, every current file's bytes,
+the full sequence of acknowledged request IDs, and an old write retry and its
+immutable content. A fresh write must then reach a reconnected client.
+The measurements apply to this file-size, vault, and concurrency profile.
+
+Set `LOAD_TEST_SECONDS` and `LOAD_TEST_RUNS` for a longer soak or a single run.
+`LOAD_TEST_CLIENTS` changes concurrency (16 files per client) and
+`LOAD_TEST_ATTACHMENT_KIB` changes the binary file size. `LOAD_TEST_DB_CONNECTIONS`
+overrides `database.max_connections_per_vault` for the test. Set `LOAD_TEST_IMAGE`
+to reuse an already-built sync-server image. The runner prints per-operation
+request counts and latency percentiles plus the kernel counters. Each run uses
+a random loopback port and removes its container and test volume on exit.
+
+### Measured results
+
+These measurements used sync-server 0.14.0 on Linux arm64 in Colima on an
+Apple M5 (Docker 29.2.1, one CPU quota). Peak memory includes recovery.
+
+| Clients | Binary file | SQLite connections per vault |      Runs | Mixed requests/s | Highest operation p95 | Peak memory |
+| ------: | ----------: | ---------------------------: | --------: | ---------------: | --------------------: | ----------: |
+|       8 |      64 KiB |                 12 (default) |  3 × 30 s |      1,551–1,574 |               42.7 ms |    30.15 MB |
+|       8 |      64 KiB |                 12 (default) | 1 × 180 s |            1,280 |               43.6 ms |    30.15 MB |
+|      12 |     256 KiB |                            2 |  3 × 30 s |      1,036–1,195 |               46.6 ms |    30.35 MB |
+
+All seven runs in the table passed the performance and recovery checks with zero OOM events.
+The 180-second run committed 1.48 GB of document versions and recovered all
+78,123 acknowledged mutations. Its slowest request took 1.39 s.
+
+With the default SQLite pool, the kernel OOM-killed the server in both trials
+of the 12-client, 256 KiB workload under the 30 MB container limit. Both
+coincided with the image's first health check. Run the two-connection profile
+with the following settings.
+
+```sh
+LOAD_TEST_CLIENTS=12 LOAD_TEST_ATTACHMENT_KIB=256 LOAD_TEST_DB_CONNECTIONS=2 node scripts/server-load/run.mjs
+```
 
 ## API v4
 
-The server is a compare-and-swap store. Content versions do not contain paths or
-deletions. A separately versioned file manifest owns the namespace and membership.
-The routes below are under `/vaults/:vault_id`. Data routes require bearer
-authentication. The public `GET /config` reports the server version, API version,
-mergeable extensions and whether the token can access the vault. The WebSocket
-authenticates its first message. Browser clients can preflight GET and PUT with
-`Authorization`, `Content-Type`, `Device-Id` and `X-Vault-Link-History`.
+All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
+authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
+public `GET /config` reports the server version, API version, mergeable
+extensions, and whether the token grants access to the vault. The WebSocket
+authenticates its first message.
 
-| Endpoint                                                   | Purpose                                                                                 |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| `PUT /documents/:document_id`                              | CAS an immutable content version.                                                       |
-| `GET /documents/:document_id/metadata`                     | Current version metadata and size without content bytes.                                |
-| `GET /documents/:document_id`                              | Current content version, including base64 bytes.                                        |
-| `GET /documents/:document_id/versions/:version_id/content` | Immutable raw bytes.                                                                    |
-| `GET /file-manifest`                                       | Current file manifest.                                                                  |
-| `PUT /file-manifest`                                       | CAS the complete file manifest.                                                         |
-| `GET /vault-snapshot`                                      | File manifest, referenced content heads, and event watermark from one read transaction. |
-| `GET /events-since?after=N`                                | One ordered page after N, with the page end and vault head.                              |
-| `GET /ws`                                                  | Vault-change hints and ephemeral cursor positions.                                  |
+| Endpoint                                                   | Purpose                                                                                    |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `GET /vault-snapshot`                                      | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
+| `PUT /documents/:document_id`                              | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
+| `GET /documents/:document_id/history`                      | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
+| `GET /documents/:document_id/versions/:version_id/content` | Read the immutable bytes of one content version.                                           |
+| `GET /ws`                                                  | Receive vault-change hints and ephemeral cursor positions.                                 |
 
-A content push includes a `Device-Id` header and this JSON body:
+Document IDs and request IDs use lowercase, hyphenated UUIDs in the `8-4-4-4-12`
+format.
+
+### Unified document updates
+
+`PUT /documents/:document_id` handles create, edit, edit+rename, rename-only,
+and delete in one atomic transaction:
 
 ```json
 {
   "requestId": "2e3ac3fe-a8d2-49ef-bdba-30ab5b7336f1",
   "parentVersionId": null,
+  "path": "notes/hello.md",
   "content": { "type": "Snapshot", "value": "aGVsbG8=" }
 }
 ```
 
-`parentVersionId: null` creates previously absent content using the UUID in the
-URL. Subsequent pushes name its current version. `Diff` with a `value` array of
-numbers/strings is also supported; the server only reconstructs the supplied
-snapshot. File modification times are not part of the protocol. Paths and
-`Delete` payloads are rejected.
+- **Create**: `parentVersionId: null`, `path: "..."`, `content: Snapshot`.
+- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: Snapshot | Diff` (a `Diff` applies against the document's `contentVersion`).
+- **Rename-only**: `parentVersionId: v`, `path: "..."`, omit `content` (bumps `version` while keeping `contentVersion` unchanged so peers do not re-download bytes).
+- **Delete**: `parentVersionId: v`, `path: null`, omit `content`.
 
-A file manifest push is:
+Paths use `/` and must be NFC. Each component may contain up to 255 UTF-8 bytes.
+Alias checks decompose each segment to NFD, apply Unicode lowercase and uppercase
+in sequence, then normalize to NFC. Invalid path syntax, Windows-reserved
+filenames, and top-level `.vault-link-sync` (and aliases) return HTTP 400
+(`ClientError`). Collisions against live server paths return HTTP 200 with
+`{ type: "Conflict", headEventId }` so clients can pull a fresh snapshot and
+reconcile.
 
-```json
-{
-  "requestId": "69e6a1ba-1f20-4d81-9ae2-e7812c321e65",
-  "parentFileManifestId": 0,
-  "entries": { "7534676e-b51a-42d6-8a62-e70a477f731d": "notes/hello.md" }
-}
-```
+### Concurrent updates, snapshots, and retries
 
-The initial empty file manifest has version 0. Upload a new document's content
-first, then publish its ID in the file manifest. Removal from the file manifest
-deletes membership; content updates never restore membership. Unreferenced
-content remains readable.
+`PUT /documents/:document_id` returns tagged `Accepted` or `Deleted`
+with the new `stateTag`, or `Conflict { headEventId }` on CAS mismatch or path
+collision. An accepted request stores its UUID and payload fingerprint in
+`events`. Retrying the exact request returns its original acknowledgement even
+after restarts; reusing a request ID with a different payload or operation
+returns HTTP 400 (`ClientError`).
 
-File manifest versions are stored in `file_manifests`, with one row per
-UUID-to-path mapping in `file_manifest_entries`. Each version has a header row
-even when its entries are empty. Entries are unique by document ID and exact path
-within a version; portable path validation also rejects aliases and directory
-conflicts. Reads reconstruct the complete map, and vault snapshots join these
-rows to the latest content versions. Event replay and retry acknowledgements are
-also reconstructed from normalized content/manifest rows, without storing a
-second complete map in the event table.
-
-Both pushes return a tagged `Accepted` or `StaleBase` response. An accepted file
-manifest response returns its assigned file manifest ID. A stale content response
-includes metadata and byte length only; clients fetch immutable bytes after applying
-their size and exclusion policy. A stale file manifest response includes the complete map.
-Accepted requests store their unique request ID and fingerprint in the event row,
-atomically with the version. Retrying the exact request reconstructs the original
-`Accepted` response from that event before checking the current head, even after
-later changes or a restart. Changing a payload while reusing its request ID is
-rejected, including reuse across content and file manifest pushes. Session/device
-identity is not part of the fingerprint.
-
-File manifest validation rejects duplicate UUID keys (including aliases), missing
-content, path aliases, inconsistent directory spelling, and file/ancestor
-conflicts. Paths use `/`, NFC normalization, and portable Windows filename
-restrictions without imposing a universal total-path byte limit. Alias comparison is NFC → Unicode uppercase →
-NFC. `.vault-link-sync` and its aliases are reserved. The server never sanitizes
-or allocates a replacement name.
+`GET /vault-snapshot` returns `ETag: "<stateTag>"` (either `0:empty` or
+`<headEventId>:<eventToken>`). Sending `If-None-Match` with the current tag
+returns `304 Not Modified` with an empty body without scanning documents.
 
 ## Ordering and recovery
 
-Every accepted mutation appends one event in the same SQLite write transaction
-as its state. Events also provide durable request tracking; there is no separate
-receipt table. Event IDs are contiguous safe JavaScript integers;
-content/file-manifest version IDs are the event IDs that created them. Rejected
-requests and retries of accepted requests append no events. Timestamps never
-determine event ordering.
+Every accepted mutation appends one event in the same SQLite write transaction as
+its state. Event IDs are contiguous safe JavaScript integers; document versions
+and content versions are the event IDs that created them.
 
-WebSocket messages are `{type: "vaultChanged"}` hints. Authenticated sockets for
-one vault share a checkpoint watcher. It reads the durable head on subscription,
-after commit notifications, and every two seconds while subscribers remain. Each
-connection receives an initial hint. The last disconnect releases the watcher.
+WebSocket server messages are `{type: "vaultChanged", headEventId}` hints,
+`{type: "pong"}` keepalive replies, and ephemeral `cursorPositions` updates;
+clients may send `{type: "ping"}` and `{type: "cursorPositions", ...}`.
+Authenticated sockets for one vault share an in-memory hub that advances on
+every committed mutation. Each connection receives an initial `vaultChanged`
+hint carrying the vault's current `headEventId`, expires its own cursors after
+`server.cursor_timeout` without a cursor update, and sends periodic WebSocket pings to reap half-open
+connections.
 
-Fetch `/events-since?after=N&page_size=S` from the last incorporated event ID.
-The default page contains up to 64 events. Valid page sizes are 1 through 256.
-The combined serialized event records have a 1 MiB budget, with the first
-event always included when available, even for a larger manifest. Apply each
-page and resume at `endEventId` until it equals that page's `headEventId`.
-At the head the server returns an empty page with `endEventId == after`.
-
-Invalid event parameters return HTTP 400 with `errorType: "InvalidEventQuery"`.
-A cursor ahead of the vault head returns HTTP 409 with `errorType: "EventCursorAhead"`
-and `X-Vault-Link-History-Mismatch: 1`. Rebootstrap from a snapshot and reconcile
-pending local work. Application errors expose a stable `errorType`, a human-readable
-`message`, and a `causes` array.
-
-A fresh client reads `/vault-snapshot`, applies it durably, then replays after its
-watermark. Successful protected HTTP responses include `X-Vault-Link-History`, containing
-an event ID and a random event-incarnation token. Clients persist and echo this
-checkpoint on later HTTP requests. This response header samples the head after the
-handler finishes. Advance the replay cursor using the page or snapshot body.
-The server returns HTTP 409 with `errorType: "ServerHistoryChanged"` and
-`X-Vault-Link-History-Mismatch: 1` before executing a request whose checkpoint is
-absent from the current database. Restored backups retain their original prefix;
-new events get new tokens even when numeric IDs or request UUIDs are reused.
-Restore databases while the server is stopped. Live replacement of open SQLite
-files is not supported.
-Cursor notifications are ephemeral and do not consume event IDs.
-Cursor expiry and disconnect broadcast the remaining clients, including an empty
-list when the last client leaves.
+Because `stateTag` includes a per-event random token, restoring a server backup
+changes the vault's `stateTag` (and lowers or alters `headEventId`), allowing
+clients fetching `/vault-snapshot` to detect the reset and reconcile safely.
 
 ## Vault names and database files
 
@@ -152,56 +187,89 @@ Empty names, `.` and `..`, path separators, and control characters are rejected.
 Other Unicode spellings remain distinct identities, including composed and
 decomposed characters.
 
-Databases use `vaults/<sha256-of-normalized-vault-name>.sqlite` underneath the
-configured database directory. This prevents filesystem case and Unicode aliases
-from sharing a database. This is the only supported storage layout; top-level
-`<vault-name>.sqlite` files are not loaded or migrated. Back up the entire database
-directory, including the `vaults` subdirectory.
+Databases use `vaults/<sha256-of-normalized-vault-name>.sqlite` underneath
+`database.databases_directory_path`. SQLite uses WAL, `synchronous=FULL`,
+`fullfsync`, and foreign keys. `documents` stores `content` as its final column so
+metadata and snapshot queries never traverse blob overflow pages; live state is
+indexed in `current_documents`.
 
-Vault snapshots query metadata and byte lengths without loading document contents.
-
-SQLite uses WAL, `synchronous=FULL`, and `fullfsync` where supported. On Unix, startup also
-flushes database directory entries; the filesystem must support those durability
-operations. Content, file manifests, and events (including request fingerprints)
-are retained indefinitely.
-
-The server advertises API version 4. Each vault runs the embedded SQLx migrations
-from `src/app_state/database/migrations/` when its pool opens. This release ships
-one bootstrap migration. Each vault opens independently, so a corrupt vault
-can fail while healthy vaults continue serving requests.
-
-### Backing up and restoring a vault
-
-For a whole-server backup, stop the server and copy the complete configured
-database directory, including the `vaults/` subdirectory and any SQLite sidecar
-files. Keep the configuration file separately with the same protection as the
-original credentials. For an online backup of an individual vault, use SQLite's
-backup API to produce a standalone database image.
-
-Before restoring, stop every server process using the affected database. Keep
-a copy of the current directory. Restore a whole-directory backup into an empty
-directory, or install a standalone vault image at its original hashed filename
-with the previous database and its WAL/SHM sidecars moved aside together. Start
-the server and check the vault through an authenticated snapshot request. Clients
-with checkpoints on the retained prefix can continue. Clients with a checkpoint
-on the discarded branch receive the recovery response described above.
+Stop the server before backing up or restoring database files (or use SQLite's
+online backup API for a single vault).
 
 ## Upload limits
 
-Diffs are limited to 10,000 items and reconstructed in one pass over Unicode
-scalars on a blocking worker, before taking the SQLite writer transaction. The
-transaction rechecks request identity and the parent version before committing.
-Clients send a snapshot when an edit exceeds the diff-operation budget. Decoded
-content and the encoded HTTP request are each bounded by `server.max_body_size_mb`.
-The default is 512 MiB. Existing explicit limits continue to apply. A diff counts
-Unicode scalars in its parent and UTF-8 bytes in its result. Any unconsumed tail
-of the parent is omitted. Base64 increases snapshot body size by about one third.
+`server.max_body_size_mb` (default `512`) bounds both the encoded HTTP request body
+and the reconstructed document size. SQLite's 1,000,000,000-byte row limit also
+bounds the document, including attribution and record overhead.
+Across all vaults, `server.max_concurrent_uploads` (default `4`) limits the number
+of document PUTs that may buffer a body, reconstruct content, or wait to write it.
+The same setting sizes a separate pool of permits for in-memory content downloads.
+Adjust it to the memory available for the largest documents your server accepts.
 
-## Configuration files
+## Configuration and logging
 
-On first start, the server writes generated admin credentials to a private
-temporary file, syncs it, and publishes it atomically without replacing a
-concurrently created config. On Unix it also syncs the containing directory.
-Existing YAML is read in place, preserving comments and permissions. Existing
-configurations must explicitly supply `users.user_configs`; an empty list
-disables authenticated access.
+Pass an optional config file path as the single positional CLI argument (default
+`config.yml`), or `--healthcheck` to probe the configured server's `/config`
+endpoint. On first start, the server writes generated admin credentials to a
+private temporary file (`0600` on Unix), syncs it, and publishes it atomically
+without clobbering a concurrently created file. Unknown configuration fields are
+rejected on startup.
+
+The standalone default for `server.host` is `127.0.0.1`. The Docker image sets
+`VAULT_LINK_DEFAULT_HOST=0.0.0.0` so published ports work on first start. An
+explicit `server.host` in the config takes precedence. User tokens must contain
+at least one non-whitespace character and have no surrounding whitespace.
+
+```yaml
+database:
+  databases_directory_path: databases
+  max_connections_per_vault: 12
+server:
+  cursor_timeout: 1m
+  host: 127.0.0.1
+  port: 3000
+  max_body_size_mb: 512
+  max_concurrent_uploads: 4
+  max_clients_per_vault: 256
+  response_timeout: 30m
+  websocket_send_timeout: 10s
+  websocket_handshake_timeout: 5s
+  websocket_ping_interval: 30s
+  cors_allowed_origins:
+    - "*"
+  mergeable_file_extensions:
+    - md
+    - txt
+users:
+  - name: admin
+    token: your-secret-token
+  - name: alice
+    token: alice-token
+    allowed_vaults:
+      - personal
+      - shared
+```
+
+Each vault's SQLite pool can open up to `database.max_connections_per_vault`
+connections (at least one). Durations accept units such as `250ms`, `5s`, or
+`1m`. The HTTP response deadline is `server.response_timeout`. Each WebSocket
+write uses `server.websocket_send_timeout`, and the first authentication message
+must arrive within `server.websocket_handshake_timeout` of the upgrade. The
+server sends keepalive pings every `server.websocket_ping_interval` (a positive
+duration) and closes the socket if it receives nothing by the next ping.
+
+Older configuration files can still set `database.cursor_timeout`. New files use
+`server.cursor_timeout`. Specify this setting in one section.
+
+Omitted `allowed_vaults` grants access to all vaults. Set
+`server.cors_allowed_origins: []` to disable cross-origin browser access; CORS
+methods (`GET`, `PUT`) and protocol headers are fixed. The WebSocket upgrade
+checks browser origins too. When terminating TLS at a reverse proxy, include
+the public browser origin in the allowlist. Native clients can omit `Origin`.
+
+Incoming WebSocket messages are limited to 64 KiB. A cursor update may contain
+up to 128 documents, 1,024 cursor spans, 4 KiB per path, and 16 KiB of path bytes
+in total, and rapid cursor floods are rate-limited per connection.
+
+Logs are written to `stderr` (respecting `NO_COLOR` and terminal detection).
+Control verbosity via `RUST_LOG` (default `info`, e.g. `RUST_LOG=sync_server=debug`).

@@ -25,7 +25,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "run
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["serde-well-known"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
-tower-http = { version = "0.7.1", features = ["cors", "trace", "timeout"] }
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["fmt", "env-filter"] }
 unicode-normalization = "0.1.26"

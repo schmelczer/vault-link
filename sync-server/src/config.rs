@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use axum::http::{HeaderValue, Uri};
+use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use jiff::fmt::serde::unsigned_duration::friendly::compact::required as config_duration;
 use rand::distr::{Alphanumeric, SampleString as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -31,22 +31,74 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     #[serde(default)]
-    database: FileSection<DatabaseConfig>,
+    database: DatabaseConfigFile,
     #[serde(default)]
-    server: FileSection<ServerConfig>,
+    server: ServerConfigFile,
     #[serde(deserialize_with = "validate_users")]
     users: Vec<User>,
 }
 
-// Older configuration files put cursor_timeout under database. Resolve its
-// location on input so the database and socket code see only their own settings.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
-struct FileSection<T: Default> {
+struct DatabaseConfigFile {
+    databases_directory_path: PathBuf,
+    max_connections_per_vault: u32,
+    // Legacy location supported for older configuration files.
     #[serde(deserialize_with = "read_cursor_timeout")]
     cursor_timeout: Option<Duration>,
-    #[serde(flatten)]
-    settings: T,
+}
+
+impl Default for DatabaseConfigFile {
+    fn default() -> Self {
+        let defaults = DatabaseConfig::default();
+        Self {
+            databases_directory_path: defaults.databases_directory_path,
+            max_connections_per_vault: defaults.max_connections_per_vault,
+            cursor_timeout: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerConfigFile {
+    host: String,
+    port: u16,
+    max_body_size_mb: usize,
+    max_concurrent_uploads: usize,
+    max_clients_per_vault: usize,
+    #[serde(deserialize_with = "read_cursor_timeout")]
+    cursor_timeout: Option<Duration>,
+    #[serde(with = "config_duration")]
+    response_timeout: Duration,
+    #[serde(with = "config_duration")]
+    websocket_send_timeout: Duration,
+    #[serde(with = "config_duration")]
+    websocket_handshake_timeout: Duration,
+    #[serde(with = "config_duration")]
+    websocket_ping_interval: Duration,
+    cors_allowed_origins: CorsAllowedOrigins,
+    mergeable_file_extensions: Vec<String>,
+}
+
+impl Default for ServerConfigFile {
+    fn default() -> Self {
+        let defaults = ServerConfig::default();
+        Self {
+            host: defaults.host,
+            port: defaults.port,
+            max_body_size_mb: defaults.max_body_size_mb,
+            max_concurrent_uploads: defaults.max_concurrent_uploads,
+            max_clients_per_vault: defaults.max_clients_per_vault,
+            cursor_timeout: None,
+            response_timeout: defaults.response_timeout,
+            websocket_send_timeout: defaults.websocket_send_timeout,
+            websocket_handshake_timeout: defaults.websocket_handshake_timeout,
+            websocket_ping_interval: defaults.websocket_ping_interval,
+            cors_allowed_origins: defaults.cors_allowed_origins,
+            mergeable_file_extensions: defaults.mergeable_file_extensions,
+        }
+    }
 }
 
 fn read_cursor_timeout<'de, D: Deserializer<'de>>(
@@ -59,14 +111,72 @@ impl TryFrom<ConfigFile> for Config {
     type Error = anyhow::Error;
 
     fn try_from(file: ConfigFile) -> Result<Self> {
-        let mut server = file.server.settings;
-        match (file.server.cursor_timeout, file.database.cursor_timeout) {
+        let cursor_timeout = match (file.server.cursor_timeout, file.database.cursor_timeout) {
             (Some(_), Some(_)) => anyhow::bail!("Set cursor_timeout in only one section"),
-            (Some(duration), None) | (None, Some(duration)) => server.cursor_timeout = duration,
-            (None, None) => {}
+            (Some(duration), None) | (None, Some(duration)) => duration,
+            (None, None) => ServerConfig::default().cursor_timeout,
+        };
+
+        let database = DatabaseConfig {
+            databases_directory_path: file.database.databases_directory_path,
+            max_connections_per_vault: file.database.max_connections_per_vault,
+        };
+        let server = ServerConfig {
+            host: file.server.host,
+            port: file.server.port,
+            max_body_size_mb: file.server.max_body_size_mb,
+            max_concurrent_uploads: file.server.max_concurrent_uploads,
+            max_clients_per_vault: file.server.max_clients_per_vault,
+            cursor_timeout,
+            response_timeout: file.server.response_timeout,
+            websocket_send_timeout: file.server.websocket_send_timeout,
+            websocket_handshake_timeout: file.server.websocket_handshake_timeout,
+            websocket_ping_interval: file.server.websocket_ping_interval,
+            cors_allowed_origins: file.server.cors_allowed_origins,
+            mergeable_file_extensions: file.server.mergeable_file_extensions,
+        };
+
+        ensure!(
+            database.max_connections_per_vault > 0,
+            "database.max_connections_per_vault must be at least 1"
+        );
+        ensure!(
+            server.max_body_size_mb > 0,
+            "server.max_body_size_mb must be at least 1"
+        );
+        ensure!(
+            server.max_clients_per_vault > 0,
+            "server.max_clients_per_vault must be at least 1"
+        );
+        ensure!(
+            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&server.max_concurrent_uploads),
+            "server.max_concurrent_uploads is out of range"
+        );
+        for (key, duration) in [
+            ("server.cursor_timeout", server.cursor_timeout),
+            ("server.response_timeout", server.response_timeout),
+            (
+                "server.websocket_send_timeout",
+                server.websocket_send_timeout,
+            ),
+            (
+                "server.websocket_handshake_timeout",
+                server.websocket_handshake_timeout,
+            ),
+            (
+                "server.websocket_ping_interval",
+                server.websocket_ping_interval,
+            ),
+        ] {
+            ensure!(!duration.is_zero(), "{key} must be positive");
+            ensure!(
+                duration <= MAX_CONFIG_DURATION && Instant::now().checked_add(duration).is_some(),
+                "{key} is too large"
+            );
         }
+
         Ok(Self {
-            database: file.database.settings,
+            database,
             server,
             users: file.users,
         })
@@ -78,17 +188,12 @@ impl Default for Config {
         Self {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
-            users: vec![User {
-                name: UserId::from("admin"),
-                token: random_token(),
-                allowed_vaults: None,
-            }],
+            users: vec![User::new(UserId::from("admin"), random_token(), None)],
         }
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Serialize, Clone)]
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
     pub max_connections_per_vault: u32,
@@ -146,8 +251,49 @@ impl<'de> Deserialize<'de> for CorsAllowedOrigins {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
-#[serde(default, deny_unknown_fields)]
+impl CorsAllowedOrigins {
+    pub fn allows_websocket_origin(&self, headers: &HeaderMap, uri: &Uri) -> bool {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let Some(origin) = origins.next() else {
+            return true; // Native clients need no browser origin.
+        };
+        if origins.next().is_some() {
+            return false;
+        }
+        match self {
+            Self::Any => return true,
+            Self::List(allowed)
+                if allowed
+                    .iter()
+                    .any(|entry| entry.as_bytes().eq_ignore_ascii_case(origin.as_bytes())) =>
+            {
+                return true;
+            }
+            Self::List(_) => {}
+        }
+
+        // Same-origin browsers may connect even when cross-origin access is disabled.
+        let scheme = uri.scheme_str().unwrap_or("http");
+        let Some(authority) = uri
+            .authority()
+            .map(axum::http::uri::Authority::as_str)
+            .or_else(|| headers.get(header::HOST)?.to_str().ok())
+        else {
+            return false;
+        };
+        let default_port = if scheme.eq_ignore_ascii_case("https") {
+            ":443"
+        } else {
+            ":80"
+        };
+        let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+        origin
+            .as_bytes()
+            .eq_ignore_ascii_case(format!("{scheme}://{authority}").as_bytes())
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -199,13 +345,30 @@ impl ServerConfig {
     }
 }
 
-#[derive(Deserialize, Serialize, Clone)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct UserFile {
+    name: UserId,
+    token: String,
+    #[serde(default)]
+    allowed_vaults: Option<Vec<VaultId>>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(from = "UserFile")]
 pub struct User {
     pub name: UserId,
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_vaults: Option<Vec<VaultId>>,
+    #[serde(skip)]
+    token_hash: [u8; 32],
+}
+
+impl From<UserFile> for User {
+    fn from(file: UserFile) -> Self {
+        Self::new(file.name, file.token, file.allowed_vaults)
+    }
 }
 
 impl fmt::Debug for User {
@@ -214,11 +377,21 @@ impl fmt::Debug for User {
             .field("name", &self.name)
             .field("token", &"[REDACTED]")
             .field("allowed_vaults", &self.allowed_vaults)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl User {
+    fn new(name: UserId, token: String, allowed_vaults: Option<Vec<VaultId>>) -> Self {
+        let token_hash = Sha256::digest(token.as_bytes()).into();
+        Self {
+            name,
+            token,
+            allowed_vaults,
+            token_hash,
+        }
+    }
+
     pub fn can_access(&self, vault_id: &VaultId) -> bool {
         self.allowed_vaults
             .as_ref()
@@ -230,17 +403,18 @@ impl Config {
     /// Load an existing configuration file or atomically initialize a default one.
     /// Returns `(config, created)`.
     pub fn load_or_create(path: &Path) -> Result<(Self, bool)> {
-        match fs::read_to_string(path) {
-            Ok(contents) => Ok((Self::parse(&contents)?, false)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Self::initialize_default(path),
-            Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
+        match Self::load_optional(path)? {
+            Some(config) => Ok((config, false)),
+            None => Self::initialize_default(path),
         }
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
-        let contents =
-            fs::read_to_string(path).with_context(|| format!("Cannot read {}", path.display()))?;
-        Self::parse(&contents)
+    pub fn load_optional(path: &Path) -> Result<Option<Self>> {
+        match fs::read_to_string(path) {
+            Ok(contents) => Ok(Some(Self::parse(&contents)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
+        }
     }
 
     pub fn get_user(&self, token: &str) -> Option<&User> {
@@ -248,11 +422,10 @@ impl Config {
         if token.is_empty() {
             return None;
         }
-        let candidate = Sha256::digest(token.as_bytes());
+        let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut matched = None;
         for user in &self.users {
-            let expected = Sha256::digest(user.token.as_bytes());
-            if constant_time_eq(&candidate, &expected) {
+            if constant_time_eq(&candidate, &user.token_hash) {
                 matched = Some(user);
             }
         }
@@ -260,48 +433,7 @@ impl Config {
     }
 
     fn parse(contents: &str) -> Result<Self> {
-        let config: Self =
-            yaml_serde::from_str(contents).context("Failed to parse configuration")?;
-        ensure!(
-            config.database.max_connections_per_vault > 0,
-            "database.max_connections_per_vault must be at least 1"
-        );
-        ensure!(
-            config.server.max_body_size_mb > 0,
-            "server.max_body_size_mb must be at least 1"
-        );
-        ensure!(
-            config.server.max_clients_per_vault > 0,
-            "server.max_clients_per_vault must be at least 1"
-        );
-        ensure!(
-            (1..=tokio::sync::Semaphore::MAX_PERMITS)
-                .contains(&config.server.max_concurrent_uploads),
-            "server.max_concurrent_uploads is out of range"
-        );
-        for (key, duration) in [
-            ("server.cursor_timeout", config.server.cursor_timeout),
-            ("server.response_timeout", config.server.response_timeout),
-            (
-                "server.websocket_send_timeout",
-                config.server.websocket_send_timeout,
-            ),
-            (
-                "server.websocket_handshake_timeout",
-                config.server.websocket_handshake_timeout,
-            ),
-            (
-                "server.websocket_ping_interval",
-                config.server.websocket_ping_interval,
-            ),
-        ] {
-            ensure!(!duration.is_zero(), "{key} must be positive");
-            ensure!(
-                duration <= MAX_CONFIG_DURATION && Instant::now().checked_add(duration).is_some(),
-                "{key} is too large"
-            );
-        }
-        Ok(config)
+        yaml_serde::from_str(contents).context("Failed to parse configuration")
     }
 
     fn initialize_default(path: &Path) -> Result<(Self, bool)> {
@@ -326,14 +458,7 @@ impl Config {
         }
 
         #[cfg(unix)]
-        if let Err(error) = fs::File::open(directory).and_then(|dir| dir.sync_all())
-            && !matches!(
-                error.kind(),
-                ErrorKind::InvalidInput | ErrorKind::Unsupported
-            )
-        {
-            return Err(error).with_context(|| format!("Cannot flush {}", directory.display()));
-        }
+        crate::utils::fs_sync::flush_directory(directory)?;
         Ok((config, true))
     }
 }
@@ -412,10 +537,7 @@ fn parse_origin(origin: &str) -> Result<HeaderValue> {
     Ok(normalized.parse()?)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
     let mut diff = 0u8;
     for (&a, &b) in left.iter().zip(right.iter()) {
         diff |= std::hint::black_box(a ^ b);
@@ -765,5 +887,43 @@ mod tests {
         assert_eq!(default_host_from_env(Some("")), "127.0.0.1");
         assert_eq!(default_host_from_env(Some("   ")), "127.0.0.1");
         assert_eq!(default_host_from_env(Some("0.0.0.0")), "0.0.0.0");
+    }
+
+    #[test]
+    fn websocket_origin_policy_matches_allowlist_and_same_origin() {
+        let uri = Uri::from_static("/vaults/test/ws");
+        let allowed = CorsAllowedOrigins::List(vec!["https://notes.example".parse().unwrap()]);
+        let none = CorsAllowedOrigins::List(vec![]);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "example:80".parse().unwrap());
+        assert!(none.allows_websocket_origin(&headers, &uri));
+        headers.insert(header::ORIGIN, "http://example".parse().unwrap());
+        assert!(none.allows_websocket_origin(&headers, &uri));
+        headers.insert(header::ORIGIN, "https://notes.example".parse().unwrap());
+        assert!(allowed.allows_websocket_origin(&headers, &uri));
+        assert!(!none.allows_websocket_origin(&headers, &uri));
+        headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
+        assert!(!allowed.allows_websocket_origin(&headers, &uri));
+        headers.insert(header::ORIGIN, "HTTPS://NOTES.EXAMPLE".parse().unwrap());
+        assert!(allowed.allows_websocket_origin(&headers, &uri));
+        assert!(CorsAllowedOrigins::Any.allows_websocket_origin(&headers, &uri));
+    }
+
+    #[test]
+    fn json_deserialization_enforces_same_limits_and_timeouts() {
+        assert!(
+            serde_json::from_value::<Config>(json!({
+                "database": { "max_connections_per_vault": 0 },
+                "users": []
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<Config>(json!({
+                "server": { "cursor_timeout": "0s" },
+                "users": []
+            }))
+            .is_err()
+        );
     }
 }

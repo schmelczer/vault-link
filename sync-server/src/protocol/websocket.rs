@@ -122,6 +122,8 @@ pub enum WebSocketClientMessage {
 pub fn parse_client_message(text: &str) -> Result<WebSocketClientMessage> {
     let message: WebSocketClientMessage =
         serde_json::from_str(text).context("Invalid client message")?;
+    // Serde's `deny_unknown_fields` on an internally tagged enum ignores extra
+    // fields on unit variants, so validate `Ping` strictly in a second pass.
     if matches!(message, WebSocketClientMessage::Ping) {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

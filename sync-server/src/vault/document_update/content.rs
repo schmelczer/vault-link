@@ -1,36 +1,76 @@
 use anyhow::{anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reconcile_text::apply_diff;
+use reconcile_text::{NumberOrText, apply_diff};
 
-use super::{DocumentMutation, DocumentUpload, PreparedUpload};
-use crate::{errors::SyncServerError, protocol::http::PushContent};
+use super::{
+    DocumentMutation, DocumentOperation, DocumentUpload, PendingOperation, PreparedOperation,
+    PreparedUpload,
+};
+use crate::errors::SyncServerError;
 
 impl DocumentUpload {
-    pub(super) async fn prepare_content(
+    pub(super) async fn prepare_operation(
         self,
-        content: Option<PushContent>,
-        parent_bytes: Option<Vec<u8>>,
+        pending: PendingOperation,
         max_body_bytes: usize,
         mutation: &DocumentMutation,
     ) -> Result<PreparedUpload, SyncServerError> {
-        let Some(content) = content else {
-            return Ok(PreparedUpload {
-                content: None,
-                _admission: self,
-            });
+        let operation = match pending {
+            PendingOperation::Rename { parent_id, path } => {
+                return Ok(PreparedUpload {
+                    operation: DocumentOperation::Rename { parent_id, path },
+                    admission: self,
+                });
+            }
+            PendingOperation::Delete { parent_id } => {
+                return Ok(PreparedUpload {
+                    operation: DocumentOperation::Delete { parent_id },
+                    admission: self,
+                });
+            }
+            other => other,
         };
+
         let limit = document_byte_limit(
             max_body_bytes,
             mutation.user_id.as_ref(),
             &mutation.device_id,
         )
         .map_err(SyncServerError::ClientError)?;
+
         // The blocking task owns admission even if the request is cancelled during decoding.
         tokio::task::spawn_blocking(move || {
-            let bytes = decode_content(parent_bytes.as_deref(), content, limit)?;
+            let operation = match operation {
+                PendingOperation::Create { path, snapshot } => PreparedOperation::Create {
+                    path,
+                    content: decode_snapshot(snapshot, limit)?,
+                },
+                PendingOperation::EditSnapshot {
+                    parent_id,
+                    path,
+                    snapshot,
+                } => PreparedOperation::Edit {
+                    parent_id,
+                    path,
+                    content: decode_snapshot(snapshot, limit)?,
+                },
+                PendingOperation::EditDiff {
+                    parent_id,
+                    path,
+                    diff,
+                    parent_bytes,
+                } => PreparedOperation::Edit {
+                    parent_id,
+                    path,
+                    content: apply_text_diff(&parent_bytes, &diff, limit)?,
+                },
+                PendingOperation::Rename { .. } | PendingOperation::Delete { .. } => {
+                    unreachable!("content-free operations returned early above")
+                }
+            };
             Ok(PreparedUpload {
-                content: Some(bytes),
-                _admission: self,
+                operation,
+                admission: self,
             })
         })
         .await?
@@ -48,31 +88,24 @@ fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::R
     Ok(configured.min(available))
 }
 
-fn decode_content(
-    parent: Option<&[u8]>,
-    content: PushContent,
-    limit: usize,
-) -> anyhow::Result<Vec<u8>> {
-    match content {
-        PushContent::Snapshot(encoded) => {
-            // For standard padded base64, a valid input of this length decodes
-            // to at most two bytes more than the limit. Check the exact result too.
-            ensure!(
-                encoded.len() <= base64::encoded_len(limit, true).unwrap_or(usize::MAX),
-                "Snapshot exceeds decoded byte limit"
-            );
-            let decoded = STANDARD.decode(encoded)?;
-            ensure!(
-                decoded.len() <= limit,
-                "Snapshot exceeds decoded byte limit"
-            );
-            Ok(decoded)
-        }
-        PushContent::Diff(diff) => {
-            let text = str::from_utf8(parent.ok_or_else(|| anyhow!("Diff requires a parent"))?)?;
-            Ok(apply_diff(text, &diff, limit)?.into_bytes())
-        }
-    }
+fn decode_snapshot(encoded: String, limit: usize) -> anyhow::Result<Vec<u8>> {
+    // For standard padded base64, a valid input of this length decodes
+    // to at most two bytes more than the limit. Check the exact result too.
+    ensure!(
+        encoded.len() <= base64::encoded_len(limit, true).unwrap_or(usize::MAX),
+        "Snapshot exceeds decoded byte limit"
+    );
+    let decoded = STANDARD.decode(encoded)?;
+    ensure!(
+        decoded.len() <= limit,
+        "Snapshot exceeds decoded byte limit"
+    );
+    Ok(decoded)
+}
+
+fn apply_text_diff(parent: &[u8], diff: &[NumberOrText], limit: usize) -> anyhow::Result<Vec<u8>> {
+    let text = str::from_utf8(parent)?;
+    Ok(apply_diff(text, diff, limit)?.into_bytes())
 }
 
 #[cfg(test)]
@@ -93,36 +126,20 @@ mod tests {
 
     #[test]
     fn decoding_respects_byte_boundaries_and_character_counts() {
-        let snapshot = || PushContent::Snapshot(STANDARD.encode([0xff, 0, 1, 2]));
-        assert_eq!(
-            decode_content(None, snapshot(), 4).unwrap(),
-            [0xff, 0, 1, 2]
-        );
-        assert!(decode_content(None, snapshot(), 3).is_err());
-        assert!(
-            decode_content(None, PushContent::Snapshot(STANDARD.encode([0, 1, 2])), 2).is_err()
-        );
-        let diff = || {
-            PushContent::Diff(vec![
-                NumberOrText::Number(1),
-                NumberOrText::Number(-1),
-                NumberOrText::Text("é".to_owned()),
-            ])
-        };
-        let parent = Some("🌍abc".as_bytes());
-        assert_eq!(decode_content(parent, diff(), 6).unwrap(), "🌍é".as_bytes());
-        assert!(decode_content(parent, diff(), 5).is_err());
-        assert!(
-            decode_content(
-                Some("é".as_bytes()),
-                PushContent::Diff(vec![NumberOrText::Number(2)]),
-                4
-            )
-            .is_err()
-        );
-        assert_eq!(
-            decode_content(parent, PushContent::Diff(vec![]), 0).unwrap(),
-            b""
-        );
+        let snapshot = || STANDARD.encode([0xff, 0, 1, 2]);
+        assert_eq!(decode_snapshot(snapshot(), 4).unwrap(), [0xff, 0, 1, 2]);
+        assert!(decode_snapshot(snapshot(), 3).is_err());
+        assert!(decode_snapshot(STANDARD.encode([0, 1, 2]), 2).is_err());
+
+        let diff = [
+            NumberOrText::Number(1),
+            NumberOrText::Number(-1),
+            NumberOrText::Text("é".to_owned()),
+        ];
+        let parent = "🌍abc".as_bytes();
+        assert_eq!(apply_text_diff(parent, &diff, 6).unwrap(), "🌍é".as_bytes());
+        assert!(apply_text_diff(parent, &diff, 5).is_err());
+        assert!(apply_text_diff("é".as_bytes(), &[NumberOrText::Number(2)], 4).is_err());
+        assert_eq!(apply_text_diff(parent, &[], 0).unwrap(), b"");
     }
 }

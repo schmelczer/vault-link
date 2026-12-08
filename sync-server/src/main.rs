@@ -5,6 +5,7 @@ mod errors;
 mod healthcheck;
 mod protocol;
 mod server;
+mod utils;
 mod vault;
 
 use std::{fmt, io::IsTerminal, path::PathBuf, process::ExitCode};

@@ -1206,14 +1206,14 @@ async fn websocket_sends_close_frames_on_errors_and_graceful_shutdown() {
         assert_eq!(std::fs::read_dir(vaults_dir).unwrap().count(), 0);
 
         // Graceful shutdown closes the WebSocket cleanly and drains background tasks.
-        state.begin_shutdown();
+        state.shutdown.begin();
         let Message::Close(Some(frame)) = socket.next().await.unwrap().unwrap() else {
             panic!("expected Away close frame on shutdown");
         };
         assert_eq!(frame.code, CloseCode::Away);
         assert_eq!(frame.reason, "Server shutting down");
         drop(socket);
-        state.drain_background_tasks().await;
+        state.shutdown.drain().await;
     })
     .await
     .unwrap();

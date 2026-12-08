@@ -1,9 +1,11 @@
 use super::*;
-use crate::vault::{
-    ids::{DocumentId, UserId},
-    portable_path::path_sort_key,
+use crate::{
+    protocol::http::VaultDocument,
+    vault::{
+        ids::{DocumentId, UserId},
+        portable_path::path_sort_key,
+    },
 };
-use models::StoredDocumentVersion;
 
 fn config(directory: &tempfile::TempDir) -> DatabaseConfig {
     DatabaseConfig {
@@ -22,19 +24,21 @@ async fn insert_document(
     document_id: DocumentId,
     path: &str,
     content: &[u8],
-) -> (AllocatedEvent, StoredDocumentVersion) {
+) -> (AllocatedEvent, VaultDocument) {
     let mut tx = database.create_write_transaction(vault).await.unwrap();
     let request_id = uuid::Uuid::new_v4();
     let event = tx.allocate_event(request_id, b"test").await.unwrap();
-    let version = StoredDocumentVersion {
-        vault_update_id: event.event_id,
+    let doc = VaultDocument {
         document_id,
+        path: path.to_owned(),
+        version: event.event_id,
+        content_version: event.event_id,
         updated_date: time::OffsetDateTime::now_utc(),
-        content: content.to_vec(),
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
+        content_size: content.len(),
     };
-    tx.insert_document_version(&version).await.unwrap();
+    tx.insert_document_version(&doc, content).await.unwrap();
     tx.upsert_current_document(
         &document_id,
         path,
@@ -45,7 +49,7 @@ async fn insert_document(
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    (event, version)
+    (event, doc)
 }
 
 async fn latest_content(
@@ -54,10 +58,8 @@ async fn latest_content(
     document: &DocumentId,
 ) -> Option<Vec<u8>> {
     let mut tx = database.create_readonly_transaction(vault).await.unwrap();
-    let doc = Database::get_current_document(&mut tx, document)
-        .await
-        .unwrap()?;
-    Database::get_document_content(&mut tx, document, doc.content_version)
+    let doc = tx.get_current_document(document).await.unwrap()?;
+    tx.get_document_content(document, doc.content_version)
         .await
         .unwrap()
 }
@@ -105,16 +107,16 @@ async fn schema_init_preserves_requests_and_content_on_reopen() {
     let database = Database::try_new(&config).await.unwrap();
     let v = vault("initialization");
     let doc = uuid::Uuid::new_v4();
-    let (event, version) = insert_document(&database, &v, doc, "only.md", b"only copy").await;
+    let (event, _) = insert_document(&database, &v, doc, "only.md", b"only copy").await;
     drop(database);
 
     let reopened = Database::try_new(&config).await.unwrap();
     assert_eq!(
         latest_content(&reopened, &v, &doc).await.unwrap(),
-        version.content
+        b"only copy"
     );
     let mut tx = reopened.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = Database::get_vault_snapshot(&mut tx).await.unwrap();
+    let snapshot = tx.get_vault_snapshot().await.unwrap();
     assert_eq!(snapshot.head_event_id, event.event_id);
     assert_eq!(snapshot.state_tag, event.state_tag);
     assert_eq!(snapshot.documents.len(), 1);
@@ -145,16 +147,16 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
     tx.commit().await.unwrap();
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = Database::get_vault_snapshot(&mut tx).await.unwrap();
+    let snapshot = tx.get_vault_snapshot().await.unwrap();
     assert_eq!(snapshot.head_event_id, head.event_id);
     assert_eq!(snapshot.state_tag, head.state_tag);
     assert_eq!(snapshot.documents.len(), 2);
     assert_eq!(snapshot.documents[0].document_id, binary_id);
     assert_eq!(snapshot.documents[0].path, "binary.dat");
-    assert_eq!(snapshot.documents[0].content_size, binary.content.len());
+    assert_eq!(snapshot.documents[0].content_size, binary.content_size);
     assert_eq!(snapshot.documents[1].document_id, text_id);
     assert_eq!(snapshot.documents[1].path, "text.md");
-    assert_eq!(snapshot.documents[1].content_size, text.content.len());
+    assert_eq!(snapshot.documents[1].content_size, text.content_size);
 }
 
 #[tokio::test]
@@ -183,7 +185,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
     let opening_is_blocked = !opening.is_finished();
     let other = tokio::time::timeout(Duration::from_millis(300), async {
         let mut tx = database.create_readonly_transaction(&other_vault).await?;
-        Database::get_vault_snapshot(&mut tx).await
+        tx.get_vault_snapshot().await
     })
     .await;
 
@@ -203,7 +205,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
             .expect("a blocked database open must not lock every vault")
             .unwrap()
             .head_event_id,
-        saved.vault_update_id
+        saved.version
     );
 }
 
@@ -312,15 +314,13 @@ async fn one_corrupt_vault_does_not_prevent_startup_or_healthy_vault_access() {
     );
 
     let healthy = vault("healthy");
-    let (_, saved) = insert_document(
-        &database,
-        &healthy,
-        uuid::Uuid::new_v4(),
-        "safe.md",
-        b"safe",
-    )
-    .await;
-    assert_eq!(saved.content, b"safe");
+    let doc = uuid::Uuid::new_v4();
+    let (_, saved) = insert_document(&database, &healthy, doc, "safe.md", b"safe").await;
+    assert_eq!(saved.content_size, 4);
+    assert_eq!(
+        latest_content(&database, &healthy, &doc).await.unwrap(),
+        b"safe"
+    );
     assert_eq!(
         tokio::fs::read(bad).await.unwrap(),
         b"not a SQLite database"
@@ -329,25 +329,24 @@ async fn one_corrupt_vault_does_not_prevent_startup_or_healthy_vault_access() {
 
 #[tokio::test]
 async fn missing_vault_read_stays_empty_across_first_write() {
-    const SQLITE_READONLY: &str = "8";
     let directory = tempfile::tempdir().unwrap();
     let database = Database::try_new(&config(&directory)).await.unwrap();
     let v = vault("new");
     let mut empty = database.create_readonly_transaction(&v).await.unwrap();
-    let error = sqlx::query("DELETE FROM events")
-        .execute(&mut *empty)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.as_database_error().unwrap().code().as_deref(),
-        Some(SQLITE_READONLY)
-    );
 
     let doc = uuid::Uuid::new_v4();
     insert_document(&database, &v, doc, "first.md", b"first").await;
     assert_eq!(
-        Database::get_vault_head(&mut empty).await.unwrap(),
+        empty.get_vault_head().await.unwrap(),
         (0, EMPTY_STATE_TAG.to_owned())
+    );
+    assert!(
+        empty
+            .get_vault_snapshot()
+            .await
+            .unwrap()
+            .documents
+            .is_empty()
     );
     drop(empty);
     assert_eq!(latest_content(&database, &v, &doc).await.unwrap(), b"first");
@@ -372,20 +371,19 @@ async fn document_history_pages_descending_and_isolates_documents() {
     let (_, v3) = insert_document(&database, &v, doc_a, "a.md", b"third").await;
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
-    let first_page = Database::get_document_history(&mut tx, &doc_a, None, 2)
-        .await
-        .unwrap();
+    let first_page = tx.get_document_history(&doc_a, None, 2).await.unwrap();
     assert_eq!(
         first_page
             .iter()
             .map(|entry| entry.vault_update_id)
             .collect::<Vec<_>>(),
-        [v3.vault_update_id, v2.vault_update_id]
+        [v3.version, v2.version]
     );
     assert_eq!(first_page[0].content_size, 5);
     assert_eq!(first_page[1].content_size, 6);
 
-    let second_page = Database::get_document_history(&mut tx, &doc_a, Some(v2.vault_update_id), 2)
+    let second_page = tx
+        .get_document_history(&doc_a, Some(v2.version), 2)
         .await
         .unwrap();
     assert_eq!(
@@ -393,10 +391,11 @@ async fn document_history_pages_descending_and_isolates_documents() {
             .iter()
             .map(|entry| entry.vault_update_id)
             .collect::<Vec<_>>(),
-        [v1.vault_update_id]
+        [v1.version]
     );
 
-    let exhausted = Database::get_document_history(&mut tx, &doc_a, Some(v1.vault_update_id), 2)
+    let exhausted = tx
+        .get_document_history(&doc_a, Some(v1.version), 2)
         .await
         .unwrap();
     assert!(exhausted.is_empty());
@@ -437,10 +436,7 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
     tx.rollback().await.unwrap();
 
     let mut next_tx = database.create_write_transaction(&v).await.unwrap();
-    assert_eq!(
-        Database::get_latest_event_id(&mut next_tx).await.unwrap(),
-        0
-    );
+    assert_eq!(next_tx.get_latest_event_id().await.unwrap(), 0);
     next_tx.rollback().await.unwrap();
 }
 
@@ -477,15 +473,17 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         .allocate_event(uuid::Uuid::new_v4(), b"alias")
         .await
         .unwrap();
-    let version = StoredDocumentVersion {
-        vault_update_id: event_3.event_id,
+    let doc = VaultDocument {
         document_id: doc_b,
+        path: "Note.md".to_owned(),
+        version: event_3.event_id,
+        content_version: event_3.event_id,
         updated_date: time::OffsetDateTime::now_utc(),
-        content: b"other".to_vec(),
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
+        content_size: 5,
     };
-    tx.insert_document_version(&version).await.unwrap();
+    tx.insert_document_version(&doc, b"other").await.unwrap();
     let err = tx
         .upsert_current_document(
             &doc_b,

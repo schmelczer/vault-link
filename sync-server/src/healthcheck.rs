@@ -1,4 +1,4 @@
-use std::{io::ErrorKind, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
 use ureq::http::{StatusCode, Uri};
@@ -6,17 +6,9 @@ use ureq::http::{StatusCode, Uri};
 use crate::config::{Config, ServerConfig};
 
 pub(crate) fn run(config_path: &Path) -> Result<()> {
-    let server = match Config::load(config_path) {
-        Ok(config) => config.server,
-        Err(error)
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|io_error| io_error.kind() == ErrorKind::NotFound) =>
-        {
-            ServerConfig::default()
-        }
-        Err(error) => return Err(error).context("Failed to load config for healthcheck"),
-    };
+    let server = Config::load_optional(config_path)
+        .context("Failed to load config for healthcheck")?
+        .map_or_else(ServerConfig::default, |config| config.server);
     probe_health(&server.host, server.port)
 }
 

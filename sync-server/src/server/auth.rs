@@ -3,8 +3,8 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use axum::{
     RequestExt as _,
-    extract::{FromRequestParts, Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, header, request::Parts},
+    extract::{Request, State},
+    http::{HeaderMap, header},
     middleware::Next,
     response::Response,
 };
@@ -13,9 +13,8 @@ use tracing::{debug, info};
 use crate::{
     app_state::AppState,
     config::User,
-    consts::DEVICE_ID_HEADER_NAME,
     errors::SyncServerError,
-    protocol::http::RawVaultParam,
+    server::extractors::single_header,
     vault::ids::{UserId, VaultId},
 };
 
@@ -25,71 +24,11 @@ pub struct VaultContext {
     pub user_id: UserId,
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for VaultId {
-    type Rejection = SyncServerError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state)
-            .await
-            .map_err(|error| SyncServerError::ClientError(error.into()))?;
-
-        Self::parse(&raw.vault_id).map_err(SyncServerError::ClientError)
-    }
-}
-
-fn single_header<'a>(
-    headers: &'a HeaderMap,
-    name: &HeaderName,
-) -> Result<Option<&'a HeaderValue>, SyncServerError> {
-    let mut values = headers.get_all(name).iter();
-    let first = values.next();
-    if values.next().is_some() {
-        return Err(SyncServerError::ClientError(anyhow!(
-            "Multiple {name} headers are not allowed"
-        )));
-    }
-    Ok(first)
-}
-
-#[derive(Debug, Clone)]
-pub struct DeviceIdHeader(pub String);
-
-impl DeviceIdHeader {
-    fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
-        let value = single_header(headers, &DEVICE_ID_HEADER_NAME)?
-            .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
-
-        let id = value
-            .to_str()
-            .map_err(|_| SyncServerError::ClientError(anyhow!("Invalid Device-Id header")))?;
-
-        if id.trim().is_empty() {
-            return Err(SyncServerError::ClientError(anyhow!(
-                "Device-Id header must not be empty"
-            )));
-        }
-
-        Ok(Self(id.to_owned()))
-    }
-}
-
-impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
-    type Rejection = SyncServerError;
-
-    fn from_request_parts(
-        parts: &mut Parts,
-        _: &S,
-    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        std::future::ready(Self::parse(&parts.headers))
-    }
-}
-
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
-    let mut values = headers.get_all(header::AUTHORIZATION).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
+    let value = single_header(headers, &header::AUTHORIZATION)
+        .ok()??
+        .to_str()
+        .ok()?;
     let (scheme, token) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
@@ -103,10 +42,9 @@ pub async fn auth_middleware(
         SyncServerError::Unauthenticated(anyhow!("Missing or invalid Authorization header"))
     })?;
 
-    let user = state
-        .config
-        .get_user(token)
-        .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
+    // Check credentials before parsing `VaultId` so unauthenticated requests
+    // always receive 401 even when the vault segment is malformed.
+    let user = lookup_user(&state, token)?;
     let vault_id = req.extract_parts::<VaultId>().await?;
     let user_id = authorize_user(user, &vault_id)?.clone();
 
@@ -121,12 +59,15 @@ pub fn authenticate_user<'a>(
     token: &str,
     vault_id: &VaultId,
 ) -> Result<&'a UserId, SyncServerError> {
-    let user = state
+    let user = lookup_user(state, token)?;
+    authorize_user(user, vault_id)
+}
+
+fn lookup_user<'a>(state: &'a AppState, token: &str) -> Result<&'a User, SyncServerError> {
+    state
         .config
         .get_user(token)
-        .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))?;
-
-    authorize_user(user, vault_id)
+        .ok_or_else(|| SyncServerError::Unauthenticated(anyhow!("Invalid token")))
 }
 
 fn authorize_user<'a>(user: &'a User, vault_id: &VaultId) -> Result<&'a UserId, SyncServerError> {

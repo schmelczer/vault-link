@@ -1,9 +1,9 @@
-use core::time::Duration;
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -11,12 +11,21 @@ use sha2::{Digest, Sha256};
 use sqlx::{Pool, Sqlite, sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions};
 use tokio::sync::{OnceCell, OwnedMutexGuard};
 
-pub mod models;
-
 mod mutations;
 mod queries;
 
-pub use queries::PathMutationError;
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    config::DatabaseConfig,
+    consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT},
+    vault::ids::{VaultId, VaultUpdateId},
+};
+
+const VAULT_DATABASE_DIRECTORY: &str = "vaults";
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/app_state/database/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocatedEvent {
@@ -29,18 +38,6 @@ pub const EMPTY_STATE_TAG: &str = "0:empty";
 pub fn format_state_tag(event_id: VaultUpdateId, token: &str) -> String {
     format!("{event_id}:{token}")
 }
-
-#[cfg(test)]
-mod tests;
-
-use crate::{
-    config::DatabaseConfig,
-    consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT},
-    vault::ids::{VaultId, VaultUpdateId},
-};
-
-const VAULT_DATABASE_DIRECTORY: &str = "vaults";
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/app_state/database/migrations");
 
 #[derive(Debug)]
 struct VaultPool {
@@ -55,38 +52,59 @@ type VaultPools = Mutex<HashMap<VaultId, PoolSlot>>;
 pub struct Database {
     config: DatabaseConfig,
     pools: Arc<VaultPools>,
-    empty_vault: Pool<Sqlite>,
 }
 
-pub type Transaction<'a> = sqlx::Transaction<'a, Sqlite>;
+/// Read-only snapshot transaction for one vault. When a vault has no database
+/// file yet, the inner transaction is `None` and every query reports an empty
+/// vault without opening or creating a SQLite database.
+#[derive(Debug)]
+pub struct ReadTransaction(Option<sqlx::Transaction<'static, Sqlite>>);
 
 /// Write transaction paired with an in-process per-vault write lock so
 /// concurrent writers queue in Tokio instead of exhausting `SQLite` pool slots
 /// needed by concurrent WAL readers.
 #[derive(Debug)]
 pub struct WriteTransaction {
-    tx: Transaction<'static>,
+    tx: ReadTransaction,
     write_guard: OwnedMutexGuard<()>,
 }
 
 impl WriteTransaction {
+    fn raw_tx(&mut self) -> &mut sqlx::Transaction<'static, Sqlite> {
+        self.tx
+            .0
+            .as_mut()
+            .expect("write transaction always owns an active SQLite transaction")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_tx_for_test(&mut self) -> &mut sqlx::Transaction<'static, Sqlite> {
+        self.raw_tx()
+    }
+
     pub async fn commit(self) -> Result<(), sqlx::Error> {
         let Self { tx, write_guard } = self;
-        let result = tx.commit().await;
+        let result =
+            tx.0.expect("write transaction always owns an active SQLite transaction")
+                .commit()
+                .await;
         drop(write_guard);
         result
     }
 
     pub async fn rollback(self) -> Result<(), sqlx::Error> {
         let Self { tx, write_guard } = self;
-        let result = tx.rollback().await;
+        let result =
+            tx.0.expect("write transaction always owns an active SQLite transaction")
+                .rollback()
+                .await;
         drop(write_guard);
         result
     }
 }
 
 impl Deref for WriteTransaction {
-    type Target = Transaction<'static>;
+    type Target = ReadTransaction;
 
     fn deref(&self) -> &Self::Target {
         &self.tx
@@ -114,7 +132,13 @@ impl Database {
                 )
             })?;
         #[cfg(unix)]
-        Self::flush_storage_ancestors(&vault_directory).await?;
+        {
+            let target = vault_directory.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::utils::fs_sync::flush_storage_ancestors(&target)
+            })
+            .await??;
+        }
 
         let pools = Arc::new(VaultPools::default());
         let registry = Arc::downgrade(&pools);
@@ -128,38 +152,26 @@ impl Database {
             }
         });
 
-        let empty_vault = SqlitePoolOptions::new()
-            .max_connections(config.max_connections_per_vault)
-            .idle_timeout(Some(IDLE_CONNECTION_TIMEOUT))
-            .after_connect(|conn, _| {
-                Box::pin(async move {
-                    MIGRATOR.run_direct(None, conn, false).await?;
-                    sqlx::query("PRAGMA query_only = ON").execute(conn).await?;
-                    Ok(())
-                })
-            })
-            .connect_lazy_with(SqliteConnectOptions::new().in_memory(true));
-
         Ok(Self {
             config: config.clone(),
             pools,
-            empty_vault,
         })
     }
 
+    fn lock_pools(pools: &VaultPools) -> MutexGuard<'_, HashMap<VaultId, PoolSlot>> {
+        pools.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn evict_drained_pools(pools: &VaultPools) {
-        pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, slot| {
-                // An opener holds the slot, a caller acquiring a connection holds
-                // the VaultPool, and checked-out transactions count toward size().
-                // SQLx drains idle connections down to zero after its idle timeout.
-                Arc::strong_count(slot) > 1
-                    || slot
-                        .get()
-                        .is_some_and(|pool| Arc::strong_count(pool) > 1 || pool.pool.size() > 0)
-            });
+        Self::lock_pools(pools).retain(|_, slot| {
+            // An opener holds the slot, a caller acquiring a connection holds
+            // the VaultPool, and checked-out transactions count toward size().
+            // SQLx drains idle connections down to zero after its idle timeout.
+            Arc::strong_count(slot) > 1
+                || slot
+                    .get()
+                    .is_some_and(|pool| Arc::strong_count(pool) > 1 || pool.pool.size() > 0)
+        });
     }
 
     fn get_database_path(config: &DatabaseConfig, vault: &VaultId) -> PathBuf {
@@ -178,7 +190,7 @@ impl Database {
             .filename(file_name)
             .create_if_missing(true)
             .busy_timeout(BUSY_TIMEOUT)
-            // Keep the SQLite worker from queuing a whole page of large manifest deltas.
+            // Keep the SQLite worker from queuing a whole page of large rows.
             .row_buffer_size(1)
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
@@ -204,11 +216,17 @@ impl Database {
 
         #[cfg(unix)]
         // A previous opener may have created the file and failed before syncing its name.
-        if let Some(directory) = file_name.parent()
-            && let Err(error) = Self::flush_directory(directory).await
-        {
-            pool.close().await;
-            return Err(error);
+        if let Some(directory) = file_name.parent().map(Path::to_owned) {
+            let flushed = tokio::task::spawn_blocking(move || {
+                crate::utils::fs_sync::flush_directory(&directory)
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|res| res);
+            if let Err(error) = flushed {
+                pool.close().await;
+                return Err(error);
+            }
         }
 
         Ok(pool)
@@ -223,93 +241,11 @@ impl Database {
         Ok(())
     }
 
-    /// A previous startup may have created the entire tree and stopped before
-    /// flushing any of its names. Repeat the child-to-parent flush on every start,
-    /// stopping once we leave the filesystem or hit an unopenable/read-only parent.
-    #[cfg(unix)]
-    async fn flush_storage_ancestors(target: &Path) -> Result<()> {
-        use std::{io::ErrorKind, os::unix::fs::MetadataExt as _};
-
-        let canonical = tokio::fs::canonicalize(target)
-            .await
-            .with_context(|| format!("Cannot resolve directory {}", target.display()))?;
-        let device = tokio::fs::metadata(&canonical).await?.dev();
-
-        for (depth, ancestor) in canonical.ancestors().enumerate() {
-            if depth > 0 {
-                let metadata = match tokio::fs::metadata(ancestor).await {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == ErrorKind::PermissionDenied => break,
-                    Err(error) => {
-                        return Err(error).with_context(|| {
-                            format!("Cannot stat directory {}", ancestor.display())
-                        });
-                    }
-                };
-                if metadata.dev() != device {
-                    break;
-                }
-            }
-
-            match Self::try_flush_directory(ancestor).await {
-                Ok(()) => {}
-                Err(error)
-                    if depth > 0
-                        && matches!(
-                            error.kind(),
-                            ErrorKind::PermissionDenied
-                                | ErrorKind::ReadOnlyFilesystem
-                                | ErrorKind::InvalidInput
-                                | ErrorKind::Unsupported
-                        ) =>
-                {
-                    break;
-                }
-                Err(error)
-                    if depth == 0
-                        && matches!(
-                            error.kind(),
-                            ErrorKind::InvalidInput | ErrorKind::Unsupported
-                        ) =>
-                {
-                    break;
-                }
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("Cannot flush directory {}", ancestor.display()));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    async fn try_flush_directory(directory: &Path) -> std::io::Result<()> {
-        tokio::fs::File::open(directory).await?.sync_all().await
-    }
-
-    #[cfg(unix)]
-    async fn flush_directory(directory: &Path) -> Result<()> {
-        match Self::try_flush_directory(directory).await {
-            Ok(()) => Ok(()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
-                ) =>
-            {
-                Ok(())
-            }
-            Err(error) => Err(error)
-                .with_context(|| format!("Cannot flush directory {}", directory.display())),
-        }
-    }
-
     async fn existing_vault_pool(&self, vault: &VaultId) -> Result<Option<Arc<VaultPool>>> {
-        let cached = {
-            let pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-            pools.get(vault).and_then(|slot| slot.get()).cloned()
-        };
+        let cached = Self::lock_pools(&self.pools)
+            .get(vault)
+            .and_then(|slot| slot.get())
+            .cloned();
 
         if cached.is_some() {
             return Ok(cached);
@@ -323,10 +259,10 @@ impl Database {
     }
 
     async fn get_vault_pool(&self, vault: &VaultId) -> Result<Arc<VaultPool>> {
-        let cell = {
-            let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
-            pools.entry(vault.clone()).or_default().clone()
-        };
+        let cell = Self::lock_pools(&self.pools)
+            .entry(vault.clone())
+            .or_default()
+            .clone();
 
         let result = cell
             .get_or_try_init(|| async {
@@ -343,7 +279,7 @@ impl Database {
             Ok(vault_pool) => Ok(Arc::clone(vault_pool)),
             Err(error) => {
                 // Remove an uninitialized slot if no other caller holds a reference to it.
-                let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut pools = Self::lock_pools(&self.pools);
                 if let Some(stored) = pools.get(vault)
                     && Arc::ptr_eq(stored, &cell)
                     && !cell.initialized()
@@ -357,18 +293,17 @@ impl Database {
     }
 
     /// Read a snapshot of the vault. A vault without a database reads as empty
-    /// without creating a file or a per-vault pool.
-    pub async fn create_readonly_transaction(
-        &self,
-        vault: &VaultId,
-    ) -> Result<Transaction<'static>> {
-        let vault_pool = self.existing_vault_pool(vault).await?;
-        vault_pool
-            .as_ref()
-            .map_or(&self.empty_vault, |vault| &vault.pool)
+    /// without creating a file or opening a SQLite connection.
+    pub async fn create_readonly_transaction(&self, vault: &VaultId) -> Result<ReadTransaction> {
+        let Some(vault_pool) = self.existing_vault_pool(vault).await? else {
+            return Ok(ReadTransaction(None));
+        };
+        let tx = vault_pool
+            .pool
             .begin()
             .await
-            .context("Cannot create transaction")
+            .context("Cannot create transaction")?;
+        Ok(ReadTransaction(Some(tx)))
     }
 
     pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<WriteTransaction> {
@@ -379,6 +314,9 @@ impl Database {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .context("Cannot create write transaction")?;
-        Ok(WriteTransaction { tx, write_guard })
+        Ok(WriteTransaction {
+            tx: ReadTransaction(Some(tx)),
+            write_guard,
+        })
     }
 }

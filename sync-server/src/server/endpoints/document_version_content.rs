@@ -18,11 +18,12 @@ use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tracing::debug;
 
 use crate::{
-    app_state::{AppState, database::Database},
+    app_state::AppState,
     errors::SyncServerError,
-    protocol::http::DocumentVersionParam,
-    server::{auth::VaultContext, extractors::ValidatedPath},
-    vault::ids::CanonicalUuid,
+    server::{
+        auth::VaultContext,
+        extractors::{DocumentVersionParam, ValidatedPath},
+    },
 };
 
 struct PermitBytesStream {
@@ -55,7 +56,7 @@ impl Stream for PermitBytesStream {
 pub async fn fetch_document_version_content(
     Extension(ctx): Extension<VaultContext>,
     ValidatedPath(DocumentVersionParam {
-        document_id: CanonicalUuid(document_id),
+        document_id,
         vault_update_id,
     }): ValidatedPath<DocumentVersionParam>,
     State(state): State<Arc<AppState>>,
@@ -65,9 +66,7 @@ pub async fn fetch_document_version_content(
         ctx.vault_id
     );
 
-    let deadline = Instant::now()
-        .checked_add(state.config.server.response_timeout)
-        .ok_or_else(|| SyncServerError::ServerError(anyhow!("Response deadline overflow")))?;
+    let deadline = Instant::now() + state.config.server.response_timeout;
 
     let permit = state
         .download_slots
@@ -80,7 +79,8 @@ pub async fn fetch_document_version_content(
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
 
-    let content = Database::get_document_content(&mut tx, &document_id, vault_update_id)
+    let content = tx
+        .get_document_content(&document_id, vault_update_id)
         .await?
         .ok_or_else(|| {
             SyncServerError::NotFound(anyhow!(

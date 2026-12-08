@@ -101,9 +101,7 @@ impl TestVault {
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
-        Database::get_current_document(&mut tx, &document)
-            .await
-            .unwrap()
+        tx.get_current_document(&document).await.unwrap()
     }
 
     async fn latest_content(&self, document: DocumentId) -> Vec<u8> {
@@ -113,11 +111,8 @@ impl TestVault {
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
-        let doc = Database::get_current_document(&mut tx, &document)
-            .await
-            .unwrap()
-            .unwrap();
-        Database::get_document_content(&mut tx, &document, doc.content_version)
+        let doc = tx.get_current_document(&document).await.unwrap().unwrap();
+        tx.get_document_content(&document, doc.content_version)
             .await
             .unwrap()
             .unwrap()
@@ -129,7 +124,7 @@ impl TestVault {
             .create_readonly_transaction(vault)
             .await
             .unwrap();
-        Database::get_vault_snapshot(&mut tx).await.unwrap()
+        tx.get_vault_snapshot().await.unwrap()
     }
 }
 
@@ -287,17 +282,17 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
         let mutation = DocumentMutation {
             document_id,
             request_id: uuid::Uuid::new_v4(),
-            parent_id: None,
-            path: Some("queued.md".to_owned()),
             fingerprint: [0; 32],
             user_id: UserId::from("user"),
             device_id: "device".to_owned(),
         };
         let admission = DocumentUpload::admit(&vault.state).await.unwrap();
         let prepared = admission
-            .prepare_content(
-                Some(PushContent::Snapshot(STANDARD.encode("buffered"))),
-                None,
+            .prepare_operation(
+                PendingOperation::Create {
+                    path: "queued.md".to_owned(),
+                    snapshot: STANDARD.encode("buffered"),
+                },
                 64,
                 &mutation,
             )
@@ -386,12 +381,13 @@ async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
         .create_readonly_transaction(&vault.vault)
         .await
         .unwrap();
-    let original = Database::get_document_content(&mut tx, &document, base.content_version)
+    let original = tx
+        .get_document_content(&document, base.content_version)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(original, b"base");
-    assert_eq!(Database::get_latest_event_id(&mut tx).await.unwrap(), 2);
+    assert_eq!(tx.get_latest_event_id().await.unwrap(), 2);
 }
 
 #[tokio::test]
@@ -535,7 +531,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
         .await
         .unwrap();
     sqlx::query("CREATE TRIGGER reject_event BEFORE INSERT ON documents BEGIN SELECT RAISE(ABORT, 'simulated event write failure'); END")
-        .execute(&mut **tx)
+        .execute(&mut **tx.raw_tx_for_test())
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -557,7 +553,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
         .await
         .unwrap();
     sqlx::query("DROP TRIGGER reject_event")
-        .execute(&mut **tx)
+        .execute(&mut **tx.raw_tx_for_test())
         .await
         .unwrap();
     tx.commit().await.unwrap();
@@ -719,17 +715,17 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     let conflicting = DocumentMutation {
         document_id: doc,
         request_id,
-        parent_id: None,
-        path: Some("a.md".to_owned()),
         fingerprint: [0xff; 32],
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
     };
     let admission = DocumentUpload::admit(&vault.state).await.unwrap();
     let prepared = admission
-        .prepare_content(
-            Some(PushContent::Snapshot(STANDARD.encode("different"))),
-            None,
+        .prepare_operation(
+            PendingOperation::Create {
+                path: "a.md".to_owned(),
+                snapshot: STANDARD.encode("different"),
+            },
             64,
             &conflicting,
         )
@@ -750,4 +746,55 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     );
     assert_eq!(next.version, base.version + 1);
     assert_eq!(vault.latest_content(doc).await, b"after-error");
+}
+
+#[test]
+fn fingerprint_operation_matches_raw_put_document_serialization() {
+    let document_id = uuid::Uuid::new_v4();
+    let request_id = uuid::Uuid::new_v4();
+    let cases = [
+        PutDocument {
+            request_id,
+            parent_version_id: None,
+            path: Some("note.md".to_owned()),
+            content: Some(PushContent::Snapshot(STANDARD.encode("hello"))),
+        },
+        PutDocument {
+            request_id,
+            parent_version_id: Some(3),
+            path: Some("note.md".to_owned()),
+            content: Some(PushContent::Snapshot(STANDARD.encode("world"))),
+        },
+        PutDocument {
+            request_id,
+            parent_version_id: Some(3),
+            path: Some("note.md".to_owned()),
+            content: Some(PushContent::Diff(vec![
+                NumberOrText::Number(2),
+                NumberOrText::Text("!".to_owned()),
+            ])),
+        },
+        PutDocument {
+            request_id,
+            parent_version_id: Some(3),
+            path: Some("renamed.md".to_owned()),
+            content: None,
+        },
+        PutDocument {
+            request_id,
+            parent_version_id: Some(3),
+            path: None,
+            content: None,
+        },
+    ];
+
+    for push in cases {
+        let mut expected_digest = digest_io::IoWrapper(Sha256::new());
+        serde_json::to_writer(&mut expected_digest, &("document", document_id, &push)).unwrap();
+        let expected: [u8; 32] = expected_digest.0.finalize().into();
+
+        let (parsed_req_id, operation) = ParsedOperation::parse(push).unwrap();
+        let actual = fingerprint_operation(document_id, parsed_req_id, &operation).unwrap();
+        assert_eq!(actual, expected);
+    }
 }

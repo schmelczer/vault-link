@@ -72,17 +72,6 @@ impl fmt::Display for UserId {
     }
 }
 
-/// A lowercase hyphenated UUID as it appears in request paths and JSON map keys.
-#[derive(Debug, Deserialize)]
-#[serde(transparent)]
-pub struct CanonicalUuid(#[serde(deserialize_with = "deserialize_uuid")] pub Uuid);
-
-impl From<CanonicalUuid> for Uuid {
-    fn from(CanonicalUuid(id): CanonicalUuid) -> Self {
-        id
-    }
-}
-
 pub fn deserialize_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
     let value = String::deserialize(deserializer)?;
     let expected = "Expected a lowercase hyphenated UUID";

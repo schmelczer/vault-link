@@ -1,6 +1,7 @@
 pub mod auth;
 mod endpoints;
 mod extractors;
+mod websocket;
 
 #[cfg(test)]
 mod tests;
@@ -21,7 +22,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, Method, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{Html, IntoResponse, Response},
     routing::{get, put},
     serve::{Listener, ListenerExt as _},
 };
@@ -75,7 +76,10 @@ fn build_router(app_state: Arc<AppState>) -> Router {
     let response_timeout = app_state.config.server.response_timeout;
     Router::new()
         .merge(create_authenticated_routes(app_state.clone()))
-        .route("/", get(endpoints::index::index))
+        .route(
+            "/",
+            get(|| async { Html(include_str!("server/assets/index.html")) }),
+        )
         .route(
             "/vaults/{vault_id}/config",
             get(endpoints::server_config::get_server_config),
@@ -314,7 +318,7 @@ where
             Instant::now() + drain_timeout,
         ),
         () = shutdown => {
-            app_state.begin_shutdown();
+            app_state.shutdown.begin();
             let _ = shutdown_tx.send(());
             let drain_deadline = Instant::now() + drain_timeout;
             let result = if let Ok(result) = tokio::time::timeout_at(drain_deadline, &mut server).await {
@@ -330,7 +334,7 @@ where
         }
     };
 
-    if tokio::time::timeout_at(drain_deadline, app_state.drain_background_tasks())
+    if tokio::time::timeout_at(drain_deadline, app_state.shutdown.drain())
         .await
         .is_err()
     {

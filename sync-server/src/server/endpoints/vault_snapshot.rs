@@ -8,11 +8,7 @@ use axum::{
 };
 use tracing::debug;
 
-use crate::{
-    app_state::{AppState, database::Database},
-    errors::SyncServerError,
-    server::auth::VaultContext,
-};
+use crate::{app_state::AppState, errors::SyncServerError, server::auth::VaultContext};
 
 #[axum::debug_handler]
 pub async fn vault_snapshot(
@@ -26,7 +22,7 @@ pub async fn vault_snapshot(
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
-    let (head_event_id, state_tag) = Database::get_vault_head(&mut tx).await?;
+    let (head_event_id, state_tag) = tx.get_vault_head().await?;
     let etag = HeaderValue::from_str(&format!("\"{state_tag}\""))
         .map_err(|error| SyncServerError::ServerError(error.into()))?;
 
@@ -34,8 +30,9 @@ pub async fn vault_snapshot(
         return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
     }
 
-    let snapshot =
-        Database::get_vault_snapshot_with_head(&mut tx, head_event_id, state_tag).await?;
+    let snapshot = tx
+        .get_vault_snapshot_with_head(head_event_id, state_tag)
+        .await?;
     Ok(([(header::ETAG, etag)], Json(snapshot)).into_response())
 }
 

@@ -1,7 +1,10 @@
 use anyhow::Result;
 
-use super::{AllocatedEvent, WriteTransaction, format_state_tag, models::StoredDocumentVersion};
-use crate::vault::ids::{DocumentId, VaultUpdateId};
+use super::{AllocatedEvent, WriteTransaction, format_state_tag};
+use crate::{
+    protocol::http::VaultDocument,
+    vault::ids::{DocumentId, VaultUpdateId},
+};
 
 impl WriteTransaction {
     pub async fn allocate_event(
@@ -16,7 +19,7 @@ impl WriteTransaction {
         .bind(request_id.hyphenated())
         .bind(fingerprint)
         .bind(&token)
-        .execute(&mut *self.tx)
+        .execute(&mut **self.raw_tx())
         .await?
         .last_insert_rowid();
 
@@ -26,18 +29,22 @@ impl WriteTransaction {
         })
     }
 
-    pub async fn insert_document_version(&mut self, version: &StoredDocumentVersion) -> Result<()> {
+    pub async fn insert_document_version(
+        &mut self,
+        document: &VaultDocument,
+        content: &[u8],
+    ) -> Result<()> {
         sqlx::query(
             "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(version.vault_update_id)
-        .bind(version.document_id.hyphenated())
-        .bind(version.updated_date)
-        .bind(&version.user_id)
-        .bind(&version.device_id)
-        .bind(&version.content)
-        .execute(&mut *self.tx)
+        .bind(document.content_version)
+        .bind(document.document_id.hyphenated())
+        .bind(document.updated_date)
+        .bind(&document.user_id)
+        .bind(&document.device_id)
+        .bind(content)
+        .execute(&mut **self.raw_tx())
         .await?;
 
         Ok(())
@@ -65,7 +72,7 @@ impl WriteTransaction {
         .bind(path_key)
         .bind(version)
         .bind(content_version)
-        .execute(&mut *self.tx)
+        .execute(&mut **self.raw_tx())
         .await?;
 
         Ok(())
@@ -74,7 +81,7 @@ impl WriteTransaction {
     pub async fn delete_current_document(&mut self, document_id: &DocumentId) -> Result<()> {
         sqlx::query("DELETE FROM current_documents WHERE document_id = ?")
             .bind(document_id.hyphenated())
-            .execute(&mut *self.tx)
+            .execute(&mut **self.raw_tx())
             .await?;
 
         Ok(())

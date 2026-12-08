@@ -2,32 +2,7 @@ use reconcile_text::NumberOrText;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-use crate::vault::ids::{
-    CanonicalUuid, DeviceId, DocumentId, UserId, VaultUpdateId, deserialize_uuid,
-};
-
-#[derive(Debug, Deserialize)]
-pub struct RawVaultParam {
-    pub vault_id: String,
-}
-
-#[derive(Deserialize)]
-pub struct DocumentParam {
-    pub document_id: CanonicalUuid,
-}
-
-#[derive(Deserialize)]
-pub struct DocumentVersionParam {
-    pub document_id: CanonicalUuid,
-    pub vault_update_id: VaultUpdateId,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HistoryQuery {
-    pub before: Option<VaultUpdateId>,
-    pub page_size: Option<usize>,
-}
+use crate::vault::ids::{DeviceId, DocumentId, UserId, VaultUpdateId, deserialize_uuid};
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
