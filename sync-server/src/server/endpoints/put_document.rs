@@ -8,9 +8,9 @@ use crate::{
     protocol::http::{DocumentParam, DocumentUpdateResponse, PutDocument},
     server::{
         auth::{DeviceIdHeader, VaultContext},
-        extractors::{ValidatedJson, ValidatedPath},
+        extractors::{AdmittedJson, ValidatedPath},
     },
-    vault::{document_update::DocumentUpload, ids::CanonicalUuid},
+    vault::ids::CanonicalUuid,
 };
 
 #[axum::debug_handler]
@@ -21,8 +21,7 @@ pub async fn put_document(
     }): ValidatedPath<DocumentParam>,
     DeviceIdHeader(device_id): DeviceIdHeader,
     State(state): State<Arc<AppState>>,
-    upload: DocumentUpload,
-    ValidatedJson(push): ValidatedJson<PutDocument>,
+    AdmittedJson { upload, body: push }: AdmittedJson<PutDocument>,
 ) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
     let response = upload
         .apply(

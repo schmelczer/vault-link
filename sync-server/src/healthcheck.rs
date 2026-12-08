@@ -20,13 +20,24 @@ pub(crate) fn run(config_path: &Path) -> Result<()> {
     probe_health(&server.host, server.port)
 }
 
+fn probe_address(host: &str, port: u16) -> String {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+
+    match unbracketed.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => format!("127.0.0.1:{port}"),
+        Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => format!("[::1]:{port}"),
+        Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
+        Ok(std::net::IpAddr::V4(ip)) => format!("{ip}:{port}"),
+        Err(_) if host.contains(':') && !host.starts_with('[') => format!("[{host}]:{port}"),
+        Err(_) => format!("{host}:{port}"),
+    }
+}
+
 fn probe_health(host: &str, port: u16) -> Result<()> {
-    let address = match host {
-        "0.0.0.0" => format!("127.0.0.1:{port}"),
-        "::" | "[::]" => format!("[::1]:{port}"),
-        _ if host.contains(':') && !host.starts_with('[') => format!("[{host}]:{port}"),
-        _ => format!("{host}:{port}"),
-    };
+    let address = probe_address(host, port);
     let uri = Uri::builder()
         .scheme("http")
         .authority(address)
@@ -59,6 +70,26 @@ mod tests {
         let path = directory.path().join("config.yml");
         std::fs::write(&path, "not valid: [").unwrap();
         assert!(run(&path).is_err());
+    }
+
+    #[test]
+    fn probe_address_rewrites_unspecified_addresses_and_brackets_ipv6() {
+        for (host, expected) in [
+            ("0.0.0.0", "127.0.0.1:3000"),
+            ("::", "[::1]:3000"),
+            ("[::]", "[::1]:3000"),
+            ("::0", "[::1]:3000"),
+            ("[::0]", "[::1]:3000"),
+            ("0:0:0:0:0:0:0:0", "[::1]:3000"),
+            ("::1", "[::1]:3000"),
+            ("[::1]", "[::1]:3000"),
+            ("2001:db8::1", "[2001:db8::1]:3000"),
+            ("[2001:db8::1]", "[2001:db8::1]:3000"),
+            ("127.0.0.1", "127.0.0.1:3000"),
+            ("localhost", "localhost:3000"),
+        ] {
+            assert_eq!(probe_address(host, 3000), expected, "host: {host}");
+        }
     }
 
     #[tokio::test]

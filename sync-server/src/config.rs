@@ -168,11 +168,16 @@ pub struct ServerConfig {
     pub mergeable_file_extensions: Vec<String>,
 }
 
+fn default_host_from_env(value: Option<&str>) -> String {
+    value
+        .filter(|host| !host.trim().is_empty())
+        .map_or_else(|| "127.0.0.1".to_owned(), str::to_owned)
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            host: std::env::var("VAULT_LINK_DEFAULT_HOST")
-                .unwrap_or_else(|_| "127.0.0.1".to_owned()),
+            host: default_host_from_env(std::env::var("VAULT_LINK_DEFAULT_HOST").ok().as_deref()),
             port: 3000,
             max_body_size_mb: 512,
             max_concurrent_uploads: 4,
@@ -752,5 +757,13 @@ mod tests {
         .to_string();
         assert!(dup_token.contains("Duplicate user token found"));
         assert!(!dup_token.contains("token1"));
+    }
+
+    #[test]
+    fn empty_default_host_env_falls_back_to_loopback() {
+        assert_eq!(default_host_from_env(None), "127.0.0.1");
+        assert_eq!(default_host_from_env(Some("")), "127.0.0.1");
+        assert_eq!(default_host_from_env(Some("   ")), "127.0.0.1");
+        assert_eq!(default_host_from_env(Some("0.0.0.0")), "0.0.0.0");
     }
 }

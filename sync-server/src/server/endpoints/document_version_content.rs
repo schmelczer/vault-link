@@ -1,5 +1,5 @@
 use std::{
-    convert::Infallible,
+    io,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::Stream;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::{sync::OwnedSemaphorePermit, time::Instant};
 use tracing::debug;
 
 use crate::{
@@ -27,16 +27,24 @@ use crate::{
 
 struct PermitBytesStream {
     bytes: Bytes,
+    deadline: Instant,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Stream for PermitBytesStream {
-    type Item = Result<Bytes, Infallible>;
+    type Item = Result<Bytes, io::Error>;
 
     fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         const CHUNK_SIZE: usize = 64 * 1024;
         if self.bytes.is_empty() {
             return Poll::Ready(None);
+        }
+        if Instant::now() >= self.deadline {
+            self.bytes.clear();
+            return Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Download response timed out",
+            ))));
         }
         let len = self.bytes.len().min(CHUNK_SIZE);
         Poll::Ready(Some(Ok(self.bytes.split_to(len))))
@@ -56,6 +64,10 @@ pub async fn fetch_document_version_content(
         "Fetching document version `{vault_update_id}` for document `{document_id}` in vault `{}`",
         ctx.vault_id
     );
+
+    let deadline = Instant::now()
+        .checked_add(state.config.server.response_timeout)
+        .ok_or_else(|| SyncServerError::ServerError(anyhow!("Response deadline overflow")))?;
 
     let permit = state
         .download_slots
@@ -80,6 +92,7 @@ pub async fn fetch_document_version_content(
     let content_len = content.len();
     let body = Body::from_stream(PermitBytesStream {
         bytes: Bytes::from(content),
+        deadline,
         _permit: permit,
     });
     Ok((

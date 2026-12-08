@@ -37,25 +37,52 @@ use crate::{
 };
 
 struct SocketClose {
-    code: u16,
-    reason: &'static str,
+    frame: Option<(u16, &'static str)>,
     detail: anyhow::Error,
 }
 
 impl SocketClose {
-    fn policy(reason: &'static str, detail: impl Into<anyhow::Error>) -> Self {
+    fn with_frame(code: u16, reason: &'static str, detail: impl Into<anyhow::Error>) -> Self {
         Self {
-            code: close_code::POLICY,
-            reason,
+            frame: Some((code, reason)),
             detail: detail.into(),
         }
     }
 
-    fn internal(detail: impl Into<anyhow::Error>) -> Self {
+    fn policy(reason: &'static str, detail: impl Into<anyhow::Error>) -> Self {
+        Self::with_frame(close_code::POLICY, reason, detail)
+    }
+
+    fn silent(detail: impl Into<anyhow::Error>) -> Self {
         Self {
-            code: close_code::ERROR,
-            reason: "Internal server error",
+            frame: None,
             detail: detail.into(),
+        }
+    }
+
+    fn from_recv_error(error: axum::Error) -> Self {
+        let mut source = std::error::Error::source(&error);
+        while let Some(inner) = source {
+            if inner.is::<std::io::Error>() {
+                return Self::silent(error);
+            }
+            source = inner.source();
+        }
+
+        let message = error.to_string();
+        if message.starts_with("Space limit exceeded:") {
+            Self::with_frame(close_code::SIZE, "Message too large", error)
+        } else if message.starts_with("UTF-8 encoding error:") {
+            Self::with_frame(close_code::INVALID, "Invalid UTF-8 payload", error)
+        } else if message == "WebSocket protocol error: Connection reset without closing handshake"
+        {
+            Self::silent(error)
+        } else if message.starts_with("WebSocket protocol error:") {
+            Self::with_frame(close_code::PROTOCOL, "WebSocket protocol error", error)
+        } else if message == "Attack attempt detected" {
+            Self::policy("Policy violation", error)
+        } else {
+            Self::silent(error)
         }
     }
 }
@@ -203,7 +230,9 @@ async fn serve_connection(
             Ok(Some(auth)) => auth,
             Ok(None) => return Ok(()),
             Err(close) => {
-                close_with_frame(&mut socket, close.code, close.reason, close_timeout).await;
+                if let Some((code, reason)) = close.frame {
+                    close_with_frame(&mut socket, code, reason, close_timeout).await;
+                }
                 return Err(close.detail);
             }
         };
@@ -354,8 +383,9 @@ impl SocketSession<'_> {
             Some(Ok(Message::Text(text))) => match self.handle_client_text(&text).await {
                 Ok(outcome) => Ok(outcome),
                 Err(close) => {
-                    close_with_frame(&mut self.socket, close.code, close.reason, close_timeout)
-                        .await;
+                    if let Some((code, reason)) = close.frame {
+                        close_with_frame(&mut self.socket, code, reason, close_timeout).await;
+                    }
                     Err(close.detail)
                 }
             },
@@ -374,7 +404,14 @@ impl SocketSession<'_> {
                 .await;
                 Ok(IncomingOutcome::Closed)
             }
-            _ => Ok(IncomingOutcome::Closed),
+            Some(Err(error)) => {
+                let close = SocketClose::from_recv_error(error);
+                if let Some((code, reason)) = close.frame {
+                    close_with_frame(&mut self.socket, code, reason, close_timeout).await;
+                }
+                Err(close.detail)
+            }
+            None => Ok(IncomingOutcome::Closed),
         }
     }
 
@@ -397,13 +434,13 @@ impl SocketSession<'_> {
                     .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
                 self.send_other_clients_cursors(&snapshot)
                     .await
-                    .map_err(SocketClose::internal)?;
+                    .map_err(SocketClose::silent)?;
                 Ok(IncomingOutcome::UpdatedCursors)
             }
             WebSocketClientMessage::Ping => {
                 self.send(WebSocketServerMessage::Pong)
                     .await
-                    .map_err(SocketClose::internal)?;
+                    .map_err(SocketClose::silent)?;
                 Ok(IncomingOutcome::Continue)
             }
             WebSocketClientMessage::Handshake(_) => Err(SocketClose::policy(
@@ -464,7 +501,7 @@ async fn authenticate_handshake(
         }
         result = tokio::time::timeout(state.config.server.websocket_handshake_timeout, async {
             loop {
-                match socket.recv().await.transpose().map_err(SocketClose::internal)? {
+                match socket.recv().await.transpose().map_err(SocketClose::from_recv_error)? {
                     Some(Message::Text(text)) => return Ok(Some(text)),
                     Some(Message::Ping(_) | Message::Pong(_)) => {}
                     Some(Message::Close(_)) => {
@@ -580,5 +617,50 @@ mod tests {
         }
         assert!(!limiter.allow(start));
         assert!(limiter.allow(start + CURSOR_RATE_LIMIT_INTERVAL));
+    }
+
+    #[test]
+    fn recv_errors_map_to_expected_close_frames() {
+        use tokio_tungstenite::tungstenite::error::{
+            CapacityError, Error as WsError, ProtocolError,
+        };
+
+        let cases = [
+            (
+                WsError::Capacity(CapacityError::MessageTooLong {
+                    size: MAX_SOCKET_MESSAGE_BYTES + 1,
+                    max_size: MAX_SOCKET_MESSAGE_BYTES,
+                }),
+                Some((close_code::SIZE, "Message too large")),
+            ),
+            (
+                WsError::Utf8("invalid utf-8".to_owned()),
+                Some((close_code::INVALID, "Invalid UTF-8 payload")),
+            ),
+            (
+                WsError::Protocol(ProtocolError::UnmaskedFrameFromClient),
+                Some((close_code::PROTOCOL, "WebSocket protocol error")),
+            ),
+            (
+                WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                None,
+            ),
+            (
+                WsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
+                None,
+            ),
+            (
+                WsError::AttackAttempt,
+                Some((close_code::POLICY, "Policy violation")),
+            ),
+        ];
+
+        for (ws_error, expected_frame) in cases {
+            let close = SocketClose::from_recv_error(axum::Error::new(ws_error));
+            assert_eq!(close.frame, expected_frame);
+        }
     }
 }

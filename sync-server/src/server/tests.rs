@@ -1155,6 +1155,39 @@ async fn websocket_sends_close_frames_on_errors_and_graceful_shutdown() {
         assert_eq!(frame.code, CloseCode::Policy);
         assert_eq!(frame.reason, "Permission denied");
 
+        // Oversized handshake frame -> Message Too Big close frame, not 1011.
+        let (mut oversized_hs, _) = connect_async(&url).await.unwrap();
+        oversized_hs
+            .send(Message::text(
+                "x".repeat(crate::consts::MAX_SOCKET_MESSAGE_BYTES + 1),
+            ))
+            .await
+            .unwrap();
+        let Message::Close(Some(frame)) = oversized_hs.next().await.unwrap().unwrap() else {
+            panic!("expected close frame for oversized handshake");
+        };
+        assert_eq!(frame.code, CloseCode::Size);
+
+        // Oversized post-handshake frame -> Message Too Big close frame.
+        let (mut oversized_msg, _) = connect_async(&url).await.unwrap();
+        oversized_msg
+            .send(Message::text(
+                r#"{"type":"handshake","deviceId":"big","token":"admin"}"#,
+            ))
+            .await
+            .unwrap();
+        let _ = oversized_msg.next().await.unwrap().unwrap();
+        oversized_msg
+            .send(Message::text(
+                "x".repeat(crate::consts::MAX_SOCKET_MESSAGE_BYTES + 1),
+            ))
+            .await
+            .unwrap();
+        let Message::Close(Some(frame)) = oversized_msg.next().await.unwrap().unwrap() else {
+            panic!("expected close frame for oversized post-handshake frame");
+        };
+        assert_eq!(frame.code, CloseCode::Size);
+
         // Valid connection to fresh vault receives head 0 without creating DB file,
         // and receives CloseCode::Away on graceful shutdown.
         let (mut socket, _) = connect_async(&url).await.unwrap();
@@ -1186,4 +1219,193 @@ async fn websocket_sends_close_frames_on_errors_and_graceful_shutdown() {
     .unwrap();
 
     server.abort();
+}
+
+#[tokio::test]
+async fn stalled_download_times_out_and_releases_slot() {
+    use futures_util::StreamExt as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.database.databases_directory_path = directory.path().to_owned();
+    config.server.max_concurrent_uploads = 1;
+    let token = config.users[0].token.clone();
+    let mut state = AppState::try_new(config).await.unwrap();
+    let doc = uuid::Uuid::new_v4();
+    let encoded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![b'a'; 128 * 1024],
+    );
+    let (status, accepted) = request(
+        build_router(Arc::clone(&state)),
+        &format!("/vaults/test/documents/{doc}"),
+        &token,
+        Some(json!({
+            "requestId": uuid::Uuid::new_v4(),
+            "parentVersionId": null,
+            "path": "big.bin",
+            "content": { "type": "Snapshot", "value": encoded }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let version = accepted["document"]["contentVersion"].as_i64().unwrap();
+
+    // The vault pool is already open; lower response_timeout so only the stalled body exceeds it.
+    Arc::get_mut(&mut state)
+        .unwrap()
+        .config
+        .server
+        .response_timeout = Duration::from_millis(150);
+    let router = build_router(Arc::clone(&state));
+    let response = router
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/vaults/test/documents/{doc}/versions/{version}/content"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(state.download_slots.available_permits(), 0);
+
+    let mut stream = response.into_body().into_data_stream();
+    let first = stream.next().await.unwrap().unwrap();
+    assert_eq!(first.len(), 64 * 1024);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(stream.next().await.unwrap().is_err());
+    drop(stream);
+    assert_eq!(state.download_slots.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn timed_write_stream_times_out_stalled_writer_and_shutdown_bounds_stalled_http() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+
+    struct DuplexListener {
+        rx: tokio::sync::mpsc::Receiver<DuplexStream>,
+    }
+
+    impl Listener for DuplexListener {
+        type Io = TimedWriteStream<DuplexStream>;
+        type Addr = &'static str;
+
+        async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+            match self.rx.recv().await {
+                Some(stream) => (
+                    TimedWriteStream::new(stream, Duration::from_secs(30)),
+                    "duplex",
+                ),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn local_addr(&self) -> io::Result<Self::Addr> {
+            Ok("duplex")
+        }
+    }
+
+    // Stalled writes fail with TimedOut instead of blocking indefinitely.
+    let (_reader, writer) = tokio::io::duplex(64);
+    let mut timed = TimedWriteStream::new(writer, Duration::from_millis(40));
+    let err = timed.write_all(&[b'x'; 256]).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+    // Graceful shutdown is bounded even when an HTTP client stalls mid-download.
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.database.databases_directory_path = directory.path().to_owned();
+    let token = config.users[0].token.clone();
+    let state = AppState::try_new(config).await.unwrap();
+    let router = build_router(Arc::clone(&state));
+    let doc = uuid::Uuid::new_v4();
+    let encoded = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        vec![b'b'; 128 * 1024],
+    );
+    let (status, accepted) = request(
+        router.clone(),
+        &format!("/vaults/test/documents/{doc}"),
+        &token,
+        Some(json!({
+            "requestId": uuid::Uuid::new_v4(),
+            "parentVersionId": null,
+            "path": "stalled.bin",
+            "content": { "type": "Snapshot", "value": encoded }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let version = accepted["document"]["contentVersion"].as_i64().unwrap();
+
+    let (conn_tx, conn_rx) = tokio::sync::mpsc::channel(4);
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with_shutdown(
+        DuplexListener { rx: conn_rx },
+        router,
+        Arc::clone(&state),
+        async move {
+            let _ = shutdown_rx.await;
+        },
+        Duration::from_millis(60),
+    ));
+
+    let (mut client, server_io) = tokio::io::duplex(1024);
+    conn_tx.send(server_io).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET /vaults/test/documents/{doc}/versions/{version}/content HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Authorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Read just the start of the response so the server begins writing and stalls on the full buffer.
+    let mut prefix = [0u8; 16];
+    client.read_exact(&mut prefix).await.unwrap();
+    assert!(prefix.starts_with(b"HTTP/1.1 200 OK"));
+
+    shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("shutdown should not hang on stalled HTTP downloads")
+        .unwrap()
+        .unwrap();
+    drop(client);
+}
+
+#[tokio::test]
+async fn missing_json_content_type_rejects_without_waiting_for_upload_slot() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.database.databases_directory_path = directory.path().to_owned();
+    config.server.max_concurrent_uploads = 1;
+    config.server.response_timeout = Duration::from_secs(5);
+    let token = config.users[0].token.clone();
+    let state = AppState::try_new(config).await.unwrap();
+    let _held = state.upload_slots.clone().acquire_owned().await.unwrap();
+
+    let router = build_router(state);
+    assert_json_error(
+        router,
+        Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("Device-Id", "test")
+            .body(Body::from("{}"))
+            .unwrap(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "UnsupportedMediaType",
+    )
+    .await;
 }

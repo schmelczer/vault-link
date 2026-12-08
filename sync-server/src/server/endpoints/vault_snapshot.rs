@@ -44,17 +44,92 @@ fn if_none_match_matches(headers: &HeaderMap, state_tag: &str) -> bool {
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|raw| {
-            let trimmed = raw.trim();
-            if trimmed == "*" {
+        .any(|value| header_if_none_match_matches(value, state_tag))
+}
+
+fn header_if_none_match_matches(mut rest: &str, state_tag: &str) -> bool {
+    rest = rest.trim();
+    if rest == "*" {
+        return true;
+    }
+
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            break;
+        }
+
+        if let Some(after_weak) = rest.strip_prefix("W/") {
+            rest = after_weak;
+        }
+
+        let Some(after_open) = rest.strip_prefix('"') else {
+            match rest.split_once(',') {
+                Some((_, tail)) => {
+                    rest = tail;
+                    continue;
+                }
+                None => break,
+            }
+        };
+
+        let Some((tag, tail)) = after_open.split_once('"') else {
+            break;
+        };
+        let after_close = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if after_close.is_empty() || after_close.starts_with(',') {
+            if tag == state_tag {
                 return true;
             }
-            let unweak = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-            let unquoted = unweak
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(unweak);
-            unquoted == state_tag
-        })
+            rest = after_close.strip_prefix(',').unwrap_or("");
+        } else {
+            match after_close.split_once(',') {
+                Some((_, next)) => rest = next,
+                None => break,
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn if_none_match_respects_quotes_and_rejects_unquoted_tags() {
+        for matching in [
+            "*",
+            " \"0:empty\" ",
+            "W/\"0:empty\"",
+            "\"other\", \"0:empty\"",
+            "\"a,b\", W/\"0:empty\"",
+            "\"other\", , \"0:empty\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, matching.parse().unwrap());
+            assert!(
+                if_none_match_matches(&headers, "0:empty"),
+                "should match: {matching}"
+            );
+        }
+
+        for non_matching in [
+            "0:empty",
+            "W/0:empty",
+            "w/\"0:empty\"",
+            "\"a,0:empty,b\"",
+            "\"0:empty\"extra",
+            "\"0:empty",
+            "\"other\"",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, non_matching.parse().unwrap());
+            assert!(
+                !if_none_match_matches(&headers, "0:empty"),
+                "should not match: {non_matching}"
+            );
+        }
+    }
 }

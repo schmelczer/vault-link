@@ -5,7 +5,15 @@ mod extractors;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{
+    fmt,
+    future::Future,
+    io::{self, IoSlice},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
@@ -15,9 +23,14 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, put},
-    serve::ListenerExt as _,
+    serve::{Listener, ListenerExt as _},
 };
-use tokio::signal;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    signal,
+    sync::oneshot,
+    time::{Instant, Sleep},
+};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
@@ -133,6 +146,112 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
         ))
 }
 
+#[derive(Debug)]
+struct TimedWriteListener<L> {
+    inner: L,
+    write_timeout: Duration,
+}
+
+impl<L: Listener> Listener for TimedWriteListener<L> {
+    type Io = TimedWriteStream<L::Io>;
+    type Addr = L::Addr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = self.inner.accept().await;
+        (TimedWriteStream::new(io, self.write_timeout), addr)
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct TimedWriteStream<S> {
+    inner: S,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> TimedWriteStream<S> {
+    fn new(inner: S, write_timeout: Duration) -> Self {
+        Self {
+            inner,
+            write_timeout,
+            write_deadline: None,
+        }
+    }
+}
+
+impl<S: Unpin> TimedWriteStream<S> {
+    fn poll_with_write_timeout<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll_op: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match poll_op(Pin::new(&mut self.inner), cx) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => {
+                let deadline = self
+                    .write_deadline
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+                if deadline.as_mut().poll(cx).is_ready() {
+                    self.write_deadline = None;
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "Socket write timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TimedWriteStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWriteStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_with_write_timeout(cx, |inner, cx| inner.poll_write(cx, buf))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_with_write_timeout(cx, AsyncWrite::poll_flush)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.poll_with_write_timeout(cx, AsyncWrite::poll_shutdown)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.poll_with_write_timeout(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+}
+
 async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
     let config = &app_state.config.server;
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
@@ -151,27 +270,73 @@ async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
             .context("Failed to get local address")?
     );
 
-    let listener = listener.tap_io(|socket| {
-        if let Err(error) = socket.set_nodelay(true) {
-            warn!(%error, "Failed to set TCP_NODELAY");
-        }
-    });
-    let shutdown_state = Arc::clone(&app_state);
-    let serve_result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            shutdown_state.begin_shutdown();
-        })
-        .await
-        .context("Failed to start server");
+    let listener = TimedWriteListener {
+        inner: listener.tap_io(|socket| {
+            if let Err(error) = socket.set_nodelay(true) {
+                warn!(%error, "Failed to set TCP_NODELAY");
+            }
+        }),
+        write_timeout: config.response_timeout,
+    };
+    serve_with_shutdown(
+        listener,
+        app,
+        app_state,
+        shutdown_signal(),
+        SHUTDOWN_DRAIN_TIMEOUT,
+    )
+    .await
+}
 
-    if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, app_state.drain_background_tasks())
+async fn serve_with_shutdown<L>(
+    listener: L,
+    app: Router,
+    app_state: Arc<AppState>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    drain_timeout: Duration,
+) -> Result<()>
+where
+    L: Listener,
+    L::Addr: fmt::Debug,
+{
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let mut server = std::pin::pin!(
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .into_future()
+    );
+
+    let (serve_result, drain_deadline) = tokio::select! {
+        result = &mut server => (
+            result.context("Failed to start server"),
+            Instant::now() + drain_timeout,
+        ),
+        () = shutdown => {
+            app_state.begin_shutdown();
+            let _ = shutdown_tx.send(());
+            let drain_deadline = Instant::now() + drain_timeout;
+            let result = if let Ok(result) = tokio::time::timeout_at(drain_deadline, &mut server).await {
+                result.context("Failed to start server")
+            } else {
+                warn!(
+                    "Timed out waiting {}s for active HTTP connections to finish",
+                    drain_timeout.as_secs()
+                );
+                Ok(())
+            };
+            (result, drain_deadline)
+        }
+    };
+
+    if tokio::time::timeout_at(drain_deadline, app_state.drain_background_tasks())
         .await
         .is_err()
     {
         warn!(
             "Timed out waiting {}s for active WebSockets and commits to finish",
-            SHUTDOWN_DRAIN_TIMEOUT.as_secs()
+            drain_timeout.as_secs()
         );
     }
 
