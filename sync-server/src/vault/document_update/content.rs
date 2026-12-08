@@ -1,91 +1,22 @@
-use anyhow::{anyhow, ensure};
+use anyhow::ensure;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reconcile_text::{NumberOrText, apply_diff};
 
-use super::{
-    DocumentMutation, DocumentOperation, DocumentUpload, PendingOperation, PreparedOperation,
-    PreparedUpload,
-};
-use crate::errors::SyncServerError;
-
-impl DocumentUpload {
-    pub(super) async fn prepare_operation(
-        self,
-        pending: PendingOperation,
-        max_body_bytes: usize,
-        mutation: &DocumentMutation,
-    ) -> Result<PreparedUpload, SyncServerError> {
-        let operation = match pending {
-            PendingOperation::Rename { parent_id, path } => {
-                return Ok(PreparedUpload {
-                    operation: DocumentOperation::Rename { parent_id, path },
-                    admission: self,
-                });
-            }
-            PendingOperation::Delete { parent_id } => {
-                return Ok(PreparedUpload {
-                    operation: DocumentOperation::Delete { parent_id },
-                    admission: self,
-                });
-            }
-            other => other,
-        };
-
-        let limit = document_byte_limit(
-            max_body_bytes,
-            mutation.user_id.as_ref(),
-            &mutation.device_id,
-        )
-        .map_err(SyncServerError::ClientError)?;
-
-        // The blocking task owns admission even if the request is cancelled during decoding.
-        tokio::task::spawn_blocking(move || {
-            let operation = match operation {
-                PendingOperation::Create { path, snapshot } => PreparedOperation::Create {
-                    path,
-                    content: decode_snapshot(snapshot, limit)?,
-                },
-                PendingOperation::EditSnapshot {
-                    parent_id,
-                    path,
-                    snapshot,
-                } => PreparedOperation::Edit {
-                    parent_id,
-                    path,
-                    content: decode_snapshot(snapshot, limit)?,
-                },
-                PendingOperation::EditDiff {
-                    parent_id,
-                    path,
-                    diff,
-                    parent_bytes,
-                } => PreparedOperation::Edit {
-                    parent_id,
-                    path,
-                    content: apply_text_diff(&parent_bytes, &diff, limit)?,
-                },
-                PendingOperation::Rename { .. } | PendingOperation::Delete { .. } => {
-                    unreachable!("content-free operations returned early above")
-                }
-            };
-            Ok(PreparedUpload {
-                operation,
-                admission: self,
-            })
-        })
-        .await?
-        .map_err(SyncServerError::ClientError)
-    }
+pub(super) enum EncodedContent {
+    Snapshot(String),
+    Diff {
+        diff: Vec<NumberOrText>,
+        parent: Vec<u8>,
+    },
 }
 
-// SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
-// integer fields and record headers; the two variable-width metadata fields are charged separately.
-fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::Result<usize> {
-    let available = (1_000_000_000usize - 128)
-        .checked_sub(user.len())
-        .and_then(|size| size.checked_sub(device.len()))
-        .ok_or_else(|| anyhow!("Document metadata exceeds SQLite's row limit"))?;
-    Ok(configured.min(available))
+impl EncodedContent {
+    pub(super) fn decode(self, limit: usize) -> anyhow::Result<Vec<u8>> {
+        match self {
+            Self::Snapshot(encoded) => decode_snapshot(encoded, limit),
+            Self::Diff { diff, parent } => apply_text_diff(&parent, &diff, limit),
+        }
+    }
 }
 
 fn decode_snapshot(encoded: String, limit: usize) -> anyhow::Result<Vec<u8>> {
@@ -113,16 +44,6 @@ mod tests {
     use reconcile_text::NumberOrText;
 
     use super::*;
-
-    #[test]
-    fn storage_budget_includes_variable_length_metadata() {
-        let large = usize::MAX;
-        assert_eq!(document_byte_limit(8, "alice", "phone").unwrap(), 8);
-        assert_eq!(
-            document_byte_limit(large, "é", "phone").unwrap(),
-            1_000_000_000 - 128 - 7
-        );
-    }
 
     #[test]
     fn decoding_respects_byte_boundaries_and_character_counts() {

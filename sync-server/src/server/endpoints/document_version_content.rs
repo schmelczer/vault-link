@@ -66,7 +66,7 @@ pub async fn fetch_document_version_content(
         ctx.vault_id
     );
 
-    let deadline = Instant::now() + state.config.server.response_timeout;
+    let deadline = Instant::now() + state.config.response_timeout;
 
     let permit = state
         .download_slots

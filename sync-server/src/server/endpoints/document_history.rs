@@ -9,11 +9,11 @@ use crate::{
     app_state::AppState,
     consts::{DEFAULT_HISTORY_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE},
     errors::SyncServerError,
-    protocol::http::DocumentVersionWithoutContent,
     server::{
         auth::VaultContext,
         extractors::{DocumentParam, ValidatedPath, ValidatedQuery},
     },
+    vault::document::DocumentVersionWithoutContent,
     vault::ids::VaultUpdateId,
 };
 

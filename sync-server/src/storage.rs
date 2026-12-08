@@ -14,6 +14,8 @@ use tokio::sync::{OnceCell, OwnedMutexGuard};
 mod mutations;
 mod queries;
 
+pub use mutations::document_byte_limit;
+
 #[cfg(test)]
 mod tests;
 
@@ -25,7 +27,7 @@ use crate::{
 
 const VAULT_DATABASE_DIRECTORY: &str = "vaults";
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/app_state/database/migrations");
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/storage/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AllocatedEvent {

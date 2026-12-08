@@ -1,10 +1,17 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 
 use super::{AllocatedEvent, WriteTransaction, format_state_tag};
-use crate::{
-    protocol::http::VaultDocument,
-    vault::ids::{DocumentId, VaultUpdateId},
-};
+use crate::{vault::document::VaultDocument, vault::ids::DocumentId};
+
+// SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
+// integer fields and record headers; the two variable-width metadata fields are charged separately.
+pub fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::Result<usize> {
+    let available = (1_000_000_000usize - 128)
+        .checked_sub(user.len())
+        .and_then(|size| size.checked_sub(device.len()))
+        .ok_or_else(|| anyhow!("Document metadata exceeds SQLite's row limit"))?;
+    Ok(configured.min(available))
+}
 
 impl WriteTransaction {
     pub async fn allocate_event(
@@ -52,11 +59,8 @@ impl WriteTransaction {
 
     pub async fn upsert_current_document(
         &mut self,
-        document_id: &DocumentId,
-        path: &str,
+        document: &VaultDocument,
         path_key: &str,
-        version: VaultUpdateId,
-        content_version: VaultUpdateId,
     ) -> Result<()> {
         sqlx::query(
             "INSERT INTO current_documents(document_id, path, path_key, version, content_version)
@@ -67,11 +71,11 @@ impl WriteTransaction {
                  version = excluded.version,
                  content_version = excluded.content_version",
         )
-        .bind(document_id.hyphenated())
-        .bind(path)
+        .bind(document.document_id.hyphenated())
+        .bind(&document.path)
         .bind(path_key)
-        .bind(version)
-        .bind(content_version)
+        .bind(document.version)
+        .bind(document.content_version)
         .execute(&mut **self.raw_tx())
         .await?;
 

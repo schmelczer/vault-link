@@ -10,18 +10,15 @@ use tokio::{
 use tracing::{debug, info};
 
 use crate::{
-    app_state::{
-        AppState,
-        vault_hubs::{AuthenticatedConnection, VaultConnection, VaultSubscriptions},
-    },
+    access::AccessError,
+    app_state::AppState,
     config::ServerConfig,
     consts::{CURSOR_RATE_LIMIT_BURST, CURSOR_RATE_LIMIT_INTERVAL},
-    errors::SyncServerError,
+    presence::{AuthenticatedConnection, VaultConnection, VaultSubscriptions},
     protocol::websocket::{
         CursorPositionFromServer, WebSocketClientMessage, WebSocketHandshake,
         WebSocketServerMessage, parse_client_message,
     },
-    server::auth::authenticate_user,
     vault::ids::{UserId, VaultId, VaultUpdateId},
 };
 
@@ -197,7 +194,7 @@ pub async fn serve_connection(
     vault: VaultId,
     connection: VaultConnection,
 ) {
-    let mut io = SocketIo::new(socket, state.config.server.websocket_send_timeout);
+    let mut io = SocketIo::new(socket, state.config.websocket_send_timeout);
     if let Err(close) = run_connection(&state, &mut io, vault, connection).await {
         if let Some((code, reason)) = close.frame {
             io.close_with_frame(code, reason).await;
@@ -213,7 +210,7 @@ async fn run_connection(
     connection: VaultConnection,
 ) -> Result<(), SocketClose> {
     let mut shutdown = state.shutdown.subscribe();
-    if state.shutdown.is_shutting_down() {
+    if *shutdown.borrow() {
         io.close_for_shutdown().await;
         return Ok(());
     }
@@ -235,7 +232,7 @@ async fn run_connection(
         io,
         connection,
         user_name,
-        config: &state.config.server,
+        config: &state.config,
         cursor_rate_limiter: CursorRateLimiter::new(Instant::now()),
     }
     .run(subscriptions, initial_head, shutdown)
@@ -258,7 +255,7 @@ async fn authenticate_handshake(
             io.close_for_shutdown().await;
             return Ok(None);
         }
-        result = tokio::time::timeout(state.config.server.websocket_handshake_timeout, async {
+        result = tokio::time::timeout(state.config.websocket_handshake_timeout, async {
             loop {
                 let raw = io.recv_raw().await;
                 match io.process_frame(raw).await? {
@@ -293,13 +290,15 @@ async fn authenticate_handshake(
 
     match message {
         WebSocketClientMessage::Handshake(handshake) => {
-            let user_name =
-                authenticate_user(state, &handshake.token, vault_id).map_err(|err| {
+            let user_name = state
+                .access
+                .check(&handshake.token, vault_id)
+                .map_err(|err| {
                     let reason = match err {
-                        SyncServerError::PermissionDeniedError(_) => "Permission denied",
-                        _ => "Authentication failed",
+                        AccessError::PermissionDenied(_) => "Permission denied",
+                        AccessError::InvalidToken => "Authentication failed",
                     };
-                    SocketClose::policy(reason, anyhow!("{err}"))
+                    SocketClose::policy(reason, err)
                 })?;
             Ok(Some((handshake, user_name.clone())))
         }

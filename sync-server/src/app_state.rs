@@ -1,70 +1,26 @@
-pub mod database;
-pub mod vault_hubs;
-
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use anyhow::Result;
-use database::Database;
-use tokio::sync::{Semaphore, mpsc, watch};
-use vault_hubs::VaultHubs;
+use tokio::sync::Semaphore;
 
-use crate::config::Config;
-
-#[derive(Debug)]
-pub struct ShutdownCoordinator {
-    signal: watch::Sender<bool>,
-    active_tasks: Mutex<Option<mpsc::Sender<()>>>,
-    drain_rx: tokio::sync::Mutex<Option<mpsc::Receiver<()>>>,
-}
-
-impl ShutdownCoordinator {
-    fn new() -> Self {
-        let (signal, _) = watch::channel(false);
-        let (drain_tx, drain_rx) = mpsc::channel(1);
-        Self {
-            signal,
-            active_tasks: Mutex::new(Some(drain_tx)),
-            drain_rx: tokio::sync::Mutex::new(Some(drain_rx)),
-        }
-    }
-
-    fn lock_active_tasks(&self) -> MutexGuard<'_, Option<mpsc::Sender<()>>> {
-        self.active_tasks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub fn subscribe(&self) -> watch::Receiver<bool> {
-        self.signal.subscribe()
-    }
-
-    pub fn is_shutting_down(&self) -> bool {
-        *self.signal.borrow()
-    }
-
-    pub fn track_task(&self) -> Option<mpsc::Sender<()>> {
-        self.lock_active_tasks().clone()
-    }
-
-    pub fn begin(&self) {
-        let _ = self.signal.send(true);
-    }
-
-    pub async fn drain(&self) {
-        self.begin();
-        self.lock_active_tasks().take();
-        let rx = self.drain_rx.lock().await.take();
-        if let Some(mut rx) = rx {
-            let _ = rx.recv().await;
-        }
-    }
-}
+use crate::{
+    access::AccessControl,
+    config::{Config, ServerConfig},
+    presence::VaultHubs,
+    shutdown::ShutdownCoordinator,
+    storage::Database,
+    vault::{
+        document_update::DocumentWriter,
+        ids::{VaultId, VaultUpdateId},
+    },
+};
 
 #[derive(Debug)]
 pub struct AppState {
-    pub config: Config,
+    pub config: ServerConfig,
+    pub access: AccessControl,
     pub database: Database,
-    pub vaults: VaultHubs,
+    pub vault_hubs: VaultHubs,
     pub upload_slots: Arc<Semaphore>,
     pub download_slots: Arc<Semaphore>,
     pub shutdown: ShutdownCoordinator,
@@ -72,18 +28,31 @@ pub struct AppState {
 
 impl AppState {
     pub async fn try_new(config: Config) -> Result<Arc<Self>> {
-        let vaults = VaultHubs::new(config.server.max_clients_per_vault);
+        let vault_hubs = VaultHubs::new(config.server.max_clients_per_vault);
         let database = Database::try_new(&config.database).await?;
 
         let upload_slots = Arc::new(Semaphore::new(config.server.max_concurrent_uploads));
         let download_slots = Arc::new(Semaphore::new(config.server.max_concurrent_uploads));
         Ok(Arc::new(Self {
-            config,
+            access: AccessControl::new(config.users),
+            config: config.server,
             database,
-            vaults,
+            vault_hubs,
             upload_slots,
             download_slots,
             shutdown: ShutdownCoordinator::new(),
         }))
+    }
+
+    pub fn document_writer(
+        &self,
+    ) -> DocumentWriter<'_, impl FnOnce(&VaultId, VaultUpdateId) + Send + 'static> {
+        let hubs = self.vault_hubs.clone();
+        DocumentWriter {
+            database: &self.database,
+            shutdown: &self.shutdown,
+            max_body_bytes: self.config.max_body_bytes(),
+            notify_commit: move |vault: &VaultId, head| hubs.notify_about_vault_update(vault, head),
+        }
     }
 }

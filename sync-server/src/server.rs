@@ -1,48 +1,30 @@
 pub mod auth;
 mod endpoints;
 mod extractors;
+mod timed_write;
 mod websocket;
 
 #[cfg(test)]
 mod tests;
 
-use std::{
-    fmt,
-    future::Future,
-    io::{self, IoSlice},
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::{fmt, future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Router,
     extract::{DefaultBodyLimit, Request},
-    http::{HeaderValue, Method, header},
+    http::{HeaderValue, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, put},
     serve::{Listener, ListenerExt as _},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    signal,
-    sync::oneshot,
-    time::{Instant, Sleep},
-};
-use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
-    trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer},
-};
+use tokio::{signal, sync::oneshot, time::Instant};
+use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, TraceLayer};
 use tracing::{Level, info, warn};
 
 use crate::{
-    app_state::AppState,
-    config::{Config, CorsAllowedOrigins},
-    consts::{DEVICE_ID_HEADER_NAME, SHUTDOWN_DRAIN_TIMEOUT},
-    errors::SyncServerError,
+    app_state::AppState, config::Config, consts::SHUTDOWN_DRAIN_TIMEOUT, errors::SyncServerError,
 };
 
 pub async fn create_server(config: Config) -> Result<()> {
@@ -54,26 +36,9 @@ pub async fn create_server(config: Config) -> Result<()> {
     start_server(app, app_state).await
 }
 
-fn cors_layer(origins: &CorsAllowedOrigins) -> CorsLayer {
-    let allow_origin = match origins {
-        CorsAllowedOrigins::Any => AllowOrigin::any(),
-        CorsAllowedOrigins::List(list) => AllowOrigin::list(list.clone()),
-    };
-    CorsLayer::new()
-        .allow_origin(allow_origin)
-        .allow_methods([Method::GET, Method::PUT])
-        .allow_headers([
-            header::CONTENT_TYPE,
-            header::AUTHORIZATION,
-            DEVICE_ID_HEADER_NAME,
-            header::IF_NONE_MATCH,
-        ])
-        .expose_headers([header::ETAG])
-}
-
 fn build_router(app_state: Arc<AppState>) -> Router {
-    let cors = cors_layer(&app_state.config.server.cors_allowed_origins);
-    let response_timeout = app_state.config.server.response_timeout;
+    let cors = app_state.config.cors_allowed_origins.cors_layer();
+    let response_timeout = app_state.config.response_timeout;
     Router::new()
         .merge(create_authenticated_routes(app_state.clone()))
         .route(
@@ -92,9 +57,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(|| async {
             SyncServerError::MethodNotAllowed(anyhow!("Method not allowed"))
         })
-        .layer(DefaultBodyLimit::max(
-            app_state.config.server.max_body_bytes(),
-        ))
+        .layer(DefaultBodyLimit::max(app_state.config.max_body_bytes()))
         .layer(middleware::from_fn(
             move |req: Request, next: Next| async move {
                 match tokio::time::timeout(response_timeout, next.run(req)).await {
@@ -150,114 +113,8 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
         ))
 }
 
-#[derive(Debug)]
-struct TimedWriteListener<L> {
-    inner: L,
-    write_timeout: Duration,
-}
-
-impl<L: Listener> Listener for TimedWriteListener<L> {
-    type Io = TimedWriteStream<L::Io>;
-    type Addr = L::Addr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (io, addr) = self.inner.accept().await;
-        (TimedWriteStream::new(io, self.write_timeout), addr)
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.inner.local_addr()
-    }
-}
-
-#[derive(Debug)]
-struct TimedWriteStream<S> {
-    inner: S,
-    write_timeout: Duration,
-    write_deadline: Option<Pin<Box<Sleep>>>,
-}
-
-impl<S> TimedWriteStream<S> {
-    fn new(inner: S, write_timeout: Duration) -> Self {
-        Self {
-            inner,
-            write_timeout,
-            write_deadline: None,
-        }
-    }
-}
-
-impl<S: Unpin> TimedWriteStream<S> {
-    fn poll_with_write_timeout<T>(
-        &mut self,
-        cx: &mut Context<'_>,
-        poll_op: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        match poll_op(Pin::new(&mut self.inner), cx) {
-            Poll::Ready(result) => {
-                self.write_deadline = None;
-                Poll::Ready(result)
-            }
-            Poll::Pending => {
-                let deadline = self
-                    .write_deadline
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
-                if deadline.as_mut().poll(cx).is_ready() {
-                    self.write_deadline = None;
-                    Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Socket write timed out",
-                    )))
-                } else {
-                    Poll::Pending
-                }
-            }
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for TimedWriteStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWriteStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_with_write_timeout(cx, |inner, cx| inner.poll_write(cx, buf))
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_with_write_timeout(cx, AsyncWrite::poll_flush)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_with_write_timeout(cx, AsyncWrite::poll_shutdown)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        self.poll_with_write_timeout(cx, |inner, cx| inner.poll_write_vectored(cx, bufs))
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-}
-
 async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
-    let config = &app_state.config.server;
+    let config = &app_state.config;
     let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
         .await
         .with_context(|| {
@@ -274,14 +131,14 @@ async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
             .context("Failed to get local address")?
     );
 
-    let listener = TimedWriteListener {
-        inner: listener.tap_io(|socket| {
+    let listener = timed_write::TimedWriteListener::new(
+        listener.tap_io(|socket| {
             if let Err(error) = socket.set_nodelay(true) {
                 warn!(%error, "Failed to set TCP_NODELAY");
             }
         }),
-        write_timeout: config.response_timeout,
-    };
+        config.response_timeout,
+    );
     serve_with_shutdown(
         listener,
         app,

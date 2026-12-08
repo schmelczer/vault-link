@@ -29,7 +29,6 @@ pub async fn websocket_handler(
 
     if !state
         .config
-        .server
         .cors_allowed_origins
         .allows_websocket_origin(&headers, &uri)
     {
@@ -38,7 +37,7 @@ pub async fn websocket_handler(
         )));
     }
 
-    let Some(connection) = state.vaults.try_admit(&vault_id) else {
+    let Some(connection) = state.vault_hubs.try_admit(&vault_id) else {
         return Err(SyncServerError::TooManyRequests(anyhow!(
             "Vault connection limit reached"
         )));

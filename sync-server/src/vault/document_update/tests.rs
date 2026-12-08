@@ -5,24 +5,10 @@ use reconcile_text::{EditedText, NumberOrText};
 
 use super::*;
 use crate::{
-    config::{Config, DatabaseConfig, ServerConfig},
-    protocol::http::VaultSnapshot,
+    config::DatabaseConfig,
+    vault::document::VaultSnapshot,
     vault::ids::{UserId, VaultId},
 };
-
-async fn send_document(
-    state: &Arc<AppState>,
-    vault: &VaultId,
-    document_id: DocumentId,
-    user_id: UserId,
-    device_id: String,
-    push: PutDocument,
-) -> Result<DocumentUpdateResponse, SyncServerError> {
-    DocumentUpload::admit(state)
-        .await?
-        .apply(state, vault.clone(), document_id, user_id, device_id, push)
-        .await
-}
 
 struct Push {
     document_id: DocumentId,
@@ -35,68 +21,94 @@ struct Push {
 }
 
 impl Push {
-    async fn send(
-        self,
-        state: &Arc<AppState>,
-        vault: &VaultId,
-    ) -> Result<DocumentUpdateResponse, SyncServerError> {
-        send_document(
-            state,
-            vault,
-            self.document_id,
-            self.user_id,
-            self.device_id,
-            PutDocument {
-                request_id: self.request_id,
-                parent_version_id: self.parent_version_id,
-                path: self.path,
-                content: self.content,
-            },
-        )
-        .await
+    async fn send(self, vault: &TestVault) -> Result<DocumentUpdateResponse, SyncServerError> {
+        vault
+            .send_document(
+                self.document_id,
+                self.user_id,
+                self.device_id,
+                PutDocument {
+                    request_id: self.request_id,
+                    parent_version_id: self.parent_version_id,
+                    path: self.path,
+                    content: self.content,
+                },
+            )
+            .await
     }
 }
 
 struct TestVault {
     directory: tempfile::TempDir,
-    state: Arc<AppState>,
+    database: Database,
     vault: VaultId,
+    upload_slots: Arc<tokio::sync::Semaphore>,
+    shutdown: ShutdownCoordinator,
+    max_body_bytes: usize,
 }
 
 impl TestVault {
     async fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        let state = Self::open(directory.path()).await;
-        Self {
-            directory,
-            state,
-            vault: VaultId::parse("test").unwrap(),
-        }
+        Self::open(tempfile::tempdir().unwrap()).await
     }
 
-    async fn open(directory: &std::path::Path) -> Arc<AppState> {
-        AppState::try_new(Config {
-            database: DatabaseConfig {
-                databases_directory_path: directory.to_owned(),
-                ..Default::default()
-            },
-            server: ServerConfig {
-                max_clients_per_vault: 16,
-                ..Default::default()
-            },
+    async fn reopen(self) -> Self {
+        drop(self.database);
+        Self::open(self.directory).await
+    }
+
+    async fn open(directory: tempfile::TempDir) -> Self {
+        let database = Database::try_new(&DatabaseConfig {
+            databases_directory_path: directory.path().to_owned(),
             ..Default::default()
         })
         .await
-        .unwrap()
+        .unwrap();
+        Self {
+            directory,
+            database,
+            vault: VaultId::parse("test").unwrap(),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            shutdown: ShutdownCoordinator::new(),
+            max_body_bytes: 8 * 1024 * 1024,
+        }
+    }
+
+    fn writer(&self) -> DocumentWriter<'_, fn(&VaultId, VaultUpdateId)> {
+        DocumentWriter {
+            database: &self.database,
+            shutdown: &self.shutdown,
+            max_body_bytes: self.max_body_bytes,
+            notify_commit: |_, _| {},
+        }
+    }
+
+    async fn send_document(
+        &self,
+        document_id: DocumentId,
+        user_id: UserId,
+        device_id: String,
+        push: PutDocument,
+    ) -> Result<DocumentUpdateResponse, SyncServerError> {
+        let permit = self.upload_slots.clone().acquire_owned().await.unwrap();
+        self.writer()
+            .apply_document_update(
+                permit,
+                self.vault.clone(),
+                document_id,
+                user_id,
+                device_id,
+                push,
+            )
+            .await
     }
 
     async fn send(&self, push: Push) -> DocumentUpdateResponse {
-        push.send(&self.state, &self.vault).await.unwrap()
+        push.send(self).await.unwrap()
     }
 
     async fn current_doc(&self, document: DocumentId) -> Option<VaultDocument> {
         let mut tx = self
-            .state
             .database
             .create_readonly_transaction(&self.vault)
             .await
@@ -106,7 +118,6 @@ impl TestVault {
 
     async fn latest_content(&self, document: DocumentId) -> Vec<u8> {
         let mut tx = self
-            .state
             .database
             .create_readonly_transaction(&self.vault)
             .await
@@ -118,10 +129,10 @@ impl TestVault {
             .unwrap()
     }
 
-    async fn snapshot(state: &AppState, vault: &VaultId) -> VaultSnapshot {
-        let mut tx = state
+    async fn snapshot(&self) -> VaultSnapshot {
+        let mut tx = self
             .database
-            .create_readonly_transaction(vault)
+            .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
         tx.get_vault_snapshot().await.unwrap()
@@ -182,11 +193,7 @@ fn accepted(response: DocumentUpdateResponse) -> (VaultDocument, String) {
 #[tokio::test]
 async fn large_diffs_can_commit_after_a_byte_limit_rejection() {
     let mut vault = TestVault::new().await;
-    Arc::get_mut(&mut vault.state)
-        .unwrap()
-        .config
-        .server
-        .max_body_size_mb = 1;
+    vault.max_body_bytes = 1024 * 1024;
     let document = uuid::Uuid::new_v4();
     let (base, _) = accepted(vault.send(snapshot(document, None, "a.md", "x")).await);
     let mut edit = snapshot(document, Some(base.version), "a.md", "");
@@ -196,7 +203,7 @@ async fn large_diffs_can_commit_after_a_byte_limit_rejection() {
         NumberOrText::Text("x".repeat(1024 * 1024)),
     ]));
     assert!(matches!(
-        edit.send(&vault.state, &vault.vault).await,
+        edit.send(&vault).await,
         Err(SyncServerError::ClientError(_))
     ));
     let mut edit = snapshot(document, Some(base.version), "a.md", "");
@@ -225,16 +232,10 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
     }))
     .unwrap();
     let (base, _) = accepted(
-        send_document(
-            &vault.state,
-            &vault.vault,
-            document,
-            UserId::from("user"),
-            "device".to_owned(),
-            request,
-        )
-        .await
-        .unwrap(),
+        vault
+            .send_document(document, UserId::from("user"), "device".to_owned(), request)
+            .await
+            .unwrap(),
     );
     assert_eq!(vault.latest_content(document).await, content);
     assert_eq!(base.path, "bin.dat");
@@ -247,15 +248,9 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
     }))
     .unwrap();
     assert!(matches!(
-        send_document(
-            &vault.state,
-            &vault.vault,
-            document,
-            UserId::from("user"),
-            "device".to_owned(),
-            invalid,
-        )
-        .await,
+        vault
+            .send_document(document, UserId::from("user"), "device".to_owned(), invalid,)
+            .await,
         Err(SyncServerError::ClientError(_))
     ));
     assert_eq!(
@@ -269,11 +264,10 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
     use futures_util::FutureExt as _;
 
     let vault = TestVault::new().await;
-    let slots = &vault.state.upload_slots;
+    let slots = &vault.upload_slots;
     let capacity = slots.available_permits();
     for cancel in [true, false] {
         let writer = vault
-            .state
             .database
             .create_write_transaction(&vault.vault)
             .await
@@ -286,19 +280,30 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
             user_id: UserId::from("user"),
             device_id: "device".to_owned(),
         };
-        let admission = DocumentUpload::admit(&vault.state).await.unwrap();
-        let prepared = admission
-            .prepare_operation(
-                PendingOperation::Create {
-                    path: "queued.md".to_owned(),
-                    snapshot: STANDARD.encode("buffered"),
-                },
-                64,
-                &mutation,
-            )
+        let permit = vault.upload_slots.clone().acquire_owned().await.unwrap();
+        let mut tx = vault
+            .database
+            .create_readonly_transaction(&vault.vault)
             .await
             .unwrap();
-        let mut pending = Box::pin(mutation.commit(&vault.state, vault.vault.clone(), prepared));
+        let operation = DocumentOperation::WriteContent {
+            parent_id: None,
+            path: "queued.md".to_owned(),
+            content: PushContent::Snapshot(STANDARD.encode("buffered")),
+        };
+        let Precondition::Ready(checked) = mutation
+            .check_preconditions(&mut tx, operation)
+            .await
+            .unwrap()
+        else {
+            panic!("fresh document should be ready to create");
+        };
+        let prepared = mutation.prepare(checked, tx, permit, 64).await.unwrap();
+        let mut pending = Box::pin(
+            vault
+                .writer()
+                .commit(mutation, vault.vault.clone(), prepared),
+        );
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
 
@@ -323,7 +328,6 @@ async fn receipts_conflicts_and_decoding_do_not_wait_for_the_writer() {
     let request_id = create.request_id;
     let (base, _) = accepted(vault.send(create).await);
     let writer = vault
-        .state
         .database
         .create_write_transaction(&vault.vault)
         .await
@@ -342,7 +346,7 @@ async fn receipts_conflicts_and_decoding_do_not_wait_for_the_writer() {
         let mut invalid = snapshot(document, Some(base.version), "base.md", "");
         invalid.content = Some(PushContent::Snapshot("invalid base64".to_owned()));
         assert!(matches!(
-            invalid.send(&vault.state, &vault.vault).await,
+            invalid.send(&vault).await,
             Err(SyncServerError::ClientError(_))
         ));
     })
@@ -376,7 +380,6 @@ async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
     assert!(latest == b"left" || latest == b"right");
 
     let mut tx = vault
-        .state
         .database
         .create_readonly_transaction(&vault.vault)
         .await
@@ -410,7 +413,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     assert_eq!(renamed.version, updated.version + 1);
     assert_eq!(renamed.content_version, updated.content_version);
 
-    let reopened = TestVault::open(vault.directory.path()).await;
+    let reopened = vault.reopen().await;
     for (request_id, parent, path, text, original, tag) in [
         (create_id, None, "a.md", "created", &base, &base_tag),
         (
@@ -425,7 +428,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         let mut retry = snapshot(document, parent, path, text);
         retry.request_id = request_id;
         retry.device_id = "new-session-after-restart".to_owned();
-        let (acknowledged, ack_tag) = accepted(retry.send(&reopened, &vault.vault).await.unwrap());
+        let (acknowledged, ack_tag) = accepted(retry.send(&reopened).await.unwrap());
         assert_eq!(
             serde_json::to_value(acknowledged).unwrap(),
             serde_json::to_value(original).unwrap()
@@ -436,8 +439,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     // Replay of latest rename returns Accepted with exact tag.
     let mut rename_retry = rename(document, updated.version, "A.md");
     rename_retry.request_id = rename_id;
-    let (ack_rename, ack_rename_tag) =
-        accepted(rename_retry.send(&reopened, &vault.vault).await.unwrap());
+    let (ack_rename, ack_rename_tag) = accepted(rename_retry.send(&reopened).await.unwrap());
     assert_eq!(ack_rename.version, renamed.version);
     assert_eq!(ack_rename_tag, rename_tag);
 
@@ -448,7 +450,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         document_id,
         vault_update_id,
         state_tag,
-    } = del.send(&reopened, &vault.vault).await.unwrap()
+    } = del.send(&reopened).await.unwrap()
     else {
         panic!("expected Deleted");
     };
@@ -457,7 +459,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
 
     let mut del_retry = delete(document, renamed.version);
     del_retry.request_id = del_id;
-    let retry_resp = del_retry.send(&reopened, &vault.vault).await.unwrap();
+    let retry_resp = del_retry.send(&reopened).await.unwrap();
     assert_eq!(
         serde_json::to_value(retry_resp).unwrap(),
         serde_json::json!({
@@ -472,7 +474,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     let mut old_rename_retry = rename(document, updated.version, "A.md");
     old_rename_retry.request_id = rename_id;
     assert!(matches!(
-        old_rename_retry.send(&reopened, &vault.vault).await.unwrap(),
+        old_rename_retry.send(&reopened).await.unwrap(),
         DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == vault_update_id
     ));
 
@@ -480,7 +482,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     let mut reused = snapshot(uuid::Uuid::new_v4(), None, "a.md", "created");
     reused.request_id = create_id;
     assert!(matches!(
-        reused.send(&reopened, &vault.vault).await,
+        reused.send(&reopened).await,
         Err(SyncServerError::ClientError(_))
     ));
 
@@ -491,12 +493,12 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     ] {
         changed_payload.request_id = create_id;
         assert!(matches!(
-            changed_payload.send(&reopened, &vault.vault).await,
+            changed_payload.send(&reopened).await,
             Err(SyncServerError::ClientError(_))
         ));
     }
 
-    let snap = TestVault::snapshot(&reopened, &vault.vault).await;
+    let snap = reopened.snapshot().await;
     assert_eq!(snap.head_event_id, vault_update_id);
     assert!(snap.documents.is_empty());
 }
@@ -516,7 +518,7 @@ async fn concurrent_retries_return_the_same_acknowledgement_and_append_one_event
         serde_json::to_value(left).unwrap(),
         serde_json::to_value(right).unwrap()
     );
-    let snap = TestVault::snapshot(&vault.state, &vault.vault).await;
+    let snap = vault.snapshot().await;
     assert_eq!(snap.head_event_id, 1);
     assert_eq!(snap.documents.len(), 1);
 }
@@ -525,7 +527,6 @@ async fn concurrent_retries_return_the_same_acknowledgement_and_append_one_event
 async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_request() {
     let vault = TestVault::new().await;
     let mut tx = vault
-        .state
         .database
         .create_write_transaction(&vault.vault)
         .await
@@ -539,15 +540,14 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
     let document = uuid::Uuid::new_v4();
     let request = snapshot(document, None, "c.md", "created");
     let request_id = request.request_id;
-    assert!(request.send(&vault.state, &vault.vault).await.is_err());
+    assert!(request.send(&vault).await.is_err());
     assert!(vault.current_doc(document).await.is_none());
 
-    let snap = TestVault::snapshot(&vault.state, &vault.vault).await;
+    let snap = vault.snapshot().await;
     assert_eq!(snap.head_event_id, 0);
     assert!(snap.documents.is_empty());
 
     let mut tx = vault
-        .state
         .database
         .create_write_transaction(&vault.vault)
         .await
@@ -562,7 +562,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
     retry.request_id = request_id;
     let (doc, _) = accepted(vault.send(retry).await);
     assert_eq!(doc.version, 1);
-    let snap = TestVault::snapshot(&vault.state, &vault.vault).await;
+    let snap = vault.snapshot().await;
     assert_eq!(snap.head_event_id, 1);
     assert_eq!(snap.documents.len(), 1);
 }
@@ -594,7 +594,7 @@ async fn transport_diffs_reconstruct_exact_snapshots_after_rename_and_reject_inv
             invalid_length,
         )]));
         assert!(matches!(
-            malformed.send(&vault.state, &vault.vault).await,
+            malformed.send(&vault).await,
             Err(SyncServerError::ClientError(_))
         ));
     }
@@ -628,7 +628,7 @@ async fn transport_diffs_reconstruct_exact_snapshots_after_rename_and_reject_inv
     let mut invalid_text = snapshot(binary_document, Some(binary_base.version), "b.bin", "");
     invalid_text.content = Some(PushContent::Diff(vec![]));
     assert!(matches!(
-        invalid_text.send(&vault.state, &vault.vault).await,
+        invalid_text.send(&vault).await,
         Err(SyncServerError::ClientError(_))
     ));
     assert_eq!(
@@ -698,7 +698,7 @@ async fn path_collisions_return_conflict_and_invalid_shapes_return_client_error(
         snapshot(doc_b, None, "../escape.md", "bad"),
     ] {
         assert!(matches!(
-            bad.send(&vault.state, &vault.vault).await,
+            bad.send(&vault).await,
             Err(SyncServerError::ClientError(_))
         ));
     }
@@ -719,22 +719,20 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
     };
-    let admission = DocumentUpload::admit(&vault.state).await.unwrap();
-    let prepared = admission
-        .prepare_operation(
-            PendingOperation::Create {
-                path: "a.md".to_owned(),
-                snapshot: STANDARD.encode("different"),
-            },
-            64,
-            &conflicting,
-        )
-        .await
-        .unwrap();
+    let permit = vault.upload_slots.clone().acquire_owned().await.unwrap();
+    let prepared = PreparedUpload {
+        operation: DocumentOperation::WriteContent {
+            parent_id: None,
+            path: "a.md".to_owned(),
+            content: b"different".to_vec(),
+        },
+        permit,
+    };
 
     assert!(matches!(
-        conflicting
-            .commit(&vault.state, vault.vault.clone(), prepared)
+        vault
+            .writer()
+            .commit(conflicting, vault.vault.clone(), prepared)
             .await,
         Err(SyncServerError::ClientError(_))
     ));
@@ -746,55 +744,4 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     );
     assert_eq!(next.version, base.version + 1);
     assert_eq!(vault.latest_content(doc).await, b"after-error");
-}
-
-#[test]
-fn fingerprint_operation_matches_raw_put_document_serialization() {
-    let document_id = uuid::Uuid::new_v4();
-    let request_id = uuid::Uuid::new_v4();
-    let cases = [
-        PutDocument {
-            request_id,
-            parent_version_id: None,
-            path: Some("note.md".to_owned()),
-            content: Some(PushContent::Snapshot(STANDARD.encode("hello"))),
-        },
-        PutDocument {
-            request_id,
-            parent_version_id: Some(3),
-            path: Some("note.md".to_owned()),
-            content: Some(PushContent::Snapshot(STANDARD.encode("world"))),
-        },
-        PutDocument {
-            request_id,
-            parent_version_id: Some(3),
-            path: Some("note.md".to_owned()),
-            content: Some(PushContent::Diff(vec![
-                NumberOrText::Number(2),
-                NumberOrText::Text("!".to_owned()),
-            ])),
-        },
-        PutDocument {
-            request_id,
-            parent_version_id: Some(3),
-            path: Some("renamed.md".to_owned()),
-            content: None,
-        },
-        PutDocument {
-            request_id,
-            parent_version_id: Some(3),
-            path: None,
-            content: None,
-        },
-    ];
-
-    for push in cases {
-        let mut expected_digest = digest_io::IoWrapper(Sha256::new());
-        serde_json::to_writer(&mut expected_digest, &("document", document_id, &push)).unwrap();
-        let expected: [u8; 32] = expected_digest.0.finalize().into();
-
-        let (parsed_req_id, operation) = ParsedOperation::parse(push).unwrap();
-        let actual = fingerprint_operation(document_id, parsed_req_id, &operation).unwrap();
-        assert_eq!(actual, expected);
-    }
 }

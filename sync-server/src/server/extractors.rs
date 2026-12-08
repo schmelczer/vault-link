@@ -16,10 +16,8 @@ use crate::{
     app_state::AppState,
     consts::DEVICE_ID_HEADER_NAME,
     errors::SyncServerError,
-    vault::{
-        document_update::DocumentUpload,
-        ids::{DocumentId, VaultId, VaultUpdateId, deserialize_uuid},
-    },
+    protocol::http::PutDocument,
+    vault::ids::{DocumentId, VaultId, VaultUpdateId, deserialize_uuid},
 };
 
 #[derive(Debug)]
@@ -144,15 +142,12 @@ where
 /// Acquires upload admission before buffering the request body and offloads
 /// JSON deserialization to Tokio's blocking pool while keeping admission held.
 #[derive(Debug)]
-pub struct AdmittedJson<T> {
-    pub upload: DocumentUpload,
-    pub body: T,
+pub struct DocumentUpload {
+    pub permit: tokio::sync::OwnedSemaphorePermit,
+    pub body: PutDocument,
 }
 
-impl<T> FromRequest<Arc<AppState>> for AdmittedJson<T>
-where
-    T: DeserializeOwned + Send + 'static,
-{
+impl FromRequest<Arc<AppState>> for DocumentUpload {
     type Rejection = SyncServerError;
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
@@ -162,14 +157,19 @@ where
             )));
         }
 
-        let upload = DocumentUpload::admit(state).await?;
+        let permit = state
+            .upload_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(anyhow::Error::from)?;
         let bytes = Bytes::from_request(req, state)
             .await
             .map_err(map_bytes_rejection)?;
 
         tokio::task::spawn_blocking(move || {
-            let Json(body) = Json::<T>::from_bytes(&bytes).map_err(map_json_rejection)?;
-            Ok::<_, SyncServerError>(Self { upload, body })
+            let Json(body) = Json::<PutDocument>::from_bytes(&bytes).map_err(map_json_rejection)?;
+            Ok::<_, SyncServerError>(Self { permit, body })
         })
         .await?
     }

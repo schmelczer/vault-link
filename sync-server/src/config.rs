@@ -1,3 +1,5 @@
+mod origins;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
@@ -7,11 +9,10 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use axum::http::{HeaderMap, HeaderValue, Uri, header};
 use jiff::fmt::serde::unsigned_duration::friendly::compact::required as config_duration;
+use origins::CorsAllowedOrigins;
 use rand::distr::{Alphanumeric, SampleString as _};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
 use tempfile::NamedTempFile;
 
 use crate::{
@@ -24,7 +25,7 @@ use crate::{
 pub struct Config {
     pub database: DatabaseConfig,
     pub server: ServerConfig,
-    pub users: Vec<User>,
+    pub users: Vec<UserConfig>,
 }
 
 #[derive(Deserialize)]
@@ -35,7 +36,7 @@ struct ConfigFile {
     #[serde(default)]
     server: ServerConfigFile,
     #[serde(deserialize_with = "validate_users")]
-    users: Vec<User>,
+    users: Vec<UserConfig>,
 }
 
 #[derive(Deserialize)]
@@ -188,7 +189,11 @@ impl Default for Config {
         Self {
             database: DatabaseConfig::default(),
             server: ServerConfig::default(),
-            users: vec![User::new(UserId::from("admin"), random_token(), None)],
+            users: vec![UserConfig {
+                name: UserId::from("admin"),
+                token: random_token(),
+                allowed_vaults: None,
+            }],
         }
     }
 }
@@ -205,91 +210,6 @@ impl Default for DatabaseConfig {
             databases_directory_path: PathBuf::from("databases"),
             max_connections_per_vault: 12,
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum CorsAllowedOrigins {
-    #[default]
-    Any,
-    List(Vec<HeaderValue>),
-}
-
-impl Serialize for CorsAllowedOrigins {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Any => ["*"].serialize(serializer),
-            Self::List(origins) => {
-                let strings = origins
-                    .iter()
-                    .map(|origin| origin.to_str().map_err(serde::ser::Error::custom))
-                    .collect::<Result<Vec<_>, _>>()?;
-                strings.serialize(serializer)
-            }
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for CorsAllowedOrigins {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let origins = Vec::<String>::deserialize(deserializer)?;
-        if origins == ["*"] {
-            return Ok(Self::Any);
-        }
-
-        origins
-            .iter()
-            .map(|origin| {
-                parse_origin(origin)
-                    .with_context(|| {
-                        format!("Invalid server.cors_allowed_origins entry {origin:?}")
-                    })
-                    .map_err(D::Error::custom)
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(Self::List)
-    }
-}
-
-impl CorsAllowedOrigins {
-    pub fn allows_websocket_origin(&self, headers: &HeaderMap, uri: &Uri) -> bool {
-        let mut origins = headers.get_all(header::ORIGIN).iter();
-        let Some(origin) = origins.next() else {
-            return true; // Native clients need no browser origin.
-        };
-        if origins.next().is_some() {
-            return false;
-        }
-        match self {
-            Self::Any => return true,
-            Self::List(allowed)
-                if allowed
-                    .iter()
-                    .any(|entry| entry.as_bytes().eq_ignore_ascii_case(origin.as_bytes())) =>
-            {
-                return true;
-            }
-            Self::List(_) => {}
-        }
-
-        // Same-origin browsers may connect even when cross-origin access is disabled.
-        let scheme = uri.scheme_str().unwrap_or("http");
-        let Some(authority) = uri
-            .authority()
-            .map(axum::http::uri::Authority::as_str)
-            .or_else(|| headers.get(header::HOST)?.to_str().ok())
-        else {
-            return false;
-        };
-        let default_port = if scheme.eq_ignore_ascii_case("https") {
-            ":443"
-        } else {
-            ":80"
-        };
-        let authority = authority.strip_suffix(default_port).unwrap_or(authority);
-        origin
-            .as_bytes()
-            .eq_ignore_ascii_case(format!("{scheme}://{authority}").as_bytes())
     }
 }
 
@@ -345,57 +265,22 @@ impl ServerConfig {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UserFile {
-    name: UserId,
-    token: String,
-    #[serde(default)]
-    allowed_vaults: Option<Vec<VaultId>>,
-}
-
 #[derive(Deserialize, Serialize, Clone)]
-#[serde(from = "UserFile")]
-pub struct User {
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
     pub name: UserId,
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_vaults: Option<Vec<VaultId>>,
-    #[serde(skip)]
-    token_hash: [u8; 32],
 }
 
-impl From<UserFile> for User {
-    fn from(file: UserFile) -> Self {
-        Self::new(file.name, file.token, file.allowed_vaults)
-    }
-}
-
-impl fmt::Debug for User {
+impl fmt::Debug for UserConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("User")
+        f.debug_struct("UserConfig")
             .field("name", &self.name)
             .field("token", &"[REDACTED]")
             .field("allowed_vaults", &self.allowed_vaults)
-            .finish_non_exhaustive()
-    }
-}
-
-impl User {
-    fn new(name: UserId, token: String, allowed_vaults: Option<Vec<VaultId>>) -> Self {
-        let token_hash = Sha256::digest(token.as_bytes()).into();
-        Self {
-            name,
-            token,
-            allowed_vaults,
-            token_hash,
-        }
-    }
-
-    pub fn can_access(&self, vault_id: &VaultId) -> bool {
-        self.allowed_vaults
-            .as_ref()
-            .is_none_or(|allowed| allowed.contains(vault_id))
+            .finish()
     }
 }
 
@@ -415,21 +300,6 @@ impl Config {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
         }
-    }
-
-    pub fn get_user(&self, token: &str) -> Option<&User> {
-        let token = token.trim();
-        if token.is_empty() {
-            return None;
-        }
-        let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-        let mut matched = None;
-        for user in &self.users {
-            if constant_time_eq(&candidate, &user.token_hash) {
-                matched = Some(user);
-            }
-        }
-        matched
     }
 
     fn parse(contents: &str) -> Result<Self> {
@@ -463,8 +333,8 @@ impl Config {
     }
 }
 
-fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User>, D::Error> {
-    let users = Vec::<User>::deserialize(deserializer)?;
+fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<UserConfig>, D::Error> {
+    let users = Vec::<UserConfig>::deserialize(deserializer)?;
 
     let mut names = HashSet::with_capacity(users.len());
     let mut tokens = HashMap::with_capacity(users.len());
@@ -503,46 +373,6 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
     }
 
     Ok(users)
-}
-
-fn parse_origin(origin: &str) -> Result<HeaderValue> {
-    // Browsers serialize an origin as a lowercase scheme and host with non-default
-    // port, or the literal "null".
-    if origin == "null" {
-        return Ok(HeaderValue::from_static("null"));
-    }
-
-    let uri: Uri = origin.parse()?;
-    let scheme = uri
-        .scheme_str()
-        .context("Expected an origin with a scheme")?;
-    let authority = uri.authority().context("Expected an origin with a host")?;
-    ensure!(
-        !authority.as_str().contains(['@', '*'])
-            && !authority.host().is_empty()
-            && (authority.as_str() == authority.host() || authority.port_u16().is_some())
-            && origin.eq_ignore_ascii_case(&format!("{scheme}://{authority}")),
-        "Expected a single origin in scheme://host[:port] form"
-    );
-
-    let scheme = scheme.to_ascii_lowercase();
-    let host = authority.host().to_ascii_lowercase();
-    let port = authority
-        .port_u16()
-        .filter(|&port| !matches!((scheme.as_str(), port), ("http", 80) | ("https", 443)));
-    let normalized = match port {
-        Some(port) => format!("{scheme}://{host}:{port}"),
-        None => format!("{scheme}://{host}"),
-    };
-    Ok(normalized.parse()?)
-}
-
-fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= std::hint::black_box(a ^ b);
-    }
-    std::hint::black_box(diff) == 0
 }
 
 fn random_token() -> String {
@@ -711,56 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_cors_origins_fail_deserialization_and_valid_origins_normalize() {
-        for origins in [
-            vec!["*", "https://example.org"],
-            vec!["https://example.org/path"],
-            vec!["example.org"],
-            vec!["https://example.org:invalid"],
-            vec!["https://*.example.org"],
-        ] {
-            assert!(
-                serde_json::from_value::<Config>(json!({
-                    "server": { "cors_allowed_origins": origins },
-                    "users": []
-                }))
-                .is_err(),
-                "accepted {origins:?}"
-            );
-        }
-
-        let normalized: Config = serde_json::from_value(json!({
-            "server": {
-                "cors_allowed_origins": [
-                    "HTTPS://Notes.Example.ORG:443",
-                    "HTTP://Example.ORG:80",
-                    "http://[::1]:8080",
-                    "app://obsidian.md",
-                    "null"
-                ]
-            },
-            "users": []
-        }))
-        .unwrap();
-        assert_eq!(
-            normalized.server.cors_allowed_origins,
-            CorsAllowedOrigins::List(vec![
-                HeaderValue::from_static("https://notes.example.org"),
-                HeaderValue::from_static("http://example.org"),
-                HeaderValue::from_static("http://[::1]:8080"),
-                HeaderValue::from_static("app://obsidian.md"),
-                HeaderValue::from_static("null"),
-            ])
-        );
-        let serialized = yaml_serde::to_string(&normalized).unwrap();
-        let reparsed = Config::parse(&serialized).unwrap();
-        assert_eq!(
-            reparsed.server.cors_allowed_origins,
-            normalized.server.cors_allowed_origins
-        );
-    }
-
-    #[test]
     fn rejects_blank_or_control_user_names_and_redacts_tokens_in_debug() {
         for name in ["", "   ", "alice\nbob", "a\0b", "tab\there"] {
             assert!(
@@ -783,22 +563,11 @@ mod tests {
         assert!(!debug_output.contains("super-secret-token-1"));
         assert!(!debug_output.contains("super-secret-token-2"));
         assert!(debug_output.contains("[REDACTED]"));
-
-        assert_eq!(
-            config.get_user("super-secret-token-1").unwrap().name,
-            UserId::from("alice")
-        );
-        assert_eq!(
-            config.get_user("  super-secret-token-2  ").unwrap().name,
-            UserId::from("bob")
-        );
-        assert!(config.get_user("wrong-token").is_none());
-        assert!(config.get_user("   ").is_none());
     }
 
     #[test]
     fn allowlists_normalize_case_and_whitespace_but_preserve_unicode_identity() {
-        let user: User = serde_json::from_value(json!({
+        let user: UserConfig = serde_json::from_value(json!({
             "name": "alice",
             "token": "t",
             "allowed_vaults": [" MyVault ", "CAFÉ", "CAFE\u{301}"]
@@ -815,7 +584,7 @@ mod tests {
 
         for bad in ["", " ", ".", "..", "../escaped", "a/b", "a\\b", "a\0b"] {
             assert!(
-                serde_json::from_value::<User>(json!({
+                serde_json::from_value::<UserConfig>(json!({
                     "name": "alice",
                     "token": "t",
                     "allowed_vaults": [bad]
@@ -887,26 +656,6 @@ mod tests {
         assert_eq!(default_host_from_env(Some("")), "127.0.0.1");
         assert_eq!(default_host_from_env(Some("   ")), "127.0.0.1");
         assert_eq!(default_host_from_env(Some("0.0.0.0")), "0.0.0.0");
-    }
-
-    #[test]
-    fn websocket_origin_policy_matches_allowlist_and_same_origin() {
-        let uri = Uri::from_static("/vaults/test/ws");
-        let allowed = CorsAllowedOrigins::List(vec!["https://notes.example".parse().unwrap()]);
-        let none = CorsAllowedOrigins::List(vec![]);
-        let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, "example:80".parse().unwrap());
-        assert!(none.allows_websocket_origin(&headers, &uri));
-        headers.insert(header::ORIGIN, "http://example".parse().unwrap());
-        assert!(none.allows_websocket_origin(&headers, &uri));
-        headers.insert(header::ORIGIN, "https://notes.example".parse().unwrap());
-        assert!(allowed.allows_websocket_origin(&headers, &uri));
-        assert!(!none.allows_websocket_origin(&headers, &uri));
-        headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
-        assert!(!allowed.allows_websocket_origin(&headers, &uri));
-        headers.insert(header::ORIGIN, "HTTPS://NOTES.EXAMPLE".parse().unwrap());
-        assert!(allowed.allows_websocket_origin(&headers, &uri));
-        assert!(CorsAllowedOrigins::Any.allows_websocket_origin(&headers, &uri));
     }
 
     #[test]

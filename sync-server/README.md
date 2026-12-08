@@ -5,27 +5,31 @@ For Raspberry Pi Zero 2 W binaries, Docker platforms, and memory settings, see t
 
 ## Code layout
 
-Each route has its own handler file in `src/server/endpoints/`. The document
-PUT handler acquires an upload slot before reading the body and passes the
-request to `src/vault/document_update.rs`. This file coordinates the initial
-checks, content decoding in `document_update/content.rs`, and the write in
-`document_update/mutation.rs`. The upload slot stays with the decoded content
-while it waits for the per-vault write lock. The write rechecks the
-preconditions and commits in a tracked task that notifies clients after success.
+Each HTTP route has a handler in `src/server/endpoints/`. `src/app_state.rs`
+wires the router to storage, presence, access checks, and shutdown. HTTP
+middleware and the WebSocket handshake use the same access policy in
+`src/access.rs` and map its outcomes to their respective protocols.
 
-`src/app_state/database.rs` manages per-vault SQLite pools. Database reads live
-on `ReadTransaction` in `database/queries.rs`, and `database/mutations.rs`
-defines the write operations on `WriteTransaction`. SQLx initializes new vaults
-with the bootstrap schema in `src/app_state/database/migrations/` and verifies
-its checksum on reopen.
-`src/vault/ids.rs` defines the identifiers shared by the protocol and storage.
-`src/vault/portable_path.rs` defines the filename and path collision rules used
-by document updates and the SQLite path index. HTTP request and response types
-live in `src/protocol/http.rs`. WebSocket messages live in
-`src/protocol/websocket.rs`.
+On a document PUT, the extractor acquires an upload permit before reading the
+body. The handler passes the permit to `DocumentWriter::apply_document_update`
+in `src/vault/document_update.rs`. The writer checks the request against a read
+snapshot and decodes content outside the write lock. The permit stays with the
+buffers through cancellation and while waiting for the writer. The write
+transaction rechecks preconditions and updates the document and its receipt
+atomically. A tracked task commits the transaction and publishes the vault head
+after success.
 
-`src/app_state/vault_hubs.rs` manages connection admission, change notifications,
-and cursor presence for each vault. After the handshake, `SocketSession` in
+`src/storage.rs` manages per-vault SQLite pools. Reads and writes live in
+`src/storage/queries.rs` and `src/storage/mutations.rs`. SQLx initializes new
+vaults from `src/storage/migrations/` and verifies the checksum on reopen.
+`src/vault/document.rs` defines shared document metadata and snapshots.
+`src/vault/document_update/fingerprint.rs` defines the encoding used to
+recognize retries against stored receipts. The identifier and portable-path
+rules live in `src/vault/ids.rs` and `src/vault/portable_path.rs`.
+
+HTTP payloads and WebSocket messages live in `src/protocol/`.
+`src/presence.rs` manages connection admission, change notifications, and
+cursor presence for each vault. After the handshake, `SocketSession` in
 `src/server/websocket.rs` drives each socket's keepalive and cursor expiry.
 Dropping its `AuthenticatedConnection` releases the slot and clears its
 presence.
@@ -153,9 +157,12 @@ reconcile.
 `PUT /documents/:document_id` returns tagged `Accepted` or `Deleted`
 with the new `stateTag`, or `Conflict { headEventId }` on CAS mismatch or path
 collision. An accepted request stores its UUID and payload fingerprint in
-`events`. Retrying the exact request returns its original acknowledgement even
-after restarts; reusing a request ID with a different payload or operation
-returns HTTP 400 (`ClientError`).
+`events`. An exact retry of a content write or delete returns its original
+acknowledgement, including after a restart. A rename retry returns its original
+acknowledgement while that rename is the document’s current version. Once another
+change supersedes it, the retry returns `Conflict` with the current vault head.
+Reusing a request ID with a different payload or operation returns HTTP 400
+(`ClientError`).
 
 `GET /vault-snapshot` returns `ETag: "<stateTag>"` (either `0:empty` or
 `<headEventId>:<eventToken>`). Sending `If-None-Match` with the current tag

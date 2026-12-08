@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    protocol::http::VaultDocument,
+    vault::document::VaultDocument,
     vault::{
         ids::{DocumentId, UserId},
         portable_path::path_sort_key,
@@ -39,15 +39,9 @@ async fn insert_document(
         content_size: content.len(),
     };
     tx.insert_document_version(&doc, content).await.unwrap();
-    tx.upsert_current_document(
-        &document_id,
-        path,
-        &path_sort_key(path),
-        event.event_id,
-        event.event_id,
-    )
-    .await
-    .unwrap();
+    tx.upsert_current_document(&doc, &path_sort_key(path))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     (event, doc)
 }
@@ -448,7 +442,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
     let doc_a = uuid::Uuid::new_v4();
     let doc_b = uuid::Uuid::new_v4();
 
-    let (event_1, _) = insert_document(&database, &v, doc_a, "note.md", b"v1").await;
+    let (_, mut renamed) = insert_document(&database, &v, doc_a, "note.md", b"v1").await;
 
     // Same document renaming only case keeps the same path_key and must succeed.
     let mut tx = database.create_write_transaction(&v).await.unwrap();
@@ -456,15 +450,11 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         .allocate_event(uuid::Uuid::new_v4(), b"rename")
         .await
         .unwrap();
-    tx.upsert_current_document(
-        &doc_a,
-        "NOTE.md",
-        &path_sort_key("NOTE.md"),
-        event_2.event_id,
-        event_1.event_id,
-    )
-    .await
-    .unwrap();
+    renamed.path = "NOTE.md".to_owned();
+    renamed.version = event_2.event_id;
+    tx.upsert_current_document(&renamed, &path_sort_key(&renamed.path))
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
 
     // A distinct document inserting a case alias violates UNIQUE(path_key) even if it bypasses neighbor checks.
@@ -485,13 +475,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
     };
     tx.insert_document_version(&doc, b"other").await.unwrap();
     let err = tx
-        .upsert_current_document(
-            &doc_b,
-            "Note.md",
-            &path_sort_key("Note.md"),
-            event_3.event_id,
-            event_3.event_id,
-        )
+        .upsert_current_document(&doc, &path_sort_key(&doc.path))
         .await
         .expect_err("distinct document with colliding path_key must violate UNIQUE constraint");
     assert!(
@@ -499,4 +483,14 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         "unexpected error: {err:#}"
     );
     tx.rollback().await.unwrap();
+}
+
+#[test]
+fn storage_budget_includes_variable_length_metadata() {
+    let large = usize::MAX;
+    assert_eq!(document_byte_limit(8, "alice", "phone").unwrap(), 8);
+    assert_eq!(
+        document_byte_limit(large, "é", "phone").unwrap(),
+        1_000_000_000 - 128 - 7
+    );
 }

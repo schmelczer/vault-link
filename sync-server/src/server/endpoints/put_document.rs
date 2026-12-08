@@ -5,10 +5,10 @@ use axum::{Extension, Json, extract::State};
 use crate::{
     app_state::AppState,
     errors::SyncServerError,
-    protocol::http::{DocumentUpdateResponse, PutDocument},
+    protocol::http::DocumentUpdateResponse,
     server::{
         auth::VaultContext,
-        extractors::{AdmittedJson, DeviceIdHeader, DocumentParam, ValidatedPath},
+        extractors::{DeviceIdHeader, DocumentParam, DocumentUpload, ValidatedPath},
     },
 };
 
@@ -18,11 +18,12 @@ pub async fn put_document(
     ValidatedPath(DocumentParam { document_id }): ValidatedPath<DocumentParam>,
     DeviceIdHeader(device_id): DeviceIdHeader,
     State(state): State<Arc<AppState>>,
-    AdmittedJson { upload, body: push }: AdmittedJson<PutDocument>,
+    DocumentUpload { permit, body: push }: DocumentUpload,
 ) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
-    let response = upload
-        .apply(
-            &state,
+    let response = state
+        .document_writer()
+        .apply_document_update(
+            permit,
             ctx.vault_id,
             document_id,
             ctx.user_id,

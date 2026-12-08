@@ -1,0 +1,328 @@
+use super::{app, request, request_with_device};
+use crate::{
+    app_state::AppState,
+    config::Config,
+    server::{auth, endpoints},
+};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::{self, StatusCode, header},
+    middleware,
+    routing::get,
+};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+
+#[tokio::test]
+async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
+    let directory = tempfile::tempdir().unwrap();
+    let writer = app(&directory).await;
+    let mut config: Config = serde_json::from_value(json!({
+        "users": [{ "name": "admin", "token": "admin" }]
+    }))
+    .unwrap();
+    config.database.databases_directory_path = directory.path().join("databases");
+    let state = AppState::try_new(config).await.unwrap();
+    let snapshot_path = "/vaults/test/vault-snapshot";
+    let doc_path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+
+    // Force a second connection to commit after the snapshot handler returns
+    // to confirm the ETag matches the snapshot's transaction, not a later write.
+    let other = writer.clone();
+    let reader = Router::new()
+        .route(
+            "/vaults/{vault_id}/vault-snapshot",
+            get(endpoints::vault_snapshot::vault_snapshot),
+        )
+        .layer(middleware::from_fn(
+            move |req: Request, next: middleware::Next| {
+                let other = other.clone();
+                let doc_path = doc_path.clone();
+                async move {
+                    let response = next.run(req).await;
+                    assert_eq!(
+                        request(
+                            other,
+                            &doc_path,
+                            "admin",
+                            Some(json!({
+                                "requestId": uuid::Uuid::new_v4(),
+                                "parentVersionId": null,
+                                "path": "first.md",
+                                "content": { "type": "Snapshot", "value": "" }
+                            })),
+                        )
+                        .await
+                        .0,
+                        StatusCode::OK
+                    );
+                    response
+                }
+            },
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::auth_middleware,
+        ))
+        .with_state(state);
+
+    let get_snapshot = |app: Router, if_none_match: Option<&str>| {
+        let mut builder = Request::builder()
+            .uri(snapshot_path)
+            .header(http::header::AUTHORIZATION, "Bearer admin");
+        if let Some(etag) = if_none_match {
+            builder = builder.header(header::IF_NONE_MATCH, etag);
+        }
+        app.oneshot(builder.body(Body::empty()).unwrap())
+    };
+
+    let empty = get_snapshot(reader, None).await.unwrap();
+    assert_eq!(empty.status(), StatusCode::OK);
+    assert_eq!(empty.headers()[header::ETAG], "\"0:empty\"");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(empty.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["headEventId"], 0);
+    assert_eq!(body["stateTag"], "0:empty");
+
+    // Stale If-None-Match returns 200 with updated ETag.
+    let updated = get_snapshot(writer.clone(), Some("\"0:empty\""))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::OK);
+    let etag = updated.headers()[header::ETAG].to_str().unwrap().to_owned();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(updated.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["headEventId"], 1);
+    assert_eq!(etag, format!("\"{}\"", body["stateTag"].as_str().unwrap()));
+
+    // Matching If-None-Match returns 304 Not Modified with empty body.
+    let not_modified = get_snapshot(writer.clone(), Some(&etag)).await.unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()[header::ETAG], etag);
+    assert!(
+        to_bytes(not_modified.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Weak ETag form also matches.
+    let weak = format!("W/{etag}");
+    let weak_not_modified = get_snapshot(writer, Some(&weak)).await.unwrap();
+    assert_eq!(weak_not_modified.status(), StatusCode::NOT_MODIFIED);
+}
+
+#[tokio::test]
+async fn document_attribution_survives_retries_and_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let doc = uuid::Uuid::new_v4();
+    let doc_path = format!("/vaults/myvault/documents/{doc}");
+    let snapshot_path = "/vaults/myvault/vault-snapshot";
+    let push = json!({
+        "requestId": uuid::Uuid::new_v4(),
+        "parentVersionId": null,
+        "path": "hello.md",
+        "content": { "type": "Snapshot", "value": "aGVsbG8=" }
+    });
+
+    let (status, body) =
+        request_with_device(router.clone(), &doc_path, "admin", "", Some(push.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["errorType"], "ClientError");
+
+    let (status, accepted) =
+        request_with_device(router, &doc_path, "mixed", "laptop", Some(push.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(accepted["type"], "Accepted");
+
+    let reopened = app(&directory).await;
+    let (status, retry) =
+        request_with_device(reopened.clone(), &doc_path, "admin", "phone", Some(push)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry, accepted);
+
+    let (_, snapshot) = request(reopened, snapshot_path, "admin", None).await;
+    assert_eq!(snapshot["documents"].as_array().unwrap().len(), 1);
+    let current = &snapshot["documents"][0];
+    assert_eq!(current["userId"], " Mixed Case ");
+    assert_eq!(current["deviceId"], "laptop");
+    assert_eq!(current["path"], "hello.md");
+}
+
+#[tokio::test]
+async fn http_rejects_noncanonical_document_and_request_ids() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let id = "12345678-1234-1234-1234-abcdef123456";
+    let path = format!("/vaults/test/documents/{id}");
+    let alias_path = format!("/vaults/test/documents/{}/history", id.to_ascii_uppercase());
+    let (bad_path_status, bad_path_body) =
+        request(router.clone(), &alias_path, "admin", None).await;
+    assert_eq!(bad_path_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_path_body["errorType"], "ClientError");
+    let push = json!({
+        "requestId": id.replace('-', ""),
+        "parentVersionId": null,
+        "path": "a.md",
+        "content": { "type": "Snapshot", "value": "" }
+    });
+    let (bad_json_status, bad_json_body) = request(router, &path, "admin", Some(push)).await;
+    assert_eq!(bad_json_status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_json_body["errorType"], "UnprocessableEntity");
+}
+
+#[tokio::test]
+async fn document_history_paginates_versions_and_validates_queries() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let doc = uuid::Uuid::new_v4();
+    let missing = uuid::Uuid::new_v4();
+    let version_ids_of = |page: &Value| {
+        page.as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["vaultUpdateId"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    let (status, body) = request(
+        router.clone(),
+        &format!("/vaults/test/documents/{missing}/history"),
+        "admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["errorType"], "NotFound");
+
+    let mut parent = Value::Null;
+    let mut version_ids = Vec::new();
+    for text in ["first", "second", "third"] {
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text);
+        let (status, body) = request(
+            router.clone(),
+            &format!("/vaults/test/documents/{doc}"),
+            "admin",
+            Some(json!({
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": parent,
+                "path": "note.md",
+                "content": { "type": "Snapshot", "value": encoded }
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = body["document"]["version"].as_i64().unwrap();
+        version_ids.push(id);
+        parent = json!(id);
+    }
+
+    for bad_query in [
+        "?before=-1",
+        "?before=abc",
+        "?befor=1",
+        "?page_size=0",
+        "?page_size=257",
+    ] {
+        let (status, body) = request(
+            router.clone(),
+            &format!("/vaults/test/documents/{doc}/history{bad_query}"),
+            "admin",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errorType"], "ClientError");
+    }
+
+    let (status, first_page) = request(
+        router.clone(),
+        &format!("/vaults/test/documents/{doc}/history?page_size=2"),
+        "admin",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated_date = first_page[0]["updatedDate"].as_str().unwrap();
+    let timestamp =
+        time::OffsetDateTime::parse(updated_date, &time::format_description::well_known::Rfc3339)
+            .unwrap();
+    assert!(timestamp.offset().is_utc());
+    assert_eq!(
+        version_ids_of(&first_page),
+        [version_ids[2], version_ids[1]]
+    );
+
+    let second_uri = format!(
+        "/vaults/test/documents/{doc}/history?before={}&page_size=2",
+        version_ids[1]
+    );
+    let (status, second_page) = request(router.clone(), &second_uri, "admin", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(version_ids_of(&second_page), [version_ids[0]]);
+
+    let empty_uri = format!(
+        "/vaults/test/documents/{doc}/history?before={}",
+        version_ids[0]
+    );
+    let (status, empty_page) = request(router, &empty_uri, "admin", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(empty_page, json!([]));
+}
+
+#[tokio::test]
+async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_databases() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let doc = uuid::Uuid::new_v4();
+    let vaults_dir = directory.path().join("databases").join("vaults");
+
+    let cases = [
+        (
+            "/vaults/ghost/vault-snapshot".to_owned(),
+            None,
+            StatusCode::OK,
+        ),
+        (
+            format!("/vaults/ghost/documents/{doc}/history"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/vaults/ghost/documents/{doc}/versions/1/content"),
+            None,
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            format!("/vaults/ghost/documents/{doc}"),
+            Some(json!({
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": 1,
+                "path": "a.md",
+                "content": { "type": "Snapshot", "value": "" }
+            })),
+            StatusCode::OK, // Conflict without creating DB
+        ),
+        (
+            format!("/vaults/ghost/documents/{doc}"),
+            Some(json!({
+                "requestId": uuid::Uuid::new_v4(),
+                "parentVersionId": null,
+                "path": "../bad",
+                "content": { "type": "Snapshot", "value": "" }
+            })),
+            StatusCode::BAD_REQUEST,
+        ),
+    ];
+
+    for (path, body, expected) in cases {
+        assert_eq!(
+            request(router.clone(), &path, "admin", body).await.0,
+            expected
+        );
+    }
+    assert_eq!(std::fs::read_dir(vaults_dir).unwrap().count(), 0);
+}
