@@ -7,8 +7,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::{
-    ids::{DeviceId, UserId, VaultId, VaultUpdateId},
     protocol::websocket::{ClientCursors, CursorPositionFromServer, DocumentWithCursors},
+    vault::ids::{DeviceId, UserId, VaultId, VaultUpdateId},
 };
 
 #[derive(Debug, Clone)]

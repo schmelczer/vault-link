@@ -7,7 +7,7 @@ use axum::{
 };
 use serde::de::DeserializeOwned;
 
-use crate::{app_state::AppState, document_update::DocumentUpload, errors::SyncServerError};
+use crate::{app_state::AppState, errors::SyncServerError, vault::document_update::DocumentUpload};
 
 #[derive(Debug)]
 pub struct ValidatedPath<T>(pub T);

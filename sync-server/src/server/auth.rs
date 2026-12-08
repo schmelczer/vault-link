@@ -8,7 +8,6 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use serde::Deserialize;
 use tracing::{debug, info};
 
 use crate::{
@@ -16,18 +15,14 @@ use crate::{
     config::User,
     consts::DEVICE_ID_HEADER_NAME,
     errors::SyncServerError,
-    ids::{UserId, VaultId},
+    protocol::http::RawVaultParam,
+    vault::ids::{UserId, VaultId},
 };
 
 #[derive(Debug, Clone)]
 pub struct VaultContext {
     pub vault_id: VaultId,
     pub user_id: UserId,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawVaultParam {
-    vault_id: String,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for VaultId {

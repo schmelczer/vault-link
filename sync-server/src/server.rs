@@ -13,7 +13,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, Method, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, put},
     serve::ListenerExt as _,
 };
@@ -62,13 +62,10 @@ fn build_router(app_state: Arc<AppState>) -> Router {
     let response_timeout = app_state.config.server.response_timeout;
     Router::new()
         .merge(create_authenticated_routes(app_state.clone()))
-        .route(
-            "/",
-            get(|| async { Html(include_str!("server/assets/index.html")) }),
-        )
+        .route("/", get(endpoints::index::index))
         .route(
             "/vaults/{vault_id}/config",
-            get(endpoints::vault::get_server_config),
+            get(endpoints::server_config::get_server_config),
         )
         .route(
             "/vaults/{vault_id}/ws",
@@ -116,19 +113,19 @@ fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>
     Router::new()
         .route(
             "/vaults/{vault_id}/vault-snapshot",
-            get(endpoints::vault::vault_snapshot),
+            get(endpoints::vault_snapshot::vault_snapshot),
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}",
-            put(endpoints::documents::put_document),
+            put(endpoints::put_document::put_document),
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}/history",
-            get(endpoints::documents::document_history),
+            get(endpoints::document_history::document_history),
         )
         .route(
             "/vaults/{vault_id}/documents/{document_id}/versions/{vault_update_id}/content",
-            get(endpoints::documents::fetch_document_version_content),
+            get(endpoints::document_version_content::fetch_document_version_content),
         )
         .layer(middleware::from_fn_with_state(
             app_state,

@@ -25,9 +25,7 @@ CREATE INDEX documents_by_id ON documents(document_id);
 CREATE TABLE current_documents (
     document_id TEXT PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
-    path_key TEXT NOT NULL,
+    path_key TEXT NOT NULL UNIQUE,
     version INTEGER NOT NULL REFERENCES events(event_id),
     content_version INTEGER NOT NULL REFERENCES documents(vault_update_id)
 );
-
-CREATE INDEX current_documents_by_key ON current_documents(path_key);

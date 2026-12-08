@@ -1,13 +1,11 @@
 mod app_state;
 mod config;
 mod consts;
-mod document_update;
 mod errors;
 mod healthcheck;
-mod ids;
-mod portable_path;
 mod protocol;
 mod server;
+mod vault;
 
 use std::{fmt, io::IsTerminal, path::PathBuf, process::ExitCode};
 

@@ -36,7 +36,7 @@ mod tests;
 use crate::{
     config::DatabaseConfig,
     consts::{BUSY_TIMEOUT, IDLE_CONNECTION_TIMEOUT},
-    ids::{VaultId, VaultUpdateId},
+    vault::ids::{VaultId, VaultUpdateId},
 };
 
 const VAULT_DATABASE_DIRECTORY: &str = "vaults";

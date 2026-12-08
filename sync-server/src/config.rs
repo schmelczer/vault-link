@@ -16,7 +16,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     consts::MAX_CONFIG_DURATION,
-    ids::{UserId, VaultId},
+    vault::ids::{UserId, VaultId},
 };
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

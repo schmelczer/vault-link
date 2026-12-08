@@ -7,7 +7,7 @@ use crate::{
     consts::{
         MAX_CURSOR_DOCUMENTS, MAX_CURSOR_PATH_BYTES, MAX_CURSOR_SPANS, MAX_CURSOR_TOTAL_PATH_BYTES,
     },
-    ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
+    vault::ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct DocumentWithCursors {
     #[cfg_attr(test, ts(as = "Option<f64>"))]
     pub vault_update_id: Option<VaultUpdateId>,
 
-    #[serde(deserialize_with = "crate::ids::deserialize_uuid")]
+    #[serde(deserialize_with = "crate::vault::ids::deserialize_uuid")]
     pub document_id: DocumentId,
     pub relative_path: String,
     pub cursors: Vec<CursorSpan>,

@@ -28,12 +28,12 @@ use crate::{
     config::{CorsAllowedOrigins, ServerConfig},
     consts::{CURSOR_RATE_LIMIT_BURST, CURSOR_RATE_LIMIT_INTERVAL, MAX_SOCKET_MESSAGE_BYTES},
     errors::SyncServerError,
-    ids::{DeviceId, UserId, VaultId, VaultUpdateId},
     protocol::websocket::{
         CursorPositionFromServer, WebSocketClientMessage, WebSocketHandshake,
         WebSocketServerMessage, parse_client_message,
     },
     server::auth::authenticate_user,
+    vault::ids::{DeviceId, UserId, VaultId, VaultUpdateId},
 };
 
 struct SocketClose {

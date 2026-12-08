@@ -81,7 +81,7 @@ async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
     let reader = Router::new()
         .route(
             "/vaults/{vault_id}/vault-snapshot",
-            get(endpoints::vault::vault_snapshot),
+            get(endpoints::vault_snapshot::vault_snapshot),
         )
         .layer(middleware::from_fn(
             move |req: Request, next: middleware::Next| {
@@ -577,7 +577,7 @@ async fn websocket_control_frames_and_initial_watermark() {
 
     let directory = tempfile::tempdir().unwrap();
     let state = app_state(&directory).await;
-    let vault = crate::ids::VaultId::parse("test").unwrap();
+    let vault = crate::vault::ids::VaultId::parse("test").unwrap();
     let router = build_router(Arc::clone(&state));
     for name in ["one.md", "two.md"] {
         let (status, _) = request(

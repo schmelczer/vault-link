@@ -2,9 +2,11 @@ use anyhow::Result;
 
 use super::{AllocatedEvent, Database, EMPTY_STATE_TAG, Transaction, format_state_tag};
 use crate::{
-    ids::{DocumentId, VaultUpdateId},
-    portable_path::{path_sort_key, validate_neighbor},
-    protocol::documents::{DocumentVersionWithoutContent, VaultDocument, VaultSnapshot},
+    protocol::http::{DocumentVersionWithoutContent, VaultDocument, VaultSnapshot},
+    vault::{
+        ids::{DocumentId, VaultUpdateId},
+        portable_path::{path_sort_key, validate_neighbor},
+    },
 };
 
 #[derive(Debug)]

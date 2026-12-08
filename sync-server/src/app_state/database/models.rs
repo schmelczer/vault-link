@@ -1,8 +1,8 @@
 use time::OffsetDateTime;
 
 use crate::{
-    ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
-    protocol::documents::DocumentVersionWithoutContent,
+    protocol::http::DocumentVersionWithoutContent,
+    vault::ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
 };
 
 #[derive(Debug, Clone, sqlx::FromRow)]

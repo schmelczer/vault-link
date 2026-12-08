@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use super::{AllocatedEvent, WriteTransaction, format_state_tag, models::StoredDocumentVersion};
-use crate::ids::{DocumentId, VaultUpdateId};
+use crate::vault::ids::{DocumentId, VaultUpdateId};
 
 impl WriteTransaction {
     pub async fn allocate_event(

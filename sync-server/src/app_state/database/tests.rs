@@ -1,5 +1,5 @@
 use super::*;
-use crate::{
+use crate::vault::{
     ids::{DocumentId, UserId},
     portable_path::path_sort_key,
 };
@@ -442,4 +442,63 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
         0
     );
     next_tx.rollback().await.unwrap();
+}
+
+#[tokio::test]
+async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_doc_alias() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let v = vault("unique-path-key");
+    let doc_a = uuid::Uuid::new_v4();
+    let doc_b = uuid::Uuid::new_v4();
+
+    let (event_1, _) = insert_document(&database, &v, doc_a, "note.md", b"v1").await;
+
+    // Same document renaming only case keeps the same path_key and must succeed.
+    let mut tx = database.create_write_transaction(&v).await.unwrap();
+    let event_2 = tx
+        .allocate_event(uuid::Uuid::new_v4(), b"rename")
+        .await
+        .unwrap();
+    tx.upsert_current_document(
+        &doc_a,
+        "NOTE.md",
+        &path_sort_key("NOTE.md"),
+        event_2.event_id,
+        event_1.event_id,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // A distinct document inserting a case alias violates UNIQUE(path_key) even if it bypasses neighbor checks.
+    let mut tx = database.create_write_transaction(&v).await.unwrap();
+    let event_3 = tx
+        .allocate_event(uuid::Uuid::new_v4(), b"alias")
+        .await
+        .unwrap();
+    let version = StoredDocumentVersion {
+        vault_update_id: event_3.event_id,
+        document_id: doc_b,
+        updated_date: time::OffsetDateTime::now_utc(),
+        content: b"other".to_vec(),
+        user_id: UserId::from("user"),
+        device_id: "device".to_owned(),
+    };
+    tx.insert_document_version(&version).await.unwrap();
+    let err = tx
+        .upsert_current_document(
+            &doc_b,
+            "Note.md",
+            &path_sort_key("Note.md"),
+            event_3.event_id,
+            event_3.event_id,
+        )
+        .await
+        .expect_err("distinct document with colliding path_key must violate UNIQUE constraint");
+    assert!(
+        err.to_string().contains("UNIQUE constraint failed"),
+        "unexpected error: {err:#}"
+    );
+    tx.rollback().await.unwrap();
 }

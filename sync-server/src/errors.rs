@@ -5,8 +5,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
 use tracing::{debug, error};
+
+use crate::protocol::http::SerializedError;
 
 #[derive(Debug)]
 pub enum SyncServerError {
@@ -41,14 +42,6 @@ impl From<tokio::task::JoinError> for SyncServerError {
     fn from(error: tokio::task::JoinError) -> Self {
         Self::ServerError(error.into())
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SerializedError {
-    pub error_type: &'static str,
-    pub message: String,
-    pub causes: Vec<String>,
 }
 
 impl SyncServerError {
