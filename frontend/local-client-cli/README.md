@@ -215,8 +215,11 @@ pending upload receipts atomically in `.vaultlink/data.json`. An existing
 `sync-data.json` is migrated on startup. The CLI reads its token from its
 arguments or environment and omits it from the stored settings.
 
-File moves use an exclusive copy followed by deletion of the source. An
-interruption may leave both files; the next scan reconciles the visible files.
+Before a sync move, the CLI records the source and destination in its metadata.
+On filesystems with hard links it publishes a staged copy exclusively. A restart
+can identify that copy and finish the move. If the source changed after copying,
+both files survive. On media without hard links the CLI keeps ambiguous copies
+for reconciliation.
 Raw watcher events do not distinguish user edits from sync writes. A rename
 preserves identity when the scan finds a unique matching nonempty content hash;
 a simultaneous rename and edit may instead appear as deletion and creation.

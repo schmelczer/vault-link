@@ -8,7 +8,7 @@ import {
     createUploadPayload,
     planContentWrite
 } from "../../src/sync-operations/content";
-import { undiff } from "reconcile-text";
+import { reconcile, undiff } from "reconcile-text";
 
 const extensions = ["md"];
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
@@ -53,7 +53,7 @@ describe("content reconciliation without file timestamps", () => {
         assert.deepEqual(merged?.replacement.content, remote.content);
     });
 
-    it("keeps the server on concurrent binary or unmergeable text edits", async () => {
+    it("preserves both concurrent binary or unmergeable text edits", async () => {
         for (const [path, prefix] of [
             ["file.bin", "\0"],
             ["file.md", "\0"],
@@ -69,11 +69,13 @@ describe("content reconciliation without file timestamps", () => {
                 remote,
                 extensions
             );
-            assert.deepEqual(merged?.replacement.content, remote.content, path);
+            assert.equal(merged?.preserveLocal, true, path);
+            assert.deepEqual(merged.expected?.content, local.content, path);
+            assert.deepEqual(merged.replacement.content, remote.content, path);
         }
     });
 
-    it("keeps the server for differing binary content without a common base", async () => {
+    it("preserves differing binary content without a common base", async () => {
         const local = await createSnapshot("\0local");
         const remote = await createSnapshot("\0remote");
         const merged = await planContentWrite(
@@ -83,6 +85,8 @@ describe("content reconciliation without file timestamps", () => {
             remote,
             extensions
         );
+        assert.equal(merged?.preserveLocal, true);
+        assert.deepEqual(merged.expected?.content, local.content);
         assert.deepEqual(merged?.replacement.content, remote.content);
     });
 
@@ -102,6 +106,77 @@ describe("content reconciliation without file timestamps", () => {
             new TextDecoder().decode(merged?.replacement.content),
             "Updated first paragraph.\n\nUpdated last paragraph.\n"
         );
+    });
+
+    it("merges competing deadlines in one note with or without a common base", async () => {
+        const friday = await createSnapshot("Due Friday");
+        const tuesday = await createSnapshot("Due Tuesday");
+        for (const base of [await createSnapshot("Due Monday"), undefined]) {
+            for (const [local, remote] of [
+                [tuesday, friday],
+                [friday, tuesday]
+            ] as const) {
+                const result = await planContentWrite(
+                    "note.md",
+                    base,
+                    local,
+                    remote,
+                    extensions
+                );
+                assert.equal(
+                    new TextDecoder().decode(result?.replacement.content),
+                    "Due Friday Tuesday"
+                );
+                assert.ok(!result?.preserveLocal);
+            }
+        }
+    });
+
+    it("automatically reconciles every pair of replacement ranges on a three-scalar Unicode base", async () => {
+        const scalars = [..."a🌍b"];
+        const base = await createSnapshot(scalars.join(""));
+        const ranges = scalars.flatMap((_, start) =>
+            Array.from({ length: scalars.length - start + 1 }, (_, n) => ({
+                start,
+                end: start + n
+            }))
+        );
+        ranges.push({ start: scalars.length, end: scalars.length });
+        const replace = (range: { start: number; end: number }, text: string) =>
+            [
+                ...scalars.slice(0, range.start),
+                text,
+                ...scalars.slice(range.end)
+            ].join("");
+        const edits = ranges.flatMap((range) =>
+            ["", "χ", "🧭λ"].map((insert) => ({
+                ...range,
+                insert,
+                text: replace(range, insert)
+            }))
+        );
+        const text = (content: Uint8Array) => new TextDecoder().decode(content);
+        for (const left of edits) {
+            for (const right of edits) {
+                const local = await createSnapshot(left.text);
+                const remote = await createSnapshot(right.text);
+                const result = await planContentWrite(
+                    "x.md",
+                    base,
+                    local,
+                    remote,
+                    extensions
+                );
+                const actual = result?.replacement.content ?? local.content;
+                const label = JSON.stringify({ left, right });
+                assert.equal(
+                    text(actual),
+                    reconcile(scalars.join(""), left.text, right.text).text,
+                    label
+                );
+                assert.ok(!result?.preserveLocal, label);
+            }
+        }
     });
 
     it("encodes a diff against the supplied base and uses a snapshot when the base is absent", () => {

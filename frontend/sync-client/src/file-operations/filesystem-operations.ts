@@ -36,6 +36,17 @@ export interface FileSystemOperations {
     // Create or overwrite a file, applying optional editor cursor metadata.
     write: (path: RelativePath, snapshot: FileSnapshot) => Promise<void>;
 
+    // Compare the bytes at the adapter's mutation boundary. Undefined expects an absent file.
+    writeIfUnchanged?: (
+        path: RelativePath,
+        expected: Uint8Array | undefined,
+        replacement: FileSnapshot
+    ) => Promise<void>;
+    deleteIfUnchanged?: (
+        path: RelativePath,
+        expected: Uint8Array
+    ) => Promise<void>;
+
     // Optional atomic text update (e.g. live editor buffer); falls back to read + write.
     atomicUpdateText?: (
         path: RelativePath,
@@ -44,6 +55,15 @@ export interface FileSystemOperations {
 
     // Move a file without replacing an existing destination.
     rename: (from: RelativePath, to: RelativePath) => Promise<void>;
+
+    // For copy-based moves, the caller persists this ticket before publication.
+    // Recovery returns true if the intended file reached its destination.
+    recoverableRename?: (
+        from: RelativePath,
+        to: RelativePath,
+        ticket: string,
+        recovering: boolean
+    ) => Promise<boolean>;
 
     // Idempotently unlink one regular file.
     deleteFile: (path: RelativePath) => Promise<void>;

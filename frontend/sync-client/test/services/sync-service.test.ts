@@ -1,6 +1,8 @@
 import { SUPPORTED_API_VERSION } from "../../src/consts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { systemClock } from "../../src/services/clock";
 import {
     DEFAULT_SETTINGS,
     type SyncSettings
@@ -236,4 +238,90 @@ test("browser fetch uses its global receiver", async (t) => {
     });
     const service = new SyncService("device", getSettings);
     assert.equal((await service.checkConnection()).isSuccessful, true);
+});
+
+test("headers, body, deadline and session pause resolve in every legal order", async () => {
+    const outcomes = [
+        [200, JSON.stringify(emptySnapshot), undefined],
+        [200, "{", SyntaxError],
+        [401, "unauthorized", AuthenticationError],
+        [403, "forbidden", AuthenticationError],
+        [400, "invalid", PermanentSyncError],
+        [408, "timeout", Error],
+        [429, "rate limited", Error],
+        [503, "unavailable", Error]
+    ] as const;
+    // Insert both independent cancellation events into the three positions
+    // before headers, between headers and body, or after the body completes.
+    const orders: string[][] = [];
+    for (const [first, second] of [
+        ["timeout", "pause"],
+        ["pause", "timeout"]
+    ] as const) {
+        for (let i = 0; i <= 2; i++) {
+            for (let j = i; j <= 2; j++) {
+                const order = ["headers", "body"];
+                order.splice(i, 0, first);
+                order.splice(j + 1, 0, second);
+                orders.push(order);
+            }
+        }
+    }
+    assert.equal(new Set(orders.map((order) => order.join(" "))).size, 12);
+    for (const [status, raw, errorClass] of outcomes) {
+        for (const order of orders) {
+            const label = JSON.stringify({ status, raw, order });
+            const timeout = new AbortController();
+            const headers = Promise.withResolvers<Response>();
+            let body!: ReadableStreamDefaultController<Uint8Array>;
+            const response = new Response(
+                new ReadableStream<Uint8Array>({
+                    start(controller) {
+                        body = controller;
+                    }
+                }),
+                { status }
+            );
+            const service = new SyncService(
+                "device",
+                getSettings,
+                () => headers.promise,
+                {
+                    ...systemClock,
+                    timeoutSignal: () => timeout.signal
+                }
+            );
+            service.resume();
+            const result = service
+                .getVaultSnapshot()
+                .catch((error: unknown) => error);
+            for (const event of order) {
+                if (event === "pause") service.pause();
+                if (event === "timeout")
+                    timeout.abort(new DOMException("deadline", "TimeoutError"));
+                if (event === "headers") headers.resolve(response);
+                if (event === "body") {
+                    body.enqueue(new TextEncoder().encode(raw));
+                    body.close();
+                }
+                await nextTurn();
+            }
+            const completed = await result;
+            const firstTerminal = order.find((event) => event !== "headers");
+            if (firstTerminal === "pause")
+                assert.ok(completed instanceof SyncResetError, label);
+            else if (firstTerminal === "timeout")
+                assert.equal(completed, timeout.signal.reason, label);
+            else if (errorClass) {
+                assert.ok(completed instanceof Error, label);
+                assert.equal(completed.constructor, errorClass, label);
+                if (status !== 200)
+                    assert.equal(
+                        completed.message,
+                        `HTTP ${status}: ${raw}`,
+                        label
+                    );
+            } else assert.deepEqual(completed, emptySnapshot, label);
+        }
+    }
 });

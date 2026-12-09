@@ -1,7 +1,9 @@
+import { v4 as uuid } from "uuid";
 import equal from "fast-deep-equal";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import {
     applyFilePlan,
+    finishFileMove,
     type PrepareContentWrite
 } from "../file-operations/file-apply";
 import {
@@ -45,6 +47,7 @@ export async function runSyncPass(
     onPathsChanged: () => void,
     onHistoryReset: () => void
 ): Promise<boolean> {
+    await finishFileMove(fs, store, true);
     const current = store.state;
     const snapshot = await service.getVaultSnapshot(
         current.pendingStateTag === undefined ? current.stateTag : undefined,
@@ -95,6 +98,26 @@ export async function runSyncPass(
     onScanned(scan.ignoredFiles);
 
     const isIgnored = (path: RelativePath): boolean => store.isIgnored(path);
+    // A remote deletion may race a local edit made from its parent. The
+    // deleted identity stays deleted; publish the surviving local work anew.
+    for (const [id, doc] of Object.entries(scan.state.docs)) {
+        if (
+            !remoteDocs[id] &&
+            doc.basePath !== undefined &&
+            doc.path !== undefined &&
+            doc.observedHash !== undefined &&
+            (doc.observedHash !== doc.baseContent?.hash ||
+                doc.path !== doc.basePath) &&
+            !isDocExcluded(doc, undefined, isIgnored, scan.ignoredFiles)
+        ) {
+            scan.state.docs[uuid()] = {
+                path: doc.path,
+                observedHash: doc.observedHash
+            };
+            delete scan.state.docs[id];
+            if (scan.state.inFlight) delete scan.state.inFlight[id];
+        }
+    }
     const beforeEntries = localFileManifestEntries(scan.state);
     const next = reconcileManifest(
         scan.state,
@@ -137,7 +160,10 @@ export async function runSyncPass(
                 currentPath,
                 targetDoc,
                 remote,
-                receipt
+                receipt,
+                baseState !== current && current.docs[id]?.path === currentPath
+                    ? current.docs[id]?.baseContent?.hash
+                    : undefined
             )
         );
     }

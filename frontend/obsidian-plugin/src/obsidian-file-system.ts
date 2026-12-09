@@ -1,4 +1,4 @@
-import { FileKind } from "sync-client";
+import { FileKind, LocalChangesDuringReconciliation } from "sync-client";
 import type { Editor, EditorPosition } from "obsidian";
 import type {
     FileSystemOperations,
@@ -25,10 +25,27 @@ export interface OpenNote {
 
 /** Obsidian owns the identity and saves of open notes, including background tabs. */
 export class ObsidianFileSystemOperations implements FileSystemOperations {
+    public readonly recoverableRename?: NonNullable<
+        FileSystemOperations["recoverableRename"]
+    >;
+
     public constructor(
         private readonly disk: FileSystemOperations,
         private readonly findOpenNote: (path: string) => OpenNote | undefined
-    ) {}
+    ) {
+        const recover = disk.recoverableRename?.bind(disk);
+        if (recover) {
+            this.recoverableRename = async (from, to, ticket, recovering) => {
+                const note = this.findOpenNote(from);
+                if (!recovering && note) {
+                    await this.rename(from, to);
+                    return true;
+                }
+                if (note) await note.save();
+                return recover(from, to, ticket, recovering);
+            };
+        }
+    }
 
     public async listFilesRecursively(
         root?: string,
@@ -42,6 +59,60 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     public async removeEmptyDirectory(path: string): Promise<boolean> {
         return this.disk.removeEmptyDirectory(path);
     }
+    public async deleteIfUnchanged(
+        path: string,
+        expected: Uint8Array
+    ): Promise<void> {
+        await this.findOpenNote(path)?.save();
+        if (this.disk.deleteIfUnchanged)
+            return this.disk.deleteIfUnchanged(path, expected);
+        await this.checkExpected(path, expected);
+        return this.deleteFile(path);
+    }
+
+    public async writeIfUnchanged(
+        path: string,
+        expected: Uint8Array | undefined,
+        snapshot: FileSnapshot
+    ): Promise<void> {
+        const note = this.findOpenNote(path);
+        if (note) {
+            const original = expected && fileText(expected);
+            const updated = fileText(snapshot.content);
+            if (original !== undefined && updated !== undefined) {
+                await this.atomicUpdateText(path, (live) => {
+                    if (live.text !== original)
+                        throw new LocalChangesDuringReconciliation(path);
+                    return {
+                        text: updated,
+                        cursors: snapshot.cursors ?? live.cursors
+                    };
+                });
+                return;
+            }
+            await note.save();
+        }
+        if (this.disk.writeIfUnchanged)
+            return this.disk.writeIfUnchanged(path, expected, snapshot);
+        await this.checkExpected(path, expected);
+        return this.disk.write(path, snapshot);
+    }
+
+    private async checkExpected(
+        path: string,
+        expected: Uint8Array | undefined
+    ): Promise<void> {
+        const live = await this.read(path);
+        if (
+            live?.content.length !== expected?.length ||
+            (live &&
+                expected &&
+                live.content.some((byte, i) => byte !== expected[i]))
+        ) {
+            throw new LocalChangesDuringReconciliation(path);
+        }
+    }
+
     public async deleteFile(path: string): Promise<void> {
         return this.disk.deleteFile(path);
     }

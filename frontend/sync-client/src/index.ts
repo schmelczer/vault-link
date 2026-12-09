@@ -33,3 +33,5 @@ export {
 } from "./sync-client";
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
+export { pathsConflict } from "./utils/portable-path";
+export { LocalChangesDuringReconciliation } from "./errors/errors";

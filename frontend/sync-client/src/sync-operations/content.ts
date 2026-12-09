@@ -45,22 +45,28 @@ export async function planContentWrite(
         !isBinary(local.content) &&
         !isBinary(remote.content) &&
         (!base || !isBinary(base.content));
-    let replacement = remote;
-    if (mergeableText && local.hash !== base?.hash) {
+    if (local.hash === base?.hash) {
+        return { expected: local, replacement: remote, mergeableText };
+    }
+    if (mergeableText) {
         const merged = reconcile(
             base ? decodeText(base.content) : "",
             decodeText(local.content),
             decodeText(remote.content)
         );
-        replacement = await toHashedSnapshot({
+        const replacement = await toHashedSnapshot({
             content: new TextEncoder().encode(merged.text)
         });
-        if (replacement.hash === local.hash) {
-            return undefined;
-        }
+        return replacement.hash === local.hash
+            ? undefined
+            : { expected: local, replacement, mergeableText };
     }
-
-    return { expected: local, replacement, mergeableText };
+    return {
+        expected: local,
+        replacement: remote,
+        mergeableText,
+        preserveLocal: true
+    };
 }
 
 export function createUploadPayload(
@@ -86,7 +92,8 @@ export async function planDownload(
     currentPath: RelativePath | undefined,
     doc: DocState,
     remote: RemoteDocMeta,
-    inFlight: InFlightDoc | undefined
+    inFlight: InFlightDoc | undefined,
+    discardedBranchHash?: string
 ): Promise<PlannedContentWrite | undefined> {
     let local: HashedSnapshot | undefined;
     if (currentPath !== undefined) {
@@ -111,7 +118,11 @@ export async function planDownload(
 
     let base: HashedSnapshot | undefined;
     if (local !== undefined) {
-        if (inFlight?.hash === remoteSnapshot.hash) {
+        if (local.hash === discardedBranchHash) {
+            // An intentional server restore discards this already incorporated
+            // version. A later local edit still needs conflict preservation.
+            base = local;
+        } else if (inFlight?.hash === remoteSnapshot.hash) {
             // The upload committed before its reply arrived.
             base = remoteSnapshot;
         } else if (
