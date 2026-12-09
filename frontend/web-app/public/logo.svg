@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="9 6 78 78" role="img" aria-labelledby="title">
+  <title id="title">VaultLink icon</title>
+  <style>
+    .ink { fill: #2a2538; }
+    .coral { fill: #ee6445; }
+  </style>
+  <path class="ink" fill-rule="evenodd" transform="translate(45 62) rotate(-30)"
+    d="M-13-38Q-13-52 1-52h10q2 0 2 2V1a13 13 0 0 1-26 0Z M-5-38V1a5 5 0 0 0 10 0v-46H1q-6 0-6 7Z"/>
+  <path class="coral" transform="translate(51 66) rotate(30) scale(-1 1)"
+    d="M13-18.826V-50q0-2-2-2H1q-14 0-14 14V1a13 13 0 0 0 26 0V-9.588L5-4.970V1A5 5 0 0 1-5 1v-39q0-7 6-7h4v30.793Z"/>
+</svg>

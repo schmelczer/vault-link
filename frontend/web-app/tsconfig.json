@@ -1,0 +1,20 @@
+{
+    "compilerOptions": {
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "Bundler",
+        "lib": ["ESNext", "DOM", "DOM.Iterable"],
+        "strict": true,
+        "skipLibCheck": true,
+        "paths": {
+            "@codemirror/state": [
+                "./node_modules/@codemirror/state",
+                "../node_modules/@codemirror/state"
+            ]
+        },
+        "allowJs": true,
+        "isolatedModules": true,
+        "verbatimModuleSyntax": true
+    },
+    "include": ["src/**/*", "test/**/*.ts"]
+}

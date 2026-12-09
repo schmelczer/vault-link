@@ -1,0 +1,270 @@
+import { autocompletion, completionKeymap, type CompletionContext } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import { search, searchKeymap } from "@codemirror/search";
+import { Annotation, EditorState, Prec, Text, Transaction, type Range } from "@codemirror/state";
+import {
+    Decoration,
+    EditorView,
+    keymap,
+    placeholder,
+    ViewPlugin,
+    WidgetType,
+    type DecorationSet,
+    type ViewUpdate
+} from "@codemirror/view";
+import { tags } from "@lezer/highlight";
+
+const incoming = Annotation.define<boolean>();
+const styles = HighlightStyle.define([
+    { tag: tags.heading1, class: "md-h1" },
+    { tag: tags.heading2, class: "md-h2" },
+    { tag: tags.heading, class: "md-heading" },
+    { tag: tags.strong, fontWeight: "700" },
+    { tag: tags.emphasis, fontStyle: "italic" },
+    { tag: tags.link, class: "md-link" },
+    { tag: tags.url, class: "md-link" },
+    { tag: tags.processingInstruction, class: "md-mark" },
+    { tag: tags.monospace, class: "md-code" },
+    { tag: tags.quote, class: "md-quote" }
+]);
+const commands = [
+    { label: "Heading", detail: "#", apply: "# " },
+    { label: "Subheading", detail: "##", apply: "## " },
+    { label: "Task", detail: "- [ ]", apply: "- [ ] " },
+    { label: "Bullet list", detail: "–", apply: "- " },
+    { label: "Numbered list", detail: "1.", apply: "1. " },
+    { label: "Quote", detail: ">", apply: "> " }
+];
+function slash(context: CompletionContext) {
+    const m = context.matchBefore(/^\s*\/[\w ]*$/u);
+    if (!m) return null;
+    const from = m.from + m.text.indexOf("/");
+    return {
+        from,
+        filter: false,
+        options: commands.filter((c) =>
+            c.label.toLowerCase().includes(m.text.trimStart().slice(1).toLowerCase())
+        )
+    };
+}
+
+class Checkbox extends WidgetType {
+    constructor(readonly checked: boolean) {
+        super();
+    }
+    eq(other: Checkbox) {
+        return this.checked === other.checked;
+    }
+    toDOM(view: EditorView) {
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.checked = this.checked;
+        box.setAttribute("aria-label", this.checked ? "Mark task incomplete" : "Complete task");
+        box.onmousedown = (event) => event.preventDefault();
+        box.onchange = () => {
+            const from = view.posAtDOM(box);
+            view.dispatch({
+                changes: {
+                    from,
+                    to: from + 3,
+                    insert: box.checked ? "[x]" : "[ ]"
+                },
+                userEvent: "input"
+            });
+        };
+        return box;
+    }
+}
+function decorate(view: EditorView) {
+    const marks: Range<Decoration>[] = [];
+    for (const { from, to } of view.visibleRanges) {
+        syntaxTree(view.state).iterate({
+            from,
+            to,
+            enter(node) {
+                const activeLine =
+                    view.hasFocus &&
+                    view.state.selection.ranges.some(
+                        (range) =>
+                            range.from <= view.state.doc.lineAt(node.to).to &&
+                            range.to >= view.state.doc.lineAt(node.from).from
+                    );
+                if (
+                    !activeLine &&
+                    ["HeaderMark", "EmphasisMark", "CodeMark", "StrikethroughMark"].includes(
+                        node.name
+                    )
+                ) {
+                    marks.push(Decoration.replace({}).range(node.from, node.to));
+                }
+                if (node.name === "TaskMarker") {
+                    marks.push(
+                        Decoration.replace({
+                            widget: new Checkbox(
+                                view.state.sliceDoc(node.from, node.to).toLowerCase() === "[x]"
+                            )
+                        }).range(node.from, node.to)
+                    );
+                }
+            }
+        });
+    }
+    return Decoration.set(marks, true);
+}
+const tasks = ViewPlugin.fromClass(
+    class {
+        decorations: DecorationSet;
+        constructor(view: EditorView) {
+            this.decorations = decorate(view);
+        }
+        update(change: ViewUpdate) {
+            if (
+                change.docChanged ||
+                change.viewportChanged ||
+                change.selectionSet ||
+                change.focusChanged ||
+                syntaxTree(change.startState) !== syntaxTree(change.state)
+            ) {
+                this.decorations = decorate(change.view);
+            }
+        }
+    },
+    { decorations: (value) => value.decorations }
+);
+
+export function createEditor(parent: HTMLElement, text: string, change: (text: string) => void) {
+    return new EditorView({
+        parent,
+        state: EditorState.create({
+            doc: text,
+            extensions: [
+                EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
+                EditorView.contentAttributes.of({
+                    "aria-label": "Note body",
+                    spellcheck: "true",
+                    autocapitalize: "sentences"
+                }),
+                history(),
+                markdown({ base: markdownLanguage }),
+                syntaxHighlighting(styles),
+                tasks,
+                EditorView.lineWrapping,
+                placeholder("Start writing, or type / for formatting…"),
+                search({ top: true }),
+                autocompletion({ override: [slash], icons: false }),
+                Prec.high(keymap.of(completionKeymap)),
+                keymap.of([
+                    {
+                        key: "Mod-b",
+                        run: (view) => {
+                            format(view, "bold");
+                            return true;
+                        }
+                    },
+                    {
+                        key: "Mod-i",
+                        run: (view) => {
+                            format(view, "italic");
+                            return true;
+                        }
+                    },
+                    ...defaultKeymap,
+                    ...historyKeymap,
+                    ...searchKeymap
+                ]),
+                EditorView.updateListener.of((update) => {
+                    if (
+                        update.docChanged &&
+                        !update.transactions.some((tr) => tr.annotation(incoming))
+                    )
+                        change(update.state.sliceDoc());
+                })
+            ]
+        })
+    });
+}
+
+// Map the selection across incoming edits by leaving the shared prefix and suffix untouched.
+export function applyIncoming(view: EditorView, next: string) {
+    const current = view.state.doc.toString();
+    const normalized = view.state.toText(next).toString();
+    if (current === normalized) return;
+    let start = 0,
+        a = current.length,
+        b = normalized.length;
+    while (start < a && start < b && current[start] === normalized[start]) start++;
+    while (a > start && b > start && current[a - 1] === normalized[b - 1]) {
+        a--;
+        b--;
+    }
+    view.dispatch({
+        changes: {
+            from: start,
+            to: a,
+            insert: Text.of(normalized.slice(start, b).split("\n"))
+        },
+        annotations: [incoming.of(true), Transaction.addToHistory.of(false)]
+    });
+}
+
+export type Format = "bold" | "italic" | "heading" | "task" | "bullet";
+export function format(view: EditorView, command: Format) {
+    const { from, to } = view.state.selection.main;
+    if (command === "bold" || command === "italic") {
+        const mark = command === "bold" ? "**" : "*";
+        if (
+            from >= mark.length &&
+            view.state.sliceDoc(from - mark.length, from) === mark &&
+            view.state.sliceDoc(to, to + mark.length) === mark
+        ) {
+            view.dispatch({
+                changes: [
+                    { from: from - mark.length, to: from },
+                    { from: to, to: to + mark.length }
+                ],
+                selection: {
+                    anchor: from - mark.length,
+                    head: to - mark.length
+                },
+                userEvent: "input"
+            });
+            view.focus();
+            return;
+        }
+        view.dispatch({
+            changes: {
+                from,
+                to,
+                insert: mark + view.state.sliceDoc(from, to) + mark
+            },
+            selection: { anchor: from + mark.length, head: to + mark.length },
+            userEvent: "input"
+        });
+    } else {
+        const start = view.state.doc.lineAt(from).number;
+        const end = view.state.doc.lineAt(to).number;
+        const prefix = { heading: "## ", task: "- [ ] ", bullet: "- " }[command];
+        const changes = [];
+        for (let n = start; n <= end; n++) {
+            const line = view.state.doc.line(n);
+            changes.push(
+                line.text.startsWith(prefix)
+                    ? {
+                          from: line.from,
+                          to: line.from + prefix.length,
+                          insert: ""
+                      }
+                    : { from: line.from, insert: prefix }
+            );
+        }
+        const set = view.state.changes(changes);
+        view.dispatch({
+            changes: set,
+            selection: view.state.selection.map(set, 1),
+            userEvent: "input"
+        });
+    }
+    view.focus();
+}
