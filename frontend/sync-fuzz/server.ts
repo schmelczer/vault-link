@@ -37,7 +37,9 @@ export function serverImage() {
         [
             "build",
             "-q",
-            fileURLToPath(new URL("../../sync-server", import.meta.url)),
+            "-f",
+            fileURLToPath(new URL("../../sync-server/Dockerfile", import.meta.url)),
+            fileURLToPath(new URL("../../", import.meta.url)),
         ],
         { encoding: "utf8" },
     ).trim();

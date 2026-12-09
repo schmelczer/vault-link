@@ -8,14 +8,14 @@ Use Node 25 and a Linux Docker engine with cgroup v2. On macOS with Colima, set 
 
 ```sh
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
-frontend/node_modules/.bin/tsc -p scripts/sync-fuzz
-node --test scripts/sync-fuzz/*.test.ts
-bash scripts/sync-fuzz/test-media.sh
-node scripts/sync-fuzz/run.ts --corpus --cases 4 --seed 42
-node scripts/sync-fuzz/run.ts --sweep
-node scripts/sync-fuzz/run.ts --races
-node scripts/sync-fuzz/run.ts --duration-seconds 14400 --artifacts /tmp/vault-link-soak
-node scripts/sync-fuzz/run.ts --cases 1 --seed 360 --clients 6 --join-files 28 --file-bytes 32768
+frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
+node --test frontend/sync-fuzz/*.test.ts
+bash frontend/sync-fuzz/test-media.sh
+node frontend/sync-fuzz/run.ts --corpus --cases 4 --seed 42
+node frontend/sync-fuzz/run.ts --sweep
+node frontend/sync-fuzz/run.ts --races
+node frontend/sync-fuzz/run.ts --duration-seconds 14400 --artifacts /tmp/vault-link-soak
+node frontend/sync-fuzz/run.ts --cases 1 --seed 360 --clients 6 --join-files 28 --file-bytes 32768
 ```
 
 `--cases` chooses the number of generated programs, `--rounds` the number of edit/fault rounds per program. The initial client seeds a shared note. The other clients bring their own inventories and start concurrently. The final reader joins with empty disk and metadata. Omitting the seed picks a fresh one and prints it. The runner builds the server image from the checkout. `SYNC_FUZZ_IMAGE` selects a previously built release image. Server syscall scenarios also use the C compiler in the Dockerfile's Linux builder image.
@@ -33,8 +33,8 @@ Every failing case is repeated in a fresh sandbox. `reproduction.json` records b
 Keep the artifact directory together. The script uses the archived runtime and checks its hashes, loads the saved Docker image if necessary, and uses the original memory budget. For a new build, pass the saved trace directly to the current runner:
 
 ```sh
-node scripts/sync-fuzz/run.ts /path/to/trace.json
-node scripts/sync-fuzz/run.ts --shrink /path/to/trace.json
+node frontend/sync-fuzz/run.ts /path/to/trace.json
+node frontend/sync-fuzz/run.ts --shrink /path/to/trace.json
 ```
 
 The reducer deletes command blocks and requires the same failing command and assertion. The driver controls the boundaries named in a trace. OS scheduling and activity inside an uninstrumented operation can still vary between attempts.
@@ -74,9 +74,9 @@ A `schedule` window contains a mode and a list of `[actor, boundary]` pairs. Ins
 The built-in matrix covers disjoint edits, overlapping replacements, binary replacements, deletion versus an unseen edit, independent same-path creations and concurrent deletions. Each workload uses all six orderings of two request deliveries and two replies that preserve each actor's program order. On an initialized vault, the four overlapping orders hold the first SQLite WAL sync until both requests have passed read-side preconditions. Six more schedules exercise first-time creation in an empty vault. A three-writer binary conflict adds all 90 orders of three deliveries and three client-visible replies. An additional 36 cases hold the first WAL sync until all three requests reach the server commit boundary, crossing every preparation order with every reply order. Each writer starts from the same version and the fresh reader must recover all three values. For custom traces, the runner enumerates lane-preserving orders and their Cartesian product across windows. Specifying `--max-schedules` bounds that enumeration. Truncating any window fails the campaign.
 
 ```sh
-node scripts/sync-fuzz/run.ts --races
-node scripts/sync-fuzz/run.ts --races path/to/scenario.ts --max-schedules 128
-node scripts/sync-fuzz/run.ts path/to/replay.json
+node frontend/sync-fuzz/run.ts --races
+node frontend/sync-fuzz/run.ts --races path/to/scenario.ts --max-schedules 128
+node frontend/sync-fuzz/run.ts path/to/replay.json
 ```
 
 Replay controls the selected boundaries. Work between them uses real Node, Rust, SQLite, kernel, and network scheduling. Obsidian editor events, physical device firmware, arbitrary sector reordering, and thread interleavings inside an uninstrumented operation require additional instrumentation or another backend.

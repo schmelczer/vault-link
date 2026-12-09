@@ -4,6 +4,8 @@ set -e
 
 cd "$(dirname "$0")/../sync-server"
 
+(cd ../frontend && npm run build -w vaultlink-web)
+
 targets=${@:-"x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf x86_64-pc-windows-gnu"}
 
 mkdir -p artifacts

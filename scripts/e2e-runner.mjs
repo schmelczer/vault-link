@@ -182,6 +182,12 @@ async function main() {
     };
     const frontend = join(root, "frontend");
 
+    if (!(await run("build-clients", "npm", ["run", "build"], frontend))) {
+        throw new Error(
+            "Client build failed (run npm ci in frontend if dependencies are missing)",
+        );
+    }
+
     if (
         !(await run(
             "build-server",
@@ -191,12 +197,6 @@ async function main() {
         ))
     ) {
         throw new Error("Server build failed");
-    }
-
-    if (!(await run("build-clients", "npm", ["run", "build"], frontend))) {
-        throw new Error(
-            "Client build failed (run npm ci in frontend if dependencies are missing)",
-        );
     }
 
     await run(

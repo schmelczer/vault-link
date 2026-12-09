@@ -16,6 +16,7 @@ const project = fileURLToPath(new URL("../../", import.meta.url));
 const client = "frontend/sync-client/dist/sync-client.node.js";
 const cli = "frontend/local-client-cli";
 const adapters = ["node-filesystem", "client-persistence"];
+// Replay scripts and manifest hashes use this path inside runtime archives.
 const driver = "scripts/sync-fuzz";
 const matcher = "frontend/sync-client/node_modules/minimatch/index.cjs";
 const reconciler = "frontend/sync-client/node_modules/reconcile-text/index.js";
@@ -64,19 +65,23 @@ export function snapshotRuntime(artifacts: string, source = project) {
 
     // Keep the oracle, scheduler, generator, fault probe and replay entry point
     // alongside the worker. A later checkout can replay the archived driver.
-    const driverRoot = archived?.[driver + "/run.ts"] ? source : project;
+    const archivedDriver = archived?.[driver + "/run.ts"];
+    const driverRoot = archivedDriver
+        ? join(source, driver)
+        : dirname(fileURLToPath(import.meta.url));
     for (const folder of ["", "/corpus", "/witnesses"]) {
-        for (const entry of readdirSync(join(driverRoot, driver + folder))) {
+        for (const entry of readdirSync(join(driverRoot, folder))) {
             if (!/\.(?:ts|c|json)$/.test(entry) || entry.endsWith(".test.ts"))
                 continue;
             const name = driver + folder + "/" + entry;
-            copy(name, archived?.[name] ? source : driverRoot);
+            if (archived?.[name]) copy(name);
+            else save(name, readFileSync(join(driverRoot, folder, entry)));
         }
     }
-    copy("sync-server/Dockerfile", driverRoot);
+    copy("sync-server/Dockerfile", archivedDriver ? source : project);
 
     if (archived?.[reconciler]) copy(reconciler);
-    else if (!archived?.[driver + "/run.ts"]) {
+    else if (!archivedDriver) {
         const resolve = createRequire(
             join(project, "frontend/sync-client/package.json"),
         ).resolve;
@@ -122,7 +127,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
     // adapter paths. Bind those two paths to their archived compiled modules.
     const legacyLoader = cli + "/legacy-adapters.cjs";
     if (archived?.[legacyLoader]) copy(legacyLoader);
-    else if (archived && !archived[driver + "/run.ts"]) {
+    else if (archived && !archivedDriver) {
         save(
             legacyLoader,
             adapters
