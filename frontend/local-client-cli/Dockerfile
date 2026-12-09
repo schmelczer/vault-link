@@ -20,16 +20,15 @@ LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.authors="andras@schmelczer.dev"
 
 COPY --from=builder /build/local-client-cli/dist/cli.js /app/cli.js
-COPY --from=builder /build/local-client-cli/dist/healthcheck.js /app/healthcheck.js
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=1 \
-    CMD ["node", "/app/healthcheck.js"]
+    CMD ["node", "/app/cli.js", "healthcheck"]
 
 WORKDIR /vault
 
 RUN chown node:node /vault
 VOLUME ["/vault"]
-ENV VAULTLINK_LOCAL_PATH=/vault VAULTLINK_HEALTH=/tmp/vaultlink-health.json
+ENV VAULTLINK_LOCAL_PATH=/vault VAULTLINK_HEALTH_PORT=8374
 USER node
 
 ENTRYPOINT ["node", "/app/cli.js"]

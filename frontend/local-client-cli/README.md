@@ -1,229 +1,63 @@
 # VaultLink Local CLI
 
-Standalone CLI for syncing VaultLink vaults to local filesystem with real-time bidirectional sync and file watching.
+Sync a folder bidirectionally with a VaultLink server. The CLI watches local changes and reconciles once a minute to catch missed notifications.
 
 ## Installation
 
-### Docker (Recommended)
+Use the matching Linux ARM64 release archive, the Docker image, or build from the checkout. The archive includes Node and the bundled CLI. [Installation, YAML configuration and service examples](../../docs/guide/cli-client.md)
 
-```bash
-docker pull ghcr.io/schmelczer/vault-link-cli:latest
+From the repository root, build and optionally install the npm tarball locally.
 
-docker run -v /path/to/vault:/vault \
-  ghcr.io/schmelczer/vault-link-cli:latest \
-  -l /vault \
-  -r https://sync.example.com \
-  -t your-auth-token \
-  -v default
-```
-
-### npm
-
-```bash
-npm install -g @schmelczer/local-client-cli
-vaultlink --help
-```
-
-### From Source
-
-```bash
+```sh
 cd frontend
 npm ci
 npm run build -w sync-client -w local-client-cli
 node local-client-cli/dist/cli.js --help
+
+cd local-client-cli
+npm pack
+npm install -g ./local-client-cli-0.14.0.tgz
 ```
 
-## Usage
+The package requires Node 24.12 or later. Set the token in the environment and start the client with a new folder.
 
-```bash
-vaultlink \
-  --local-path ./vault \
-  --remote-uri https://sync.example.com \
-  --token your-auth-token \
-  --vault-name default
+```sh
+vaultlink --local-path ./notes --remote-uri https://sync.example.com --vault-name notes
 ```
 
-## Options
+## Configuration
 
-### Required
+Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI settings override environment variables, which override YAML values. Relative local paths in YAML resolve beside the config file. The client excludes its active YAML file and dot-suffixed backups such as `client.yaml.bak` when the file is inside the synced folder.
 
-| Option                    | Description                                   |
-| ------------------------- | --------------------------------------------- |
-| `-l, --local-path <path>` | Local directory to sync                       |
-| `-r, --remote-uri <uri>`  | HTTP or HTTPS base URL of the sync server |
-| `-t, --token <token>`     | Authentication token                          |
-| `-v, --vault-name <name>` | Vault name on server                          |
+| Option | Environment variable | Meaning |
+| --- | --- | --- |
+| `-l, --local-path` | `VAULTLINK_LOCAL_PATH` | Folder to sync |
+| `-r, --remote-uri` | `VAULTLINK_REMOTE_URI` | HTTP(S) base URL, optionally with a path prefix |
+| `-t, --token` | `VAULTLINK_TOKEN` | Server access token |
+| `-v, --vault-name` | `VAULTLINK_VAULT_NAME` | Trimmed, case-insensitive server vault name |
+| `--max-file-size-mb` | `VAULTLINK_MAX_FILE_SIZE_MB` | Maximum file size, default 10 MB |
+| `--ignore-pattern` | `VAULTLINK_IGNORE_PATTERNS` | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
+| `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms |
+| `--log-level` | `VAULTLINK_LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR. Default INFO |
+| `-q, --quiet` | `VAULTLINK_QUIET` | Suppress the startup banner. The environment accepts true or false |
+| YAML `health_port` | `VAULTLINK_HEALTH_PORT` | Optional loopback health listener. Docker sets 8374 |
 
-### Optional
+The client excludes Git, Obsidian and VaultLink metadata directories at every depth, including case variants. Symlinks, hard links and special files are protected during reconciliation.
 
-| Option                               | Default | Description                                     |
-| ------------------------------------ | ------- | ----------------------------------------------- |
-| `--max-file-size-mb <number>`        | `10`    | Maximum file size in MB                         |
-| `--ignore-pattern <pattern>`         | -       | Glob pattern to ignore (repeatable)             |
-| `--websocket-retry-interval-ms <ms>` | `3500`  | WebSocket reconnection interval                 |
-| `--log-level <level>`                | `INFO`  | Log level: DEBUG, INFO, WARNING, ERROR          |
-| `-q, --quiet`                        | -       | Suppress startup banner for non-interactive use |
-| `-h, --help`                         | -       | Show help                                       |
-| `-V, --version`                      | -       | Show version                                    |
+## Storage and recovery
 
-### Auto-Ignored Patterns
+The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. A vault from an older JSON-based CLI requires a new local folder. Preserve the old folder, particularly any unsynced edits, before starting fresh.
 
-- `.vaultlink/**` - Internal sync metadata
-- `.git/**` - Git repository files
-- `.obsidian/**` and VaultLink plugin state - Local Obsidian configuration
+Use a filesystem that supports SQLite locks and same-directory hard links. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned staging files and restores interrupted edits. When a new file already occupies the original path, the captured file is restored under a `recovered-…` sibling name.
 
-### Examples
+The adapter compares content and captures the actual directory entry before a replacement or delete. An editor holding an open descriptor can still write to a detached inode after a completed operation. Editors that save by replacing the pathname avoid that limitation. On Windows, directory flushes are unavailable through Node.
 
-Basic usage:
+## Monitoring and tests
 
-```bash
-vaultlink -l ./vault -r https://sync.example.com -t token123 -v default
-```
+`vaultlink healthcheck` probes the live daemon. Supply the same `--config` file or `VAULTLINK_HEALTH_PORT` in both processes. Success requires the original vault and checkpoint, an active watcher, a connected WebSocket, and a successful reconciliation within the past 150 seconds. Reconnecting or restarting the watcher requires a fresh reconciliation. The Docker image uses the same probe. The process retries transient failures and releases the writer lock on shutdown.
 
-With ignore patterns:
-
-```bash
-vaultlink -l ./vault -r https://sync.example.com -t token123 -v default \
-  --ignore-pattern "**/*.tmp" \
-  --ignore-pattern ".DS_Store" \
-  --ignore-pattern "node_modules/**"
-```
-
-With debug logging and quiet startup:
-
-```bash
-vaultlink -l ./vault -r https://sync.example.com -t token123 -v default \
-  --log-level DEBUG --quiet
-```
-
-File bytes, including line endings, are preserved on every platform.
-
-## Docker Deployment
-
-### Docker Run
-
-```bash
-docker run -d \
-  --name vaultlink-sync \
-  --restart unless-stopped \
-  -v $(pwd)/vault:/vault \
-  ghcr.io/schmelczer/vault-link-cli:latest \
-  -l /vault \
-  -r https://your-server.com \
-  -t your-token \
-  -v default
-```
-
-### Docker Compose
-
-```yaml
-services:
-  vaultlink-cli:
-    image: ghcr.io/schmelczer/vault-link-cli:latest
-    volumes:
-      - ./vault:/vault
-    command:
-      - "-l"
-      - "/vault"
-      - "-r"
-      - "https://sync.example.com"
-      - "-t"
-      - "your-token"
-      - "-v"
-      - "default"
-    restart: unless-stopped
-```
-
-## Health Monitoring
-
-The Docker container includes a built-in healthcheck that monitors the WebSocket connection to the server.
-
-### Healthcheck Configuration
-
-- **Interval**: 10 seconds
-- **Timeout**: 5 seconds
-- **Start period**: 60 seconds (grace period for initial connection)
-- **Retries**: 1 failed check before marking unhealthy
-
-### How It Works
-
-The CLI writes connection status to `/tmp/vaultlink-health.json` at startup and every 30 seconds. The healthcheck script verifies:
-
-1. The health file exists
-2. The status is recent (updated within the last 60 seconds)
-3. The WebSocket connection is active
-
-### Checking Container Health
-
-```bash
-# View health status
-docker ps
-
-# View detailed health check logs
-docker inspect --format='{{json .State.Health}}' vaultlink-sync | jq
-```
-
-### Custom Healthcheck
-
-To override the default healthcheck in docker-compose.yml:
-
-```yaml
-services:
-  vaultlink-cli:
-    image: ghcr.io/schmelczer/vault-link-cli:latest
-    healthcheck:
-      test: ["CMD", "node", "/app/healthcheck.js"]
-      interval: 15s
-      timeout: 5s
-      retries: 5
-      start_period: 20s
-```
-
-## Development
-
-Build:
-
-```bash
-npm run build
-# or from the parent folder, run
-docker build -f local-client-cli/Dockerfile  .
-```
-
-Test:
-
-```bash
-npm test
-```
-
-Docker build:
-
-```bash
+```sh
 cd frontend
-docker build -f local-client-cli/Dockerfile -t vault-link-cli:test .
+npm test -w local-client-cli
+docker build -f local-client-cli/Dockerfile -t vaultlink-cli .
 ```
-
-## How It Works
-
-1. Creates `.vaultlink` directory for sync metadata
-2. Performs initial sync of local files to server
-3. Uses filesystem events to wake a fresh scan, including atomic editor saves
-4. Syncs changes bidirectionally in real-time
-5. Handles graceful shutdown on SIGINT/SIGTERM
-
-The CLI saves settings, document versions, the server snapshot checkpoint and
-pending upload receipts atomically in `.vaultlink/data.json`. An existing
-`sync-data.json` is migrated on startup. The CLI reads its token from its
-arguments or environment and omits it from the stored settings.
-
-Before a sync move, the CLI records the source and destination in its metadata.
-On filesystems with hard links it publishes a staged copy exclusively. A restart
-can identify that copy and finish the move. If the source changed after copying,
-both files survive. On media without hard links the CLI keeps ambiguous copies
-for reconciliation.
-Raw watcher events do not distinguish user edits from sync writes. A rename
-preserves identity when the scan finds a unique matching nonempty content hash;
-a simultaneous rename and edit may instead appear as deletion and creation.
-
-## License
-
-MIT

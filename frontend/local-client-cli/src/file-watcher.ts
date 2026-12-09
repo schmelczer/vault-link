@@ -1,58 +1,57 @@
 import Watcher from "watcher";
-import { once } from "node:events";
 import * as path from "node:path";
 import { createIgnoreMatcher, type SyncClient } from "sync-client";
-import { toUnixPath } from "./path-utils";
 
-/** OS events include sync writes and editor temporary-file replacements. They
- * wake reconciliation; only a fresh scan determines the current namespace. */
-export class FileWatcher {
-    private watcher: Watcher | undefined;
-
-    private readonly isIgnored: (path: string) => boolean;
-
-    public constructor(
-        private readonly basePath: string,
-        private readonly client: SyncClient,
-        ignorePatterns: string[] = []
-    ) {
-        this.isIgnored = createIgnoreMatcher(ignorePatterns);
-    }
-
-    public async start(): Promise<void> {
-        if (this.watcher) return;
-        this.watcher = new Watcher(this.basePath, {
+export function watchVault(
+    root: string,
+    client: Pick<
+        SyncClient,
+        "logger" | "requestSync" | "syncLocallyUpdatedFile"
+    >,
+    patterns: string[],
+    status: (ready: boolean) => void
+): () => void {
+    const ignore = createIgnoreMatcher(patterns);
+    const relative = (name: string) =>
+        path.relative(root, name).split(path.sep).join("/");
+    let watcher: Watcher | undefined;
+    let retry: NodeJS.Timeout | undefined;
+    function start(): void {
+        const active = new Watcher(root, {
             recursive: true,
+            depth: Infinity,
             renameDetection: false,
             ignoreInitial: true,
-            ignore: (filePath: string): boolean =>
-                this.isIgnored(this.toRelativePath(filePath))
+            ignore: (name) => ignore(relative(name))
         });
-        this.watcher.on("all", (_event: string, filePath: string) => {
-            void this.client
-                .syncLocallyUpdatedFile({
-                    relativePath: this.toRelativePath(filePath)
-                })
-                .catch((error: unknown) => {
-                    this.client.logger.error(
-                        `File notification failed: ${error}`
-                    );
-                });
+        watcher = active;
+        active.on("ready", () => {
+            if (watcher !== active) return;
+            status(true);
+            client.requestSync();
         });
-        this.watcher.on("error", (error: Error) => {
-            this.client.logger.error(`File watcher failed: ${error.message}`);
+        active.on("all", (_event: string, name: string) => {
+            if (watcher === active)
+                void client
+                    .syncLocallyUpdatedFile({ relativePath: relative(name) })
+                    .catch((error) => client.logger.error(String(error)));
         });
-        await once(this.watcher, "ready");
-        this.client.logger.info("File watcher started");
+        active.on("error", (error: Error) => {
+            if (watcher !== active) return;
+            watcher = undefined;
+            active.close();
+            status(false);
+            client.logger.warn(
+                `File watcher failed, retrying: ${error.message}`
+            );
+            retry = setTimeout(start, 3000);
+        });
     }
-
-    public stop(): void {
-        this.watcher?.close();
-        this.watcher = undefined;
-        this.client.logger.info("File watcher stopped");
-    }
-
-    private toRelativePath(absolutePath: string): string {
-        return toUnixPath(path.relative(this.basePath, absolutePath));
-    }
+    start();
+    return () => {
+        clearTimeout(retry);
+        const active = watcher;
+        watcher = undefined;
+        active?.close();
+    };
 }

@@ -1,225 +1,171 @@
 import { Command, Option } from "commander";
+import { DEFAULT_SETTINGS, LogLevel } from "sync-client";
+import {
+    loadClientConfig,
+    parseFileSize,
+    healthPort,
+    parseRetryInterval,
+    type ClientOptions
+} from "./config";
 import packageJson from "../package.json";
-import { LogLevel } from "sync-client";
 
-interface CliArgs {
-    remoteUri: string;
-    token: string;
-    vaultName: string;
+interface Options {
     localPath: string;
-    maxFileSizeMB?: number;
-    ignorePatterns?: string[];
-    webSocketRetryIntervalMs?: number;
-    logLevel: LogLevel;
-    health?: string;
+    remoteUri: string;
+    vaultName: string;
+    token: string;
+    maxFileSizeMb: number;
+    websocketRetryIntervalMs: number;
+    ignorePattern: string[];
     quiet: boolean;
+    logLevel: LogLevel;
+    healthPort?: number;
+    configPath?: string;
 }
 
-const VALID_PROTOCOLS = ["http://", "https://"];
-
-const REQUIRED_OPTIONS = {
-    localPath: {
-        flags: "-l, --local-path <path>",
-        env: "VAULTLINK_LOCAL_PATH"
-    },
-    remoteUri: {
-        flags: "-r, --remote-uri <uri>",
-        env: "VAULTLINK_REMOTE_URI"
-    },
-    token: { flags: "-t, --token <token>", env: "VAULTLINK_TOKEN" },
-    vaultName: {
-        flags: "-v, --vault-name <name>",
-        env: "VAULTLINK_VAULT_NAME"
+function baseUrl(value: string): string {
+    let url: URL;
+    try {
+        url = new URL(value);
+    } catch {
+        throw Error("Invalid --remote-uri");
     }
-} as const;
-
-function requireOption(
-    value: string | undefined,
-    name: keyof typeof REQUIRED_OPTIONS
-): string {
-    if (value === undefined || value.trim() === "") {
-        const { flags, env } = REQUIRED_OPTIONS[name];
-        throw new Error(
-            `required option '${flags}' not specified (or set ${env})`
+    if (
+        !/^https?:\/\/[^/\s]/iu.test(value) ||
+        !["http:", "https:"].includes(url.protocol) ||
+        !url.hostname ||
+        url.username ||
+        url.password ||
+        /[?#\\\p{Cc}]/u.test(value)
+    )
+        throw Error(
+            "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
-    }
+    return url.href.replace(/\/+$/u, "");
+}
+
+function vaultName(value: string): string {
+    const name = value.trim().toLowerCase();
+    if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(value))
+        throw Error("Invalid --vault-name");
+    return name;
+}
+
+function required(value: string | undefined, flag: string): string {
+    if (!value?.trim())
+        throw new Error(`required option '${flag}' not specified`);
     return value;
 }
 
-function parseFileSize(value: string): number {
-    const mb = Number(value);
-    if (
-        !/^\d+(?:\.\d+)?$/u.test(value) ||
-        !Number.isFinite(mb) ||
-        mb * 1024 * 1024 > Number.MAX_SAFE_INTEGER
-    ) {
-        throw new Error(
-            "--max-file-size-mb requires a nonnegative decimal size in MB"
-        );
-    }
-    return mb;
-}
-
-function parseRetryInterval(value: string): number {
-    const ms = Number(value);
-    if (
-        !/^\d+$/u.test(value) ||
-        !Number.isSafeInteger(ms) ||
-        ms < 1 ||
-        ms > 2_147_483_647
-    ) {
-        throw new Error(
-            "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
-        );
-    }
-    return ms;
-}
-
-export function parseArgs(argv: string[]): CliArgs {
-    const program = new Command();
-
-    program
+export function parseArgs(argv: string[]): Options {
+    const program = new Command()
         .name("vaultlink")
-        .description(
-            "VaultLink Local CLI - Sync your vault to the local filesystem"
-        )
         .version(packageJson.version)
-        .addOption(
-            new Option(
-                REQUIRED_OPTIONS.localPath.flags,
-                "Local directory path to sync"
-            ).env(REQUIRED_OPTIONS.localPath.env)
-        )
-        .addOption(
-            new Option(
-                REQUIRED_OPTIONS.remoteUri.flags,
-                "HTTP or HTTPS base URL of the sync server"
-            ).env(REQUIRED_OPTIONS.remoteUri.env)
-        )
-        .addOption(
-            new Option(
-                REQUIRED_OPTIONS.token.flags,
-                "Authentication token"
-            ).env(REQUIRED_OPTIONS.token.env)
-        )
-        .addOption(
-            new Option(REQUIRED_OPTIONS.vaultName.flags, "Vault name").env(
-                REQUIRED_OPTIONS.vaultName.env
-            )
-        )
-        .addOption(
-            new Option(
-                "--max-file-size-mb <number>",
-                "[OPTIONAL] Maximum file size in MB"
-            )
-                .argParser(parseFileSize)
-                .env("VAULTLINK_MAX_FILE_SIZE_MB")
-        )
-        .addOption(
-            new Option(
-                "--ignore-pattern <pattern...>",
-                "[OPTIONAL] Patterns to ignore (can be specified multiple times)"
-            ).env("VAULTLINK_IGNORE_PATTERNS")
-        )
-        .addOption(
-            new Option(
-                "--websocket-retry-interval-ms <number>",
-                "[OPTIONAL] WebSocket retry interval in milliseconds"
-            )
-                .argParser(parseRetryInterval)
-                .env("VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS")
-        )
-        .addOption(
-            new Option(
-                "--log-level <level>",
-                "[OPTIONAL] Log level (DEBUG, INFO, WARNING, ERROR)"
-            )
-                .default("INFO")
-                .env("VAULTLINK_LOG_LEVEL")
-        )
-        .addOption(
-            new Option(
-                "--health <path>",
-                "[OPTIONAL] Path to health status file for Docker healthcheck"
-            ).env("VAULTLINK_HEALTH")
-        )
-        .addOption(
-            new Option(
-                "-q, --quiet",
-                "[OPTIONAL] Suppress startup banner for non-interactive use"
-            ).env("VAULTLINK_QUIET")
-        )
+        .description("Sync a local folder with a VaultLink server")
         .addHelpText(
             "after",
-            `
-Examples:
-  $ vaultlink -l ./my-vault -r https://sync.example.com -t mytoken -v default
-  $ vaultlink -l ./my-vault -r https://sync.example.com -t mytoken -v default \\
-    --ignore-pattern ".git/**" --ignore-pattern "**/*.tmp"
-  $ vaultlink -l ./my-vault -r https://sync.example.com -t mytoken -v default \\
-    --log-level DEBUG --quiet
-
-Environment variables:
-  All options can be configured via VAULTLINK_ prefixed environment variables.
-  CLI arguments take precedence over environment variables.
-`
+            "\nUse vaultlink healthcheck to probe a running client."
+        )
+        .exitOverride();
+    function option(
+        flags: string,
+        description: string,
+        variable: string,
+        parse?: (value: string) => number
+    ): void {
+        const setting = new Option(flags, description).env(
+            "VAULTLINK_" + variable
         );
-
+        if (parse) setting.argParser(parse);
+        program.addOption(setting);
+    }
+    option(
+        "--config <path>",
+        "YAML settings file (flags override environment, then YAML)",
+        "CONFIG"
+    );
+    option("-l, --local-path <path>", "Local vault directory", "LOCAL_PATH");
+    option("-r, --remote-uri <url>", "HTTP or HTTPS server URL", "REMOTE_URI");
+    option("-v, --vault-name <name>", "Server vault name", "VAULT_NAME");
+    option("-t, --token <token>", "Authentication token", "TOKEN");
+    option(
+        "--max-file-size-mb <size>",
+        "Maximum file size in MB",
+        "MAX_FILE_SIZE_MB",
+        parseFileSize
+    );
+    option(
+        "--websocket-retry-interval-ms <ms>",
+        "WebSocket retry interval",
+        "WEBSOCKET_RETRY_INTERVAL_MS",
+        parseRetryInterval
+    );
+    option("--log-level <level>", "Minimum log severity", "LOG_LEVEL");
+    program
+        .option(
+            "--ignore-pattern <glob...>",
+            "Exclude matching paths (VAULTLINK_IGNORE_PATTERNS accepts a JSON array)"
+        )
+        .option(
+            "-q, --quiet",
+            "Suppress startup banner (VAULTLINK_QUIET=true or false)"
+        );
     program.parse(argv);
-
-    /* eslint-disable @typescript-eslint/no-unsafe-type-assertion */
-    const opts = program.opts();
-    const localPath = opts.localPath as string | undefined;
-    const remoteUri = opts.remoteUri as string | undefined;
-    const token = opts.token as string | undefined;
-    const vaultName = opts.vaultName as string | undefined;
-    const maxFileSizeMb = opts.maxFileSizeMb as number | undefined;
-    const ignorePattern = opts.ignorePattern as string[] | undefined;
-    const websocketRetryIntervalMs = opts.websocketRetryIntervalMs as
-        | number
-        | undefined;
-    const logLevelStr = (opts.logLevel as string | undefined) ?? "INFO";
-    const health = opts.health as string | undefined;
-    const quiet = (opts.quiet as boolean | undefined) ?? false;
-    /* eslint-enable @typescript-eslint/no-unsafe-type-assertion */
-
-    const requiredLocalPath = requireOption(localPath, "localPath");
-    const requiredRemoteUri = requireOption(remoteUri, "remoteUri");
-    const requiredToken = requireOption(token, "token");
-    const requiredVaultName = requireOption(vaultName, "vaultName");
-
-    // Validate remote URI protocol
+    const overrides = program.opts<ClientOptions & { config?: string }>();
     if (
-        !VALID_PROTOCOLS.some((prefix) => requiredRemoteUri.startsWith(prefix))
+        overrides.ignorePattern === undefined &&
+        process.env.VAULTLINK_IGNORE_PATTERNS !== undefined
     ) {
-        throw new Error(
-            `Invalid remote URI '${requiredRemoteUri}'. Must start with ${VALID_PROTOCOLS.join(", ")}`
-        );
+        let globs: unknown;
+        try {
+            globs = JSON.parse(process.env.VAULTLINK_IGNORE_PATTERNS);
+        } catch {
+            /* validated below */
+        }
+        if (
+            !Array.isArray(globs) ||
+            !globs.every(
+                (p: unknown): p is string =>
+                    typeof p === "string" && p.length > 0
+            )
+        )
+            throw Error(
+                "VAULTLINK_IGNORE_PATTERNS requires a JSON array of glob strings"
+            );
+        overrides.ignorePattern = globs;
     }
-
-    // Validate and parse log level
-    const logLevelUpper = logLevelStr.toUpperCase();
-    const validLogLevels = Object.values(LogLevel);
-    const isLogLevel = (value: string): value is LogLevel => {
-        return (validLogLevels as readonly string[]).includes(value);
+    if (
+        overrides.quiet === undefined &&
+        process.env.VAULTLINK_QUIET !== undefined
+    ) {
+        const value = process.env.VAULTLINK_QUIET.toLowerCase();
+        if (value !== "true" && value !== "false")
+            throw Error("VAULTLINK_QUIET must be true or false");
+        overrides.quiet = value === "true";
+    }
+    const options = {
+        ...(overrides.config === undefined
+            ? {}
+            : loadClientConfig(overrides.config)),
+        ...overrides
     };
-    if (!isLogLevel(logLevelUpper)) {
-        throw new Error(
-            `Invalid log level '${logLevelStr}'. Valid values are: ${validLogLevels.join(", ")}`
-        );
-    }
-    const logLevel = logLevelUpper;
-
+    const logLevel = Object.values(LogLevel).find(
+        (level) => level === (options.logLevel ?? LogLevel.INFO).toUpperCase()
+    );
+    if (!logLevel) throw Error("Invalid --log-level");
     return {
-        localPath: requiredLocalPath,
-        remoteUri: requiredRemoteUri,
-        token: requiredToken,
-        vaultName: requiredVaultName,
-        maxFileSizeMB: maxFileSizeMb,
-        ignorePatterns: ignorePattern,
-        webSocketRetryIntervalMs: websocketRetryIntervalMs,
+        ...(overrides.config && { configPath: overrides.config }),
+        localPath: required(options.localPath, "--local-path"),
+        remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
+        vaultName: vaultName(required(options.vaultName, "--vault-name")),
+        token: required(options.token, "--token"),
+        maxFileSizeMb: options.maxFileSizeMb ?? DEFAULT_SETTINGS.maxFileSizeMB,
+        websocketRetryIntervalMs:
+            options.websocketRetryIntervalMs ??
+            DEFAULT_SETTINGS.webSocketRetryIntervalMs,
         logLevel,
-        health,
-        quiet
+        quiet: options.quiet ?? false,
+        ignorePattern: options.ignorePattern ?? [],
+        healthPort: healthPort(options.healthPort)
     };
 }

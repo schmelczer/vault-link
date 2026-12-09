@@ -3,8 +3,7 @@ const webpack = require("webpack");
 
 module.exports = {
     entry: {
-        cli: "./src/cli.ts",
-        healthcheck: "./src/healthcheck.ts"
+        cli: "./src/cli.ts"
     },
     target: "node",
     externals: { bufferutil: "bufferutil", "utf-8-validate": "utf-8-validate" },
@@ -24,7 +23,7 @@ module.exports = {
         extensions: [".ts", ".js"]
     },
     output: {
-        globalObject: "this",
+        clean: true,
         filename: "[name].js",
         path: path.resolve(__dirname, "dist")
     },

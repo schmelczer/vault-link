@@ -1,167 +1,35 @@
-import { writeFileSync } from "node:fs";
+import native, { writeFileSync } from "node:fs";
 import { createIgnoreMatcher } from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
-import { NodeFileSystemOperations } from "./node-filesystem";
+import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
 
-test("NodeFileSystemOperations - read and write files", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        const content = new TextEncoder().encode("Hello, world!");
-        await fsOps.write("test.txt", { content });
-
-        const readContent = await fsOps.read("test.txt");
-        assert.equal(
-            new TextDecoder().decode(readContent!.content),
-            "Hello, world!"
-        );
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - create nested directories with forward slashes", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        const content = new TextEncoder().encode("Nested file");
-        // Always use forward slashes in API
-        await fsOps.write("dir1/dir2/test.txt", { content });
-
-        const readContent = await fsOps.read("dir1/dir2/test.txt");
-        assert.equal(
-            new TextDecoder().decode(readContent!.content),
-            "Nested file"
-        );
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - stat existence with forward slashes", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        assert.equal(await fsOps.stat("test.txt"), undefined);
-
-        await fsOps.write("test.txt", {
-            content: new TextEncoder().encode("test")
-        });
-
-        assert.notEqual(await fsOps.stat("test.txt"), undefined);
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - deleteFile with forward slashes", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        await fsOps.write("test.txt", {
-            content: new TextEncoder().encode("test")
-        });
-        assert.notEqual(await fsOps.stat("test.txt"), undefined);
-
-        await fsOps.deleteFile("test.txt");
-        assert.equal(await fsOps.stat("test.txt"), undefined);
-
-        await fsOps.deleteFile("test.txt");
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - rename with forward slashes", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        const content = new TextEncoder().encode("test content");
-        await fsOps.write("old.txt", { content });
-
-        await fsOps.rename("old.txt", "new.txt");
-
-        assert.equal(await fsOps.stat("old.txt"), undefined);
-        assert.notEqual(await fsOps.stat("new.txt"), undefined);
-
-        const readContent = await fsOps.read("new.txt");
-        assert.equal(
-            new TextDecoder().decode(readContent!.content),
-            "test content"
-        );
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - rename to nested path with forward slashes", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        const content = new TextEncoder().encode("test content");
-        await fsOps.write("old.txt", { content });
-
-        await fsOps.rename("old.txt", "dir1/dir2/new.txt");
-
-        assert.equal(await fsOps.stat("old.txt"), undefined);
-        assert.notEqual(await fsOps.stat("dir1/dir2/new.txt"), undefined);
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - stat", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        const content = new TextEncoder().encode("Hello!");
-        await fsOps.write("test.txt", { content });
-
-        const first = (await fsOps.stat("test.txt"))!;
-        assert.equal(first.size, content.length);
-        assert.equal(typeof first.fingerprint, "string");
-
-        await fsOps.write("test.txt", {
-            content: new TextEncoder().encode("Hello, updated!")
-        });
-        const second = (await fsOps.stat("test.txt"))!;
-        assert.notEqual(second.fingerprint, first.fingerprint);
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("NodeFileSystemOperations - handles paths with forward slashes on all platforms", async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-test-"));
-    const fsOps = new NodeFileSystemOperations(tempDir);
-
-    try {
-        // API should always accept forward slashes
-        const testPath = "deep/nested/directory/file.txt";
-        const content = new TextEncoder().encode("test");
-
-        await fsOps.write(testPath, { content });
-        assert.notEqual(await fsOps.stat(testPath), undefined);
-
-        const readContent = await fsOps.read(testPath);
-        assert.equal(new TextDecoder().decode(readContent!.content), "test");
-
-        await fsOps.deleteFile(testPath);
-        assert.equal(await fsOps.stat(testPath), undefined);
-    } finally {
-        await fs.rm(tempDir, { recursive: true, force: true });
-    }
+test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-files-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const disk = new NodeFileSystemOperations(root);
+    const file = "one/two/file.md";
+    assert.equal(await disk.stat(file), undefined);
+    const content = Buffer.from("text\r\n");
+    await disk.write(file, { content });
+    const before = await disk.stat(file);
+    assert.equal(before?.size, content.length);
+    assert.ok(before?.fingerprint);
+    assert.deepEqual(Buffer.from((await disk.read(file))!.content), content);
+    await disk.write(file, { content: Buffer.from("changed") });
+    assert.notEqual((await disk.stat(file))?.fingerprint, before.fingerprint);
+    await disk.rename(file, "three/renamed.md");
+    assert.equal(await disk.stat(file), undefined);
+    assert.equal(
+        Buffer.from((await disk.read("three/renamed.md"))!.content).toString(),
+        "changed"
+    );
+    await disk.deleteFile("three/renamed.md");
+    await disk.deleteFile("three/renamed.md");
+    assert.equal(await disk.stat("three/renamed.md"), undefined);
 });
 
 test("NodeFileSystemOperations - removeEmptyDirectory removes only empty directories", async () => {
@@ -271,11 +139,10 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
     await fs.mkdir(path.join(root, "private"));
     await fs.writeFile(path.join(root, "note.md"), "visible");
     const disk = new NodeFileSystemOperations(root);
-    const stat = disk.stat.bind(disk);
-    t.mock.method(disk, "stat", async (relative: string) => {
-        if (relative.startsWith("private")) throw new Error("inaccessible");
-        return stat(relative);
-    });
+    await fs.symlink(
+        path.join(root, "note.md"),
+        path.join(root, "private", "link")
+    );
     assert.deepEqual(
         await disk.listFilesRecursively(
             "",
@@ -283,7 +150,7 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
         ),
         ["note.md"]
     );
-    await assert.rejects(disk.listFilesRecursively(), /inaccessible/);
+    await assert.rejects(disk.listFilesRecursively(), /private.*link/);
 });
 
 test("interrupted moves preserve independent edits to source and destination at each native boundary", async (t) => {
@@ -333,6 +200,7 @@ test("interrupted moves preserve independent edits to source and destination at 
                     ticket,
                     true
                 );
+                await restarted.finishRename("target.md", ticket);
                 assert.equal(
                     published,
                     boundary !== "move-staged" && !editedDestination
@@ -356,4 +224,99 @@ test("interrupted moves preserve independent edits to source and destination at 
             });
         }
     }
+});
+
+test("recovery requires publication evidence and keeps it until the caller commits", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-proof-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const disk = new NodeFileSystemOperations(root);
+    const ticket = "11111111-2222-4333-8444-555555555555";
+    await fs.writeFile(path.join(root, "unrelated"), "a");
+    assert.equal(
+        await disk.recoverableRename("missing", "unrelated", ticket, true),
+        false
+    );
+    await disk.recoverableRename("unrelated", "target", ticket, false);
+    assert.equal(
+        await disk.recoverableRename("unrelated", "target", ticket, true),
+        true
+    );
+    await disk.finishRename("target", ticket);
+    assert.deepEqual(await fs.readdir(root), ["target"]);
+});
+
+test("scan restores interrupted edits, reclaims abandoned staging and reports protected links", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-reclaim-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const ticket = "11111111-2222-4333-8444-555555555555";
+    const edit = path.join(root, `.vaultlink-edit-${ticket}.tmp`);
+    await fs.mkdir(edit);
+    await fs.writeFile(path.join(edit, "note.md"), "local bytes");
+    await fs.writeFile(
+        path.join(root, `.vaultlink-write-${ticket}.tmp`),
+        "partial"
+    );
+    await fs.symlink(path.join(root, "missing"), path.join(root, "private"));
+    const blocked: string[] = [];
+    const disk = new NodeFileSystemOperations(root);
+    const files = await disk.listFilesRecursively("", undefined, (p, stat) => {
+        if (!stat) blocked.push(p);
+    });
+    assert.deepEqual(files, ["note.md"]);
+    assert.deepEqual(blocked, ["private"]);
+    assert.equal(
+        await fs.readFile(path.join(root, "note.md"), "utf8"),
+        "local bytes"
+    );
+    assert.deepEqual((await fs.readdir(root)).sort(), ["note.md", "private"]);
+});
+
+test("unsupported hard links leave the original namespace and contents intact", async (t) => {
+    const root = await fs.mkdtemp(
+        path.join(os.tmpdir(), "vaultlink-linkless-")
+    );
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const note = path.join(root, "note");
+    const bytes = Buffer.from("original");
+    await fs.writeFile(note, bytes);
+    const disk = new NodeFileSystemOperations(root);
+    t.mock.method(native, "linkSync", () => {
+        throw Object.assign(Error("unsupported"), { code: "ENOTSUP" });
+    });
+    await assert.rejects(
+        disk.write("new", { content: bytes }),
+        /hard-link support/
+    );
+    await assert.rejects(
+        disk.writeIfUnchanged("note", bytes, {
+            content: Buffer.from("changed")
+        }),
+        /hard-link support/
+    );
+    await assert.rejects(
+        disk.deleteIfUnchanged("note", bytes),
+        /hard-link support/
+    );
+    await assert.rejects(disk.rename("note", "moved"), /hard-link support/);
+    assert.deepEqual(await disk.listFilesRecursively(), ["note"]);
+    assert.deepEqual(await fs.readdir(root), ["note"]);
+    assert.deepEqual(await fs.readFile(note), bytes);
+});
+
+test("a local save at the deletion boundary survives a guarded delete", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-delete-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const note = path.join(root, "note");
+    await fs.writeFile(note, "original");
+    const disk = new NodeFileSystemOperations(root, {
+        checkpoint(label) {
+            if (label === "native:before-unlink:note")
+                writeFileSync(note, "local edit");
+        }
+    });
+    await assert.rejects(
+        disk.deleteIfUnchanged("note", Buffer.from("original"))
+    );
+    assert.equal(await fs.readFile(note, "utf8"), "local edit");
+    assert.deepEqual(await fs.readdir(root), ["note"]);
 });

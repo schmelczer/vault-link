@@ -1,214 +1,21 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import * as assert from "node:assert/strict";
 import { parseArgs } from "./args";
 import { LogLevel } from "sync-client";
 
-test("parseArgs - parse basic arguments", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "-l",
-        "/path/to/vault",
-        "-r",
-        "https://sync.example.com",
-        "-t",
-        "mytoken",
-        "-v",
-        "default"
-    ]);
-
-    assert.equal(args.localPath, "/path/to/vault");
-    assert.equal(args.remoteUri, "https://sync.example.com");
-    assert.equal(args.token, "mytoken");
-    assert.equal(args.vaultName, "default");
+const original = { ...process.env };
+test.beforeEach(() => {
+    for (const key of Object.keys(process.env))
+        if (key.startsWith("VAULTLINK_")) delete process.env[key];
 });
-
-test("parseArgs - parse long form arguments", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "--local-path",
-        "/path/to/vault",
-        "--remote-uri",
-        "https://sync.example.com",
-        "--token",
-        "mytoken",
-        "--vault-name",
-        "default"
-    ]);
-
-    assert.equal(args.localPath, "/path/to/vault");
-    assert.equal(args.remoteUri, "https://sync.example.com");
-    assert.equal(args.token, "mytoken");
-    assert.equal(args.vaultName, "default");
-});
-
-test("parseArgs - parse with optional arguments", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "-l",
-        "/path/to/vault",
-        "-r",
-        "https://sync.example.com",
-        "-t",
-        "mytoken",
-        "-v",
-        "default",
-        "--max-file-size-mb",
-        "20"
-    ]);
-
-    assert.equal(args.maxFileSizeMB, 20);
-});
-
-test("parseArgs - parse with multiple ignore patterns", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "-l",
-        "/path/to/vault",
-        "-r",
-        "https://sync.example.com",
-        "-t",
-        "mytoken",
-        "-v",
-        "default",
-        "--ignore-pattern",
-        ".git/**",
-        "*.tmp"
-    ]);
-
-    assert.deepEqual(args.ignorePatterns, [".git/**", "*.tmp"]);
-});
-
-test("parseArgs - throws on missing required arguments", () => {
-    assert.throws(() => {
-        parseArgs(["node", "cli.js", "-r", "https://sync.example.com"]);
-    }, /required option/);
-});
-
-test("parseArgs - throws on missing remote uri", () => {
-    assert.throws(() => {
-        parseArgs([
-            "node",
-            "cli.js",
-            "-l",
-            "/path/to/vault",
-            "-t",
-            "mytoken",
-            "-v",
-            "default"
-        ]);
-    }, /--remote-uri/);
-});
-
-test("parseArgs - throws on missing token", () => {
-    assert.throws(() => {
-        parseArgs([
-            "node",
-            "cli.js",
-            "-l",
-            "/path/to/vault",
-            "-r",
-            "https://sync.example.com",
-            "-v",
-            "default"
-        ]);
-    }, /--token/);
-});
-
-test("parseArgs - throws on missing vault name", () => {
-    assert.throws(() => {
-        parseArgs([
-            "node",
-            "cli.js",
-            "-l",
-            "/path/to/vault",
-            "-r",
-            "https://sync.example.com",
-            "-t",
-            "mytoken"
-        ]);
-    }, /--vault-name/);
-});
-
-test("parseArgs - default log level is INFO", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "-l",
-        "/path/to/vault",
-        "-r",
-        "https://sync.example.com",
-        "-t",
-        "mytoken",
-        "-v",
-        "default"
-    ]);
-
-    assert.equal(args.logLevel, LogLevel.INFO);
-});
-
-test("parseArgs - parse ERROR log level", () => {
-    const args = parseArgs([
-        "node",
-        "cli.js",
-        "-l",
-        "/path/to/vault",
-        "-r",
-        "https://sync.example.com",
-        "-t",
-        "mytoken",
-        "-v",
-        "default",
-        "--log-level",
-        "ERROR"
-    ]);
-
-    assert.equal(args.logLevel, LogLevel.ERROR);
-});
-
-test("parseArgs - reads required options from environment variables", () => {
-    process.env.VAULTLINK_LOCAL_PATH = "/env/path";
-    process.env.VAULTLINK_REMOTE_URI = "https://env.example.com";
-    process.env.VAULTLINK_TOKEN = "env-token";
-    process.env.VAULTLINK_VAULT_NAME = "env-vault";
-
-    try {
-        const args = parseArgs(["node", "cli.js"]);
-        assert.equal(args.localPath, "/env/path");
-        assert.equal(args.remoteUri, "https://env.example.com");
-        assert.equal(args.token, "env-token");
-        assert.equal(args.vaultName, "env-vault");
-    } finally {
-        delete process.env.VAULTLINK_LOCAL_PATH;
-        delete process.env.VAULTLINK_REMOTE_URI;
-        delete process.env.VAULTLINK_TOKEN;
-        delete process.env.VAULTLINK_VAULT_NAME;
-    }
-});
-
-test("parseArgs - CLI arguments take precedence over environment variables", () => {
-    process.env.VAULTLINK_TOKEN = "env-token";
-
-    try {
-        const args = parseArgs([
-            "node",
-            "cli.js",
-            "-l",
-            "/path/to/vault",
-            "-r",
-            "https://sync.example.com",
-            "-t",
-            "cli-token",
-            "-v",
-            "default"
-        ]);
-        assert.equal(args.token, "cli-token");
-    } finally {
-        delete process.env.VAULTLINK_TOKEN;
-    }
+test.after(() => {
+    for (const key of Object.keys(process.env))
+        if (key.startsWith("VAULTLINK_")) delete process.env[key];
+    for (const [key, value] of Object.entries(original))
+        if (key.startsWith("VAULTLINK_")) process.env[key] = value;
 });
 
 const required = [
@@ -217,49 +24,80 @@ const required = [
     "-l",
     "notes",
     "-r",
-    "https://example.test",
+    "https://EXAMPLE.test/",
     "-t",
     "token",
     "-v",
-    "test"
+    " Notes "
 ];
 
-test("rejects blank vault roots from arguments and the environment", () => {
-    assert.throws(() => parseArgs([...required, "-l", ""]), /--local-path/);
-    const previous = process.env.VAULTLINK_LOCAL_PATH;
-    try {
-        process.env.VAULTLINK_LOCAL_PATH = " ";
+test("required flags, canonical identity and defaults", () => {
+    const opts = parseArgs(required);
+    assert.equal(opts.remoteUri, "https://example.test");
+    assert.equal(opts.vaultName, "notes");
+    assert.equal(opts.logLevel, LogLevel.INFO);
+    assert.equal(opts.quiet, false);
+    for (let i = 2; i < required.length; i += 2) {
         assert.throws(
-            () => parseArgs([...required.slice(0, 2), ...required.slice(4)]),
-            /--local-path/
+            () => parseArgs(required.filter((_, j) => j !== i && j !== i + 1)),
+            /required option/
         );
-    } finally {
-        if (previous === undefined) delete process.env.VAULTLINK_LOCAL_PATH;
-        else process.env.VAULTLINK_LOCAL_PATH = previous;
+        assert.throws(() => parseArgs([...required, required[i], " "]));
     }
+    for (const uri of [
+        "http://",
+        "http:///notes",
+        "file:///a",
+        "http://a/path?q=1",
+        "http://a/#f",
+        "https://user:secret@a"
+    ]) {
+        assert.throws(() => parseArgs([...required, "-r", uri]), /remote-uri/);
+    }
+    for (const name of ["..", "x/y", "x\\y", "n\nx"])
+        assert.throws(() => parseArgs([...required, "-v", name]), /vault-name/);
 });
 
-test("parses repeated numeric options in decimal and rejects invalid limits", () => {
-    const result = parseArgs([
-        ...required,
-        "--max-file-size-mb",
-        "16",
-        "--max-file-size-mb",
-        "0.5",
-        "--websocket-retry-interval-ms",
-        "16",
-        "--websocket-retry-interval-ms",
-        "12"
-    ]);
-    assert.equal(result.maxFileSizeMB, 0.5);
-    assert.equal(result.webSocketRetryIntervalMs, 12);
-    for (const value of ["invalid", "2MiB", "-1", "Infinity", "1e100"]) {
+test("environment lists, booleans and CLI overrides", () => {
+    process.env.VAULTLINK_IGNORE_PATTERNS = '["private notes/**","**/*.tmp"]';
+    process.env.VAULTLINK_QUIET = "false";
+    const result = parseArgs(required);
+    assert.equal(result.quiet, false);
+    assert.deepEqual(result.ignorePattern, ["private notes/**", "**/*.tmp"]);
+    process.env.VAULTLINK_QUIET = "true";
+    assert.equal(parseArgs(required).quiet, true);
+    process.env.VAULTLINK_IGNORE_PATTERNS = "broken";
+    assert.throws(() => parseArgs(required), /JSON array/);
+    assert.deepEqual(
+        parseArgs([
+            ...required,
+            "--ignore-pattern",
+            "one",
+            "two",
+            "--ignore-pattern",
+            "three"
+        ]).ignorePattern,
+        ["one", "two", "three"]
+    );
+});
+
+test("numeric limits", () => {
+    assert.equal(
+        parseArgs([
+            ...required,
+            "--max-file-size-mb",
+            "50",
+            "--max-file-size-mb",
+            "0.5"
+        ]).maxFileSizeMb,
+        0.5
+    );
+    for (const value of ["-1", "Infinity", "1e100"])
         assert.throws(
             () => parseArgs([...required, "--max-file-size-mb", value]),
-            /--max-file-size-mb/
+            /max-file-size/
         );
-    }
-    for (const value of ["0", "-1", "0.5", "2147483648", "12ms"]) {
+    for (const value of ["0", "1.5", "2147483648", "12ms"])
         assert.throws(
             () =>
                 parseArgs([
@@ -267,7 +105,108 @@ test("parses repeated numeric options in decimal and rejects invalid limits", ()
                     "--websocket-retry-interval-ms",
                     value
                 ]),
-            /--websocket-retry-interval-ms/
+            /retry-interval/
+        );
+});
+
+function configFile(t: TestContext, contents: string): string {
+    const directory = mkdtempSync(join(tmpdir(), "vaultlink-config-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const file = join(directory, "client.yaml");
+    writeFileSync(file, contents);
+    return file;
+}
+
+const yamlSettings = `local_path: files
+remote_uri: http://127.0.0.1:3000
+vault_name: notes
+token: file-token
+health_port: 8374
+ignore_patterns: ['*.tmp', '**/.DS_Store']
+max_file_size_mb: 0.5
+websocket_retry_interval_ms: 1200
+log_level: warning
+quiet: true`;
+
+test("YAML config accepts all client settings and resolves paths beside the file", (t) => {
+    const file = configFile(t, yamlSettings);
+    const args = parseArgs(["node", "cli.js", "--config", file]);
+    assert.deepEqual(args, {
+        configPath: file,
+        localPath: join(dirname(file), "files"),
+        remoteUri: "http://127.0.0.1:3000",
+        vaultName: "notes",
+        token: "file-token",
+        healthPort: 8374,
+        ignorePattern: ["*.tmp", "**/.DS_Store"],
+        maxFileSizeMb: 0.5,
+        websocketRetryIntervalMs: 1200,
+        logLevel: LogLevel.WARNING,
+        quiet: true
+    });
+});
+
+test("flags override environment, environment overrides YAML, and override paths retain their base", (t) => {
+    const file = configFile(t, yamlSettings);
+    const env = {
+        VAULTLINK_CONFIG: file,
+        VAULTLINK_HEALTH_PORT: "8351",
+        VAULTLINK_TOKEN: "env-token",
+        VAULTLINK_MAX_FILE_SIZE_MB: "2"
+    };
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    t.after(() => {
+        for (const key of Object.keys(env)) {
+            if (saved[key] === undefined) delete process.env[key];
+            else process.env[key] = saved[key];
+        }
+    });
+    const args = parseArgs([
+        "node",
+        "cli.js",
+        "-l",
+        "cli-files",
+        "--max-file-size-mb",
+        "0",
+        "--ignore-pattern",
+        "*.log"
+    ]);
+    assert.equal(args.localPath, "cli-files");
+    assert.equal(args.healthPort, 8351);
+    assert.equal(args.token, "env-token");
+    assert.equal(args.maxFileSizeMb, 0);
+    assert.deepEqual(args.ignorePattern, ["*.log"]);
+    const override = configFile(t, "quiet: false\nignore_patterns: []");
+    const partial = parseArgs([...required, "--config", override]);
+    assert.equal(partial.token, "token");
+    assert.equal(partial.quiet, false);
+    assert.deepEqual(partial.ignorePattern, []);
+});
+
+test("config fails early for missing files, malformed YAML, unknown keys, and invalid values", (t) => {
+    const file = configFile(t, "");
+    assert.throws(
+        () => parseArgs([...required, "--config", file + ".missing"]),
+        /ENOENT/u
+    );
+    for (const [yaml, expected] of [
+        ["token: [private-token", /Invalid YAML/u],
+        ["vault_name: one\nvault_name: two", /Invalid YAML/u],
+        ["[not, a, mapping]", /mapping/u],
+        ["unknown: true", /Unknown option 'unknown'/u],
+        ["local_path: ' '", /local_path/u],
+        ["health_port: 65536", /health.port/u],
+        ["ignore_patterns: '*.tmp'", /ignore_patterns/u],
+        ["ignore_patterns: [true]", /ignore_patterns/u],
+        ["quiet: 'false'", /quiet/u],
+        ["max_file_size_mb: -2", /max-file-size-mb/u],
+        ["websocket_retry_interval_ms: 1.5", /websocket-retry-interval-ms/u]
+    ] as const) {
+        writeFileSync(file, yaml);
+        assert.throws(
+            () => parseArgs([...required, "--config", file]),
+            expected
         );
     }
 });

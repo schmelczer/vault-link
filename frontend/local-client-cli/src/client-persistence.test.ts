@@ -1,147 +1,171 @@
-import { DEFAULT_SETTINGS } from "sync-client";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import fs from "node:fs/promises";
+import * as fs from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
-import * as path from "node:path";
-import { ClientPersistence } from "./client-persistence";
-import type { StoredClient } from "sync-client";
+import { join } from "node:path";
+import { DEFAULT_SETTINGS, type StoredClient } from "sync-client";
+import { VaultState } from "./vault-state";
+import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
+import { ClientPersistence } from "../../sync-client/node/client-persistence";
 
-test("CLI persistence retains the whole record and reports unreadable metadata", async (t) => {
-    const directory = await fs.mkdtemp(
-        path.join(tmpdir(), "vaultlink-metadata-")
+async function fixture(t: TestContext) {
+    const base = await fs.mkdtemp(join(tmpdir(), "vaultlink-state-"));
+    t.after(() => fs.rm(base, { recursive: true, force: true }));
+    const root = join(base, "notes");
+    const dir = join(root, ".vaultlink");
+    await fs.mkdir(dir, { recursive: true });
+    const disk = new NodeFileSystemOperations(root);
+    const settings = { ...DEFAULT_SETTINGS, token: "private-test-credential" };
+    const open = () => VaultState.open(dir, settings, disk.verifyRoot);
+    return { root, dir, disk, settings, open };
+}
+
+test("one writer owns durable receipts and releases its lock on close", async (t) => {
+    const { dir, open, settings } = await fixture(t);
+    const state = open();
+    const sync = {
+        vaultKey: "v",
+        docs: { id: { path: "x" } },
+        remoteDocs: {},
+        inFlight: { id: { requestId: "r", path: "x", parentVersion: null } }
+    };
+    try {
+        assert.throws(open, /Another client owns/);
+        assert.deepEqual(await state.load(), { settings });
+        await state.save({ sync, settings });
+    } finally {
+        state.close();
+    }
+    const next = open();
+    try {
+        assert.deepEqual(
+            JSON.parse(JSON.stringify((await next.load()).sync)),
+            sync
+        );
+        await next.save({ sync: { vaultKey: "v", docs: {}, remoteDocs: {} } });
+    } finally {
+        next.close();
+    }
+    assert.equal(
+        (await fs.readFile(join(dir, "state.sqlite"))).includes(settings.token),
+        false
     );
-    t.after(async () => fs.rm(directory, { recursive: true, force: true }));
-    const file = path.join(directory, "state.json");
-    const store = new ClientPersistence(file, { token: "current-token" });
-    assert.deepEqual(await store.load(), {
-        settings: { token: "current-token" }
+    const last = open();
+    try {
+        assert.deepEqual(JSON.parse(JSON.stringify((await last.load()).sync)), {
+            vaultKey: "v",
+            docs: {},
+            remoteDocs: {}
+        });
+    } finally {
+        last.close();
+    }
+});
+
+test("a replaced vault cannot be scanned or receive a checkpoint", async (t) => {
+    const { root, disk, open } = await fixture(t);
+    const state = open();
+    try {
+        await fs.rename(root, root + "-original");
+        await fs.mkdir(root);
+        await assert.rejects(disk.listFilesRecursively(), /replaced/);
+        await assert.rejects(
+            state.save({ sync: { vaultKey: "v", docs: {}, remoteDocs: {} } }),
+            /replaced/
+        );
+        assert.deepEqual(await fs.readdir(root), []);
+    } finally {
+        state.close();
+    }
+});
+
+test("legacy or linked checkpoints stop startup without consuming their contents", async (t) => {
+    const { dir, open } = await fixture(t);
+    const old = join(dir, "sync-data.json");
+    const released = JSON.stringify({
+        documents: [
+            {
+                documentId: "one",
+                relativePath: "a.md",
+                parentVersionId: 3,
+                hash: "abc"
+            }
+        ],
+        lastSeenUpdateId: 3,
+        hasInitialSyncCompleted: true
     });
-    const record: StoredClient = {
-        settings: { token: "old-token", vaultName: "vault" },
-        sync: {
-            vaultKey: "vault",
-            headEventId: 12,
-            stateTag: "12:incarnation",
-            remoteDocs: {
-                doc1: {
-                    path: "note.md",
-                    version: 12,
-                    contentVersion: 7,
-                    contentSize: 3
-                }
-            },
-            docs: {
-                doc1: {
-                    path: "note.md",
-                    basePath: "note.md",
-                    baseVersion: 12,
-                    observedHash: "abc",
-                    baseContent: { version: 7, hash: "def" }
-                }
-            },
-            inFlight: {
-                doc1: {
-                    requestId: "retry",
-                    parentVersion: 12,
-                    path: "note.md",
-                    hash: "abc"
-                }
+    await fs.writeFile(old, released);
+    assert.throws(open, /Unsupported checkpoint/);
+    assert.equal(await fs.readFile(old, "utf8"), released);
+    await fs.unlink(old);
+    await fs.symlink(old, join(dir, "state.sqlite"));
+    assert.throws(open, /Unsupported metadata/);
+});
+
+test("JSON host persistence validates the file and preserves the last complete save", async (t) => {
+    const { dir } = await fixture(t);
+    const file = join(dir, "plugin.json");
+    const store = new ClientPersistence(file);
+    assert.equal(await store.load(), undefined);
+    const data: StoredClient = {
+        settings: { token: "host-managed" },
+        sync: { vaultKey: "v", docs: {}, remoteDocs: {} }
+    };
+    await store.save(data);
+    assert.deepEqual(await store.load(), data);
+    await fs.writeFile(file, "{");
+    await assert.rejects(store.load(), /plugin.json/);
+    await fs.unlink(file);
+    await fs.symlink(join(dir, "missing"), file);
+    await assert.rejects(store.load(), /metadata file/);
+    await assert.rejects(store.save(data), /metadata file/);
+});
+
+test("a failed receipt transaction rolls back its document and can be retried", async (t) => {
+    const { dir, open } = await fixture(t);
+    open().close();
+    const file = join(dir, "state.sqlite");
+    const db = new DatabaseSync(file);
+    db.exec(
+        "CREATE TRIGGER reject_receipt BEFORE INSERT ON state WHEN NEW.region='inFlight' BEGIN SELECT RAISE(ABORT, 'fault'); END"
+    );
+    db.close();
+    const sync = {
+        vaultKey: "v",
+        docs: { note: { path: "note" } },
+        remoteDocs: {},
+        inFlight: {
+            note: {
+                requestId: "same-request",
+                parentVersion: null,
+                path: "note"
             }
         }
     };
-    await store.save(record);
-    assert.deepEqual(await store.load(), {
-        ...record,
-        settings: { ...record.settings, token: "current-token" }
-    });
-    await fs.writeFile(file, "{truncated");
-    await assert.rejects(store.load(), SyntaxError);
-    await fs.rm(file);
-    await fs.mkdir(file);
-    await assert.rejects(store.load(), /EISDIR/);
-});
-
-for (const afterReplacement of [false, true]) {
-    test(`failed metadata save ${afterReplacement ? "after" : "before"} replacement leaves a complete record`, async (t) => {
-        const directory = await fs.mkdtemp(
-            path.join(tmpdir(), "vaultlink-save-")
+    const first = open();
+    try {
+        await assert.rejects(first.save({ sync }), /fault/);
+    } finally {
+        first.close();
+    }
+    const repair = new DatabaseSync(file);
+    assert.equal(repair.prepare("SELECT count(*) AS n FROM state").get()?.n, 0);
+    repair.exec("DROP TRIGGER reject_receipt");
+    repair.close();
+    const retry = open();
+    try {
+        await retry.save({ sync });
+    } finally {
+        retry.close();
+    }
+    const final = open();
+    try {
+        assert.equal(
+            (await final.load()).sync?.inFlight?.note?.requestId,
+            "same-request"
         );
-        t.after(async () => fs.rm(directory, { recursive: true, force: true }));
-        const store = new ClientPersistence(
-            path.join(directory, "state.json"),
-            {}
-        );
-        const old: StoredClient = {
-            sync: {
-                vaultKey: "v",
-                headEventId: 1,
-                stateTag: "1:old",
-                remoteDocs: {},
-                docs: {}
-            }
-        };
-        const next: StoredClient = {
-            sync: {
-                vaultKey: "v",
-                headEventId: 1,
-                stateTag: "1:old",
-                remoteDocs: {},
-                docs: {
-                    doc1: { path: "note.md", observedHash: "abc" }
-                }
-            }
-        };
-        await store.save(old);
-        const { rename } = fs;
-        t.mock.method(
-            fs,
-            "rename",
-            async (...args: Parameters<typeof fs.rename>) => {
-                if (afterReplacement) await rename(...args);
-                throw new Error("interrupted replacement");
-            }
-        );
-        await assert.rejects(store.save(next), /interrupted replacement/);
-        assert.deepEqual(await store.load(), {
-            ...(afterReplacement ? next : old),
-            settings: {}
-        });
-        assert.deepEqual(await fs.readdir(directory), ["state.json"]);
-    });
-}
-
-test("CLI upgrades the legacy checkpoint and keeps runtime credentials out of data.json", async (t) => {
-    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-upgrade-"));
-    t.after(async () => fs.rm(root, { recursive: true, force: true }));
-    const sync = {
-        vaultKey: "vault",
-        stateTag: "checkpoint",
-        headEventId: 7,
-        remoteDocs: {},
-        docs: {}
-    };
-    await fs.writeFile(
-        path.join(root, "sync-data.json"),
-        JSON.stringify({ settings: { token: "old" }, sync })
-    );
-    const settings = { ...DEFAULT_SETTINGS, token: "runtime-token" };
-    const disk = await ClientPersistence.openCli(root, settings);
-    assert.deepEqual(await disk.load(), { settings, sync });
-    assert.deepEqual(await fs.readdir(root), ["data.json"]);
-    const state = path.join(root, "data.json");
-    assert.deepEqual(JSON.parse(await fs.readFile(state, "utf8")), {
-        settings: {},
-        sync
-    });
-    await disk.save({ sync, settings });
-    assert.equal(
-        JSON.parse(await fs.readFile(state, "utf8")).settings.token,
-        undefined
-    );
-    assert.equal(
-        (await (await ClientPersistence.openCli(root, settings)).load()).sync
-            ?.headEventId,
-        7
-    );
+    } finally {
+        final.close();
+    }
 });

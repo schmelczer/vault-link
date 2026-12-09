@@ -1,0 +1,224 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { WebSocketServer } from "ws";
+
+const executable = path.resolve(__dirname, "../dist/cli.js");
+
+async function until(
+    check: () => boolean | Promise<boolean>,
+    diagnostics: () => string
+): Promise<void> {
+    const deadline = Date.now() + 10_000;
+    while (!(await check())) {
+        if (Date.now() > deadline) assert.fail(diagnostics());
+        await delay(40);
+    }
+}
+
+test("built CLI retries, watches, reports live health, protects missing mounts and releases its writer lock", async (t) => {
+    const base = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-cli-"));
+    const root = path.join(base, "notes");
+    await fs.mkdir(root);
+    const configPath = path.join(root, "private[config].yaml");
+    await fs.writeFile(configPath, "token: test\n");
+    const healthReservation = createServer();
+    healthReservation.listen(0, "127.0.0.1");
+    await once(healthReservation, "listening");
+    const health = (healthReservation.address() as AddressInfo).port;
+    await new Promise<void>((resolve) =>
+        healthReservation.close(() => resolve())
+    );
+    let online = false;
+    let configs = 0;
+    let head = 0;
+    const docs = new Map<
+        string,
+        {
+            documentId: string;
+            path: string;
+            version: number;
+            contentVersion: number;
+            contentSize: number;
+        }
+    >();
+    const deletes: string[] = [];
+    const server = createServer(async (req, res) => {
+        const send = (value: object) =>
+            res
+                .writeHead(200, { "content-type": "application/json" })
+                .end(JSON.stringify(value));
+        if (req.headers.authorization !== "Bearer test") {
+            res.writeHead(401).end();
+            return;
+        }
+        if (req.url?.endsWith("/config")) {
+            configs++;
+            if (!online) {
+                res.writeHead(503).end();
+                return;
+            }
+            send({
+                serverVersion: "test",
+                supportedApiVersion: 5,
+                isAuthenticated: true,
+                mergeableFileExtensions: ["md"]
+            });
+        } else if (req.url?.includes("/vault-snapshot")) {
+            send({
+                headEventId: head,
+                stateTag: head + ":test",
+                documents: [...docs.values()]
+            });
+        } else if (req.method === "PUT") {
+            let text = "";
+            for await (const chunk of req) text += chunk;
+            const body = JSON.parse(text);
+            const id = req.url!.split("/").pop()!;
+            head++;
+            if (body.path === null) {
+                deletes.push(id);
+                docs.delete(id);
+                send({
+                    type: "Deleted",
+                    documentId: id,
+                    vaultUpdateId: head,
+                    stateTag: head + ":test"
+                });
+            } else {
+                const document = {
+                    documentId: id,
+                    path: body.path,
+                    version: head,
+                    contentVersion: head,
+                    contentSize: 1,
+                    updatedDate: new Date().toISOString(),
+                    userId: "user",
+                    deviceId: "test"
+                };
+                docs.set(id, document);
+                send({ type: "Accepted", document, stateTag: head + ":test" });
+            }
+        } else res.writeHead(404).end();
+    });
+    const sockets = new WebSocketServer({ server });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const remote = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    const env = Object.fromEntries(
+        Object.entries(process.env).filter(
+            ([key]) => !key.startsWith("VAULTLINK_")
+        )
+    );
+    Object.assign(env, {
+        VAULTLINK_HEALTH_PORT: String(health),
+        VAULTLINK_CONFIG: configPath
+    });
+    const args = [
+        executable,
+        "-l",
+        root,
+        "-r",
+        remote,
+        "-v",
+        "Notes",
+        "--log-level",
+        "DEBUG"
+    ];
+    const start = () =>
+        spawn(process.execPath, args, {
+            env,
+            stdio: ["ignore", "pipe", "pipe"]
+        });
+    const child = start();
+    const exited = once(child, "exit");
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null)
+            child.kill("SIGKILL");
+        await exited;
+        for (const socket of sockets.clients) socket.terminate();
+        sockets.close();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await fs.rm(base, { recursive: true, force: true });
+    });
+    const status = async () =>
+        (await fetch("http://127.0.0.1:" + health + "/health")).status;
+    const diagnostic = () => output;
+    await until(() => configs > 0, diagnostic);
+    assert.equal(await status(), 503);
+    const competing = spawnSync(process.execPath, args, {
+        env,
+        encoding: "utf8",
+        timeout: 3000
+    });
+    assert.match(competing.stderr, /Another client owns/);
+    online = true;
+    await until(async () => (await status()) === 200, diagnostic);
+    const probe = spawnSync(process.execPath, [executable, "healthcheck"], {
+        env,
+        encoding: "utf8"
+    });
+    assert.equal(probe.status, 0, probe.stderr);
+    const nested = path.join(root, "project", ".GIT");
+    await fs.mkdir(nested, { recursive: true });
+    await fs.writeFile(path.join(nested, "config"), "private");
+    await fs.writeFile(path.join(root, "note.md"), "x");
+    await until(
+        () => [...docs.values()].some((doc) => doc.path === "note.md"),
+        diagnostic
+    );
+    await fs.unlink(path.join(root, "note.md"));
+    await fs.symlink(path.join(base, "outside"), path.join(root, "note.md"));
+    await fs.writeFile(path.join(root, "other.md"), "y");
+    await until(
+        () => [...docs.values()].some((doc) => doc.path === "other.md"),
+        diagnostic
+    );
+    assert.equal(docs.size, 2);
+    assert.deepEqual(deletes, []);
+    await fs.rename(root, root + "-saved");
+    await fs.mkdir(root);
+    for (const socket of sockets.clients)
+        socket.send(
+            JSON.stringify({ type: "vaultChanged", headEventId: head + 1 })
+        );
+    await until(
+        async () => (await status()) === 503 && output.includes("replaced"),
+        diagnostic
+    );
+    assert.deepEqual(deletes, []);
+    assert.deepEqual(await fs.readdir(root), []);
+    child.kill("SIGTERM");
+    assert.deepEqual(await exited, [0, null]);
+    await fs.rmdir(root);
+    await fs.rename(root + "-saved", root);
+    const restarted = start();
+    const ended = once(restarted, "exit");
+    restarted.stderr.on("data", (chunk) => (output += chunk));
+    try {
+        await until(async () => {
+            try {
+                return (await status()) === 200;
+            } catch {
+                return false;
+            }
+        }, diagnostic);
+        restarted.kill("SIGINT");
+        assert.deepEqual(await ended, [0, null]);
+    } finally {
+        if (restarted.exitCode === null && restarted.signalCode === null)
+            restarted.kill("SIGKILL");
+        await ended;
+    }
+});

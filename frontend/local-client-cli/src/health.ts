@@ -1,0 +1,46 @@
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { healthPort } from "./config";
+
+// A live response also verifies that the daemon's event loop is making progress.
+export async function serveHealth(
+    port: number,
+    status: () => string
+): Promise<() => Promise<void>> {
+    const server = createServer((request, response) => {
+        if (request.method !== "GET" || request.url !== "/health") {
+            response.writeHead(404).end();
+            return;
+        }
+        const message = status();
+        response
+            .writeHead(message === "healthy" ? 200 : 503, {
+                "content-type": "text/plain",
+                "cache-control": "no-store"
+            })
+            .end(message);
+    });
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+    return async () => {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+    };
+}
+
+export async function checkHealth(configPort?: number): Promise<void> {
+    const port = healthPort(configPort);
+    if (port === undefined)
+        throw Error(
+            "Set health_port in the YAML config or VAULTLINK_HEALTH_PORT to enable the health probe"
+        );
+    const result = await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: AbortSignal.timeout(4000)
+    });
+    const message = await result.text();
+    if (!result.ok || message !== "healthy")
+        throw Error(`Unhealthy: ${message}`);
+    console.log(message);
+}

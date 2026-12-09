@@ -1,214 +1,163 @@
-import * as path from "path";
-import { randomUUID } from "node:crypto";
-import { HEALTH_CHECK_INTERVAL_MS } from "./health-interval";
-import * as fs from "fs/promises";
-import * as fsSync from "fs";
-import type { NetworkConnectionStatus, Logger } from "sync-client";
+import { mkdir, realpath } from "node:fs/promises";
+import * as path from "node:path";
+import { Command, CommanderError, Option } from "commander";
 import {
-    SyncClient,
+    AuthenticationError,
     DEFAULT_SETTINGS,
-    LogLevel,
-    LogLine,
-    type SyncSettings
+    Logger,
+    PermanentSyncError,
+    ServerVersionMismatchError,
+    SyncAttemptStatus,
+    SyncClient
 } from "sync-client";
+import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
+import { loadClientConfig } from "./config";
 import { parseArgs } from "./args";
-import { NodeFileSystemOperations, VAULTLINK_DIR } from "./node-filesystem";
-import { FileWatcher } from "./file-watcher";
-import { ClientPersistence } from "./client-persistence";
-import { formatLogLine } from "./logger-formatter";
+import { checkHealth, serveHealth } from "./health";
+import { watchVault } from "./file-watcher";
+import { printLog } from "./logger-formatter";
 import packageJson from "../package.json";
 
-function writeHealthStatus(
-    logger: Logger,
-    filePath: string,
-    connectionStatus: NetworkConnectionStatus
-): void {
-    const temporary = `${filePath}.${randomUUID()}.tmp`;
-    try {
-        fsSync.writeFileSync(temporary, JSON.stringify(connectionStatus), {
-            flag: "wx",
-            mode: 0o600
-        });
-        try {
-            fsSync.renameSync(temporary, filePath);
-        } finally {
-            fsSync.rmSync(temporary, { force: true });
-        }
-    } catch (error) {
-        logger.error(
-            `Failed to write health status to ${filePath}: ${error instanceof Error ? error.message : String(error)}`
+async function run(): Promise<void> {
+    if (process.argv[2] === "healthcheck") {
+        const { config } = new Command()
+            .name("vaultlink healthcheck")
+            .exitOverride()
+            .addOption(
+                new Option("--config <file>", "YAML configuration file").env(
+                    "VAULTLINK_CONFIG"
+                )
+            )
+            .parse(process.argv.slice(3), { from: "user" })
+            .opts<{ config?: string }>();
+        return checkHealth(
+            config === undefined
+                ? undefined
+                : loadClientConfig(config).healthPort
         );
     }
-}
-
-const LOG_LEVEL_ORDER = {
-    [LogLevel.DEBUG]: 0,
-    [LogLevel.INFO]: 1,
-    [LogLevel.WARNING]: 2,
-    [LogLevel.ERROR]: 3
-};
-
-function createLogHandler(minLevel: LogLevel): (logLine: LogLine) => void {
-    return (logLine: LogLine): void => {
-        if (LOG_LEVEL_ORDER[logLine.level] >= LOG_LEVEL_ORDER[minLevel]) {
-            console.log(formatLogLine(logLine));
-        }
-    };
-}
-
-async function main(): Promise<void> {
     const args = parseArgs(process.argv);
-    const absolutePath = path.resolve(args.localPath);
-
-    const logHandler = createLogHandler(args.logLevel);
-    // Boot-time messages are emitted directly through logHandler before the
-    // SyncClient (and its Logger) exist; afterwards every log line flows
-    // through client.logger.
-    const emitBoot = (level: LogLevel, message: string): void => {
-        logHandler(new LogLine(level, message));
-    };
-
-    if (!fsSync.existsSync(absolutePath)) {
-        fsSync.mkdirSync(absolutePath, { recursive: true });
-    }
-
-    try {
-        const stats = await fs.stat(absolutePath);
-        if (!stats.isDirectory()) {
-            emitBoot(LogLevel.ERROR, `${absolutePath} is not a directory`);
-            process.exit(1);
-        }
-    } catch (error) {
-        emitBoot(
-            LogLevel.ERROR,
-            `Cannot access directory ${absolutePath}: ${error instanceof Error ? error.message : String(error)}`
+    const port = args.healthPort;
+    const root = path.resolve(args.localPath);
+    const logger = new Logger(0, args.logLevel);
+    logger.onLogEmitted.add(printLog);
+    if (!args.quiet)
+        logger.info(
+            `VaultLink ${packageJson.version}: ${root} ↔ ${args.remoteUri} (${args.vaultName})`
         );
-        process.exit(1);
-    }
-
-    if (!args.quiet) {
-        emitBoot(LogLevel.INFO, `VaultLink Local CLI v${packageJson.version}`);
-        emitBoot(LogLevel.INFO, `Local path: ${absolutePath}`);
-        emitBoot(LogLevel.INFO, `Remote URI: ${args.remoteUri}`);
-        emitBoot(LogLevel.INFO, `Vault name: ${args.vaultName}`);
-    }
-
-    const dataDir = path.join(absolutePath, VAULTLINK_DIR);
-    const fileSystem = new NodeFileSystemOperations(absolutePath);
-    await fileSystem.createDirectory(VAULTLINK_DIR);
-
-    const ignorePatterns = [
-        ...(args.ignorePatterns ?? []),
-        ".obsidian/**",
-        ".git/**"
-    ];
-
-    const settings: SyncSettings = {
+    await mkdir(root, { recursive: true });
+    const disk = new NodeFileSystemOperations(root, {
+        unsupported: (name) => logger.warn(`Skipping unsupported file: ${name}`)
+    });
+    await disk.createDirectory(".vaultlink");
+    const settings = {
         ...DEFAULT_SETTINGS,
+        vaultName: args.vaultName,
         remoteUri: args.remoteUri,
         token: args.token,
-        vaultName: args.vaultName,
-        maxFileSizeMB: args.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB,
-        ignorePatterns,
-        webSocketRetryIntervalMs:
-            args.webSocketRetryIntervalMs ??
-            DEFAULT_SETTINGS.webSocketRetryIntervalMs,
-        isSyncEnabled: true
+        isSyncEnabled: true,
+        maxFileSizeMB: args.maxFileSizeMb,
+        webSocketRetryIntervalMs: args.websocketRetryIntervalMs,
+        syncIntervalMs: 60_000,
+        ignorePatterns: [
+            ...args.ignorePattern,
+            "**/.[gG][iI][tT]/**",
+            "**/.[oO][bB][sS][iI][dD][iI][aA][nN]/**",
+            "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**"
+        ]
     };
-
-    const client = await SyncClient.create({
-        fs: fileSystem,
-        persistence: await ClientPersistence.openCli(dataDir, settings)
+    const { VaultState } = await import(
+        /* webpackMode: "eager" */ "./vault-state"
+    );
+    const config =
+        args.configPath &&
+        path.relative(await realpath(root), await realpath(args.configPath));
+    const vaultConfig =
+        config &&
+        !path.isAbsolute(config) &&
+        config !== ".." &&
+        !config.startsWith(".." + path.sep)
+            ? config.split(path.sep).join("/")
+            : undefined;
+    const state = VaultState.open(
+        path.join(root, ".vaultlink"),
+        settings,
+        disk.verifyRoot,
+        vaultConfig
+    );
+    const cleanup = new AsyncDisposableStack();
+    cleanup.defer(() => state.close());
+    const stopped = Promise.withResolvers<void>();
+    const stop = () => stopped.resolve();
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+    cleanup.defer(() => {
+        process.off("SIGINT", stop);
+        process.off("SIGTERM", stop);
     });
-
-    if (args.health !== undefined) {
-        const healthFile = args.health;
-        const writeHealth = (): void => {
-            void client.checkConnection().then((status) => {
-                writeHealthStatus(client.logger, healthFile, status);
-            });
-        };
-        writeHealth();
-        const healthInterval = setInterval(
-            writeHealth,
-            HEALTH_CHECK_INTERVAL_MS
-        );
-        const clearHealthInterval = (): void => {
-            clearInterval(healthInterval);
-        };
-        process.on("SIGINT", clearHealthInterval);
-        process.on("SIGTERM", clearHealthInterval);
-        process.on("exit", clearHealthInterval);
-    }
-
-    client.logger.onLogEmitted.add(logHandler);
-    client.logger.info("Starting sync client");
-
-    const fileWatcher = new FileWatcher(absolutePath, client, ignorePatterns);
-
-    client.onWebSocketStatusChanged.add(() => {
-        const isConnected = client.isWebSocketConnected;
-        client.logger.info(
-            `WebSocket status changed: ${isConnected ? "connected" : "disconnected"}`
-        );
-    });
-
-    client.onSyncAttemptStatusChanged.add((status) => {
-        client.logger.info(`Sync status: ${status}`);
-    });
-
-    let isShuttingDown = false;
-    const gracefulShutdown = async (signal: string): Promise<void> => {
-        if (isShuttingDown) {
-            return;
-        }
-        isShuttingDown = true;
-
-        client.logger.info(`${signal} received, shutting down gracefully`);
-
-        fileWatcher.stop();
-        await client.destroy();
-
-        client.logger.info("Shutdown complete");
-        process.exit(0);
-    };
-
-    process.on("SIGINT", () => {
-        void gracefulShutdown("SIGINT");
-    });
-    process.on("SIGTERM", () => {
-        void gracefulShutdown("SIGTERM");
-    });
-
     try {
-        const connectionStatus = await client.checkConnection();
-        if (!connectionStatus.isSuccessful) {
-            client.logger.error(
-                `Cannot connect to server: ${connectionStatus.serverMessage}`
-            );
-            process.exit(1);
-        }
-
-        if (!args.quiet) {
-            client.logger.info("Server connection successful");
-        }
-
-        await fileWatcher.start();
-        await client.start();
-    } catch (error) {
-        client.logger.error(
-            `Fatal error: ${error instanceof Error ? error.message : String(error)}`
+        const client = await SyncClient.create({
+            fs: disk,
+            persistence: state,
+            logger,
+            historyLimit: 0
+        });
+        cleanup.defer(() => client.destroy());
+        let watching = false;
+        let lastSuccess: number | undefined;
+        const status = (): string => {
+            if (!watching) return "watcher unavailable";
+            if (!client.isWebSocketConnected) return "server disconnected";
+            try {
+                state.verifyLocation();
+            } catch {
+                return "vault unavailable";
+            }
+            if (lastSuccess === undefined)
+                return "awaiting successful reconciliation";
+            if (
+                performance.now() - lastSuccess >
+                2 * settings.syncIntervalMs + settings.requestTimeoutMs
+            )
+                return "last successful reconciliation is overdue";
+            return "healthy";
+        };
+        client.onSyncAttemptStatusChanged.add((current) => {
+            if (current === SyncAttemptStatus.IDLE)
+                lastSuccess = performance.now();
+            if (current === SyncAttemptStatus.FAILED) lastSuccess = undefined;
+            logger.debug(`Sync status: ${current}`);
+        });
+        client.onWebSocketStatusChanged.add(() => {
+            lastSuccess = undefined;
+        });
+        if (port !== undefined) cleanup.defer(await serveHealth(port, status));
+        cleanup.defer(
+            watchVault(root, client, settings.ignorePatterns, (ready) => {
+                watching = ready;
+                lastSuccess = undefined;
+            })
         );
-
-        fileWatcher.stop();
-        await client.destroy();
-        process.exit(1);
+        void client.start().catch((error: unknown) => {
+            if (
+                error instanceof AuthenticationError ||
+                error instanceof ServerVersionMismatchError ||
+                error instanceof PermanentSyncError
+            )
+                stopped.reject(error);
+            // The sync engine schedules retries for transient failures.
+        });
+        await stopped.promise;
+    } finally {
+        await cleanup.disposeAsync();
     }
 }
 
-main().catch((error: unknown) => {
-    console.error(
-        `Unexpected error: ${error instanceof Error ? error.message : String(error)}`
-    );
-    process.exit(1);
+void run().catch((error: unknown) => {
+    if (error instanceof CommanderError) {
+        process.exitCode = error.exitCode;
+        return;
+    }
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
 });
