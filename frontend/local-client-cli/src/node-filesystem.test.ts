@@ -285,3 +285,75 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
     );
     await assert.rejects(disk.listFilesRecursively(), /inaccessible/);
 });
+
+test("interrupted moves preserve independent edits to source and destination at each native boundary", async (t) => {
+    const ticket = "11111111-2222-4333-8444-555555555555";
+    for (const boundary of ["move-staged", "copied", "unlinked"]) {
+        for (const edit of ["none", "source", "destination", "both"]) {
+            await t.test(boundary + " with " + edit, async (row) => {
+                const root = await fs.mkdtemp(
+                    path.join(os.tmpdir(), "vaultlink-move-")
+                );
+                row.after(() => fs.rm(root, { recursive: true, force: true }));
+                const source = path.join(root, "source.md");
+                const destination = path.join(root, "target.md");
+                await fs.writeFile(source, "original");
+                const interrupted = new NodeFileSystemOperations(root, {
+                    checkpoint(label) {
+                        if (
+                            label ===
+                            "native:" + boundary + ":source.md->target.md"
+                        ) {
+                            throw Error("interrupted");
+                        }
+                    }
+                });
+                await assert.rejects(
+                    interrupted.recoverableRename(
+                        "source.md",
+                        "target.md",
+                        ticket,
+                        false
+                    ),
+                    /interrupted/
+                );
+                const editedSource = edit === "source" || edit === "both";
+                const editedDestination =
+                    edit === "destination" || edit === "both";
+                if (editedSource) await fs.writeFile(source, "edited source");
+                if (editedDestination) {
+                    const replacement = path.join(root, "replacement");
+                    await fs.writeFile(replacement, "edited destination");
+                    await fs.rename(replacement, destination);
+                }
+                const restarted = new NodeFileSystemOperations(root);
+                const published = await restarted.recoverableRename(
+                    "source.md",
+                    "target.md",
+                    ticket,
+                    true
+                );
+                assert.equal(
+                    published,
+                    boundary !== "move-staged" && !editedDestination
+                );
+                const expected = new Map<string, string>();
+                if (published) expected.set("target.md", "original");
+                else expected.set("source.md", "original");
+                if (editedSource) expected.set("source.md", "edited source");
+                if (editedDestination)
+                    expected.set("target.md", "edited destination");
+                assert.deepEqual(
+                    (await fs.readdir(root)).sort(),
+                    [...expected.keys()].sort()
+                );
+                for (const [file, bytes] of expected) {
+                    assert.equal(
+                        await fs.readFile(path.join(root, file), "utf8"),
+                        bytes
+                    );
+                }
+            });
+        }
+    }
+});

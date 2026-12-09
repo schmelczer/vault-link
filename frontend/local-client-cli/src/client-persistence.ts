@@ -86,6 +86,15 @@ export class ClientPersistence implements MetadataPersistenceProvider {
                 await handle.close();
             }
             await fs.rename(temporary, this.file);
+            // Subsequent file moves rely on this journal entry surviving a reboot.
+            if (process.platform !== "win32") {
+                const directory = await fs.open(path.dirname(this.file), "r");
+                try {
+                    await directory.sync();
+                } finally {
+                    await directory.close();
+                }
+            }
         } finally {
             await fs.rm(temporary, { force: true });
         }

@@ -1,4 +1,5 @@
 import equal from "fast-deep-equal";
+import { v4 as uuid } from "uuid";
 import { posix } from "path";
 import { reconcile } from "reconcile-text";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
@@ -9,7 +10,7 @@ import type {
     RelativePath,
     SyncState
 } from "../persistence/store";
-import { decodeText, type HashedSnapshot } from "../utils/content-utils";
+import { decodeText, hash, type HashedSnapshot } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 import { pathsConflict } from "../utils/portable-path";
 import {
@@ -24,6 +25,7 @@ export interface PlannedContentWrite {
     expected?: HashedSnapshot;
     replacement: HashedSnapshot;
     mergeableText?: boolean;
+    preserveLocal?: boolean;
 }
 
 export type PrepareContentWrite = (
@@ -34,6 +36,36 @@ interface PendingMove {
     id: DocumentId;
     from: RelativePath;
     to: RelativePath;
+}
+
+// Commit the identity at each completed move, including temporary parking paths.
+// A restart must resolve a partial adapter operation before enumerating the disk.
+export async function finishFileMove(
+    fs: FileSystemOperations,
+    store: ClientStore,
+    recovering: boolean
+): Promise<boolean> {
+    const move = store.state.pendingMove;
+    if (!move) return true;
+    if (!fs.recoverableRename)
+        throw Error(
+            "The adapter that started this file move is required for recovery"
+        );
+    const published = await fs.recoverableRename(
+        move.from,
+        move.to,
+        move.ticket,
+        recovering
+    );
+    const next = store.cloneSync();
+    const doc = next.docs[move.id];
+    if (published && doc) {
+        doc.path = move.to;
+        delete doc.fingerprint;
+    }
+    delete next.pendingMove;
+    await store.commitSync(next);
+    return published;
 }
 
 /**
@@ -109,6 +141,17 @@ export async function applyFilePlan(
                 continue;
             }
 
+            if (write.preserveLocal && write.expected) {
+                // Give the unsent file its own durable identity before changing
+                // disk. On the next pass ordinary path reconciliation parks it
+                // at a conflict sibling and downloads the accepted version.
+                const fork = store.cloneSync();
+                fork.docs[uuid()] = { path, observedHash: write.expected.hash };
+                delete fork.docs[id];
+                await store.commitSync(fork);
+                throw new LocalChangesDuringReconciliation(path);
+            }
+
             const base = doc.baseContent;
             if (
                 write.expected &&
@@ -170,12 +213,39 @@ export async function applyFilePlan(
                 continue;
             }
 
-            await fs.deleteFile(from);
+            const live = await fs.read(from);
+            if (
+                !live ||
+                (await hash(live.content)) !== currentDoc.observedHash
+            ) {
+                throw new LocalChangesDuringReconciliation(from);
+            }
+            if (fs.deleteIfUnchanged)
+                await fs.deleteIfUnchanged(from, live.content);
+            else await fs.deleteFile(from);
             touched.add(from);
             await removeEmptyParents(fs, from);
         }
 
         // Phase 3: Execute cycle-safe renames.
+        const moveFile = async (
+            move: PendingMove,
+            to: RelativePath
+        ): Promise<void> => {
+            if (!fs.recoverableRename) return fs.rename(move.from, to);
+            const next = store.cloneSync();
+            next.pendingMove = {
+                id: move.id,
+                from: move.from,
+                to,
+                ticket: uuid()
+            };
+            await store.commitSync(next);
+            if (!(await finishFileMove(fs, store, false))) {
+                throw new LocalChangesDuringReconciliation(move.from);
+            }
+        };
+
         const parkSource = async (move: PendingMove): Promise<void> => {
             const temp = await allocateFreePath(
                 fs,
@@ -183,7 +253,7 @@ export async function applyFilePlan(
                 move.id,
                 posix.basename(move.from)
             );
-            await fs.rename(move.from, temp);
+            await moveFile(move, temp);
             touched.add(move.from);
             touched.add(temp);
             await removeEmptyParents(fs, move.from);
@@ -239,7 +309,7 @@ export async function applyFilePlan(
 
             await createParentDirectory(fs, destination);
             delete doc.fingerprint;
-            await fs.rename(ready.from, destination);
+            await moveFile(ready, destination);
             touched.add(ready.from);
             touched.add(destination);
             await removeEmptyParents(fs, ready.from);
@@ -283,6 +353,13 @@ export async function applyFilePlan(
                 id,
                 doc.path
             );
+            // A crash can make the downloaded bytes visible before the final
+            // metadata commit. Reserve their identity before publishing them.
+            if (store.state.docs[id]?.path !== destination) {
+                const reserved = store.cloneSync();
+                (reserved.docs[id] ??= {}).path = destination;
+                await store.commitSync(reserved);
+            }
             await createParentDirectory(fs, destination);
             await writePlannedContent(fs, destination, write);
             touched.add(destination);
@@ -332,6 +409,12 @@ async function writePlannedContent(
         return;
     }
 
+    if (fs.writeIfUnchanged) {
+        await fs.writeIfUnchanged(path, expected?.content, {
+            content: replacement.content
+        });
+        return;
+    }
     const current = await fs.read(path);
     if (
         current?.content.length !== expected?.content.length ||

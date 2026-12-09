@@ -101,6 +101,12 @@ export interface SyncState {
     remoteDocs: Record<DocumentId, RemoteDocMeta>;
     docs: Record<DocumentId, DocState>;
     inFlight?: Record<DocumentId, InFlightDoc>;
+    pendingMove?: {
+        id: DocumentId;
+        from: RelativePath;
+        to: RelativePath;
+        ticket: string;
+    };
 }
 
 export interface StoredClient {
@@ -275,7 +281,9 @@ export class ClientStore {
                 (doc) => doc.version > head
             ) ||
                 Object.values(initial.docs).some(
-                    (doc) => (doc.baseVersion ?? 0) > head || (doc.pendingMerge?.baseVersion ?? 0) > head
+                    (doc) =>
+                        (doc.baseVersion ?? 0) > head ||
+                        (doc.pendingMerge?.baseVersion ?? 0) > head
                 ))
         ) {
             delete initial.stateTag;

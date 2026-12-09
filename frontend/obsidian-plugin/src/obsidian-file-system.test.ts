@@ -336,3 +336,36 @@ test("mobile scans propagate storage errors and snapshots reject read races", as
     });
     await assert.rejects(adapter.listFilesRecursively(), /storage unavailable/);
 });
+
+test("a guarded replacement observes typing during the editor lookup", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-guard-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const disk = new NodeFileSystemOperations(root);
+    await disk.write("note.md", { content: bytes("base") });
+    let value = "base";
+    const editor = {
+        getValue: () => value,
+        setValue: (next: string) => {
+            value = next;
+        },
+        listSelections: () => []
+    } as unknown as Editor;
+    const adapter = new ObsidianFileSystemOperations(disk, () => ({
+        editor,
+        save: async () => disk.write("note.md", { content: bytes(value) }),
+        rename: async () => {}
+    }));
+    const stat = disk.stat.bind(disk);
+    t.mock.method(disk, "stat", async (file: string) => {
+        value = "typed during lookup";
+        return stat(file);
+    });
+    await assert.rejects(
+        adapter.writeIfUnchanged("note.md", bytes("base"), {
+            content: bytes("peer edit")
+        }),
+        (error: Error) => error.message === "note.md"
+    );
+    assert.equal(value, "typed during lookup");
+    assert.equal(text((await disk.read("note.md"))!.content), "base");
+});
