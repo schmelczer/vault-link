@@ -71,6 +71,7 @@ export interface DocState {
     // Adapter-provided stat fingerprint captured before reading `observedHash`,
     // allowing subsequent scans and cold restarts to skip re-reading unchanged files.
     fingerprint?: string;
+    localId?: string;
 
     // Last incorporated or acknowledged server content version and SHA-256 hash.
     baseContent?: ContentBase;
@@ -119,7 +120,11 @@ export interface MetadataPersistenceProvider {
     // Also protect metadata in a host-specific installation directory.
     readonly vaultRelativePath?: RelativePath;
     load: () => Promise<StoredClient | undefined>;
-    save: (data: StoredClient) => Promise<void>;
+    // Upload commits can name the only document IDs whose rows changed.
+    save: (
+        data: StoredClient,
+        changedIds?: ReadonlySet<DocumentId>
+    ) => Promise<void>;
 }
 
 export function resolveSettings(
@@ -137,7 +142,7 @@ export function getVaultKey(
     const resolved = { ...DEFAULT_SETTINGS, ...settings };
     return JSON.stringify([
         resolved.remoteUri.replace(/\/$/u, ""),
-        resolved.vaultName
+        resolved.vaultName.trim().toLowerCase()
     ]);
 }
 
@@ -225,9 +230,14 @@ export function isSyncStateEmpty(state: Readonly<SyncState>): boolean {
     );
 }
 
-export function pruneDeadDocuments(state: SyncState): void {
-    for (const [id, doc] of Object.entries(state.docs)) {
+export function pruneDeadDocuments(
+    state: SyncState,
+    ids: Iterable<DocumentId> = Object.keys(state.docs)
+): void {
+    for (const id of ids) {
+        const doc = state.docs[id];
         if (
+            doc &&
             doc.path === undefined &&
             doc.basePath === undefined &&
             state.remoteDocs[id] === undefined &&
@@ -405,8 +415,13 @@ export class ClientStore {
         });
     }
 
-    public async commitSync(next: SyncState): Promise<void> {
-        const snapshot = structuredClone(next);
+    public async commitSync(
+        next: SyncState,
+        changedIds?: ReadonlySet<DocumentId>
+    ): Promise<void> {
+        const snapshot = changedIds
+            ? this.snapshotChanges(next, changedIds)
+            : structuredClone(next);
         await this.lock.withLock(async () => {
             if (
                 snapshot.inFlight !== undefined &&
@@ -415,12 +430,44 @@ export class ClientStore {
                 delete snapshot.inFlight;
             }
 
-            pruneDeadDocuments(snapshot);
-            await this.persistence.save({
-                settings: this.currentSettings,
-                sync: snapshot
-            });
+            pruneDeadDocuments(snapshot, changedIds);
+            await this.persistence.save(
+                {
+                    settings: this.currentSettings,
+                    sync: snapshot
+                },
+                changedIds
+            );
             this.syncState = snapshot;
         });
+    }
+
+    private snapshotChanges(
+        next: SyncState,
+        ids: ReadonlySet<DocumentId>
+    ): SyncState {
+        // Reuse the immutable, previously committed entries. The upload draft remains
+        // independently mutable while a persistence provider retains its snapshot.
+        const { docs, remoteDocs, inFlight, ...header } = next;
+        function updated<T>(
+            previous: Record<string, T>,
+            draft: Record<string, T>
+        ): Record<string, T> {
+            const rows = { ...previous };
+            for (const id of ids) {
+                const row = draft[id];
+                if (row === undefined) delete rows[id];
+                else rows[id] = structuredClone(row);
+            }
+            return rows;
+        }
+        return {
+            ...structuredClone(header),
+            docs: updated(this.syncState.docs, docs),
+            remoteDocs: updated(this.syncState.remoteDocs, remoteDocs),
+            ...(inFlight && {
+                inFlight: updated(this.syncState.inFlight ?? {}, inFlight)
+            })
+        };
     }
 }

@@ -2,6 +2,7 @@ import { v4 as uuid } from "uuid";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import type {
     ClientStore,
+    DocState,
     DocumentId,
     InFlightDoc,
     RelativePath,
@@ -25,13 +26,17 @@ import {
     isFileTypeMergeable,
     toHashedSnapshot
 } from "../utils/content-utils";
-import { allocatePortablePath, pathsConflict } from "../utils/portable-path";
+import {
+    allocatePortablePath,
+    findUnblockedMove
+} from "../utils/portable-path";
 import { createUploadPayload, fetchMergeBase } from "./content";
-import { isDocExcluded, remoteDocPaths } from "./manifest";
+import { isDocExcluded } from "./manifest";
 
 interface PendingDocUpload {
     id: DocumentId;
-    targetPath: RelativePath;
+    doc: DocState;
+    to: RelativePath;
     needsContent: boolean;
 }
 
@@ -49,21 +54,25 @@ export async function uploadChanges(
     fs: Pick<FileSystemOperations, "read">,
     history: SyncHistory,
     ignoredFiles: ReadonlySet<RelativePath>,
-    isStopped: () => boolean
+    isStopped: () => boolean,
+    deferred: ReadonlySet<DocumentId> = new Set(),
+    isIgnored = (path: RelativePath): boolean => store.isIgnored(path)
 ): Promise<boolean> {
-    const isIgnored = (path: RelativePath): boolean => store.isIgnored(path);
     const maxDiffBaseSize = store.settings.diffCacheSizeMB * 1024 * 1024;
     const next = store.cloneSync();
-    let uncommittedProgress = false;
+    const changed = new Set<DocumentId>();
+    async function commitProgress(): Promise<void> {
+        if (!changed.size) return;
+        await store.commitSync(next, changed);
+        changed.clear();
+    }
 
     const flushIfStopped = async (): Promise<boolean> => {
         if (!isStopped()) {
             return false;
         }
 
-        if (uncommittedProgress) {
-            await store.commitSync(next);
-        }
+        await commitProgress();
 
         return true;
     };
@@ -75,7 +84,6 @@ export async function uploadChanges(
         ) {
             next.headEventId = version;
             next.stateTag = stateTag;
-            uncommittedProgress = true;
             return true;
         }
 
@@ -87,14 +95,57 @@ export async function uploadChanges(
         return false;
     };
 
+    async function sendWithReceipt(
+        id: DocumentId,
+        label: RelativePath,
+        spec: Omit<InFlightDoc, "requestId" | "baseStateTag">,
+        content?: PushContent
+    ) {
+        const saved = next.inFlight?.[id];
+        const retry =
+            saved?.parentVersion === spec.parentVersion &&
+            saved.path === spec.path &&
+            saved.hash === spec.hash &&
+            saved.payloadType === spec.payloadType
+                ? saved
+                : undefined;
+        // A legacy receipt keeps its request ID when we add its missing checkpoint.
+        const requestId = retry?.requestId ?? uuid();
+        const baseStateTag = retry?.baseStateTag ?? requireStateTag(next);
+        if (retry?.baseStateTag === undefined) {
+            (next.inFlight ??= {})[id] = { ...spec, requestId, baseStateTag };
+            changed.add(id);
+        }
+
+        await commitProgress();
+
+        const reply = await sendWithErrorHistory(history, label, () =>
+            service.putDocument(id, {
+                requestId,
+                baseStateTag,
+                parentVersionId: spec.parentVersion,
+                path: spec.path,
+                ...(content === undefined ? {} : { content })
+            })
+        );
+        delete next.inFlight?.[id];
+        changed.add(id);
+        if (reply.type === "Conflict") {
+            await commitProgress();
+        }
+
+        return reply;
+    }
+
     // Classify all local document mutations against the latest remote state.
-    const deletes: { id: DocumentId; remotePath: RelativePath }[] = [];
-    const pending = new Map<DocumentId, PendingDocUpload>();
+    const deletes: [DocumentId, RemoteDocMeta][] = [];
+    const pending = new Set<PendingDocUpload>();
 
     for (const id of new Set([
         ...Object.keys(next.docs),
         ...Object.keys(next.remoteDocs)
     ])) {
+        if (deferred.has(id)) continue;
         const doc = next.docs[id];
         const remote = next.remoteDocs[id];
         if (isDocExcluded(doc, remote?.path, isIgnored, ignoredFiles)) {
@@ -107,7 +158,7 @@ export async function uploadChanges(
 
         if (doc?.path === undefined) {
             if (remote !== undefined) {
-                deletes.push({ id, remotePath: remote.path });
+                deletes.push([id, remote]);
             }
 
             continue;
@@ -119,51 +170,22 @@ export async function uploadChanges(
                 doc.observedHash !== doc.baseContent?.hash);
         const needsRename = remote !== undefined && doc.path !== remote.path;
         if (needsContent || needsRename) {
-            pending.set(id, { id, targetPath: doc.path, needsContent });
+            pending.add({ id, doc, to: doc.path, needsContent });
         }
     }
 
     // 1. Upload deletes first so freed paths are available for creates/renames.
-    for (const { id, remotePath } of deletes) {
+    for (const [id, remote] of deletes) {
         if (await flushIfStopped()) {
             return false;
         }
 
         const doc = next.docs[id];
-        const remote = next.remoteDocs[id];
-        if (remote === undefined) {
-            continue;
-        }
-
-        const parentVersionId = doc?.baseVersion ?? remote.version;
-        const { requestId, baseStateTag, changed } = reuseOrCreateDocRequest(
-            next,
-            id,
-            {
-                parentVersion: parentVersionId,
-                path: null
-            }
-        );
-        if (changed || uncommittedProgress) {
-            await store.commitSync(next);
-            uncommittedProgress = false;
-        }
-
-        const reply = await sendWithErrorHistory(
-            history,
-            remotePath,
-            async () =>
-                service.putDocument(id, {
-                    requestId,
-                    baseStateTag,
-                    parentVersionId,
-                    path: null
-                })
-        );
-
-        clearInFlightDoc(next, id);
+        const reply = await sendWithReceipt(id, remote.path, {
+            parentVersion: doc?.baseVersion ?? remote.version,
+            path: null
+        });
         if (reply.type === "Conflict") {
-            await store.commitSync(next);
             return true;
         }
 
@@ -183,11 +205,11 @@ export async function uploadChanges(
         history.addHistoryEntry({
             status: SyncStatus.SUCCESS,
             message: "Document deleted",
-            details: { type: SyncType.DELETE, relativePath: remotePath }
+            details: { type: SyncType.DELETE, relativePath: remote.path }
         });
 
         if (!advanceHead(reply.vaultUpdateId, reply.stateTag)) {
-            await store.commitSync(next);
+            await commitProgress();
             return true;
         }
     }
@@ -198,55 +220,33 @@ export async function uploadChanges(
             return false;
         }
 
-        let ready: PendingDocUpload | undefined = undefined;
-        for (const op of pending.values()) {
-            let blocked = false;
-            for (const other of pending.values()) {
-                if (other.id === op.id) {
-                    continue;
-                }
-
-                const otherRemotePath = next.remoteDocs[other.id]?.path;
-                if (
-                    otherRemotePath !== undefined &&
-                    pathsConflict(op.targetPath, otherRemotePath)
-                ) {
-                    blocked = true;
-                    break;
-                }
-            }
-
-            if (!blocked) {
-                ready = op;
-                break;
-            }
-        }
-
+        const moves = [...pending];
+        const ready = findUnblockedMove(
+            moves,
+            (op) => next.remoteDocs[op.id]?.path
+        );
         if (ready === undefined) {
             // Break a remote rename cycle (e.g. a.md <-> b.md) by parking one document.
-            const park = [...pending.values()].find(
+            const park = moves.find(
                 (op) => next.remoteDocs[op.id] !== undefined
             );
             if (!park) {
                 break;
             }
 
-            const occupied = Object.values(remoteDocPaths(next.remoteDocs));
-            const tempPath = allocatePortablePath(
-                park.targetPath,
-                park.id,
-                occupied
+            const occupied = Object.values(next.remoteDocs).map(
+                (doc) => doc.path
             );
+            const tempPath = allocatePortablePath(park.to, park.id, occupied);
             const parkRemote = next.remoteDocs[park.id];
-            const parkDoc = next.docs[park.id];
-            if (!parkRemote || !parkDoc) {
+            if (!parkRemote) {
                 break;
             }
 
-            const parentVersionId = parkDoc.baseVersion ?? parkRemote.version;
+            const parentVersionId = park.doc.baseVersion ?? parkRemote.version;
             const reply = await sendWithErrorHistory(
                 history,
-                park.targetPath,
+                park.to,
                 async () =>
                     service.putDocument(park.id, {
                         requestId: uuid(),
@@ -256,29 +256,23 @@ export async function uploadChanges(
                     })
             );
             if (reply.type !== "Accepted") {
-                if (uncommittedProgress) {
-                    await store.commitSync(next);
-                }
+                await commitProgress();
 
                 return true;
             }
 
             applyAcceptedDocument(next, park.id, reply.document);
+            changed.add(park.id);
             if (!advanceHead(reply.document.version, reply.stateTag)) {
-                await store.commitSync(next);
+                await commitProgress();
                 return true;
             }
 
             continue;
         }
 
-        pending.delete(ready.id);
-        const { id, targetPath, needsContent } = ready;
-        const doc = next.docs[id];
-        if (doc?.path === undefined) {
-            continue;
-        }
-
+        pending.delete(ready);
+        const { id, doc, to: targetPath, needsContent } = ready;
         const remote = next.remoteDocs[id];
         const parentVersionId =
             remote === undefined ? null : (doc.baseVersion ?? remote.version);
@@ -336,37 +330,18 @@ export async function uploadChanges(
             payload = createUploadPayload(snapshot.content, base);
         }
 
-        const { requestId, baseStateTag, changed } = reuseOrCreateDocRequest(
-            next,
+        const reply = await sendWithReceipt(
             id,
+            targetPath,
             {
                 parentVersion: parentVersionId,
                 path: targetPath,
                 ...(contentHash !== undefined && { hash: contentHash }),
                 ...(payload && { payloadType: payload.type })
-            }
+            },
+            payload
         );
-        if (changed || uncommittedProgress) {
-            await store.commitSync(next);
-            uncommittedProgress = false;
-        }
-
-        const reply = await sendWithErrorHistory(
-            history,
-            targetPath,
-            async () =>
-                service.putDocument(id, {
-                    requestId,
-                    baseStateTag,
-                    parentVersionId,
-                    path: targetPath,
-                    ...(payload === undefined ? {} : { content: payload })
-                })
-        );
-
-        clearInFlightDoc(next, id);
         if (reply.type === "Conflict") {
-            await store.commitSync(next);
             return true;
         }
 
@@ -397,19 +372,22 @@ export async function uploadChanges(
         });
 
         if (!advanceHead(reply.document.version, reply.stateTag)) {
-            await store.commitSync(next);
+            await commitProgress();
             return true;
         }
     }
 
     if (next.inFlight !== undefined && Object.keys(next.inFlight).length > 0) {
-        delete next.inFlight;
-        uncommittedProgress = true;
+        for (const id of Object.keys(next.inFlight)) {
+            if (!deferred.has(id)) {
+                delete next.inFlight[id];
+                changed.add(id);
+            }
+        }
+        if (!Object.keys(next.inFlight).length) delete next.inFlight;
     }
 
-    if (uncommittedProgress) {
-        await store.commitSync(next);
-    }
+    await commitProgress();
 
     return false;
 }
@@ -419,40 +397,6 @@ function requireStateTag(state: SyncState): string {
         throw new PermanentSyncError("Missing vault snapshot checkpoint");
     }
     return state.stateTag;
-}
-
-function reuseOrCreateDocRequest(
-    state: SyncState,
-    id: DocumentId,
-    spec: Omit<InFlightDoc, "requestId" | "baseStateTag">
-): { requestId: string; baseStateTag: string; changed: boolean } {
-    state.inFlight ??= {};
-    const existing = state.inFlight[id];
-    const retry =
-        existing !== undefined &&
-        existing.parentVersion === spec.parentVersion &&
-        existing.path === spec.path &&
-        existing.hash === spec.hash &&
-        existing.payloadType === spec.payloadType;
-    if (retry && existing.baseStateTag !== undefined) {
-        return {
-            requestId: existing.requestId,
-            baseStateTag: existing.baseStateTag,
-            changed: false
-        };
-    }
-
-    // Preserve the request ID when upgrading a receipt saved without a checkpoint.
-    const requestId = retry ? existing.requestId : uuid();
-    const baseStateTag = requireStateTag(state);
-    state.inFlight[id] = { requestId, baseStateTag, ...spec };
-    return { requestId, baseStateTag, changed: true };
-}
-
-function clearInFlightDoc(state: SyncState, id: DocumentId): void {
-    if (state.inFlight !== undefined) {
-        Reflect.deleteProperty(state.inFlight, id);
-    }
 }
 
 function applyAcceptedDocument(

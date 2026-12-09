@@ -5,9 +5,9 @@ export const INTERNAL_DIRECTORY = ".vault-link-sync";
 
 // Same-directory staging makes the final rename atomic even on nested mounts.
 const writeTemporaryName =
-    /^\.vaultlink-(?:write|move)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
+    /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
 export const isWriteTemporaryPath = (path: string): boolean =>
-    writeTemporaryName.test(path.split("/").at(-1) ?? "");
+    path.split("/").some((part) => writeTemporaryName.test(part));
 
 export const normalizePath = (path: string): string => path.normalize("NFC");
 
@@ -27,22 +27,25 @@ export function pathsConflict(
     left: RelativePath,
     right: RelativePath
 ): boolean {
-    const a = left.split("/");
-    const b = right.split("/");
-    const shared = Math.min(a.length, b.length);
-    for (let i = 0; i < shared; i++) {
-        const partA = a[i] ?? "";
-        const partB = b[i] ?? "";
-        if (getPathKey(partA) !== getPathKey(partB)) {
-            return false;
-        }
+    return findConflictIndex(left.split("/"), right.split("/")) !== undefined;
+}
 
-        if (partA !== partB) {
-            return true;
-        }
-    }
-
-    return true;
+// A move can run once the other pending sources have vacated its destination.
+export function findUnblockedMove<T extends { to: RelativePath }>(
+    moves: readonly T[],
+    sourceOf: (move: T) => RelativePath | undefined
+): T | undefined {
+    return moves.find(
+        (move) =>
+            !moves.some((other) => {
+                const from = sourceOf(other);
+                return (
+                    other !== move &&
+                    from !== undefined &&
+                    pathsConflict(move.to, from)
+                );
+            })
+    );
 }
 
 export function validatePortablePaths(paths: Iterable<RelativePath>): void {
@@ -98,19 +101,21 @@ export function allocatePortablePath(
     }
 
     const current = [...parts];
-    const occupiedParts = occupied.map((path) =>
-        path.split("/").map((spelling) => ({
-            spelling,
-            key: getPathKey(spelling)
-        }))
-    );
+    const occupiedParts = occupied.map((path) => {
+        const spelling = path.split("/");
+        return { spelling, keys: spelling.map(getPathKey) };
+    });
     const suffix = ` (conflict ${cleanId})`;
     const limit = (occupied.length + 1) * (parts.length + 1);
 
     for (let attempt = 0; attempt <= limit; attempt++) {
         let conflictAt: number | undefined = undefined;
         for (const other of occupiedParts) {
-            const index = findConflictIndex(current, other);
+            const index = findConflictIndex(
+                current,
+                other.spelling,
+                other.keys
+            );
             if (
                 index !== undefined &&
                 (conflictAt === undefined || index < conflictAt)
@@ -133,18 +138,42 @@ export function allocatePortablePath(
     throw new Error(`Unable to allocate a portable path: ${wanted}`);
 }
 
+/** Fit generated names to the portable component limit without splitting a code point. */
+export function appendSuffix(name: string, suffix: string, isFile = true): string {
+    const dot = isFile ? name.lastIndexOf(".") : -1;
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const extension = dot > 0 ? name.slice(dot) : "";
+    const encoder = new TextEncoder();
+
+    function fit(value: string, budget: number): string {
+        let result = "";
+        for (const character of value) {
+            budget -= encoder.encode(character).length;
+            if (budget < 0) break;
+            result += character;
+        }
+        return result;
+    }
+
+    const ending = fit(suffix, 240);
+    const remaining = 255 - encoder.encode(ending).length;
+    const ext = fit(extension, remaining - 4).replace(/[. ]+$/u, "");
+
+    return fit(stem, remaining - encoder.encode(ext).length) + ending + ext;
+}
+
 function findConflictIndex(
     left: readonly string[],
-    right: readonly { spelling: string; key: string }[]
+    right: readonly string[],
+    rightKeys?: readonly string[]
 ): number | undefined {
     const shared = Math.min(left.length, right.length);
     for (let i = 0; i < shared; i++) {
-        if (getPathKey(left[i] ?? "") !== right[i]?.key) {
-            return;
-        }
-
-        if (left[i] !== right[i]?.spelling) {
-            return i;
+        const a = left[i] ?? "";
+        const b = right[i] ?? "";
+        if (a !== b) {
+            const key = rightKeys?.[i] ?? getPathKey(b);
+            return getPathKey(a) === key ? i : undefined;
         }
     }
 
@@ -156,13 +185,4 @@ function sanitizeSegment(part: string): string {
         .replace(/[<>:"\\|?*\p{Cc}]/gu, "_")
         .replace(/[. ]+$/u, "_");
     return !result || result === "." || result === ".." ? "_" : result;
-}
-
-function appendSuffix(name: string, suffix: string, isFile: boolean): string {
-    const dot = isFile ? name.lastIndexOf(".") : -1;
-    if (dot > 0) {
-        return name.slice(0, dot) + suffix + name.slice(dot);
-    }
-
-    return name + suffix;
 }

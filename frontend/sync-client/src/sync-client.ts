@@ -1,6 +1,7 @@
 import { systemClock, type SyncClock } from "./services/clock";
 import {
     ClientStore,
+    isSyncStateEmpty,
     type MetadataPersistenceProvider,
     type RelativePath,
     type SyncSettings
@@ -114,6 +115,10 @@ export class SyncClient {
         return this.cursorTracker.onRemoteCursorsUpdated;
     }
 
+    public get isVaultBound(): boolean {
+        return !isSyncStateEmpty(this.store.state);
+    }
+
     public get settings(): SyncSettings {
         return this.store.settings;
     }
@@ -123,15 +128,18 @@ export class SyncClient {
         persistence,
         fetch,
         webSocket,
-        clock = systemClock
+        clock = systemClock,
+        logger = new Logger(),
+        historyLimit
     }: {
         fs: FileSystemOperations;
         persistence: MetadataPersistenceProvider;
         fetch?: typeof globalThis.fetch;
         webSocket?: WebSocketConstructor;
         clock?: SyncClock;
+        logger?: Logger;
+        historyLimit?: number;
     }): Promise<SyncClient> {
-        const logger = new Logger();
         const store = await ClientStore.load(persistence, logger);
         const deviceId = createClientId();
         const getSettings = (): SyncSettings => store.settings;
@@ -145,6 +153,9 @@ export class SyncClient {
             clock
         );
         const history = new SyncHistory(logger);
+
+        if (historyLimit !== undefined) history.maxHistoryEntryCount = historyLimit;
+
         return new SyncClient(
             logger,
             history,
@@ -179,7 +190,7 @@ export class SyncClient {
         });
     }
 
-    public async setSettings(change: Partial<SyncSettings>): Promise<void> {
+    public async setSettings(change: Partial<SyncSettings>, { waitForSync = true } = {}): Promise<void> {
         const update = structuredClone(change);
         const notification = await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
@@ -204,7 +215,7 @@ export class SyncClient {
             }
 
             this.service.resetConfig();
-            await this.resume();
+            await this.resume(waitForSync);
             return [saved.current, saved.previous] as const;
         });
         await this.onSettingsChanged.triggerAsync(...notification);
@@ -280,14 +291,15 @@ export class SyncClient {
         }
     }
 
-    private async resume(): Promise<void> {
+    private async resume(waitForSync = true): Promise<void> {
         if (
             this.phase === ClientPhase.STARTED &&
             this.store.settings.isSyncEnabled
         ) {
             this.service.resume();
             this.syncer.resume();
-            await this.waitUntilFinished();
+
+            if (waitForSync) await this.waitUntilFinished();
         }
     }
 

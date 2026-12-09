@@ -51,9 +51,8 @@ export function isDocExcluded(
             doc?.observedHash !== undefined &&
             doc.path !== undefined &&
             doc.basePath === remotePath;
-        if (!movedOutOfIgnored) {
-            return true;
-        }
+
+        return !movedOutOfIgnored;
     }
 
     return (
@@ -89,19 +88,15 @@ export function isDocumentUpToDate(
 
     const [id, doc] = entry;
     const remote = state.remoteDocs[id];
-    if (
-        remote === undefined ||
-        remote.path !== path ||
-        doc.observedHash === undefined ||
-        doc.baseContent === undefined ||
-        doc.observedHash !== doc.baseContent.hash ||
-        doc.baseContent.version !== remote.contentVersion ||
-        doc.baseVersion !== remote.version
-    ) {
-        return false;
-    }
-
-    return state.inFlight?.[id] === undefined;
+    return (
+        remote?.path === path &&
+        doc.baseVersion === remote.version &&
+        doc.baseContent !== undefined &&
+        doc.baseContent.version === remote.contentVersion &&
+        doc.observedHash !== undefined &&
+        doc.observedHash === doc.baseContent.hash &&
+        state.inFlight?.[id] === undefined
+    );
 }
 
 export function resolvePaths(
@@ -184,11 +179,7 @@ export function reconcileManifest(
                 remoteDoc === undefined ||
                 remoteDoc.contentVersion === doc?.baseContent?.version);
         const chosen = remoteUnchanged ? oldPath : remotePath;
-        const excluded =
-            isDocExcluded(doc, remotePath, isIgnored, ignoredFiles) ||
-            (chosen !== undefined && isIgnored(chosen));
-
-        if (excluded) {
+        if (isDocExcluded(doc, remotePath, isIgnored, ignoredFiles)) {
             if (oldPath !== undefined) {
                 proposed[id] = oldPath;
                 protectedIds.push(id);
@@ -197,29 +188,26 @@ export function reconcileManifest(
             if (remotePath !== undefined && remotePath !== oldPath) {
                 excludedServerPaths.push(remotePath);
             }
-        } else {
-            if (chosen !== undefined) {
-                proposed[id] = chosen;
-            }
 
-            if (chosen !== undefined || remoteDoc !== undefined) {
-                const entry = (next.docs[id] ??= {});
-                if (remoteDoc !== undefined) {
-                    entry.basePath = remoteDoc.path;
-                    if (
-                        chosen === undefined ||
-                        remoteDoc.contentVersion === entry.baseContent?.version
-                    ) {
-                        entry.baseVersion = remoteDoc.version;
-                    }
-                } else {
-                    delete entry.basePath;
-                    delete entry.baseVersion;
-                }
-            } else if (doc) {
-                delete doc.basePath;
-                delete doc.baseVersion;
+            continue;
+        }
+
+        if (chosen !== undefined) {
+            proposed[id] = chosen;
+        }
+
+        if (remoteDoc !== undefined) {
+            const entry = (next.docs[id] ??= {});
+            entry.basePath = remoteDoc.path;
+            if (
+                chosen === undefined ||
+                remoteDoc.contentVersion === entry.baseContent?.version
+            ) {
+                entry.baseVersion = remoteDoc.version;
             }
+        } else if (doc) {
+            delete doc.basePath;
+            delete doc.baseVersion;
         }
     }
 

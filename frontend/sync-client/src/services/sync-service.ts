@@ -158,9 +158,8 @@ export class SyncService {
             : timeout;
 
         signal.throwIfAborted();
-        let response: Response;
         try {
-            response = await this.fetchImplementation(url, {
+            const response = await this.fetchImplementation(url, {
                 ...(body === undefined
                     ? { method: "GET" }
                     : { method: "PUT", body: JSON.stringify(body) }),
@@ -172,46 +171,35 @@ export class SyncService {
                     "Content-Type": "application/json"
                 }
             });
-        } catch (error) {
             signal.throwIfAborted();
-            throw error;
-        }
-
-        signal.throwIfAborted();
-        if (allowNotModified && response.status === 304) {
-            return undefined;
-        }
-
-        if (!response.ok) {
-            const text = await response.text().catch(() => "");
-            signal.throwIfAborted();
-            const message = `HTTP ${response.status}: ${text}`;
-            if (response.status === 401 || response.status === 403) {
-                throw new AuthenticationError(message);
+            if (allowNotModified && response.status === 304) {
+                return undefined;
             }
 
-            if (
-                response.status >= 400 &&
-                response.status < 500 &&
-                response.status !== 408 &&
-                response.status !== 429
-            ) {
-                throw new PermanentSyncError(message);
+            if (!response.ok) {
+                const text = await response.text().catch(() => "");
+                const message = `HTTP ${response.status}: ${text}`;
+                if (response.status === 401 || response.status === 403) {
+                    throw new AuthenticationError(message);
+                }
+
+                if (
+                    response.status >= 400 &&
+                    response.status < 500 &&
+                    response.status !== 408 &&
+                    response.status !== 429
+                ) {
+                    throw new PermanentSyncError(message);
+                }
+
+                throw new Error(message);
             }
 
-            throw new Error(message);
-        }
-
-        let result: T;
-        try {
-            result = await decode(response);
-        } catch (error) {
+            return await decode(response);
+        } finally {
+            // A pause or deadline takes precedence even if the transport ignored the signal.
             signal.throwIfAborted();
-            throw error;
         }
-
-        signal.throwIfAborted();
-        return result;
     }
 }
 

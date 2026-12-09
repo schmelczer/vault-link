@@ -12,6 +12,8 @@ export interface FileStat {
     size: number;
     // Optional change token (e.g. ino:size:mtime:ctime) to skip re-reading unchanged files.
     fingerprint?: string;
+    // Stable adapter identity across edits and moves, unique within this vault.
+    localId?: string;
 }
 
 /** Filesystem operations act on the current user-owned namespace.
@@ -21,7 +23,8 @@ export interface FileStat {
 export interface FileSystemOperations {
     listFilesRecursively: (
         root?: RelativePath,
-        skip?: (path: RelativePath) => boolean
+        skip?: (path: RelativePath) => boolean,
+        observe?: (path: RelativePath, stat?: FileStat) => void
     ) => Promise<RelativePath[]>;
 
     // Return undefined on missing file.
@@ -29,6 +32,9 @@ export interface FileSystemOperations {
 
     // File/directory metadata; undefined when absent.
     stat: (path: RelativePath) => Promise<FileStat | undefined>;
+
+    // Adapters with a portable namespace can also report collisions with differently spelled paths.
+    findPathCollision?: (path: RelativePath) => Promise<RelativePath | undefined>;
 
     // Recursive, idempotent directory creation.
     createDirectory: (path: RelativePath) => Promise<void>;
@@ -56,6 +62,8 @@ export interface FileSystemOperations {
     // Move a file without replacing an existing destination.
     rename: (from: RelativePath, to: RelativePath) => Promise<void>;
 
+    renameIfUnchanged?: (from: RelativePath, to: RelativePath, expected: Pick<FileStat, "localId" | "fingerprint">) => Promise<void>;
+
     // For copy-based moves, the caller persists this ticket before publication.
     // Recovery returns true if the intended file reached its destination.
     recoverableRename?: (
@@ -64,6 +72,9 @@ export interface FileSystemOperations {
         ticket: string,
         recovering: boolean
     ) => Promise<boolean>;
+
+    // Release the publication evidence after the identity commit succeeds.
+    finishRename?: (to: RelativePath, ticket: string) => Promise<void>;
 
     // Idempotently unlink one regular file.
     deleteFile: (path: RelativePath) => Promise<void>;

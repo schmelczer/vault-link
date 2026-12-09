@@ -51,7 +51,8 @@ export class CursorTracker {
 
             this.resetSession();
             if (this.hasLocalCursors()) {
-                this.startHeartbeat(true);
+                this.startHeartbeat();
+                this.publishLocalCursors(true);
             }
         });
 
@@ -76,7 +77,7 @@ export class CursorTracker {
                 this.webSocketManager.isWebSocketConnected &&
                 this.cancelHeartbeat === undefined
             ) {
-                this.startHeartbeat(false);
+                this.startHeartbeat();
             }
         } else {
             this.cancelHeartbeat?.();
@@ -118,25 +119,10 @@ export class CursorTracker {
         this.lastCursorMessage = "[]";
     }
 
-    private startHeartbeat(publishImmediately: boolean): void {
-        this.cancelHeartbeat?.();
-        const tick = (): void => {
-            if (!this.hasLocalCursors()) {
-                this.cancelHeartbeat?.();
-                this.cancelHeartbeat = undefined;
-                return;
-            }
-
-            this.publishLocalCursors(true);
-        };
-
-        if (publishImmediately) {
-            tick();
-        }
-
+    private startHeartbeat(): void {
         this.cancelHeartbeat = this.clock.every(
             CURSOR_HEARTBEAT_INTERVAL_MS,
-            tick,
+            () => this.publishLocalCursors(true),
             true
         );
     }

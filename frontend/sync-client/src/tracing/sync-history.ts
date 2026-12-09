@@ -84,7 +84,7 @@ export class SyncHistory {
             }
         }
 
-        this._entries.unshift(historyEntry);
+        if (this.maxHistoryEntryCount > 0) this._entries.unshift(historyEntry);
         if (this._entries.length > this.maxHistoryEntryCount) {
             this._entries.splice(Math.max(0, this.maxHistoryEntryCount));
         }

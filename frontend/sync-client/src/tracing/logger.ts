@@ -16,6 +16,10 @@ const LOG_LEVEL_ORDER = {
     [LogLevel.ERROR]: 3
 };
 
+export function meetsLogLevel(level: LogLevel, minimum: LogLevel): boolean {
+    return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[minimum];
+}
+
 export class LogLine {
     public timestamp = new Date();
     public constructor(
@@ -26,6 +30,8 @@ export class LogLine {
 
 export class Logger {
     public readonly onLogEmitted = new EventListeners<[message: LogLine]>();
+
+    public constructor(private readonly limit = MAX_LOG_MESSAGE_COUNT, private readonly minimum = LogLevel.DEBUG) {}
 
     private readonly messages: LogLine[] = [];
 
@@ -54,11 +60,11 @@ export class Logger {
     }
 
     private pushMessage(message: string, level: LogLevel): void {
+        if (!meetsLogLevel(level, this.minimum)) return;
         const logLine = new LogLine(level, message);
-        this.messages.push(logLine);
-
-        while (this.messages.length > MAX_LOG_MESSAGE_COUNT) {
-            this.messages.shift();
+        if (this.limit > 0) {
+            this.messages.push(logLine);
+            if (this.messages.length > this.limit) this.messages.shift();
         }
 
         this.onLogEmitted.trigger(logLine);

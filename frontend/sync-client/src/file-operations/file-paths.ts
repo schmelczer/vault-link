@@ -16,7 +16,7 @@ export async function allocateFreePath(
         }
     }
 
-    for (;;) {
+    for (; ;) {
         const candidate = allocatePortablePath(wanted, id, occupied);
         const collision = await findCollision(fs, candidate);
         if (!collision) {
@@ -66,6 +66,8 @@ async function findCollision(
     fs: FileSystemOperations,
     path: RelativePath
 ): Promise<RelativePath | undefined> {
+    if (fs.findPathCollision) return fs.findPathCollision(path);
+
     const parts = path.split("/");
     for (let i = 0; i < parts.length; i++) {
         const prefix = parts.slice(0, i + 1).join("/");

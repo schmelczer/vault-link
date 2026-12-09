@@ -97,7 +97,7 @@ export async function runSyncPass(
     );
     onScanned(scan.ignoredFiles);
 
-    const isIgnored = (path: RelativePath): boolean => store.isIgnored(path);
+    const isIgnored = (path: RelativePath): boolean => store.isIgnored(path) || scan.isBlocked(path);
     // A remote deletion may race a local edit made from its parent. The
     // deleted identity stays deleted; publish the surviving local work anew.
     for (const [id, doc] of Object.entries(scan.state.docs)) {
@@ -186,13 +186,14 @@ export async function runSyncPass(
         await store.commitSync(scan.state);
     }
 
+    const deferred = new Map<DocumentId, string>();
     const written = await applyFilePlan(
         fs,
         store,
         next,
         writes,
-        true,
-        onPathsChanged
+        onPathsChanged,
+        deferred
     );
 
     history.recordManifestApplication(
@@ -206,12 +207,18 @@ export async function runSyncPass(
         return false;
     }
 
-    return uploadChanges(
+    const again = await uploadChanges(
         store,
         service,
         fs,
         history,
         scan.ignoredFiles,
-        isStopped
+        isStopped,
+        new Set(deferred.keys()),
+        isIgnored
     );
+    if (deferred.size && !again) {
+        throw new Error(`Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`);
+    }
+    return again;
 }
