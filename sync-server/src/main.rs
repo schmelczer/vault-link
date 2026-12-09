@@ -12,7 +12,7 @@ mod storage;
 mod utils;
 mod vault;
 
-use std::{fmt, io::IsTerminal, path::PathBuf, process::ExitCode};
+use std::{io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context as _, Result};
 use clap::{Parser, ValueEnum};
@@ -32,7 +32,7 @@ struct Args {
     #[arg(
         long,
         value_name = "WHEN",
-        default_value_t = ColorWhen::Auto,
+        default_value = "auto",
         default_missing_value = "always",
         num_args = 0..=1,
         value_enum
@@ -61,15 +61,6 @@ impl ColorWhen {
             }
             Self::Never => false,
         }
-    }
-}
-
-impl fmt::Display for ColorWhen {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.to_possible_value()
-            .expect("no values are skipped")
-            .get_name()
-            .fmt(f)
     }
 }
 

@@ -18,18 +18,12 @@ pub async fn put_document(
     ValidatedPath(DocumentParam { document_id }): ValidatedPath<DocumentParam>,
     DeviceIdHeader(device_id): DeviceIdHeader,
     State(state): State<Arc<AppState>>,
-    DocumentUpload { permit, body: push }: DocumentUpload,
+    upload: DocumentUpload,
 ) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
+    let upload = upload.parse(document_id, ctx.user_id, device_id).await?;
     let response = state
         .document_writer()
-        .apply_document_update(
-            permit,
-            ctx.vault_id,
-            document_id,
-            ctx.user_id,
-            device_id,
-            push,
-        )
+        .apply_document_update(ctx.vault_id, upload)
         .await?;
     Ok(Json(response))
 }

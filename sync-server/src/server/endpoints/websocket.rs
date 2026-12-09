@@ -12,8 +12,11 @@ use axum::{
 use tracing::debug;
 
 use crate::{
-    app_state::AppState, consts::MAX_SOCKET_MESSAGE_BYTES, errors::SyncServerError,
-    server::websocket, vault::ids::VaultId,
+    app_state::AppState,
+    consts::MAX_SOCKET_MESSAGE_BYTES,
+    errors::{ErrorKind, SyncServerError},
+    server::websocket,
+    vault::ids::VaultId,
 };
 
 #[axum::debug_handler]
@@ -24,7 +27,7 @@ pub async fn websocket_handler(
     vault_id: VaultId,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
-    let ws = ws.map_err(|error| SyncServerError::ClientError(error.into()))?;
+    let ws = ws.map_err(|error| ErrorKind::ClientError.error(error))?;
     debug!("Upgrading WebSocket connection for vault `{vault_id}`");
 
     if !state
@@ -32,23 +35,20 @@ pub async fn websocket_handler(
         .cors_allowed_origins
         .allows_websocket_origin(&headers, &uri)
     {
-        return Err(SyncServerError::PermissionDeniedError(anyhow!(
-            "WebSocket origin is not allowed"
-        )));
+        return Err(
+            ErrorKind::PermissionDeniedError.error(anyhow!("WebSocket origin is not allowed"))
+        );
     }
 
     let Some(connection) = state.vault_hubs.try_admit(&vault_id) else {
-        return Err(SyncServerError::TooManyRequests(anyhow!(
-            "Vault connection limit reached"
-        )));
+        return Err(ErrorKind::TooManyRequests.error(anyhow!("Vault connection limit reached")));
     };
 
-    let task_guard = state.shutdown.track_task();
+    let shutdown = state.shutdown.subscribe();
     Ok(ws
         .max_frame_size(MAX_SOCKET_MESSAGE_BYTES)
         .max_message_size(MAX_SOCKET_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
-            let _task_guard = task_guard;
-            websocket::serve_connection(state, socket, vault_id, connection).await;
+            websocket::serve_connection(state, socket, vault_id, connection, shutdown).await;
         }))
 }

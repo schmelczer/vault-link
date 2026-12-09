@@ -11,8 +11,8 @@ middleware and the WebSocket handshake use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
 On a document PUT, the extractor acquires an upload permit before reading the
-body. The handler passes the permit to `DocumentWriter::apply_document_update`
-in `src/vault/document_update.rs`. The writer checks the request against a read
+body. A blocking worker parses the request and computes its receipt fingerprint.
+`DocumentWriter::apply_document_update` checks the request against a read
 snapshot and decodes content outside the write lock. The permit stays with the
 buffers through cancellation and while waiting for the writer. The write
 transaction rechecks preconditions and updates the document and its receipt
@@ -38,51 +38,20 @@ Run `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- 
 and `cargo test --locked` in this package. The Rust protocol models generate the client's
 `services/types/` files.
 
-## 32 MB load and recovery test
+## Sync fault and recovery tests
 
-From the repository root, run this with Node 25 and a local Linux Docker engine
-with cgroup v2 and `memory.peak` support (including a Linux VM on macOS).
+From the repository root, build the client and run the pull request scenarios with Node 25 and a Linux Docker engine using cgroup v2.
 
 ```sh
-node scripts/server-load/run.mjs
+(cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
+node frontend/sync-fuzz/run.ts --corpus --races --cases 4
 ```
 
-By default, the suite runs three trials. Each starts with a fresh vault in the
-release image, the default server settings, a one-CPU quota, and swap disabled.
-Eight clients keep WebSockets open and edit 128 files. They send diffs for
-4 KiB notes, upload 64 KiB binary versions, read back the bytes, rename files,
-fetch snapshots, and follow events.
-Competing edits occasionally race on the same parent. The suite checks that
-exactly one commits. Each run sustains this load for at least 30 seconds and
-commits at least 40 MiB of document versions, whichever takes longer.
+The suite runs the release server with a 32,000,000-byte peak memory budget and checks concurrent writes, retries, and recovery from interrupted filesystem and SQLite operations. The [fuzz harness guide](../frontend/sync-fuzz/README.md) covers dependencies, deterministic seeds, the nightly crash sweep, and replaying traces.
 
-The run fails below 50 mixed HTTP requests/s, above 250 ms p95 for any measured
-operation, or on a request timeout (5 s), protocol error, or data mismatch.
-Latency includes reading the response body. Throughput includes the whole timed
-client loop between seeding the vault and starting recovery.
+### Historical load measurements
 
-Docker enforces a 30,000,000-byte memory limit. The margin accounts for transient
-kernel charges above the configured limit. A sibling container reads the server
-cgroup's `memory.peak`, `memory.max`, `memory.swap.max`, and `memory.events`
-at startup, before the crash, and after recovery. The run fails if the peak
-exceeds **32,000,000 bytes** or the kernel reports an out-of-memory event.
-The high-water mark includes charged file cache. The load generator runs on the host.
-
-Once every socket observes the final event, the suite sends `SIGKILL`, restarts
-from the same volume, and checks the manifest, every current file's bytes,
-the full sequence of acknowledged request IDs, and an old write retry and its
-immutable content. A fresh write must then reach a reconnected client.
-The measurements apply to this file-size, vault, and concurrency profile.
-
-Set `LOAD_TEST_SECONDS` and `LOAD_TEST_RUNS` for a longer soak or a single run.
-`LOAD_TEST_CLIENTS` changes concurrency (16 files per client) and
-`LOAD_TEST_ATTACHMENT_KIB` changes the binary file size. `LOAD_TEST_DB_CONNECTIONS`
-overrides `database.max_connections_per_vault` for the test. Set `LOAD_TEST_IMAGE`
-to reuse an already-built sync-server image. The runner prints per-operation
-request counts and latency percentiles plus the kernel counters. Each run uses
-a random loopback port and removes its container and test volume on exit.
-
-### Measured results
+The earlier load benchmark used eight clients editing 128 files on one CPU, with swap disabled and a 30,000,000-byte container limit. Each trial ran for at least 30 seconds and committed at least 40 MiB of versions before a forced restart and recovery check.
 
 These measurements used sync-server 0.14.0 on Linux arm64 in Colima on an
 Apple M5 (Docker 29.2.1, one CPU quota). Peak memory includes recovery.
@@ -99,12 +68,7 @@ The 180-second run committed 1.48 GB of document versions and recovered all
 
 With the default SQLite pool, the kernel OOM-killed the server in both trials
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
-coincided with the image's first health check. Run the two-connection profile
-with the following settings.
-
-```sh
-LOAD_TEST_CLIENTS=12 LOAD_TEST_ATTACHMENT_KIB=256 LOAD_TEST_DB_CONNECTIONS=2 node scripts/server-load/run.mjs
-```
+coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
 ## API v5
 
@@ -255,6 +219,7 @@ server:
     - "*"
   mergeable_file_extensions:
     - md
+    - markdown
     - txt
 users:
   - name: admin

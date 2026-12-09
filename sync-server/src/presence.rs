@@ -11,17 +11,10 @@ use crate::{
     vault::ids::{DeviceId, UserId, VaultId, VaultUpdateId},
 };
 
-#[derive(Debug, Clone)]
-pub struct CursorBroadcast {
-    pub origin_session: Option<Uuid>,
-    pub positions: Arc<CursorPositionFromServer>,
-}
-
 #[derive(Debug)]
 pub struct VaultSubscriptions {
     pub updates: watch::Receiver<VaultUpdateId>,
-    pub cursors: watch::Receiver<CursorBroadcast>,
-    pub initial_cursors: Arc<CursorPositionFromServer>,
+    pub cursors: watch::Receiver<Arc<CursorPositionFromServer>>,
 }
 
 #[derive(Debug)]
@@ -52,17 +45,14 @@ impl VaultState {
 #[derive(Debug)]
 struct VaultHub {
     updates: watch::Sender<VaultUpdateId>,
-    cursors: watch::Sender<CursorBroadcast>,
+    cursors: watch::Sender<Arc<CursorPositionFromServer>>,
     state: Mutex<VaultState>,
 }
 
 impl VaultHub {
     fn new() -> Self {
         let (updates, _) = watch::channel(0);
-        let (cursors, _) = watch::channel(CursorBroadcast {
-            origin_session: None,
-            positions: Arc::default(),
-        });
+        let (cursors, _) = watch::channel(Arc::default());
         Self {
             updates,
             cursors,
@@ -73,39 +63,25 @@ impl VaultHub {
     fn lock_state(&self) -> MutexGuard<'_, VaultState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    fn publish_cursors(
-        &self,
-        origin_session: Option<Uuid>,
-        positions: Arc<CursorPositionFromServer>,
-    ) {
-        self.cursors.send_replace(CursorBroadcast {
-            origin_session,
-            positions,
-        });
-    }
 }
 
 /// RAII handle for one admitted, not-yet-authenticated WebSocket connection.
 /// Dropping it before [`Self::authenticate`] releases the connection slot.
 #[derive(Debug)]
 pub struct VaultConnection {
-    hub: Option<Arc<VaultHub>>,
+    hub: Arc<VaultHub>,
 }
 
 impl VaultConnection {
     /// Register this connection as the active session for `device_id`, clearing
     /// any stale cursors from a previous connection of the same device.
     pub fn authenticate(
-        mut self,
+        self,
         device_id: DeviceId,
     ) -> (AuthenticatedConnection, VaultSubscriptions) {
-        let hub = self
-            .hub
-            .take()
-            .expect("unauthenticated connection always owns a hub reference");
+        let hub = &self.hub;
         let session = Uuid::new_v4();
-        let (updates, cursors, initial_cursors) = {
+        let (updates, cursors) = {
             let mut state = hub.lock_state();
             let had_cursors = state
                 .devices
@@ -121,36 +97,25 @@ impl VaultConnection {
 
             if had_cursors {
                 // Publish while holding `state` so broadcasts follow mutation order.
-                hub.publish_cursors(None, state.snapshot());
+                hub.cursors.send_replace(state.snapshot());
             }
-            (
-                hub.updates.subscribe(),
-                hub.cursors.subscribe(),
-                Arc::clone(&hub.cursors.borrow().positions),
-            )
+            (hub.updates.subscribe(), hub.cursors.subscribe())
         };
 
         (
             AuthenticatedConnection {
-                hub,
+                admission: self,
                 device_id,
                 session,
             },
-            VaultSubscriptions {
-                updates,
-                cursors,
-                initial_cursors,
-            },
+            VaultSubscriptions { updates, cursors },
         )
     }
 }
 
 impl Drop for VaultConnection {
     fn drop(&mut self) {
-        if let Some(hub) = self.hub.take() {
-            let mut state = hub.lock_state();
-            state.active_connections = state.active_connections.saturating_sub(1);
-        }
+        self.hub.lock_state().active_connections -= 1;
     }
 }
 
@@ -158,7 +123,7 @@ impl Drop for VaultConnection {
 /// the connection slot and clears owned cursor presence.
 #[derive(Debug)]
 pub struct AuthenticatedConnection {
-    hub: Arc<VaultHub>,
+    admission: VaultConnection,
     device_id: DeviceId,
     session: Uuid,
 }
@@ -168,18 +133,14 @@ impl AuthenticatedConnection {
         &self.device_id
     }
 
-    pub fn session(&self) -> Uuid {
-        self.session
-    }
-
     pub fn update_cursors(
         &self,
         user_name: UserId,
         documents_with_cursors: Vec<DocumentWithCursors>,
-    ) -> Arc<CursorPositionFromServer> {
+    ) {
         // A reconnect can overlap an old connection's buffered messages and
         // cleanup. Only the most recently authenticated session owns presence.
-        let mut state = self.hub.lock_state();
+        let mut state = self.admission.hub.lock_state();
         let next = ClientCursors {
             user_name,
             device_id: self.device_id.clone(),
@@ -190,27 +151,24 @@ impl AuthenticatedConnection {
             && presence.cursors.as_deref() != Some(&next)
         {
             presence.cursors = Some(Arc::new(next));
-            self.hub
-                .publish_cursors(Some(self.session), state.snapshot());
+            self.admission.hub.cursors.send_replace(state.snapshot());
         }
-        Arc::clone(&self.hub.cursors.borrow().positions)
     }
 
     pub fn expire_cursors(&self) {
-        let mut state = self.hub.lock_state();
+        let mut state = self.admission.hub.lock_state();
         if let Some(presence) = state.devices.get_mut(&self.device_id)
             && presence.session == self.session
             && presence.cursors.take().is_some()
         {
-            self.hub.publish_cursors(None, state.snapshot());
+            self.admission.hub.cursors.send_replace(state.snapshot());
         }
     }
 }
 
 impl Drop for AuthenticatedConnection {
     fn drop(&mut self) {
-        let mut state = self.hub.lock_state();
-        state.active_connections = state.active_connections.saturating_sub(1);
+        let mut state = self.admission.hub.lock_state();
 
         if state.devices.get(&self.device_id).map(|p| p.session) == Some(self.session)
             && state
@@ -219,7 +177,7 @@ impl Drop for AuthenticatedConnection {
                 .and_then(|presence| presence.cursors)
                 .is_some()
         {
-            self.hub.publish_cursors(None, state.snapshot());
+            self.admission.hub.cursors.send_replace(state.snapshot());
         }
     }
 }
@@ -262,7 +220,7 @@ impl VaultHubs {
         state.active_connections += 1;
         drop(state);
 
-        Some(VaultConnection { hub: Some(hub) })
+        Some(VaultConnection { hub })
     }
 
     pub fn notify_about_vault_update(&self, vault: &VaultId, head_event_id: VaultUpdateId) {
@@ -309,10 +267,7 @@ mod tests {
         let first = hubs.try_admit(&active).unwrap();
         let second = hubs.try_admit(&active).unwrap();
         assert!(hubs.try_admit(&active).is_none());
-        assert!(Arc::ptr_eq(
-            first.hub.as_ref().unwrap(),
-            second.hub.as_ref().unwrap()
-        ));
+        assert!(Arc::ptr_eq(&first.hub, &second.hub));
 
         let (first, subs) = first.authenticate("one".to_owned());
         let mut updates = subs.updates;
@@ -357,15 +312,13 @@ mod tests {
         drop(one);
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.origin_session, None);
-        assert_eq!(update.positions.clients.len(), 1);
-        assert_eq!(update.positions.clients[0].device_id, "two");
+        assert_eq!(update.clients.len(), 1);
+        assert_eq!(update.clients[0].device_id, "two");
 
         drop(two);
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.origin_session, None);
-        assert_eq!(update.positions.clients, []);
+        assert_eq!(update.clients, []);
         assert!(!other_rx.has_changed().unwrap());
     }
 
@@ -384,13 +337,14 @@ mod tests {
             .try_admit(&v)
             .unwrap()
             .authenticate("observer".to_owned());
-        assert_eq!(auth.initial_cursors.clients.len(), 1);
-        assert_eq!(auth.initial_cursors.clients[0].device_id, "active");
+        let initial = auth.cursors.borrow().clone();
+        assert_eq!(initial.clients.len(), 1);
+        assert_eq!(initial.clients[0].device_id, "active");
         assert!(!auth.cursors.has_changed().unwrap());
 
         // Identical heartbeat does not trigger redundant peer broadcasts.
-        let unchanged = active.update_cursors(UserId::from("alice"), vec![]);
-        assert!(Arc::ptr_eq(&unchanged, &auth.initial_cursors));
+        active.update_cursors(UserId::from("alice"), vec![]);
+        assert!(Arc::ptr_eq(&auth.cursors.borrow(), &initial));
         assert!(!auth.cursors.has_changed().unwrap());
     }
 
@@ -410,9 +364,8 @@ mod tests {
         one.expire_cursors();
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.origin_session, None);
-        assert_eq!(update.positions.clients.len(), 1);
-        assert_eq!(update.positions.clients[0].device_id, "two");
+        assert_eq!(update.clients.len(), 1);
+        assert_eq!(update.clients[0].device_id, "two");
 
         // Re-expiring an already cleared session is a no-op.
         one.expire_cursors();
@@ -421,7 +374,7 @@ mod tests {
         two.expire_cursors();
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.positions.clients, []);
+        assert_eq!(update.clients, []);
     }
 
     #[test]
@@ -439,7 +392,7 @@ mod tests {
             .try_admit(&v)
             .unwrap()
             .authenticate("device".to_owned());
-        let new_session = new.session();
+
         let (_observer, observer_subs) = hubs
             .try_admit(&v)
             .unwrap()
@@ -448,8 +401,7 @@ mod tests {
         new.update_cursors(UserId::from("new"), vec![]);
 
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.origin_session, Some(new_session));
-        assert_eq!(update.positions.clients[0].user_name, UserId::from("new"));
+        assert_eq!(update.clients[0].user_name, UserId::from("new"));
 
         // Stale session updates, expires, and disconnects must all be ignored.
         old.update_cursors(UserId::from("late old update"), vec![]);
@@ -457,7 +409,7 @@ mod tests {
         drop(old);
         assert!(!rx.has_changed().unwrap());
         assert_eq!(
-            new.hub.state.lock().unwrap().devices["device"]
+            new.admission.hub.state.lock().unwrap().devices["device"]
                 .cursors
                 .as_ref()
                 .unwrap()
@@ -468,8 +420,7 @@ mod tests {
         drop(new);
         assert!(rx.has_changed().unwrap());
         let update = rx.borrow_and_update().clone();
-        assert_eq!(update.origin_session, None);
-        assert_eq!(update.positions.clients, []);
+        assert_eq!(update.clients, []);
     }
 
     #[test]

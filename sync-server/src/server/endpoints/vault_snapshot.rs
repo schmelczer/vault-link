@@ -3,9 +3,10 @@ use std::sync::Arc;
 use axum::{
     Extension, Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use headers::{ETag, Header, HeaderMapExt as _, IfNoneMatch};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -34,76 +35,38 @@ pub async fn vault_snapshot(
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
-    let (head_event_id, state_tag) = tx.get_vault_head().await?;
-    let etag = HeaderValue::from_str(&format!("\"{state_tag}\""))
-        .map_err(|error| SyncServerError::ServerError(error.into()))?;
-
-    if if_none_match_matches(&headers, &state_tag) {
-        return Ok((StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response());
+    let head = tx.queries().get_vault_head().await?;
+    let etag = format!("\"{}\"", head.state_tag)
+        .parse::<ETag>()
+        .map_err(anyhow::Error::from)?;
+    let unchanged = if_none_match_matches(&headers, &etag);
+    let mut response_headers = HeaderMap::new();
+    response_headers.typed_insert(etag);
+    if unchanged {
+        return Ok((StatusCode::NOT_MODIFIED, response_headers).into_response());
     }
 
     let history_reset = match query.base_state_tag {
-        Some(base) => Some(base != state_tag && !tx.contains_state_tag(&base, 0).await?),
+        Some(base) => {
+            Some(base != head.state_tag && !tx.queries().contains_state_tag(&base, 0).await?)
+        }
         None => None,
     };
     let snapshot = tx
-        .get_vault_snapshot_with_head(head_event_id, state_tag, history_reset)
+        .queries()
+        .get_vault_snapshot_with_head(head, history_reset)
         .await?;
-    Ok(([(header::ETAG, etag)], Json(snapshot)).into_response())
+    Ok((response_headers, Json(snapshot)).into_response())
 }
 
-fn if_none_match_matches(headers: &HeaderMap, state_tag: &str) -> bool {
-    headers
-        .get_all(header::IF_NONE_MATCH)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| header_if_none_match_matches(value, state_tag))
-}
-
-fn header_if_none_match_matches(mut rest: &str, state_tag: &str) -> bool {
-    rest = rest.trim();
-    if rest == "*" {
-        return true;
-    }
-
-    while !rest.is_empty() {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-        if rest.is_empty() {
-            break;
+fn if_none_match_matches(headers: &HeaderMap, etag: &ETag) -> bool {
+    headers.get_all(header::IF_NONE_MATCH).iter().any(|value| {
+        if value.to_str().is_ok_and(|text| text.trim() == "*") {
+            return true;
         }
-
-        if let Some(after_weak) = rest.strip_prefix("W/") {
-            rest = after_weak;
-        }
-
-        let Some(after_open) = rest.strip_prefix('"') else {
-            match rest.split_once(',') {
-                Some((_, tail)) => {
-                    rest = tail;
-                    continue;
-                }
-                None => break,
-            }
-        };
-
-        let Some((tag, tail)) = after_open.split_once('"') else {
-            break;
-        };
-        let after_close = tail.trim_start_matches(|c: char| c.is_ascii_whitespace());
-        if after_close.is_empty() || after_close.starts_with(',') {
-            if tag == state_tag {
-                return true;
-            }
-            rest = after_close.strip_prefix(',').unwrap_or("");
-        } else {
-            match after_close.split_once(',') {
-                Some((_, next)) => rest = next,
-                None => break,
-            }
-        }
-    }
-
-    false
+        IfNoneMatch::decode(&mut std::iter::once(value))
+            .is_ok_and(|condition| !condition.precondition_passes(etag))
+    })
 }
 
 #[cfg(test)]
@@ -112,8 +75,10 @@ mod tests {
 
     #[test]
     fn if_none_match_respects_quotes_and_rejects_unquoted_tags() {
+        let etag = "\"0:empty\"".parse::<ETag>().unwrap();
         for matching in [
             "*",
+            " * ",
             " \"0:empty\" ",
             "W/\"0:empty\"",
             "\"other\", \"0:empty\"",
@@ -123,10 +88,15 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(header::IF_NONE_MATCH, matching.parse().unwrap());
             assert!(
-                if_none_match_matches(&headers, "0:empty"),
+                if_none_match_matches(&headers, &etag),
                 "should match: {matching}"
             );
         }
+
+        let mut repeated = HeaderMap::new();
+        repeated.append(header::IF_NONE_MATCH, "invalid".parse().unwrap());
+        repeated.append(header::IF_NONE_MATCH, "W/\"0:empty\"".parse().unwrap());
+        assert!(if_none_match_matches(&repeated, &etag));
 
         for non_matching in [
             "0:empty",
@@ -140,7 +110,7 @@ mod tests {
             let mut headers = HeaderMap::new();
             headers.insert(header::IF_NONE_MATCH, non_matching.parse().unwrap());
             assert!(
-                !if_none_match_matches(&headers, "0:empty"),
+                !if_none_match_matches(&headers, &etag),
                 "should not match: {non_matching}"
             );
         }

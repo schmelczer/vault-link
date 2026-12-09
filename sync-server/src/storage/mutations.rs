@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 
-use super::{AllocatedEvent, WriteTransaction, format_state_tag};
+use super::{VaultHead, WriteTransaction};
 use crate::{vault::document::VaultDocument, vault::ids::DocumentId};
 
 // SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
@@ -18,7 +18,7 @@ impl WriteTransaction {
         &mut self,
         request_id: uuid::Uuid,
         fingerprint: &[u8],
-    ) -> Result<AllocatedEvent> {
+    ) -> Result<VaultHead> {
         let token = uuid::Uuid::new_v4().simple().to_string();
         let event_id = sqlx::query(
             "INSERT INTO events(request_id, request_fingerprint, event_token) VALUES (?, ?, ?)",
@@ -26,14 +26,11 @@ impl WriteTransaction {
         .bind(request_id.hyphenated())
         .bind(fingerprint)
         .bind(&token)
-        .execute(&mut **self.raw_tx())
+        .execute(&mut *self.tx)
         .await?
         .last_insert_rowid();
 
-        Ok(AllocatedEvent {
-            event_id,
-            state_tag: format_state_tag(event_id, &token),
-        })
+        Ok(VaultHead::new(event_id, &token))
     }
 
     pub async fn insert_document_version(
@@ -51,7 +48,7 @@ impl WriteTransaction {
         .bind(&document.user_id)
         .bind(&document.device_id)
         .bind(content)
-        .execute(&mut **self.raw_tx())
+        .execute(&mut *self.tx)
         .await?;
 
         Ok(())
@@ -76,7 +73,7 @@ impl WriteTransaction {
         .bind(path_key)
         .bind(document.version)
         .bind(document.content_version)
-        .execute(&mut **self.raw_tx())
+        .execute(&mut *self.tx)
         .await?;
 
         Ok(())
@@ -85,7 +82,7 @@ impl WriteTransaction {
     pub async fn delete_current_document(&mut self, document_id: &DocumentId) -> Result<()> {
         sqlx::query("DELETE FROM current_documents WHERE document_id = ?")
             .bind(document_id.hyphenated())
-            .execute(&mut **self.raw_tx())
+            .execute(&mut *self.tx)
             .await?;
 
         Ok(())

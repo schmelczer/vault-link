@@ -1,3 +1,4 @@
+#[cfg(test)]
 use reconcile_text::NumberOrText;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -17,14 +18,7 @@ struct ReceiptPayload<'a> {
     parent_version_id: Option<VaultUpdateId>,
     path: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    content: Option<ReceiptContent<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "type", content = "value")]
-enum ReceiptContent<'a> {
-    Snapshot(&'a str),
-    Diff(&'a [NumberOrText]),
+    content: Option<&'a PushContent>,
 }
 
 pub(super) fn request_fingerprint(
@@ -44,10 +38,7 @@ pub(super) fn request_fingerprint(
         request_id: *request_id,
         parent_version_id: *parent_version_id,
         path: path.as_deref(),
-        content: content.as_ref().map(|input| match input {
-            PushContent::Snapshot(encoded) => ReceiptContent::Snapshot(encoded),
-            PushContent::Diff(diff) => ReceiptContent::Diff(diff),
-        }),
+        content: content.as_ref(),
     };
     let mut digest = digest_io::IoWrapper(Sha256::new());
     serde_json::to_writer(&mut digest, &("document", document_id, payload))?;

@@ -9,10 +9,7 @@ use crate::{
     presence::VaultHubs,
     shutdown::ShutdownCoordinator,
     storage::Database,
-    vault::{
-        document_update::DocumentWriter,
-        ids::{VaultId, VaultUpdateId},
-    },
+    vault::document_update::DocumentWriter,
 };
 
 #[derive(Debug)]
@@ -44,15 +41,12 @@ impl AppState {
         }))
     }
 
-    pub fn document_writer(
-        &self,
-    ) -> DocumentWriter<'_, impl FnOnce(&VaultId, VaultUpdateId) + Send + 'static> {
-        let hubs = self.vault_hubs.clone();
+    pub fn document_writer(&self) -> DocumentWriter<'_> {
         DocumentWriter {
             database: &self.database,
             shutdown: &self.shutdown,
             max_body_bytes: self.config.max_body_bytes(),
-            notify_commit: move |vault: &VaultId, head| hubs.notify_about_vault_update(vault, head),
+            hubs: &self.vault_hubs,
         }
     }
 }

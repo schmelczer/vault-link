@@ -13,6 +13,7 @@ server:
   websocket_ping_interval: 30s
   mergeable_file_extensions:
   - md
+  - markdown
   - txt
 users:
 - name: admin

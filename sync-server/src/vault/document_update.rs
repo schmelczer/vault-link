@@ -12,98 +12,53 @@ use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
 
 use crate::{
-    errors::SyncServerError,
+    errors::{ErrorKind, SyncServerError},
+    presence::VaultHubs,
     protocol::http::{DocumentUpdateResponse, PushContent, PutDocument},
     shutdown::ShutdownCoordinator,
     storage::{Database, ReadTransaction, document_byte_limit},
     vault::{
         document::VaultDocument,
         ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId},
-        portable_path::validate_path,
+        portable_path::{path_sort_key, validate_path},
     },
 };
 
 #[derive(Debug)]
-pub struct DocumentWriter<'a, N> {
+pub struct DocumentWriter<'a> {
     pub database: &'a Database,
     pub shutdown: &'a ShutdownCoordinator,
     pub max_body_bytes: usize,
-    pub notify_commit: N,
+    pub hubs: &'a VaultHubs,
 }
 
-enum DocumentOperation<C> {
-    WriteContent {
-        parent_id: Option<VaultUpdateId>,
-        path: String,
-        content: C,
-    },
-    Rename {
-        parent_id: VaultUpdateId,
-        path: String,
-    },
-    Delete {
-        parent_id: VaultUpdateId,
-    },
+#[derive(Debug)]
+struct Destination {
+    path: String,
+    key: String,
 }
 
-impl DocumentOperation<PushContent> {
-    fn parse(
-        parent_id: Option<VaultUpdateId>,
-        path: Option<String>,
-        content: Option<PushContent>,
-    ) -> Result<Self, SyncServerError> {
-        if parent_id.is_some_and(|id| id < 0) {
-            return Err(SyncServerError::ClientError(anyhow!(
-                "parentVersionId must be nonnegative"
-            )));
-        }
-
-        let operation = match (parent_id, path, content) {
-            (None, None, _) => {
-                return Err(SyncServerError::ClientError(anyhow!(
-                    "Delete requires parentVersionId"
-                )));
-            }
-            (_, None, Some(_)) => {
-                return Err(SyncServerError::ClientError(anyhow!(
-                    "Cannot provide content when deleting a document"
-                )));
-            }
-            (None, Some(_), None) => {
-                return Err(SyncServerError::ClientError(anyhow!(
-                    "Creating a document requires content"
-                )));
-            }
-            (None, Some(_), Some(PushContent::Diff(_))) => {
-                return Err(SyncServerError::ClientError(anyhow!(
-                    "Diff requires a parent"
-                )));
-            }
-            (parent_id, Some(path), Some(content)) => {
-                validate_path(&path).map_err(SyncServerError::ClientError)?;
-                Self::WriteContent {
-                    parent_id,
-                    path,
-                    content,
-                }
-            }
-            (Some(parent_id), Some(path), None) => {
-                validate_path(&path).map_err(SyncServerError::ClientError)?;
-                Self::Rename { parent_id, path }
-            }
-            (Some(parent_id), None, None) => Self::Delete { parent_id },
-        };
-
-        Ok(operation)
+impl Destination {
+    fn parse(path: String) -> Result<Self, SyncServerError> {
+        validate_path(&path).map_err(|error| ErrorKind::ClientError.error(error))?;
+        Ok(Self {
+            key: path_sort_key(&path),
+            path,
+        })
     }
 }
 
-struct PreparedUpload {
-    operation: DocumentOperation<Vec<u8>>,
-    permit: OwnedSemaphorePermit,
+#[derive(Debug)]
+enum Action {
+    Write(Destination),
+    Rename(Destination),
+    Delete,
 }
 
+#[derive(Debug)]
 struct DocumentMutation {
+    action: Action,
+    parent: Option<VaultUpdateId>,
     document_id: DocumentId,
     request_id: uuid::Uuid,
     fingerprint: [u8; 32],
@@ -112,136 +67,135 @@ struct DocumentMutation {
     device_id: DeviceId,
 }
 
-enum Precondition<C> {
-    Done(DocumentUpdateResponse),
-    Ready(CheckedOperation<C>),
+#[derive(Debug)]
+pub struct Upload<C> {
+    mutation: DocumentMutation,
+    content: Option<C>,
+    permit: OwnedSemaphorePermit,
 }
 
-enum CheckedOperation<C> {
-    WriteContent {
-        current: Option<VaultDocument>,
-        path: String,
-        path_key: String,
-        content: C,
-    },
-    Rename {
-        current: VaultDocument,
-        path: String,
-        path_key: String,
-    },
-    Delete {
-        parent_id: VaultUpdateId,
-    },
+enum Precondition {
+    Reply(DocumentUpdateResponse),
+    Ready(Option<VaultDocument>),
 }
 
-impl<N> DocumentWriter<'_, N>
-where
-    N: FnOnce(&VaultId, VaultUpdateId) + Send + 'static,
-{
-    pub async fn apply_document_update(
-        self,
-        permit: OwnedSemaphorePermit,
-        vault: VaultId,
+impl Upload<PushContent> {
+    pub fn parse(
+        push: PutDocument,
         document_id: DocumentId,
         user_id: UserId,
         device_id: DeviceId,
-        push: PutDocument,
-    ) -> Result<DocumentUpdateResponse, SyncServerError> {
-        debug!("Updating document `{document_id}` in vault `{vault}`");
-        let request_id = push.request_id;
-
-        let (operation, mutation, permit) = tokio::task::spawn_blocking(move || {
-            let fingerprint =
-                request_fingerprint(document_id, &push).map_err(anyhow::Error::from)?;
-            let operation =
-                DocumentOperation::parse(push.parent_version_id, push.path, push.content)?;
-            let mutation = DocumentMutation {
+        permit: OwnedSemaphorePermit,
+    ) -> Result<Self, SyncServerError> {
+        let fingerprint = request_fingerprint(document_id, &push).map_err(anyhow::Error::from)?;
+        let PutDocument {
+            request_id,
+            base_state_tag,
+            parent_version_id: parent,
+            path,
+            content,
+        } = push;
+        if parent.is_some_and(|id| id < 0) {
+            return Err(
+                ErrorKind::ClientError.error(anyhow!("parentVersionId must be nonnegative"))
+            );
+        }
+        let action = match (parent, path, &content) {
+            (None, None, _) => Err("Delete requires parentVersionId"),
+            (_, None, Some(_)) => Err("Cannot provide content when deleting a document"),
+            (None, Some(_), None) => Err("Creating a document requires content"),
+            (None, Some(_), Some(PushContent::Diff(_))) => Err("Diff requires a parent"),
+            (_, Some(path), Some(_)) => Ok(Action::Write(Destination::parse(path)?)),
+            (Some(_), Some(path), None) => Ok(Action::Rename(Destination::parse(path)?)),
+            (Some(_), None, None) => Ok(Action::Delete),
+        }
+        .map_err(|message| ErrorKind::ClientError.error(anyhow!(message)))?;
+        Ok(Self {
+            mutation: DocumentMutation {
+                action,
+                parent,
                 document_id,
                 request_id,
                 fingerprint,
-                base_state_tag: push.base_state_tag,
+                base_state_tag,
                 user_id,
                 device_id,
-            };
-            Ok::<_, SyncServerError>((operation, mutation, permit))
+            },
+            content,
+            permit,
         })
-        .await??;
+    }
 
-        let mut tx = self.database.create_readonly_transaction(&vault).await?;
-        let checked = match mutation.check_preconditions(&mut tx, operation).await? {
-            Precondition::Done(response) => return Ok(response),
-            Precondition::Ready(checked) => checked,
+    async fn prepare(
+        self,
+        mut tx: ReadTransaction,
+        current: Option<VaultDocument>,
+        max_body_bytes: usize,
+    ) -> Result<Upload<Vec<u8>>, SyncServerError> {
+        let Self {
+            mutation,
+            content,
+            permit,
+        } = self;
+        let input = match content {
+            None => {
+                return Ok(Upload {
+                    mutation,
+                    content: None,
+                    permit,
+                });
+            }
+            Some(PushContent::Snapshot(encoded)) => EncodedContent::Snapshot(encoded),
+            Some(PushContent::Diff(diff)) => {
+                let base = current.ok_or_else(|| anyhow!("Diff requires a validated parent"))?;
+                let parent = tx
+                    .queries()
+                    .get_document_content(&mutation.document_id, base.content_version)
+                    .await?
+                    .ok_or_else(|| anyhow!("Validated parent version is missing"))?;
+                EncodedContent::Diff { diff, parent }
+            }
         };
-        let prepared = mutation
-            .prepare(checked, tx, permit, self.max_body_bytes)
-            .await?;
-        debug!("Prepared document update {request_id} for commit");
-        self.commit(mutation, vault, prepared).await
+        drop(tx);
+        let limit = document_byte_limit(
+            max_body_bytes,
+            mutation.user_id.as_ref(),
+            &mutation.device_id,
+        )
+        .map_err(|error| ErrorKind::ClientError.error(error))?;
+        // The worker owns the permit through cancellation and hands it back with the decoded bytes.
+        tokio::task::spawn_blocking(move || {
+            let content = Some(
+                input
+                    .decode(limit)
+                    .map_err(|error| ErrorKind::ClientError.error(error))?,
+            );
+            Ok(Upload {
+                mutation,
+                content,
+                permit,
+            })
+        })
+        .await?
     }
 }
 
-impl DocumentMutation {
-    async fn prepare(
-        &self,
-        checked: CheckedOperation<PushContent>,
-        mut tx: ReadTransaction,
-        permit: OwnedSemaphorePermit,
-        max_body_bytes: usize,
-    ) -> Result<PreparedUpload, SyncServerError> {
-        let (operation, permit) = match checked {
-            CheckedOperation::WriteContent {
-                current,
-                path,
-                content,
-                ..
-            } => {
-                let parent_id = current.as_ref().map(|doc| doc.version);
-                let input = match content {
-                    PushContent::Snapshot(snapshot) => EncodedContent::Snapshot(snapshot),
-                    PushContent::Diff(diff) => {
-                        let base = current
-                            .as_ref()
-                            .ok_or_else(|| anyhow!("Diff requires a validated parent"))?;
-                        let bytes = tx
-                            .get_document_content(&self.document_id, base.content_version)
-                            .await?
-                            .ok_or_else(|| anyhow!("Validated parent version is missing"))?;
-                        EncodedContent::Diff {
-                            diff,
-                            parent: bytes,
-                        }
-                    }
-                };
-                drop(tx);
-                let limit =
-                    document_byte_limit(max_body_bytes, self.user_id.as_ref(), &self.device_id)
-                        .map_err(SyncServerError::ClientError)?;
-                // A cancelled request keeps its slot until the worker drops its buffers.
-                let (content, permit) = tokio::task::spawn_blocking(move || {
-                    input.decode(limit).map(|content| (content, permit))
-                })
-                .await?
-                .map_err(SyncServerError::ClientError)?;
-                (
-                    DocumentOperation::WriteContent {
-                        parent_id,
-                        path,
-                        content,
-                    },
-                    permit,
-                )
-            }
-            CheckedOperation::Rename { current, path, .. } => (
-                DocumentOperation::Rename {
-                    parent_id: current.version,
-                    path,
-                },
-                permit,
-            ),
-            CheckedOperation::Delete { parent_id } => {
-                (DocumentOperation::Delete { parent_id }, permit)
-            }
+impl DocumentWriter<'_> {
+    pub async fn apply_document_update(
+        self,
+        vault: VaultId,
+        upload: Upload<PushContent>,
+    ) -> Result<DocumentUpdateResponse, SyncServerError> {
+        let mut tx = self.database.create_readonly_transaction(&vault).await?;
+        let current = match upload.mutation.check_preconditions(tx.queries()).await? {
+            Precondition::Reply(reply) => return Ok(reply),
+            Precondition::Ready(current) => current,
         };
-        Ok(PreparedUpload { operation, permit })
+        let prepared = upload.prepare(tx, current, self.max_body_bytes).await?;
+        debug!(
+            "Prepared document update {} for commit",
+            prepared.mutation.request_id
+        );
+        self.commit(vault, prepared).await
     }
 }

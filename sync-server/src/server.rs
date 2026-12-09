@@ -24,7 +24,7 @@ use tower_http::trace::{DefaultMakeSpan, DefaultOnRequest, DefaultOnResponse, Tr
 use tracing::{Level, info, warn};
 
 use crate::{
-    app_state::AppState, config::Config, consts::SHUTDOWN_DRAIN_TIMEOUT, errors::SyncServerError,
+    app_state::AppState, config::Config, consts::SHUTDOWN_DRAIN_TIMEOUT, errors::ErrorKind,
 };
 
 pub async fn create_server(config: Config) -> Result<()> {
@@ -39,26 +39,22 @@ pub async fn create_server(config: Config) -> Result<()> {
 fn build_router(app_state: Arc<AppState>) -> Router {
     let cors = app_state.config.cors_allowed_origins.cors_layer();
     let response_timeout = app_state.config.response_timeout;
+    let vault_routes = create_authenticated_routes(app_state.clone())
+        .route("/config", get(endpoints::server_config::get_server_config))
+        .route("/ws", get(endpoints::websocket::websocket_handler));
     website_routes()
-        .merge(create_authenticated_routes(app_state.clone()))
-        .route(
-            "/vaults/{vault_id}/config",
-            get(endpoints::server_config::get_server_config),
-        )
-        .route(
-            "/vaults/{vault_id}/ws",
-            get(endpoints::websocket::websocket_handler),
-        )
-        .fallback(|| async { SyncServerError::NotFound(anyhow!("Page not found")) })
+        .nest("/vaults/{vault_id}", vault_routes)
+        .fallback(|| async { ErrorKind::NotFound.error(anyhow!("Page not found")) })
         .method_not_allowed_fallback(|| async {
-            SyncServerError::MethodNotAllowed(anyhow!("Method not allowed"))
+            ErrorKind::MethodNotAllowed.error(anyhow!("Method not allowed"))
         })
         .layer(DefaultBodyLimit::max(app_state.config.max_body_bytes()))
         .layer(middleware::from_fn(
             move |req: Request, next: Next| async move {
                 match tokio::time::timeout(response_timeout, next.run(req)).await {
                     Ok(response) => response,
-                    Err(_) => SyncServerError::RequestTimeout(anyhow!("Request timed out"))
+                    Err(_) => ErrorKind::RequestTimeout
+                        .error(anyhow!("Request timed out"))
                         .into_response(),
                 }
             },
@@ -100,19 +96,19 @@ fn website_routes() -> Router<Arc<AppState>> {
 fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>> {
     Router::new()
         .route(
-            "/vaults/{vault_id}/vault-snapshot",
+            "/vault-snapshot",
             get(endpoints::vault_snapshot::vault_snapshot),
         )
         .route(
-            "/vaults/{vault_id}/documents/{document_id}",
+            "/documents/{document_id}",
             put(endpoints::put_document::put_document),
         )
         .route(
-            "/vaults/{vault_id}/documents/{document_id}/history",
+            "/documents/{document_id}/history",
             get(endpoints::document_history::document_history),
         )
         .route(
-            "/vaults/{vault_id}/documents/{document_id}/versions/{vault_update_id}/content",
+            "/documents/{document_id}/versions/{vault_update_id}/content",
             get(endpoints::document_version_content::fetch_document_version_content),
         )
         .layer(middleware::from_fn_with_state(

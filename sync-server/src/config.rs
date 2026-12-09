@@ -32,74 +32,11 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
     #[serde(default)]
-    database: DatabaseConfigFile,
+    database: DatabaseConfig,
     #[serde(default)]
-    server: ServerConfigFile,
+    server: ServerConfig,
     #[serde(deserialize_with = "validate_users")]
     users: Vec<UserConfig>,
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct DatabaseConfigFile {
-    databases_directory_path: PathBuf,
-    max_connections_per_vault: u32,
-    // Legacy location supported for older configuration files.
-    #[serde(deserialize_with = "read_cursor_timeout")]
-    cursor_timeout: Option<Duration>,
-}
-
-impl Default for DatabaseConfigFile {
-    fn default() -> Self {
-        let defaults = DatabaseConfig::default();
-        Self {
-            databases_directory_path: defaults.databases_directory_path,
-            max_connections_per_vault: defaults.max_connections_per_vault,
-            cursor_timeout: None,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct ServerConfigFile {
-    host: String,
-    port: u16,
-    max_body_size_mb: usize,
-    max_concurrent_uploads: usize,
-    max_clients_per_vault: usize,
-    #[serde(deserialize_with = "read_cursor_timeout")]
-    cursor_timeout: Option<Duration>,
-    #[serde(with = "config_duration")]
-    response_timeout: Duration,
-    #[serde(with = "config_duration")]
-    websocket_send_timeout: Duration,
-    #[serde(with = "config_duration")]
-    websocket_handshake_timeout: Duration,
-    #[serde(with = "config_duration")]
-    websocket_ping_interval: Duration,
-    cors_allowed_origins: CorsAllowedOrigins,
-    mergeable_file_extensions: Vec<String>,
-}
-
-impl Default for ServerConfigFile {
-    fn default() -> Self {
-        let defaults = ServerConfig::default();
-        Self {
-            host: defaults.host,
-            port: defaults.port,
-            max_body_size_mb: defaults.max_body_size_mb,
-            max_concurrent_uploads: defaults.max_concurrent_uploads,
-            max_clients_per_vault: defaults.max_clients_per_vault,
-            cursor_timeout: None,
-            response_timeout: defaults.response_timeout,
-            websocket_send_timeout: defaults.websocket_send_timeout,
-            websocket_handshake_timeout: defaults.websocket_handshake_timeout,
-            websocket_ping_interval: defaults.websocket_ping_interval,
-            cors_allowed_origins: defaults.cors_allowed_origins,
-            mergeable_file_extensions: defaults.mergeable_file_extensions,
-        }
-    }
 }
 
 fn read_cursor_timeout<'de, D: Deserializer<'de>>(
@@ -112,30 +49,18 @@ impl TryFrom<ConfigFile> for Config {
     type Error = anyhow::Error;
 
     fn try_from(file: ConfigFile) -> Result<Self> {
-        let cursor_timeout = match (file.server.cursor_timeout, file.database.cursor_timeout) {
-            (Some(_), Some(_)) => anyhow::bail!("Set cursor_timeout in only one section"),
-            (Some(duration), None) | (None, Some(duration)) => duration,
-            (None, None) => ServerConfig::default().cursor_timeout,
-        };
-
-        let database = DatabaseConfig {
-            databases_directory_path: file.database.databases_directory_path,
-            max_connections_per_vault: file.database.max_connections_per_vault,
-        };
-        let server = ServerConfig {
-            host: file.server.host,
-            port: file.server.port,
-            max_body_size_mb: file.server.max_body_size_mb,
-            max_concurrent_uploads: file.server.max_concurrent_uploads,
-            max_clients_per_vault: file.server.max_clients_per_vault,
-            cursor_timeout,
-            response_timeout: file.server.response_timeout,
-            websocket_send_timeout: file.server.websocket_send_timeout,
-            websocket_handshake_timeout: file.server.websocket_handshake_timeout,
-            websocket_ping_interval: file.server.websocket_ping_interval,
-            cors_allowed_origins: file.server.cors_allowed_origins,
-            mergeable_file_extensions: file.server.mergeable_file_extensions,
-        };
+        let ConfigFile {
+            mut database,
+            mut server,
+            users,
+        } = file;
+        if let Some(legacy) = database.legacy_cursor_timeout.take() {
+            ensure!(
+                server.cursor_timeout.is_none(),
+                "Set cursor_timeout in only one section"
+            );
+            server.cursor_timeout = Some(legacy);
+        }
 
         ensure!(
             database.max_connections_per_vault > 0,
@@ -154,7 +79,7 @@ impl TryFrom<ConfigFile> for Config {
             "server.max_concurrent_uploads is out of range"
         );
         for (key, duration) in [
-            ("server.cursor_timeout", server.cursor_timeout),
+            ("server.cursor_timeout", server.cursor_timeout()),
             ("server.response_timeout", server.response_timeout),
             (
                 "server.websocket_send_timeout",
@@ -179,7 +104,7 @@ impl TryFrom<ConfigFile> for Config {
         Ok(Self {
             database,
             server,
-            users: file.users,
+            users,
         })
     }
 }
@@ -198,10 +123,17 @@ impl Default for Config {
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
     pub max_connections_per_vault: u32,
+    #[serde(
+        rename = "cursor_timeout",
+        deserialize_with = "read_cursor_timeout",
+        skip_serializing
+    )]
+    pub(crate) legacy_cursor_timeout: Option<Duration>,
 }
 
 impl Default for DatabaseConfig {
@@ -209,19 +141,24 @@ impl Default for DatabaseConfig {
         Self {
             databases_directory_path: PathBuf::from("databases"),
             max_connections_per_vault: 12,
+            legacy_cursor_timeout: None,
         }
     }
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub max_body_size_mb: usize,
     pub max_concurrent_uploads: usize,
     pub max_clients_per_vault: usize,
-    #[serde(with = "config_duration")]
-    pub cursor_timeout: Duration,
+    #[serde(
+        deserialize_with = "read_cursor_timeout",
+        serialize_with = "write_cursor_timeout"
+    )]
+    cursor_timeout: Option<Duration>,
     #[serde(with = "config_duration")]
     pub response_timeout: Duration,
     #[serde(with = "config_duration")]
@@ -248,18 +185,36 @@ impl Default for ServerConfig {
             max_body_size_mb: 512,
             max_concurrent_uploads: 4,
             max_clients_per_vault: 256,
-            cursor_timeout: Duration::from_mins(1),
+            cursor_timeout: None,
             response_timeout: Duration::from_mins(30),
             websocket_send_timeout: Duration::from_secs(10),
             websocket_handshake_timeout: Duration::from_secs(5),
             websocket_ping_interval: Duration::from_secs(30),
             cors_allowed_origins: CorsAllowedOrigins::Any,
-            mergeable_file_extensions: vec!["md".to_owned(), "txt".to_owned()],
+            mergeable_file_extensions: vec![
+                "md".to_owned(),
+                "markdown".to_owned(),
+                "txt".to_owned(),
+            ],
         }
     }
 }
 
+const DEFAULT_CURSOR_TIMEOUT: Duration = Duration::from_mins(1);
+
+#[expect(clippy::ref_option, reason = "Serde passes the field by reference")]
+fn write_cursor_timeout<S: serde::Serializer>(
+    value: &Option<Duration>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    config_duration::serialize(&value.unwrap_or(DEFAULT_CURSOR_TIMEOUT), serializer)
+}
+
 impl ServerConfig {
+    pub fn cursor_timeout(&self) -> Duration {
+        self.cursor_timeout.unwrap_or(DEFAULT_CURSOR_TIMEOUT)
+    }
+
     pub fn max_body_bytes(&self) -> usize {
         self.max_body_size_mb.saturating_mul(1024 * 1024)
     }
@@ -436,7 +391,7 @@ mod tests {
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 12);
-            assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
+            assert_eq!(config.server.cursor_timeout(), Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(
                 config.server.websocket_send_timeout,
@@ -480,7 +435,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.database.max_connections_per_vault, 3);
-        assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
+        assert_eq!(config.server.cursor_timeout(), Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(
             config.server.websocket_send_timeout,
@@ -499,7 +454,7 @@ mod tests {
     #[test]
     fn legacy_cursor_timeout_loads_and_serializes_in_the_server_section() {
         let config = Config::parse("database: { cursor_timeout: 13s }\nusers: []").unwrap();
-        assert_eq!(config.server.cursor_timeout, Duration::from_secs(13));
+        assert_eq!(config.server.cursor_timeout(), Duration::from_secs(13));
         let yaml = yaml_serde::to_value(&config).unwrap();
         assert!(yaml["database"].get("cursor_timeout").is_none());
         assert_eq!(yaml["server"]["cursor_timeout"].as_str(), Some("13s"));

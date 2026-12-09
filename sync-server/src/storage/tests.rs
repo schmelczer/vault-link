@@ -24,7 +24,7 @@ async fn insert_document(
     document_id: DocumentId,
     path: &str,
     content: &[u8],
-) -> (AllocatedEvent, VaultDocument) {
+) -> (VaultHead, VaultDocument) {
     let mut tx = database.create_write_transaction(vault).await.unwrap();
     let request_id = uuid::Uuid::new_v4();
     let event = tx.allocate_event(request_id, b"test").await.unwrap();
@@ -52,8 +52,9 @@ async fn latest_content(
     document: &DocumentId,
 ) -> Option<Vec<u8>> {
     let mut tx = database.create_readonly_transaction(vault).await.unwrap();
-    let doc = tx.get_current_document(document).await.unwrap()?;
-    tx.get_document_content(document, doc.content_version)
+    let doc = tx.queries().get_current_document(document).await.unwrap()?;
+    tx.queries()
+        .get_document_content(document, doc.content_version)
         .await
         .unwrap()
 }
@@ -110,11 +111,68 @@ async fn schema_init_preserves_requests_and_content_on_reopen() {
         b"only copy"
     );
     let mut tx = reopened.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = tx.get_vault_snapshot().await.unwrap();
+    let snapshot = tx.queries().get_vault_snapshot().await.unwrap();
     assert_eq!(snapshot.head_event_id, event.event_id);
     assert_eq!(snapshot.state_tag, event.state_tag);
     assert_eq!(snapshot.documents.len(), 1);
     assert_eq!(snapshot.documents[0].path, "only.md");
+}
+
+#[tokio::test]
+async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(&directory);
+    let database = Database::try_new(&config).await.unwrap();
+    let vault = vault("rename");
+    let raw = open_raw_pool(&config, &vault).await;
+    Database::run_migrations(&raw).await.unwrap();
+    sqlx::raw_sql(
+        "
+        INSERT INTO events VALUES (1, 'first', '00000000-0000-0000-0000-000000000001', X'01'),
+                                 (2, 'rename', '00000000-0000-0000-0000-000000000002', X'02');
+        INSERT INTO documents VALUES (1, '00000000-0000-0000-0000-000000000003',
+                                      '2026-12-06T00:00:00Z', 'alice', 'laptop', X'00FF');
+        INSERT INTO current_documents VALUES ('00000000-0000-0000-0000-000000000003',
+                                              'New.bin', 'NEW.BIN', 2, 1);
+    ",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    raw.close().await;
+    let mut tx = database.create_readonly_transaction(&vault).await.unwrap();
+    let mut reads = tx.queries();
+    let snapshot = reads.get_vault_snapshot().await.unwrap();
+    assert_eq!(snapshot.state_tag, "2:rename");
+    let [doc] = snapshot.documents.as_slice() else {
+        panic!("expected one live document")
+    };
+    assert_eq!(
+        (
+            &*doc.path,
+            doc.version,
+            doc.content_version,
+            doc.content_size
+        ),
+        ("New.bin", 2, 1, 2)
+    );
+    assert_eq!(
+        reads
+            .get_document_content(&doc.document_id, 1)
+            .await
+            .unwrap()
+            .unwrap(),
+        [0, 255]
+    );
+    let (event, fingerprint) = reads
+        .find_event_by_request_id(uuid::Uuid::from_u128(1))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (event.state_tag.as_str(), fingerprint.as_slice()),
+        ("1:first", &[1][..])
+    );
 }
 
 #[tokio::test]
@@ -141,7 +199,7 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
     tx.commit().await.unwrap();
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = tx.get_vault_snapshot().await.unwrap();
+    let snapshot = tx.queries().get_vault_snapshot().await.unwrap();
     assert_eq!(snapshot.head_event_id, head.event_id);
     assert_eq!(snapshot.state_tag, head.state_tag);
     assert_eq!(snapshot.documents.len(), 2);
@@ -179,7 +237,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
     let opening_is_blocked = !opening.is_finished();
     let other = tokio::time::timeout(Duration::from_millis(300), async {
         let mut tx = database.create_readonly_transaction(&other_vault).await?;
-        tx.get_vault_snapshot().await
+        tx.queries().get_vault_snapshot().await
     })
     .await;
 
@@ -238,7 +296,7 @@ async fn concurrent_vault_opens_share_a_pool_and_cancelled_opens_can_retry() {
         pools.push(pool.unwrap());
     }
 
-    assert_eq!(pools[0].pool.options().get_max_connections(), 1);
+    assert_eq!(pools[0].connections().options().get_max_connections(), 1);
     for pool in &pools[1..] {
         assert!(
             Arc::ptr_eq(&pools[0], pool),
@@ -259,9 +317,9 @@ async fn eviction_releases_drained_pools_and_preserves_active_vaults() {
     let active_write = database.create_write_transaction(&active).await.unwrap();
     let idle_pool = database.get_vault_pool(&idle).await.unwrap();
     // Drain connections immediately to exercise the state after SQLx's idle timeout.
-    while idle_pool.pool.size() > 0 {
+    while idle_pool.connections().size() > 0 {
         idle_pool
-            .pool
+            .connections()
             .acquire()
             .await
             .unwrap()
@@ -331,11 +389,12 @@ async fn missing_vault_read_stays_empty_across_first_write() {
     let doc = uuid::Uuid::new_v4();
     insert_document(&database, &v, doc, "first.md", b"first").await;
     assert_eq!(
-        empty.get_vault_head().await.unwrap(),
-        (0, EMPTY_STATE_TAG.to_owned())
+        empty.queries().get_vault_head().await.unwrap(),
+        VaultHead::empty()
     );
     assert!(
         empty
+            .queries()
             .get_vault_snapshot()
             .await
             .unwrap()
@@ -365,7 +424,11 @@ async fn document_history_pages_descending_and_isolates_documents() {
     let (_, v3) = insert_document(&database, &v, doc_a, "a.md", b"third").await;
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
-    let first_page = tx.get_document_history(&doc_a, None, 2).await.unwrap();
+    let first_page = tx
+        .queries()
+        .get_document_history(&doc_a, None, 2)
+        .await
+        .unwrap();
     assert_eq!(
         first_page
             .iter()
@@ -377,6 +440,7 @@ async fn document_history_pages_descending_and_isolates_documents() {
     assert_eq!(first_page[1].content_size, 6);
 
     let second_page = tx
+        .queries()
         .get_document_history(&doc_a, Some(v2.version), 2)
         .await
         .unwrap();
@@ -389,6 +453,7 @@ async fn document_history_pages_descending_and_isolates_documents() {
     );
 
     let exhausted = tx
+        .queries()
         .get_document_history(&doc_a, Some(v1.version), 2)
         .await
         .unwrap();
@@ -430,7 +495,7 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
     tx.rollback().await.unwrap();
 
     let mut next_tx = database.create_write_transaction(&v).await.unwrap();
-    assert_eq!(next_tx.get_latest_event_id().await.unwrap(), 0);
+    assert_eq!(next_tx.queries().get_latest_event_id().await.unwrap(), 0);
     next_tx.rollback().await.unwrap();
 }
 

@@ -51,28 +51,19 @@ impl SocketClose {
     }
 
     fn from_recv_error(error: axum::Error) -> Self {
-        let mut source = std::error::Error::source(&error);
-        while let Some(inner) = source {
-            if inner.is::<std::io::Error>() {
-                return Self::silent(error);
-            }
-            source = inner.source();
-        }
-
-        let message = error.to_string();
-        if message.starts_with("Space limit exceeded:") {
-            Self::with_frame(close_code::SIZE, "Message too large", error)
-        } else if message.starts_with("UTF-8 encoding error:") {
-            Self::with_frame(close_code::INVALID, "Invalid UTF-8 payload", error)
-        } else if message == "WebSocket protocol error: Connection reset without closing handshake"
-        {
-            Self::silent(error)
-        } else if message.starts_with("WebSocket protocol error:") {
-            Self::with_frame(close_code::PROTOCOL, "WebSocket protocol error", error)
-        } else if message == "Attack attempt detected" {
-            Self::policy("Policy violation", error)
-        } else {
-            Self::silent(error)
+        use tungstenite::error::{Error, ProtocolError};
+        let inner = error.into_inner();
+        let frame = match inner.downcast_ref::<Error>() {
+            Some(Error::Capacity(_)) => Some((close_code::SIZE, "Message too large")),
+            Some(Error::Utf8(_)) => Some((close_code::INVALID, "Invalid UTF-8 payload")),
+            Some(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => None,
+            Some(Error::Protocol(_)) => Some((close_code::PROTOCOL, "WebSocket protocol error")),
+            Some(Error::AttackAttempt) => Some((close_code::POLICY, "Policy violation")),
+            _ => None,
+        };
+        Self {
+            frame,
+            detail: anyhow::Error::from_boxed(inner),
         }
     }
 }
@@ -193,9 +184,10 @@ pub async fn serve_connection(
     socket: WebSocket,
     vault: VaultId,
     connection: VaultConnection,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let mut io = SocketIo::new(socket, state.config.websocket_send_timeout);
-    if let Err(close) = run_connection(&state, &mut io, vault, connection).await {
+    if let Err(close) = run_connection(&state, &mut io, vault, connection, &mut shutdown).await {
         if let Some((code, reason)) = close.frame {
             io.close_with_frame(code, reason).await;
         }
@@ -208,15 +200,14 @@ async fn run_connection(
     io: &mut SocketIo,
     vault: VaultId,
     connection: VaultConnection,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SocketClose> {
-    let mut shutdown = state.shutdown.subscribe();
     if *shutdown.borrow() {
         io.close_for_shutdown().await;
         return Ok(());
     }
 
-    let Some((handshake, user_name)) =
-        authenticate_handshake(state, &vault, io, &mut shutdown).await?
+    let Some((handshake, user_name)) = authenticate_handshake(state, &vault, io, shutdown).await?
     else {
         return Ok(());
     };
@@ -241,7 +232,7 @@ async fn run_connection(
 
 async fn read_initial_head(state: &AppState, vault: &VaultId) -> Result<VaultUpdateId> {
     let mut tx = state.database.create_readonly_transaction(vault).await?;
-    tx.get_latest_event_id().await
+    tx.queries().get_latest_event_id().await
 }
 
 async fn authenticate_handshake(
@@ -302,7 +293,7 @@ async fn authenticate_handshake(
                 })?;
             Ok(Some((handshake, user_name.clone())))
         }
-        WebSocketClientMessage::CursorPositions(_) | WebSocketClientMessage::Ping => {
+        WebSocketClientMessage::CursorPositions(_) | WebSocketClientMessage::Ping {} => {
             Err(SocketClose::policy(
                 "Expected handshake",
                 anyhow!("Expected a handshake message"),
@@ -329,14 +320,12 @@ impl SocketSession<'_> {
         mut self,
         subscriptions: VaultSubscriptions,
         initial_head: VaultUpdateId,
-        mut shutdown: watch::Receiver<bool>,
+        shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), SocketClose> {
-        let cursor_timeout = self.config.cursor_timeout;
-        let session = self.connection.session();
+        let cursor_timeout = self.config.cursor_timeout();
         let VaultSubscriptions {
             mut updates,
             mut cursors,
-            initial_cursors,
         } = subscriptions;
 
         self.io
@@ -344,6 +333,7 @@ impl SocketSession<'_> {
                 head_event_id: initial_head,
             })
             .await?;
+        let initial_cursors = cursors.borrow_and_update().clone();
         if !initial_cursors.clients.is_empty() {
             self.send_other_clients_cursors(&initial_cursors).await?;
         }
@@ -364,7 +354,7 @@ impl SocketSession<'_> {
 
         loop {
             tokio::select! {
-                () = wait_for_shutdown(&mut shutdown) => {
+                () = wait_for_shutdown(shutdown) => {
                     self.io.close_for_shutdown().await;
                     break;
                 }
@@ -385,9 +375,7 @@ impl SocketSession<'_> {
                         break;
                     }
                     let update = cursors.borrow_and_update().clone();
-                    if update.origin_session != Some(session) {
-                        self.send_other_clients_cursors(&update.positions).await?;
-                    }
+                    self.send_other_clients_cursors(&update).await?;
                 }
                 () = &mut cursor_expiry, if has_active_cursors => {
                     has_active_cursors = false;
@@ -408,7 +396,7 @@ impl SocketSession<'_> {
                     match self.io.process_frame(incoming).await? {
                         Some(IncomingFrame::Text(text)) => {
                             if matches!(
-                                self.handle_client_text(&text).await?,
+                                self.handle_client_text(&text, &mut cursors).await?,
                                 ClientTextOutcome::UpdatedCursors
                             ) {
                                 cursor_expiry.as_mut().reset(Instant::now() + cursor_timeout);
@@ -434,7 +422,11 @@ impl SocketSession<'_> {
         Ok(())
     }
 
-    async fn handle_client_text(&mut self, text: &str) -> Result<ClientTextOutcome, SocketClose> {
+    async fn handle_client_text(
+        &mut self,
+        text: &str,
+        cursors: &mut watch::Receiver<Arc<CursorPositionFromServer>>,
+    ) -> Result<ClientTextOutcome, SocketClose> {
         let message = parse_client_message(text)
             .map_err(|error| SocketClose::policy("Invalid client message", error))?;
         match message {
@@ -448,13 +440,13 @@ impl SocketSession<'_> {
                 positions
                     .validate()
                     .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
-                let snapshot = self
-                    .connection
+                self.connection
                     .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
+                let snapshot = cursors.borrow_and_update().clone();
                 self.send_other_clients_cursors(&snapshot).await?;
                 Ok(ClientTextOutcome::UpdatedCursors)
             }
-            WebSocketClientMessage::Ping => {
+            WebSocketClientMessage::Ping {} => {
                 self.io.send_json(WebSocketServerMessage::Pong).await?;
                 Ok(ClientTextOutcome::Continue)
             }

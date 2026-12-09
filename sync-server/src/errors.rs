@@ -9,90 +9,103 @@ use tracing::{debug, error};
 
 use crate::protocol::http::SerializedError;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub enum ErrorKind {
+    ClientError,
+    UnprocessableEntity,
+    PayloadTooLarge,
+    UnsupportedMediaType,
+    RequestTimeout,
+    TooManyRequests,
+    ServerError,
+    NotFound,
+    MethodNotAllowed,
+    Unauthenticated,
+    PermissionDeniedError,
+}
+
+impl ErrorKind {
+    pub fn error(self, cause: impl Into<anyhow::Error>) -> SyncServerError {
+        SyncServerError {
+            kind: self,
+            cause: cause.into(),
+        }
+    }
+
+    fn status(self) -> StatusCode {
+        match self {
+            Self::ClientError => StatusCode::BAD_REQUEST,
+            Self::UnprocessableEntity => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
+            Self::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+            Self::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Self::PermissionDeniedError => StatusCode::FORBIDDEN,
+        }
+    }
+}
+
 #[derive(Debug)]
-pub enum SyncServerError {
-    ClientError(anyhow::Error),
-    UnprocessableEntity(anyhow::Error),
-    PayloadTooLarge(anyhow::Error),
-    UnsupportedMediaType(anyhow::Error),
-    RequestTimeout(anyhow::Error),
-    TooManyRequests(anyhow::Error),
-    ServerError(anyhow::Error),
-    NotFound(anyhow::Error),
-    MethodNotAllowed(anyhow::Error),
-    Unauthenticated(anyhow::Error),
-    PermissionDeniedError(anyhow::Error),
+pub struct SyncServerError {
+    pub kind: ErrorKind,
+    cause: anyhow::Error,
 }
 
 // Infrastructure failures are server errors. Request validation and missing
 // resources opt into their HTTP status explicitly at the point of validation.
 impl From<anyhow::Error> for SyncServerError {
     fn from(error: anyhow::Error) -> Self {
-        Self::ServerError(error)
+        ErrorKind::ServerError.error(error)
     }
 }
 
 impl From<sqlx::Error> for SyncServerError {
     fn from(error: sqlx::Error) -> Self {
-        Self::ServerError(error.into())
+        ErrorKind::ServerError.error(error)
     }
 }
 
 impl From<tokio::task::JoinError> for SyncServerError {
     fn from(error: tokio::task::JoinError) -> Self {
-        Self::ServerError(error.into())
+        ErrorKind::ServerError.error(error)
     }
 }
 
 impl SyncServerError {
-    fn metadata(&self) -> (StatusCode, &'static str, &anyhow::Error) {
-        match self {
-            Self::ClientError(e) => (StatusCode::BAD_REQUEST, "ClientError", e),
-            Self::UnprocessableEntity(e) => {
-                (StatusCode::UNPROCESSABLE_ENTITY, "UnprocessableEntity", e)
-            }
-            Self::PayloadTooLarge(e) => (StatusCode::PAYLOAD_TOO_LARGE, "PayloadTooLarge", e),
-            Self::UnsupportedMediaType(e) => (
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "UnsupportedMediaType",
-                e,
-            ),
-            Self::RequestTimeout(e) => (StatusCode::REQUEST_TIMEOUT, "RequestTimeout", e),
-            Self::TooManyRequests(e) => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", e),
-            Self::ServerError(e) => (StatusCode::INTERNAL_SERVER_ERROR, "ServerError", e),
-            Self::NotFound(e) => (StatusCode::NOT_FOUND, "NotFound", e),
-            Self::MethodNotAllowed(e) => (StatusCode::METHOD_NOT_ALLOWED, "MethodNotAllowed", e),
-            Self::Unauthenticated(e) => (StatusCode::UNAUTHORIZED, "Unauthenticated", e),
-            Self::PermissionDeniedError(e) => (StatusCode::FORBIDDEN, "PermissionDeniedError", e),
-        }
-    }
-
-    pub fn serialize(&self) -> SerializedError {
-        let (_, error_type, error) = self.metadata();
-        if matches!(self, Self::ServerError(_)) {
+    fn serialize(&self) -> SerializedError {
+        if self.kind == ErrorKind::ServerError {
             return SerializedError {
-                error_type,
-                message: "Internal server error".to_owned(),
+                error_type: self.kind,
+                message: "Internal server error".into(),
                 causes: Vec::new(),
             };
         }
         SerializedError {
-            error_type,
-            message: error.to_string(),
-            causes: error.chain().skip(1).map(ToString::to_string).collect(),
+            error_type: self.kind,
+            message: self.cause.to_string(),
+            causes: self
+                .cause
+                .chain()
+                .skip(1)
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 }
 
 impl fmt::Display for SyncServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.metadata().2)
+        write!(f, "{}", self.cause)
     }
 }
 
 impl IntoResponse for SyncServerError {
     fn into_response(self) -> Response {
-        let (status, _, _) = self.metadata();
+        let status = self.kind.status();
         if status.is_server_error() {
             error!("{self:?}");
         } else {
@@ -113,76 +126,79 @@ mod tests {
     fn serializes_variant_error_type_status_and_redacts_server_errors() {
         let root = std::io::Error::other("disk offline");
         let wrapped = anyhow::Error::new(root).context("read failed");
-        let serialized = SyncServerError::ServerError(wrapped).serialize();
-        assert_eq!(serialized.error_type, "ServerError");
+        let serialized = ErrorKind::ServerError.error(wrapped).serialize();
+        assert_eq!(serialized.error_type, ErrorKind::ServerError);
         assert_eq!(serialized.message, "Internal server error");
         assert_eq!(serialized.causes, Vec::<String>::new());
 
         let client_root = std::io::Error::other("bad byte");
         let client_wrapped = anyhow::Error::new(client_root).context("invalid input");
-        let client_serialized = SyncServerError::ClientError(client_wrapped).serialize();
-        assert_eq!(client_serialized.error_type, "ClientError");
+        let client_serialized = ErrorKind::ClientError.error(client_wrapped).serialize();
+        assert_eq!(client_serialized.error_type, ErrorKind::ClientError);
         assert_eq!(client_serialized.message, "invalid input");
         assert_eq!(client_serialized.causes, ["bad byte"]);
 
         for (error, expected_status, expected_type) in [
             (
-                SyncServerError::ClientError(anyhow!("b")),
+                ErrorKind::ClientError.error(anyhow!("b")),
                 StatusCode::BAD_REQUEST,
                 "ClientError",
             ),
             (
-                SyncServerError::UnprocessableEntity(anyhow!("u")),
+                ErrorKind::UnprocessableEntity.error(anyhow!("u")),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "UnprocessableEntity",
             ),
             (
-                SyncServerError::PayloadTooLarge(anyhow!("p")),
+                ErrorKind::PayloadTooLarge.error(anyhow!("p")),
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "PayloadTooLarge",
             ),
             (
-                SyncServerError::UnsupportedMediaType(anyhow!("m")),
+                ErrorKind::UnsupportedMediaType.error(anyhow!("m")),
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "UnsupportedMediaType",
             ),
             (
-                SyncServerError::RequestTimeout(anyhow!("t")),
+                ErrorKind::RequestTimeout.error(anyhow!("t")),
                 StatusCode::REQUEST_TIMEOUT,
                 "RequestTimeout",
             ),
             (
-                SyncServerError::TooManyRequests(anyhow!("r")),
+                ErrorKind::TooManyRequests.error(anyhow!("r")),
                 StatusCode::TOO_MANY_REQUESTS,
                 "TooManyRequests",
             ),
             (
-                SyncServerError::ServerError(anyhow!("f")),
+                ErrorKind::ServerError.error(anyhow!("f")),
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "ServerError",
             ),
             (
-                SyncServerError::NotFound(anyhow!("g")),
+                ErrorKind::NotFound.error(anyhow!("g")),
                 StatusCode::NOT_FOUND,
                 "NotFound",
             ),
             (
-                SyncServerError::MethodNotAllowed(anyhow!("h")),
+                ErrorKind::MethodNotAllowed.error(anyhow!("h")),
                 StatusCode::METHOD_NOT_ALLOWED,
                 "MethodNotAllowed",
             ),
             (
-                SyncServerError::Unauthenticated(anyhow!("i")),
+                ErrorKind::Unauthenticated.error(anyhow!("i")),
                 StatusCode::UNAUTHORIZED,
                 "Unauthenticated",
             ),
             (
-                SyncServerError::PermissionDeniedError(anyhow!("j")),
+                ErrorKind::PermissionDeniedError.error(anyhow!("j")),
                 StatusCode::FORBIDDEN,
                 "PermissionDeniedError",
             ),
         ] {
-            assert_eq!(error.serialize().error_type, expected_type);
+            assert_eq!(
+                serde_json::to_value(error.serialize()).unwrap()["errorType"],
+                expected_type
+            );
             assert_eq!(error.into_response().status(), expected_status);
         }
     }

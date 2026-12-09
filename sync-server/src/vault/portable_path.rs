@@ -35,22 +35,13 @@ pub fn path_sort_key(path: &str) -> String {
 
 // All file paths sharing a portable prefix are contiguous in the namespace index.
 // In a valid namespace, either immediate neighbor witnesses a conflicting prefix.
-pub fn validate_neighbor(path: &str, other: &str) -> Result<()> {
-    let mut parts = path.split('/');
-    let mut others = other.split('/');
-    loop {
-        match (parts.next(), others.next()) {
-            (Some(a), Some(b)) if a == b => {}
-            (Some(a), Some(b)) => {
-                ensure!(
-                    get_path_key(a) != get_path_key(b),
-                    "Conflicting path: {path}"
-                );
-                return Ok(());
-            }
-            _ => anyhow::bail!("Conflicting path: {path}"),
+pub fn paths_conflict(path: &str, other: &str) -> bool {
+    for (a, b) in path.split('/').zip(other.split('/')) {
+        if a != b {
+            return get_path_key(a) == get_path_key(b);
         }
     }
+    true // Identical paths or a file at a directory prefix.
 }
 
 /// Validate one filename independently of the vault's path relationships.
@@ -89,7 +80,7 @@ fn is_reserved_windows_name(stem: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{get_path_key, path_sort_key, validate_neighbor, validate_path};
+    use super::{get_path_key, path_sort_key, paths_conflict, validate_path};
 
     fn validate_file_paths(paths: &[&str]) -> anyhow::Result<()> {
         let mut sorted: Vec<_> = paths.to_vec();
@@ -98,7 +89,7 @@ mod tests {
             validate_path(path)?;
         }
         for pair in sorted.windows(2) {
-            validate_neighbor(pair[0], pair[1])?;
+            anyhow::ensure!(!paths_conflict(pair[0], pair[1]), "Conflicting paths");
         }
         Ok(())
     }

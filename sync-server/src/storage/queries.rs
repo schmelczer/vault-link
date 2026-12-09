@@ -1,25 +1,23 @@
 use anyhow::Result;
 
-use super::{AllocatedEvent, EMPTY_STATE_TAG, ReadTransaction, format_state_tag};
+use super::{EMPTY_STATE_TAG, VaultHead, VaultRead};
 use crate::{
     vault::document::{DocumentVersionWithoutContent, VaultDocument, VaultSnapshot},
     vault::{
         ids::{DocumentId, VaultUpdateId},
-        portable_path::{path_sort_key, validate_neighbor},
+        portable_path::paths_conflict,
     },
 };
 
-impl ReadTransaction {
-    /// Returns `Ok(Some(path_key))` when `path` does not collide with any other
-    /// live document, or `Ok(None)` when a colliding path already exists.
-    pub async fn check_path_available(
+impl VaultRead<'_> {
+    pub async fn path_available(
         &mut self,
         path: &str,
+        key: &str,
         exclude_document_id: &DocumentId,
-    ) -> Result<Option<String>> {
-        let key = path_sort_key(path);
-        let Some(tx) = self.0.as_mut() else {
-            return Ok(Some(key));
+    ) -> Result<bool> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(true);
         };
 
         let exclude = exclude_document_id.hyphenated();
@@ -29,25 +27,21 @@ impl ReadTransaction {
              UNION ALL SELECT path FROM (SELECT path FROM current_documents
                 WHERE path_key >= ?1 AND document_id != ?2 ORDER BY path_key LIMIT 1)",
         )
-        .bind(&key)
+        .bind(key)
         .bind(exclude)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx)
         .await?;
 
-        for neighbor in neighbors {
-            if validate_neighbor(path, &neighbor).is_err() {
-                return Ok(None);
-            }
-        }
-
-        Ok(Some(key))
+        Ok(!neighbors
+            .iter()
+            .any(|neighbor| paths_conflict(path, neighbor)))
     }
 
     pub async fn find_event_by_request_id(
         &mut self,
         request_id: uuid::Uuid,
-    ) -> Result<Option<(AllocatedEvent, Vec<u8>)>> {
-        let Some(tx) = self.0.as_mut() else {
+    ) -> Result<Option<(VaultHead, Vec<u8>)>> {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
@@ -55,32 +49,25 @@ impl ReadTransaction {
             "SELECT event_id, event_token, request_fingerprint FROM events WHERE request_id = ?",
         )
         .bind(request_id.hyphenated())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?;
-        Ok(row.map(|(event_id, token, fingerprint)| {
-            (
-                AllocatedEvent {
-                    event_id,
-                    state_tag: format_state_tag(event_id, &token),
-                },
-                fingerprint,
-            )
-        }))
+        Ok(row
+            .map(|(event_id, token, fingerprint)| (VaultHead::new(event_id, &token), fingerprint)))
     }
 
-    pub async fn get_vault_head(&mut self) -> Result<(VaultUpdateId, String)> {
-        let Some(tx) = self.0.as_mut() else {
-            return Ok((0, EMPTY_STATE_TAG.to_owned()));
+    pub async fn get_vault_head(&mut self) -> Result<VaultHead> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(VaultHead::empty());
         };
 
         let row: Option<(VaultUpdateId, String)> = sqlx::query_as(
             "SELECT event_id, event_token FROM events ORDER BY event_id DESC LIMIT 1",
         )
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?;
         Ok(match row {
-            Some((event_id, token)) => (event_id, format_state_tag(event_id, &token)),
-            None => (0, EMPTY_STATE_TAG.to_owned()),
+            Some((event_id, token)) => VaultHead::new(event_id, &token),
+            None => VaultHead::empty(),
         })
     }
 
@@ -102,7 +89,7 @@ impl ReadTransaction {
         else {
             return Ok(false);
         };
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(false);
         };
         Ok(sqlx::query_scalar(
@@ -110,18 +97,18 @@ impl ReadTransaction {
         )
         .bind(id)
         .bind(token)
-        .fetch_one(&mut **tx)
+        .fetch_one(tx)
         .await?)
     }
 
     pub async fn get_latest_event_id(&mut self) -> Result<VaultUpdateId> {
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(0);
         };
 
         Ok(
             sqlx::query_scalar("SELECT COALESCE(MAX(event_id), 0) FROM events")
-                .fetch_one(&mut **tx)
+                .fetch_one(tx)
                 .await?,
         )
     }
@@ -130,7 +117,7 @@ impl ReadTransaction {
         &mut self,
         version: VaultUpdateId,
     ) -> Result<Option<DocumentVersionWithoutContent>> {
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
@@ -140,38 +127,33 @@ impl ReadTransaction {
              FROM documents WHERE vault_update_id = ?",
         )
         .bind(version)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?)
     }
 
     pub async fn has_document_history(&mut self, id: &DocumentId) -> Result<bool> {
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(false);
         };
 
         Ok(
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE document_id = ?)")
                 .bind(id.hyphenated())
-                .fetch_one(&mut **tx)
+                .fetch_one(tx)
                 .await?,
         )
     }
 
     pub async fn get_current_document(&mut self, id: &DocumentId) -> Result<Option<VaultDocument>> {
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
         Ok(sqlx::query_as::<_, VaultDocument>(
-            "SELECT c.document_id, c.path, c.version, c.content_version,
-                    d.updated_date, d.user_id, d.device_id,
-                    length(d.content) AS content_size
-             FROM current_documents c
-             JOIN documents d ON d.vault_update_id = c.content_version
-             WHERE c.document_id = ?",
+            "SELECT * FROM live_document_metadata WHERE document_id = ?",
         )
         .bind(id.hyphenated())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?)
     }
 
@@ -182,7 +164,7 @@ impl ReadTransaction {
         page_size: usize,
     ) -> Result<Vec<DocumentVersionWithoutContent>> {
         let limit = i64::try_from(page_size)?;
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(Vec::new());
         };
 
@@ -198,7 +180,7 @@ impl ReadTransaction {
         .bind(id.hyphenated())
         .bind(upper_bound)
         .bind(limit)
-        .fetch_all(&mut **tx)
+        .fetch_all(tx)
         .await?)
     }
 
@@ -207,7 +189,7 @@ impl ReadTransaction {
         document_id: &DocumentId,
         version: VaultUpdateId,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(tx) = self.0.as_mut() else {
+        let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
@@ -216,39 +198,28 @@ impl ReadTransaction {
         )
         .bind(version)
         .bind(document_id.hyphenated())
-        .fetch_optional(&mut **tx)
+        .fetch_optional(tx)
         .await?)
     }
 
     pub async fn get_vault_snapshot_with_head(
         &mut self,
-        head_event_id: VaultUpdateId,
-        state_tag: String,
+        head: VaultHead,
         history_reset: Option<bool>,
     ) -> Result<VaultSnapshot> {
-        let Some(tx) = self.0.as_mut() else {
-            return Ok(VaultSnapshot {
-                head_event_id,
-                state_tag,
-                history_reset,
-                documents: Vec::new(),
-            });
+        let documents = if let Some(tx) = self.0.as_deref_mut() {
+            sqlx::query_as::<_, VaultDocument>(
+                "SELECT * FROM live_document_metadata ORDER BY version",
+            )
+            .fetch_all(tx)
+            .await?
+        } else {
+            Vec::new()
         };
 
-        let documents = sqlx::query_as::<_, VaultDocument>(
-            "SELECT c.document_id, c.path, c.version, c.content_version,
-                    d.updated_date, d.user_id, d.device_id,
-                    length(d.content) AS content_size
-             FROM current_documents c
-             JOIN documents d ON d.vault_update_id = c.content_version
-             ORDER BY c.version",
-        )
-        .fetch_all(&mut **tx)
-        .await?;
-
         Ok(VaultSnapshot {
-            head_event_id,
-            state_tag,
+            head_event_id: head.event_id,
+            state_tag: head.state_tag,
             history_reset,
             documents,
         })
@@ -256,8 +227,7 @@ impl ReadTransaction {
 
     #[cfg(test)]
     pub async fn get_vault_snapshot(&mut self) -> Result<VaultSnapshot> {
-        let (head_event_id, state_tag) = self.get_vault_head().await?;
-        self.get_vault_snapshot_with_head(head_event_id, state_tag, None)
-            .await
+        let head = self.get_vault_head().await?;
+        self.get_vault_snapshot_with_head(head, None).await
     }
 }

@@ -24,8 +24,14 @@ CREATE INDEX documents_by_id ON documents(document_id);
 
 CREATE TABLE current_documents (
     document_id TEXT PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
+    -- The canonical key enforces uniqueness for every live path.
     path_key TEXT NOT NULL UNIQUE,
     version INTEGER NOT NULL REFERENCES events(event_id),
     content_version INTEGER NOT NULL REFERENCES documents(vault_update_id)
 );
+
+CREATE VIEW live_document_metadata AS
+SELECT c.document_id, c.path, c.version, c.content_version,
+       d.updated_date, d.user_id, d.device_id, length(d.content) AS content_size
+FROM current_documents c JOIN documents d ON d.vault_update_id = c.content_version;

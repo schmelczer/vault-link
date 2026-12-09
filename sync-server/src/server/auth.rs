@@ -12,7 +12,7 @@ use axum::{
 use crate::{
     access::AccessError,
     app_state::AppState,
-    errors::SyncServerError,
+    errors::{ErrorKind, SyncServerError},
     server::extractors::single_header,
     vault::ids::{UserId, VaultId},
 };
@@ -38,7 +38,7 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Result<Response, SyncServerError> {
     let token = extract_bearer_token(req.headers()).ok_or_else(|| {
-        SyncServerError::Unauthenticated(anyhow!("Missing or invalid Authorization header"))
+        ErrorKind::Unauthenticated.error(anyhow!("Missing or invalid Authorization header"))
     })?;
 
     // Check credentials before parsing `VaultId` so unauthenticated requests
@@ -56,8 +56,8 @@ pub async fn auth_middleware(
 impl From<AccessError> for SyncServerError {
     fn from(error: AccessError) -> Self {
         match error {
-            AccessError::InvalidToken => Self::Unauthenticated(error.into()),
-            AccessError::PermissionDenied(_) => Self::PermissionDeniedError(error.into()),
+            AccessError::InvalidToken => ErrorKind::Unauthenticated.error(error),
+            AccessError::PermissionDenied(_) => ErrorKind::PermissionDeniedError.error(error),
         }
     }
 }

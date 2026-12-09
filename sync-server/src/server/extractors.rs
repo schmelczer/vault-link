@@ -15,9 +15,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::{
     app_state::AppState,
     consts::DEVICE_ID_HEADER_NAME,
-    errors::SyncServerError,
-    protocol::http::PutDocument,
-    vault::ids::{DocumentId, VaultId, VaultUpdateId, deserialize_uuid},
+    errors::{ErrorKind, SyncServerError},
+    protocol::http::{PushContent, PutDocument},
+    vault::{
+        document_update::Upload,
+        ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId, deserialize_uuid},
+    },
 };
 
 #[derive(Debug)]
@@ -37,7 +40,7 @@ pub fn single_header<'a>(
 
 #[derive(Debug, Deserialize)]
 struct RawVaultParam {
-    vault_id: String,
+    vault_id: VaultId,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for VaultId {
@@ -46,9 +49,9 @@ impl<S: Send + Sync> FromRequestParts<S> for VaultId {
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state)
             .await
-            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+            .map_err(|error| ErrorKind::ClientError.error(error))?;
 
-        Self::parse(&raw.vault_id).map_err(SyncServerError::ClientError)
+        Ok(raw.vault_id)
     }
 }
 
@@ -59,20 +62,18 @@ impl DeviceIdHeader {
     fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
         let value = single_header(headers, &DEVICE_ID_HEADER_NAME)
             .map_err(|DuplicateHeader| {
-                SyncServerError::ClientError(anyhow!(
+                ErrorKind::ClientError.error(anyhow!(
                     "Multiple {DEVICE_ID_HEADER_NAME} headers are not allowed"
                 ))
             })?
-            .ok_or_else(|| SyncServerError::ClientError(anyhow!("Missing Device-Id header")))?;
+            .ok_or_else(|| ErrorKind::ClientError.error(anyhow!("Missing Device-Id header")))?;
 
         let id = value
             .to_str()
-            .map_err(|_| SyncServerError::ClientError(anyhow!("Invalid Device-Id header")))?;
+            .map_err(|_| ErrorKind::ClientError.error(anyhow!("Invalid Device-Id header")))?;
 
         if id.trim().is_empty() {
-            return Err(SyncServerError::ClientError(anyhow!(
-                "Device-Id header must not be empty"
-            )));
+            return Err(ErrorKind::ClientError.error(anyhow!("Device-Id header must not be empty")));
         }
 
         Ok(Self(id.to_owned()))
@@ -116,7 +117,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Path(value) = Path::<T>::from_request_parts(parts, state)
             .await
-            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+            .map_err(|error| ErrorKind::ClientError.error(error))?;
         Ok(Self(value))
     }
 }
@@ -134,7 +135,7 @@ where
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let Query(value) = Query::<T>::from_request_parts(parts, state)
             .await
-            .map_err(|error| SyncServerError::ClientError(error.into()))?;
+            .map_err(|error| ErrorKind::ClientError.error(error))?;
         Ok(Self(value))
     }
 }
@@ -143,8 +144,8 @@ where
 /// JSON deserialization to Tokio's blocking pool while keeping admission held.
 #[derive(Debug)]
 pub struct DocumentUpload {
-    pub permit: tokio::sync::OwnedSemaphorePermit,
-    pub body: PutDocument,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    bytes: Bytes,
 }
 
 impl FromRequest<Arc<AppState>> for DocumentUpload {
@@ -152,7 +153,7 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         if !is_json_content_type(req.headers()) {
-            return Err(SyncServerError::UnsupportedMediaType(anyhow!(
+            return Err(ErrorKind::UnsupportedMediaType.error(anyhow!(
                 "Expected request with `Content-Type: application/json`"
             )));
         }
@@ -167,9 +168,22 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             .await
             .map_err(map_bytes_rejection)?;
 
+        Ok(Self { permit, bytes })
+    }
+}
+
+impl DocumentUpload {
+    pub async fn parse(
+        self,
+        document_id: DocumentId,
+        user: UserId,
+        device: DeviceId,
+    ) -> Result<Upload<PushContent>, SyncServerError> {
         tokio::task::spawn_blocking(move || {
-            let Json(body) = Json::<PutDocument>::from_bytes(&bytes).map_err(map_json_rejection)?;
-            Ok::<_, SyncServerError>(Self { permit, body })
+            let Json(body) =
+                Json::<PutDocument>::from_bytes(&self.bytes).map_err(map_json_rejection)?;
+            drop(self.bytes);
+            Upload::parse(body, document_id, user, device, self.permit)
         })
         .await?
     }
@@ -200,22 +214,18 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
 }
 
 fn map_json_rejection(error: JsonRejection) -> SyncServerError {
-    match error {
-        JsonRejection::JsonDataError(error) => SyncServerError::UnprocessableEntity(error.into()),
-        JsonRejection::JsonSyntaxError(error) => SyncServerError::ClientError(error.into()),
-        JsonRejection::MissingJsonContentType(error) => {
-            SyncServerError::UnsupportedMediaType(error.into())
-        }
-        JsonRejection::BytesRejection(error) => map_bytes_rejection(error),
-        error => SyncServerError::ClientError(error.into()),
+    if error.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        ErrorKind::UnprocessableEntity.error(error)
+    } else {
+        ErrorKind::ClientError.error(error)
     }
 }
 
 fn map_bytes_rejection(error: BytesRejection) -> SyncServerError {
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        SyncServerError::PayloadTooLarge(error.into())
+        ErrorKind::PayloadTooLarge.error(error)
     } else {
-        SyncServerError::ClientError(error.into())
+        ErrorKind::ClientError.error(error)
     }
 }
 

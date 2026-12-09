@@ -116,23 +116,12 @@ impl CursorPositionFromClient {
 pub enum WebSocketClientMessage {
     Handshake(WebSocketHandshake),
     CursorPositions(CursorPositionFromClient),
-    Ping,
+    Ping {},
 }
 
 pub fn parse_client_message(text: &str) -> Result<WebSocketClientMessage> {
     let message: WebSocketClientMessage =
         serde_json::from_str(text).context("Invalid client message")?;
-    // Serde's `deny_unknown_fields` on an internally tagged enum ignores extra
-    // fields on unit variants, so validate `Ping` strictly in a second pass.
-    if matches!(message, WebSocketClientMessage::Ping) {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct StrictPing {
-            #[serde(rename = "type")]
-            _kind: String,
-        }
-        serde_json::from_str::<StrictPing>(text).context("Invalid ping message")?;
-    }
     Ok(message)
 }
 
@@ -186,7 +175,7 @@ mod tests {
 
         assert!(matches!(
             parse_client_message(r#"{"type":"ping"}"#).unwrap(),
-            WebSocketClientMessage::Ping
+            WebSocketClientMessage::Ping {}
         ));
         for invalid_message in [
             r#"{"type":"handshake","token":"t","deviceId":"d","extra":1}"#,

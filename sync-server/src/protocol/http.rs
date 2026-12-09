@@ -22,7 +22,7 @@ pub struct PutDocument {
     pub content: Option<PushContent>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "type", content = "value")]
 #[serde(deny_unknown_fields)]
@@ -77,7 +77,7 @@ pub struct ServerConfigResponse {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SerializedError {
-    pub error_type: &'static str,
+    pub error_type: crate::errors::ErrorKind,
     pub message: String,
     pub causes: Vec<String>,
 }
