@@ -1,6 +1,6 @@
 # Sync fault scenarios
 
-A scenario is a TypeScript module exporting a typed sequence of user actions and failure boundaries. Saved traces use JSON so they can be replayed as data. Each client runs the built sync-client in a separate, killable Node process with the CLI's real filesystem and metadata adapters. A private release server uses SQLite in a Linux Docker container. The driver owns the expected files, the accepted-request ledger, and the fault controls outside those processes.
+A scenario is a TypeScript module exporting a typed sequence of user actions and failure boundaries. Saved traces use JSON so they can be replayed as data. Each client runs the built sync-client in a separate, killable Node process with the shared Node filesystem and JSON metadata adapters. A private release server uses SQLite in a Linux Docker container. The driver owns the expected files, the accepted-request ledger, and the fault controls outside those processes.
 
 ## Run
 

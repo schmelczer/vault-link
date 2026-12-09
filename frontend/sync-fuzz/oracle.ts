@@ -105,7 +105,7 @@ export async function readDisk(root: string) {
         })) {
             // A killed atomic replacement can leave a private same-directory staging file.
             if (
-                /^\.vaultlink-(?:write|move)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu.test(
+                /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu.test(
                     e.name,
                 )
             )

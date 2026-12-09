@@ -60,7 +60,7 @@ export class Actor {
                     ? { SYNC_FUZZ_TSX: fileURLToPath(legacyLoader) }
                     : !existsSync(
                           new URL(
-                              "../../frontend/local-client-cli/src/node-filesystem.cjs",
+                              "../../frontend/sync-client/node/node-filesystem.cjs",
                               worker,
                           ),
                       ) && { SYNC_FUZZ_TSX: requireCli.resolve("tsx/cjs") }),

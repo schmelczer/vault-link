@@ -23,7 +23,7 @@ test("restarted workers and their CLI adapters resolve the archived client after
             createRequire(
                 join(
                     dir,
-                    "frontend/local-client-cli/src/client-persistence.ts",
+                    "frontend/sync-client/node/client-persistence.ts",
                 ),
             )("sync-client");
         assert.equal(load(original.directory).rebuilt, true);

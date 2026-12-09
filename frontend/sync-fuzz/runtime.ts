@@ -55,11 +55,14 @@ export function snapshotRuntime(artifacts: string, source = project) {
     }
     const copy = (name: string, root = source) =>
         save(name, readFileSync(join(root, name)));
+    const legacyAdapters = Boolean(archived?.[cli + "/src/node-filesystem.ts"]);
+    const adapterDir = legacyAdapters ? cli + "/src" : "frontend/sync-client/node";
     for (const name of [
         client,
         "frontend/sync-client/package.json",
         cli + "/package.json",
-        ...adapters.map((a) => cli + "/src/" + a + ".ts"),
+        ...adapters.map((a) => adapterDir + "/" + a + ".ts"),
+        ...(legacyAdapters ? [] : [adapterDir + "/fs-utils.ts"]),
     ])
         copy(name);
 
@@ -92,7 +95,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
     // once. Fresh replays need Node and Docker, including on another checkout.
     const compiled = [
         matcher,
-        ...adapters.map((a) => cli + "/src/" + a + ".cjs"),
+        ...adapters.map((a) => adapterDir + "/" + a + ".cjs"),
     ];
     if (archived?.[matcher]) {
         for (const name of compiled) copy(name);
@@ -119,8 +122,8 @@ export function snapshotRuntime(artifacts: string, source = project) {
         bundle(requireClient.resolve("minimatch"), matcher);
         for (const name of adapters)
             bundle(
-                join(source, cli, "src", name + ".ts"),
-                cli + "/src/" + name + ".cjs",
+                join(source, adapterDir, name + ".ts"),
+                adapterDir + "/" + name + ".cjs",
             );
     }
     // Older archived workers request a TS loader and then require the original
@@ -143,9 +146,11 @@ require.cache[require.resolve("${base}.ts")] = require.cache[require.resolve("${
         "frontend/sync-client/node_modules/minimatch/package.json",
         JSON.stringify({ main: "index.cjs" }),
     );
-    save(
-        cli + "/node_modules/sync-client/index.js",
-        'module.exports = require("../../../sync-client/dist/sync-client.node.js");\n',
+    if (legacyAdapters) save(cli + "/node_modules/sync-client/index.js",
+        'module.exports = require("../../../sync-client/dist/sync-client.node.js");\n');
+    else save(
+        "frontend/node_modules/sync-client/index.js",
+        'module.exports = require("../../sync-client/dist/sync-client.node.js");\n',
     );
     for (const name of Object.keys(archived ?? {}))
         assert.equal(

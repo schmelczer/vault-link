@@ -48,7 +48,7 @@ if (identitySeed) {
 }
 const compiled = existsSync(
     new URL(
-        "../../frontend/local-client-cli/src/node-filesystem.cjs",
+        "../../frontend/sync-client/node/node-filesystem.cjs",
         import.meta.url,
     ),
 );
@@ -57,12 +57,12 @@ const adapterExtension = compiled ? ".cjs" : ".ts";
 const { SyncClient }: typeof import("sync-client") = req("sync-client");
 const {
     NodeFileSystemOperations,
-}: typeof import("../../frontend/local-client-cli/src/node-filesystem.ts") =
-    req("./src/node-filesystem" + adapterExtension);
+}: typeof import("../../frontend/sync-client/node/node-filesystem.ts") =
+    req("../sync-client/node/node-filesystem" + adapterExtension);
 const {
     ClientPersistence,
-}: typeof import("../../frontend/local-client-cli/src/client-persistence.ts") =
-    req("./src/client-persistence" + adapterExtension);
+}: typeof import("../../frontend/sync-client/node/client-persistence.ts") =
+    req("../sync-client/node/client-persistence" + adapterExtension);
 
 let client: Client | undefined,
     startup: Promise<void> | undefined,
@@ -427,7 +427,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     writeFileSync(fd, raw.subarray(cut));
                 },
             });
-            const persistence = new ClientPersistence(metadata, {});
+            const persistence = new ClientPersistence(metadata);
             startup = (async () => {
                 // Preserve saved settings on reload. Initial configuration is
                 // supplied only if the production persistence adapter is empty.
@@ -443,7 +443,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                             isSyncEnabled: true,
                             networkRetryIntervalMs: 120,
                             webSocketRetryIntervalMs: 120,
-                            ...data.settings,
+                            ...data?.settings,
                         },
                     };
                 };
