@@ -15,7 +15,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request},
     http::{HeaderValue, header},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, put},
     serve::{Listener, ListenerExt as _},
 };
@@ -39,12 +39,8 @@ pub async fn create_server(config: Config) -> Result<()> {
 fn build_router(app_state: Arc<AppState>) -> Router {
     let cors = app_state.config.cors_allowed_origins.cors_layer();
     let response_timeout = app_state.config.response_timeout;
-    Router::new()
+    website_routes()
         .merge(create_authenticated_routes(app_state.clone()))
-        .route(
-            "/",
-            get(|| async { Html(include_str!("server/assets/index.html")) }),
-        )
         .route(
             "/vaults/{vault_id}/config",
             get(endpoints::server_config::get_server_config),
@@ -87,6 +83,18 @@ fn build_router(app_state: Arc<AppState>) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .with_state(app_state)
+}
+
+fn website_routes() -> Router<Arc<AppState>> {
+    const FILES: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/website.rs"));
+    FILES
+        .iter()
+        .fold(Router::new(), |router, &(path, content_type, body)| {
+            router.route(
+                path,
+                get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) }),
+            )
+        })
 }
 
 fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>> {

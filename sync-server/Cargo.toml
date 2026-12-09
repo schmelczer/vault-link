@@ -33,6 +33,10 @@ ureq = { version = "3.6.0", default-features = false }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 yaml_serde = "0.10.7"
 
+[build-dependencies]
+mime_guess = "2.0.5"
+walkdir = "2.5"
+
 [dev-dependencies]
 tokio-tungstenite = "0.29.0"
 tower = { version = "0.5.3", features = ["util"] }

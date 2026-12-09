@@ -1,9 +1,21 @@
+FROM --platform=$BUILDPLATFORM node:25-slim AS website
+
+WORKDIR /build/frontend
+COPY frontend/package.json frontend/package-lock.json ./
+COPY frontend/sync-client/package.json ./sync-client/
+COPY frontend/web-app/package.json ./web-app/
+RUN npm ci -w sync-client -w vaultlink-web
+COPY frontend/sync-client/ ./sync-client/
+COPY frontend/web-app/ ./web-app/
+RUN npm run build -w vaultlink-web
+
 FROM rust:1.100.1-slim-trixie AS builder
 
 WORKDIR /usr/src/backend
 
-COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
-COPY src/ src/
+COPY sync-server/Cargo.toml sync-server/Cargo.lock sync-server/rust-toolchain.toml sync-server/build.rs ./
+COPY sync-server/src/ src/
+COPY --from=website /build/frontend/web-app/dist /usr/src/frontend/web-app/dist
 
 RUN cargo build --locked --release
 
