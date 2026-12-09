@@ -233,6 +233,9 @@ export default class VaultLinkPlugin extends Plugin {
         if (!view || !file) return undefined;
         return {
             editor: view.editor,
+            get loadedText() {
+                return view.data;
+            },
             save: async (): Promise<void> => {
                 if (view.file === file) await view.save();
             },

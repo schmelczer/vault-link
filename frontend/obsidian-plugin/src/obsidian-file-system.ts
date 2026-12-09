@@ -19,12 +19,18 @@ function fileText(content: Uint8Array): string | undefined {
 
 export interface OpenNote {
     editor: Editor;
+    loadedText?: string;
     save: () => Promise<void>;
     rename: (to: string) => Promise<void>;
 }
 
 /** Obsidian owns the identity and saves of open notes, including background tabs. */
 export class ObsidianFileSystemOperations implements FileSystemOperations {
+    private readonly serializedNotes = new WeakMap<
+        Editor,
+        { path: string; text: string; hostText?: string }
+    >();
+
     public readonly recoverableRename?: NonNullable<
         FileSystemOperations["recoverableRename"]
     >;
@@ -63,7 +69,10 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         path: string,
         expected: Uint8Array
     ): Promise<void> {
-        await this.findOpenNote(path)?.save();
+        const note = this.findOpenNote(path);
+        if (note) {
+            await this.saveGuardedEditor(path, note, expected);
+        }
         if (this.disk.deleteIfUnchanged)
             return this.disk.deleteIfUnchanged(path, expected);
         await this.checkExpected(path, expected);
@@ -90,12 +99,26 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
                 });
                 return;
             }
-            await note.save();
+            await this.saveGuardedEditor(path, note, expected);
         }
         if (this.disk.writeIfUnchanged)
             return this.disk.writeIfUnchanged(path, expected, snapshot);
         await this.checkExpected(path, expected);
         return this.disk.write(path, snapshot);
+    }
+
+    private async saveGuardedEditor(
+        path: string,
+        note: OpenNote,
+        expected: Uint8Array | undefined
+    ): Promise<void> {
+        const original = expected && fileText(expected);
+        if (original !== this.editorText(path, note))
+            throw new LocalChangesDuringReconciliation(path);
+        await this.saveEditor(path, note, original);
+        const current = this.findOpenNote(path);
+        if (current && this.editorText(path, current) !== original)
+            throw new LocalChangesDuringReconciliation(path);
     }
 
     private async checkExpected(
@@ -132,37 +155,51 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     }
 
     public async stat(path: string): ReturnType<FileSystemOperations["stat"]> {
-        const entry = await this.disk.stat(path);
-        const note = this.findOpenNote(path);
-        if (entry?.kind === FileKind.File && note)
-            return {
-                kind: FileKind.File,
-                size: new TextEncoder().encode(note.editor.getValue())
-                    .byteLength
-            };
-        return entry;
+        let note = this.findOpenNote(path);
+        if (!note) {
+            const entry = await this.disk.stat(path);
+            note = this.findOpenNote(path);
+            if (!note) return entry;
+        }
+        return {
+            kind: FileKind.File,
+            size: new TextEncoder().encode(this.editorText(path, note))
+                .byteLength
+        };
+    }
+
+    private editorText(path: string, note: OpenNote): string {
+        const live = note.editor.getValue();
+        const saved = this.serializedNotes.get(note.editor);
+        // CodeMirror can expose LF even when Obsidian loaded or we restored CRLF.
+        // Only reuse serialization when it represents precisely the live buffer.
+        for (const candidate of [
+            saved?.path === path && saved.hostText === note.loadedText
+                ? saved.text
+                : undefined,
+            note.loadedText
+        ]) {
+            if (
+                candidate === live ||
+                candidate?.replaceAll("\r\n", "\n") === live
+            )
+                return candidate;
+        }
+        return live;
     }
 
     public async read(path: string): Promise<FileSnapshot | undefined> {
-        const saved = await this.disk.read(path);
-        const note = saved && this.findOpenNote(path);
-        if (!note) return saved;
-
-        const text = fileText(saved.content);
-        if (text === undefined) return saved;
-        const live = note.editor.getValue();
-        if (text === live || text.replaceAll("\r\n", "\n") === live)
-            return {
-                ...saved,
-                cursors: this.editorSnapshot(note.editor, text).cursors
-            };
-
-        const current = this.editorSnapshot(note.editor, live);
-        await note.save();
-        const persisted = await this.disk.read(path);
-        if (persisted && fileText(persisted.content) === live)
-            return { ...persisted, cursors: current.cursors };
-        return persisted;
+        let note = this.findOpenNote(path);
+        if (!note) {
+            const saved = await this.disk.read(path);
+            note = this.findOpenNote(path);
+            if (!note) return saved;
+        }
+        const { text, cursors } = this.editorSnapshot(
+            note.editor,
+            this.editorText(path, note)
+        );
+        return { content: new TextEncoder().encode(text), cursors };
     }
 
     public async write(path: string, snapshot: FileSnapshot): Promise<void> {
@@ -184,21 +221,16 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     ): Promise<string> {
         if ((await this.disk.stat(path))?.kind !== FileKind.File)
             throw new Error(`Missing text file: ${path}`);
-        if (this.findOpenNote(path)) {
-            const persisted = await this.disk.read(path);
-            const note = this.findOpenNote(path);
-            if (note && persisted) {
-                const live = note.editor.getValue();
-                const saved = fileText(persisted.content);
-                // CodeMirror can expose LF for a file serialized with CRLF.
-                const text =
-                    saved?.replaceAll("\r\n", "\n") === live ? saved : live;
-                const current = this.editorSnapshot(note.editor, text);
-                const result = updater(current);
-                if (result.text !== current.text)
-                    this.updateEditor(note.editor, result);
-                return this.saveEditor(path, note, result.text);
-            }
+        const note = this.findOpenNote(path);
+        if (note) {
+            const current = this.editorSnapshot(
+                note.editor,
+                this.editorText(path, note)
+            );
+            const result = updater(current);
+            if (result.text !== current.text)
+                this.updateEditor(note.editor, result);
+            return this.saveEditor(path, note, result.text);
         }
         if (this.disk.atomicUpdateText)
             return this.disk.atomicUpdateText(path, updater);
@@ -218,23 +250,33 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         note: OpenNote,
         expected: string
     ): Promise<string> {
+        this.serializedNotes.delete(note.editor);
         await note.save();
         const snapshot = await this.disk.read(path);
         if (snapshot) {
-            const saved = fileText(snapshot.content);
-            if (saved === expected) return saved;
+            let saved = fileText(snapshot.content);
             if (
                 saved !== undefined &&
+                saved !== expected &&
                 saved.replaceAll("\r\n", "\n") ===
                     expected.replaceAll("\r\n", "\n") &&
                 this.disk.atomicUpdateText
             ) {
                 // Preserve the exact peer bytes if the host normalized line endings on save.
-                return this.disk.atomicUpdateText(path, (current) => {
+                saved = await this.disk.atomicUpdateText(path, (current) => {
                     if (current.text !== saved)
                         throw new Error(`File changed while saving: ${path}`);
                     return { text: expected, cursors: [] };
                 });
+            }
+            if (saved === expected) {
+                if (saved.includes("\n"))
+                    this.serializedNotes.set(note.editor, {
+                        path,
+                        text: saved,
+                        hostText: note.loadedText
+                    });
+                return saved;
             }
             // A newer edit may have reached disk in the same save.
             if (
