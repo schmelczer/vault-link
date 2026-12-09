@@ -26,7 +26,8 @@ export default defineConfig({
     base: "/vault-link/",
     srcExclude: ["README.md"],
     themeConfig: {
-        logo: "/logo.svg",
+        logo: { src: "/vaultlink-logo.svg", alt: "VaultLink" },
+        siteTitle: false,
         nav: [
             { text: "Setup", link: "/guide/server-setup", activeMatch: "^/guide/" },
             { text: "Architecture", link: "/architecture/" },

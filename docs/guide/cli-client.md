@@ -2,6 +2,20 @@
 
 Run the CLI on a machine where you want a local copy of the vault. It watches the folder while you work in any editor. Use a separate folder if the Obsidian plugin is already syncing on this machine.
 
+## Install the Linux ARM64 release
+
+On 64-bit Raspberry Pi OS, download `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from the same VaultLink release as the server. If this host will run both services, also download `sync-server-linux-aarch64` into the same directory. Verify the downloaded files before extracting the client into its service directory.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+mkdir -p local-client-cli
+tar -xzf local-client-cli-linux-aarch64.tar.gz -C local-client-cli
+cd local-client-cli
+./node cli.js --version
+```
+
+The archive includes a Linux ARM64 Node runtime and the CLI with its built-in HTTP health probe. Use `./node` for both commands. For other platforms, build the client from source.
+
 ## Build the client
 
 Use Node.js 25 and the same VaultLink checkout as the server. From the repository root, run these commands. [Get the matching source](./server-setup#start-with-docker)
@@ -33,10 +47,48 @@ node local-client-cli/dist/cli.js \
 
 The CLI creates the folder if needed and syncs in both directions. Keep it running to receive updates. Press Ctrl+C to stop it. To check the connection, save a note here and open it on another connected device.
 
+## Run with a YAML config
+
+Save `client.yaml` in the client service directory, outside the folder being synced. Restrict read access if it contains a token. Use a new or empty `files/` directory when joining an existing vault.
+
+```yaml
+local_path: files
+remote_uri: http://127.0.0.1:3000
+vault_name: notes
+token: "replace-with-your-access-token"
+ignore_patterns: [".trash/**", "**/.DS_Store"]
+max_file_size_mb: 10
+websocket_retry_interval_ms: 3500
+log_level: INFO
+quiet: true
+health_port: 8374
+```
+
+Start the client and run the probe from another terminal once the client connects.
+
+```sh
+./node cli.js --config client.yaml
+```
+
+```sh
+./node cli.js healthcheck --config client.yaml
+```
+
+You can also select the YAML file with `VAULTLINK_CONFIG`. Command-line options override environment variables, and environment variables override YAML. You can omit `token` from the file and supply `VAULTLINK_TOKEN` instead. A relative `local_path` in YAML resolves beside the config file. Paths supplied on the command line or in the environment resolve from the working directory.
+
+For smol, extract the archive into `/volumes/local-client-cli/` and place the YAML at `config/local-client-cli/client.yaml` in the smol repo. The supervisor process entry can then run the bundled executable and probe from that directory.
+
+```yaml
+local-client-cli:
+  directory: ../local-client-cli
+  binary: node
+  args: [cli.js, --config, client.yaml]
+  health_check: [node, cli.js, healthcheck, --config, client.yaml]
+```
+
 ## Choose what to sync
 
-The CLI keeps its checkpoint in `.vaultlink/data.json` and migrates an existing `sync-data.json` on startup. Obsidian uses the same filename in its plugin directory. The CLI excludes both state locations, `.obsidian/` and `.git/`. The example also excludes trash and Finder metadata. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MB file limit, or `--help` to see all options.
-
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. An old JSON checkpoint requires a new local folder. Preserve any unsynced edits in the old folder. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MB file limit, or `--help` to see all options.
 
 ## Run the CLI with Docker
 
