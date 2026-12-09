@@ -1,9 +1,31 @@
-import { autocompletion, completionKeymap, type CompletionContext } from "@codemirror/autocomplete";
+import {
+    autocompletion,
+    completionKeymap,
+    type CompletionContext
+} from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { HighlightStyle, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import {
+    deleteMarkupBackward,
+    insertNewlineContinueMarkupCommand,
+    markdown,
+    markdownLanguage
+} from "@codemirror/lang-markdown";
+import {
+    HighlightStyle,
+    syntaxHighlighting,
+    syntaxTree
+} from "@codemirror/language";
 import { search, searchKeymap } from "@codemirror/search";
-import { Annotation, EditorState, Prec, Text, Transaction, type Range } from "@codemirror/state";
+import {
+    Annotation,
+    Compartment,
+    type EditorSelection,
+    EditorState,
+    Prec,
+    Text,
+    Transaction,
+    type Range
+} from "@codemirror/state";
 import {
     Decoration,
     EditorView,
@@ -15,7 +37,11 @@ import {
     type ViewUpdate
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import { remoteCursors } from "./cursors";
 
+const lineEnding = new Compartment();
+const separator = (text: string) =>
+    text.includes("\r\n") && !/(?<!\r)\n/u.test(text) ? "\r\n" : "\n";
 const incoming = Annotation.define<boolean>();
 const styles = HighlightStyle.define([
     { tag: tags.heading1, class: "md-h1" },
@@ -45,7 +71,9 @@ function slash(context: CompletionContext) {
         from,
         filter: false,
         options: commands.filter((c) =>
-            c.label.toLowerCase().includes(m.text.trimStart().slice(1).toLowerCase())
+            c.label
+                .toLowerCase()
+                .includes(m.text.trimStart().slice(1).toLowerCase())
         )
     };
 }
@@ -61,7 +89,10 @@ class Checkbox extends WidgetType {
         const box = document.createElement("input");
         box.type = "checkbox";
         box.checked = this.checked;
-        box.setAttribute("aria-label", this.checked ? "Mark task incomplete" : "Complete task");
+        box.setAttribute(
+            "aria-label",
+            this.checked ? "Mark task incomplete" : "Complete task"
+        );
         box.onmousedown = (event) => event.preventDefault();
         box.onchange = () => {
             const from = view.posAtDOM(box);
@@ -93,17 +124,24 @@ function decorate(view: EditorView) {
                     );
                 if (
                     !activeLine &&
-                    ["HeaderMark", "EmphasisMark", "CodeMark", "StrikethroughMark"].includes(
-                        node.name
-                    )
+                    [
+                        "HeaderMark",
+                        "EmphasisMark",
+                        "CodeMark",
+                        "StrikethroughMark"
+                    ].includes(node.name)
                 ) {
-                    marks.push(Decoration.replace({}).range(node.from, node.to));
+                    marks.push(
+                        Decoration.replace({}).range(node.from, node.to)
+                    );
                 }
                 if (node.name === "TaskMarker") {
                     marks.push(
                         Decoration.replace({
                             widget: new Checkbox(
-                                view.state.sliceDoc(node.from, node.to).toLowerCase() === "[x]"
+                                view.state
+                                    .sliceDoc(node.from, node.to)
+                                    .toLowerCase() === "[x]"
                             )
                         }).range(node.from, node.to)
                     );
@@ -134,22 +172,39 @@ const tasks = ViewPlugin.fromClass(
     { decorations: (value) => value.decorations }
 );
 
-export function createEditor(parent: HTMLElement, text: string, change: (text: string) => void) {
+export function createEditor(
+    parent: HTMLElement,
+    text: string,
+    change: (read: () => string) => void,
+    selectionChanged: (selection: EditorSelection) => void
+) {
     return new EditorView({
         parent,
         state: EditorState.create({
             doc: text,
             extensions: [
-                EditorState.lineSeparator.of(text.includes("\r\n") ? "\r\n" : "\n"),
+                lineEnding.of(EditorState.lineSeparator.of(separator(text))),
                 EditorView.contentAttributes.of({
                     "aria-label": "Note body",
                     spellcheck: "true",
                     autocapitalize: "sentences"
                 }),
                 history(),
-                markdown({ base: markdownLanguage }),
+                markdown({ base: markdownLanguage, addKeymap: false }),
+                Prec.high(
+                    keymap.of([
+                        {
+                            key: "Enter",
+                            run: insertNewlineContinueMarkupCommand({
+                                nonTightLists: false
+                            })
+                        },
+                        { key: "Backspace", run: deleteMarkupBackward }
+                    ])
+                ),
                 syntaxHighlighting(styles),
                 tasks,
+                remoteCursors,
                 EditorView.lineWrapping,
                 placeholder("Start writing, or type / for formatting…"),
                 search({ top: true }),
@@ -177,9 +232,16 @@ export function createEditor(parent: HTMLElement, text: string, change: (text: s
                 EditorView.updateListener.of((update) => {
                     if (
                         update.docChanged &&
-                        !update.transactions.some((tr) => tr.annotation(incoming))
-                    )
-                        change(update.state.sliceDoc());
+                        !update.transactions.some((tr) =>
+                            tr.annotation(incoming)
+                        )
+                    ) {
+                        const state = update.state;
+                        change(() => state.sliceDoc());
+                    }
+                    if (update.selectionSet || update.docChanged) {
+                        selectionChanged(update.state.selection);
+                    }
                 })
             ]
         })
@@ -189,12 +251,14 @@ export function createEditor(parent: HTMLElement, text: string, change: (text: s
 // Map the selection across incoming edits by leaving the shared prefix and suffix untouched.
 export function applyIncoming(view: EditorView, next: string) {
     const current = view.state.doc.toString();
-    const normalized = view.state.toText(next).toString();
-    if (current === normalized) return;
+    const eol = separator(next);
+    const normalized = next.split(eol).join("\n");
+    if (current === normalized && view.state.lineBreak === eol) return;
     let start = 0,
         a = current.length,
         b = normalized.length;
-    while (start < a && start < b && current[start] === normalized[start]) start++;
+    while (start < a && start < b && current[start] === normalized[start])
+        start++;
     while (a > start && b > start && current[a - 1] === normalized[b - 1]) {
         a--;
         b--;
@@ -205,6 +269,7 @@ export function applyIncoming(view: EditorView, next: string) {
             to: a,
             insert: Text.of(normalized.slice(start, b).split("\n"))
         },
+        effects: lineEnding.reconfigure(EditorState.lineSeparator.of(eol)),
         annotations: [incoming.of(true), Transaction.addToHistory.of(false)]
     });
 }
@@ -245,7 +310,9 @@ export function format(view: EditorView, command: Format) {
     } else {
         const start = view.state.doc.lineAt(from).number;
         const end = view.state.doc.lineAt(to).number;
-        const prefix = { heading: "## ", task: "- [ ] ", bullet: "- " }[command];
+        const prefix = { heading: "## ", task: "- [ ] ", bullet: "- " }[
+            command
+        ];
         const changes = [];
         for (let n = start; n <= end; n++) {
             const line = view.state.doc.line(n);

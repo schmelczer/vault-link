@@ -1,0 +1,108 @@
+import { StateEffect, StateField, type Range } from "@codemirror/state";
+import {
+    Decoration,
+    EditorView,
+    WidgetType,
+    type DecorationSet
+} from "@codemirror/view";
+import type { CursorSpan, MaybeOutdatedClientCursors } from "sync-client";
+
+class RemoteCaret extends WidgetType {
+    constructor(
+        readonly label: string,
+        readonly color: string
+    ) {
+        super();
+    }
+
+    eq(other: RemoteCaret) {
+        return this.label === other.label && this.color === other.color;
+    }
+
+    toDOM() {
+        const caret = document.createElement("span");
+        caret.className = "remote-caret";
+        caret.style.setProperty("--cursor-color", this.color);
+        caret.dataset.label = this.label;
+        caret.title = this.label;
+        caret.setAttribute("role", "img");
+        caret.setAttribute("aria-label", this.label);
+        return caret;
+    }
+}
+
+function decorationsFor(
+    { userName, deviceId }: MaybeOutdatedClientCursors,
+    spans: CursorSpan[],
+    length: number
+) {
+    // VaultLink device IDs contain a session UUID and platform. Other clients
+    // may supply a device name directly.
+    const device = /^vault-link\/\S+ \(([\da-f]{8})-[\da-f-]+; (.+)\)$/iu.exec(
+        deviceId
+    );
+    const label =
+        userName + " · " + (device ? device[2] + " " + device[1] : deviceId);
+    let hash = 0;
+    for (const ch of deviceId)
+        hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
+    const color = `hsl(${(hash >>> 0) % 360} 62% 36%)`;
+    const caret = new RemoteCaret(label, color);
+    const ranges: Range<Decoration>[] = [];
+    for (const { start, end } of spans) {
+        const from = Math.min(start, end, length);
+        const to = Math.min(Math.max(start, end), length);
+        if (from < to) {
+            ranges.push(
+                Decoration.mark({
+                    class: "remote-selection",
+                    attributes: { style: `--cursor-color: ${color}` }
+                }).range(from, to)
+            );
+        }
+        ranges.push(Decoration.widget({ widget: caret, side: 1 }).range(to));
+    }
+    return Decoration.set(ranges, true);
+}
+
+export const setRemoteCursors = StateEffect.define<{
+    path: string;
+    clients: MaybeOutdatedClientCursors[];
+    localEdits: boolean;
+}>();
+
+export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
+    create: () => new Map(),
+    update(previous, tr) {
+        if (tr.docChanged) {
+            previous = new Map(
+                Array.from(previous, ([id, set]) => [id, set.map(tr.changes)])
+            );
+        }
+        for (const effect of tr.effects) {
+            if (!effect.is(setRemoteCursors)) continue;
+            const next = new Map<string, DecorationSet>();
+            for (const client of effect.value.clients) {
+                const doc = client.documentsWithCursors.find(
+                    (doc) => doc.relativePath === effect.value.path
+                );
+                if (!doc?.cursors.length) continue;
+                // While versions diverge, retain the positions mapped through local edits.
+                const mapped = previous.get(client.deviceId);
+                next.set(
+                    client.deviceId,
+                    (client.isOutdated || effect.value.localEdits) &&
+                        mapped?.size
+                        ? mapped
+                        : decorationsFor(client, doc.cursors, tr.newDoc.length)
+                );
+            }
+            previous = next;
+        }
+        return previous;
+    },
+    provide: (field) =>
+        EditorView.decorations.computeN([field], (state) =>
+            Array.from(state.field(field).values())
+        )
+});

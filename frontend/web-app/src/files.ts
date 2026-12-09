@@ -1,4 +1,5 @@
 import { createIgnoreMatcher, pathsConflict } from "sync-client";
+import { posix } from "path";
 
 export const encoder = new TextEncoder();
 export const decoder = new TextDecoder("utf-8", {
@@ -16,11 +17,35 @@ export function decodeNote(bytes: Uint8Array) {
     }
 }
 
-export const isNote = (path: string) => /\.(md|markdown|txt)$/iu.test(path);
+export const isMarkdown = (path: string) => /\.(md|markdown)$/iu.test(path);
+export const isNote = (path: string) => isMarkdown(path) || /\.txt$/iu.test(path);
 export const basename = (path: string) => path.split("/").at(-1) ?? path;
-export const titleOf = (path: string) =>
-    isNote(path) ? basename(path).replace(/\.[^.]+$/u, "") : basename(path);
+export const withoutExtension = (path: string) =>
+    path.slice(0, path.length - posix.extname(path).length);
+export const titleOf = (path: string) => basename(withoutExtension(path));
+
+export function pathForTitle(source: string, draft: string) {
+    if (draft === withoutExtension(source)) return source;
+    const name = draft.trim().normalize("NFC");
+    if (!basename(name)) throw new Error("Enter a filename.");
+    const extension = posix.extname(source);
+    if (!extension && posix.extname(name))
+        throw new Error("This file has no extension. Choose a name without a suffix.");
+    return name + extension;
+}
+
 export const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+export const inFolder = (folder: string, name: string) => (folder ? folder + "/" + name : name);
+
+export function folderChain(folder: string): string[] {
+    const chain: string[] = [];
+    for (let path = folder; path; path = folderOf(path)) chain.push(path);
+    return chain.reverse();
+}
+
+export function conflictsWithFolder(path: string, folder: string) {
+    return !path.startsWith(folder + "/") && pathsConflict(path, folder);
+}
 export function formatBytes(size: number) {
     const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let unit = 0;
@@ -31,7 +56,11 @@ export function formatBytes(size: number) {
     return `${+size.toFixed(1)} ${units[unit]}`;
 }
 
-export function validatePath(path: string, otherPaths: Iterable<string>): void {
+export function validatePath(
+    path: string,
+    otherPaths: Iterable<string>,
+    folders: Iterable<string> = []
+): void {
     if (!path.isWellFormed() || path !== path.normalize("NFC") || ignored(path)) {
         throw new Error("Choose a different filename. This path is reserved or invalid.");
     }
@@ -47,7 +76,13 @@ export function validatePath(path: string, otherPaths: Iterable<string>): void {
     }
     for (const other of otherPaths) {
         if (pathsConflict(path, other))
-            throw new Error(`The path conflicts with “${other}”. Choose another name.`);
+            throw new Error(
+                `The path conflicts with “${withoutExtension(other)}”. Choose another name.`
+            );
+    }
+    for (const folder of folders) {
+        if (conflictsWithFolder(path, folder))
+            throw new Error(`The path conflicts with folder “${folder}”. Choose another name.`);
     }
 }
 

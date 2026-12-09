@@ -1,189 +1,178 @@
 <script lang="ts">
-    import { onMount, onDestroy, tick, untrack } from "svelte";
+    import { untrack } from "svelte";
+    import { syntaxTree, syntaxTreeAvailable } from "@codemirror/language";
+    import type { EditorSelection } from "@codemirror/state";
     import type { EditorView } from "@codemirror/view";
-    import { undo, redo } from "@codemirror/commands";
+    import { moveLineUp, moveLineDown, undo, redo } from "@codemirror/commands";
     import { openSearchPanel } from "@codemirror/search";
+    import type { SyncClient, MaybeOutdatedClientCursors } from "sync-client";
+    import { setRemoteCursors } from "./cursors";
     import Bold from "@lucide/svelte/icons/bold";
     import Italic from "@lucide/svelte/icons/italic";
     import Heading2 from "@lucide/svelte/icons/heading-2";
     import List from "@lucide/svelte/icons/list";
     import ListTodo from "@lucide/svelte/icons/list-todo";
+    import ArrowUp from "@lucide/svelte/icons/arrow-up";
+    import ArrowDown from "@lucide/svelte/icons/arrow-down";
     import Undo2 from "@lucide/svelte/icons/undo-2";
     import Redo2 from "@lucide/svelte/icons/redo-2";
     import Search from "@lucide/svelte/icons/search";
     import Paperclip from "@lucide/svelte/icons/paperclip";
     import File from "@lucide/svelte/icons/file";
+    import FolderInput from "@lucide/svelte/icons/folder-input";
     import Download from "@lucide/svelte/icons/download";
     import Star from "@lucide/svelte/icons/star";
-    import Pencil from "@lucide/svelte/icons/pencil";
     import Trash2 from "@lucide/svelte/icons/trash-2";
     import Check from "@lucide/svelte/icons/check";
     import LoaderCircle from "@lucide/svelte/icons/loader-circle";
     import { createEditor, applyIncoming, format, type Format } from "./editor";
-    import {
-        basename,
-        encoder,
-        folderOf,
-        formatBytes,
-        isNote,
-        mimeFor,
-        titleOf
-    } from "./files";
+    import { basename, folderOf, formatBytes, isMarkdown, isNote, mimeFor, titleOf } from "./files";
+    import FileTitle from "./FileTitle.svelte";
     import { attachmentLink, linkedPaths } from "./links";
-    import type { Entry, Vault, VaultSnapshot } from "./storage";
+    import type { Entry, Vault } from "./storage";
+    import type { DocumentSession } from "./document-session.svelte";
 
     let {
-        initial,
+        session,
+        entry,
+        client,
+        remoteCursors,
+        queued,
+        savedLabel,
+        onmissing,
         vault,
         files,
-        onrename,
         ondelete,
         onattach,
         onopen,
+        onfolder,
+        onmove,
         report,
         focusBody = false
     }: {
-        initial: VaultSnapshot;
+        session: DocumentSession;
+        entry: Entry;
+        client?: SyncClient;
+        remoteCursors: MaybeOutdatedClientCursors[];
+        queued: boolean;
+        savedLabel: string;
+        onmissing: () => void;
         vault: Vault;
         files: Entry[];
-        onrename: () => void;
         ondelete: () => void;
         onattach: () => void;
         onopen: (id: string) => void;
+        onfolder: (path: string) => void;
+        onmove: () => void;
         report: (err: unknown) => void;
         focusBody?: boolean;
     } = $props();
-    const original = untrack(() => initial);
-    let entry = $derived(files.find((f) => f.id === original.entry.id) ?? original.entry);
-    let baseline = "",
-        revision = original.entry.revision,
-        loadedPath = original.entry.path;
-    let content = $state(""),
-        problem = $state(""),
-        saving = $state(false),
-        editable = $state(false);
-    let editorHost: HTMLDivElement = $state()!,
-        view: EditorView | undefined,
-        pending: Promise<void> | undefined;
-    let url = $state(""),
-        previewReason = $state(""),
-        dead = false;
-    let linked = $derived.by(() => {
-        const paths = linkedPaths(content, entry.path);
-        return files.filter((f) => paths.has(f.path));
+    let editable = $derived(session.snapshot.text !== undefined);
+    let canDownloadFile = $derived(!isMarkdown(entry.path));
+    let editorHost = $state<HTMLDivElement>();
+    let view = $state.raw<EditorView>();
+    let visibility = $state<DocumentVisibilityState>();
+    let cursorPath = $derived(entry.path);
+    let selection = $state.raw<EditorSelection>();
+    let url = $state("");
+    let previewReason = $derived(
+        isNote(entry.path) && !editable ? "This file contains binary data or invalid UTF-8." : ""
+    );
+    let filesByPath = $derived(new Map(files.map((file) => [file.path, file])));
+    let paths = $derived.by(() => {
+        const text = session.savedText;
+        const state = view?.state;
+        if (state && syntaxTreeAvailable(state, state.doc.length) && state.sliceDoc() === text) {
+            return linkedPaths(state.doc.toString(), entry.path, syntaxTree(state));
+        }
+        return linkedPaths(text, entry.path);
     });
-    function releaseURL() {
-        if (url) URL.revokeObjectURL(url);
-        url = "";
-    }
-    async function show(snapshot: typeof initial) {
-        revision = snapshot.entry.revision;
-        loadedPath = snapshot.entry.path;
-        const { blob, text } = snapshot;
-        previewReason = text === undefined && isNote(snapshot.entry.path)
-            ? "This file contains binary data or invalid UTF-8."
-            : "";
-        releaseURL();
-        if (text === undefined) {
-            editable = false;
-            view?.destroy();
+    let linked = $derived(
+        Array.from(paths, (path) => filesByPath.get(path)).filter((file) => file !== undefined)
+    );
+    let words = $derived(session.savedText.match(/\S+/gu)?.length ?? 0);
+
+    $effect(() => {
+        const host = editorHost;
+        if (!host) return;
+        const editor = untrack(() =>
+            createEditor(host, session.text, (read) => session.edit(read), (next) => (selection = next))
+        );
+        selection = editor.state.selection;
+        view = editor;
+        if (untrack(() => focusBody)) editor.focus();
+        return () => {
+            editor.destroy();
             view = undefined;
-            url = URL.createObjectURL(blob.slice(0, blob.size, mimeFor(snapshot.entry.path)));
+        };
+    });
+    $effect(() => {
+        const { text, blob, entry } = session.snapshot;
+        if (text !== undefined) {
+            if (view) applyIncoming(view, text);
             return;
         }
-        editable = true;
-        baseline = content = text;
-        await tick();
-        if (dead) return;
-        if (view) applyIncoming(view, text);
-        else {
-            view = createEditor(editorHost, text, (value) => {
-                content = value;
-                void flush().catch(() => {});
+        const objectURL = URL.createObjectURL(blob.slice(0, blob.size, mimeFor(entry.path)));
+        url = objectURL;
+        return () => URL.revokeObjectURL(objectURL);
+    });
+
+    $effect(() => {
+        const sync = client;
+        const path = cursorPath;
+        if (!view || !sync || visibility !== "visible") return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        $effect(() => {
+            if (!selection || session.dirty || queued || timer !== undefined) return;
+            timer = setTimeout(() => {
+                timer = undefined;
+                // The sync client can version these offsets once it knows about the edit.
+                if (!selection || session.dirty || queued) return;
+                const spans = selection.ranges.map(({ from, to }) => ({
+                    start: from, end: to
+                }));
+                void sync.updateLocalCursors({ [path]: spans }).catch(report);
+            }, 60);
+        });
+        return () => {
+            clearTimeout(timer);
+            void sync.updateLocalCursors({}).catch(report);
+        };
+    });
+    $effect(() => {
+        if (view && session.snapshot.text !== undefined) {
+            view.dispatch({
+                effects: setRemoteCursors.of({
+                    path: cursorPath,
+                    clients: client ? remoteCursors : [],
+                    localEdits: session.dirty || queued
+                })
             });
-            if (focusBody) view.focus();
         }
-    }
+    });
 
-    export function isDirty() {
-        return content !== baseline || saving;
-    }
-    export function flush(): Promise<void> {
-        if (pending) return pending;
-        if (content === baseline) return Promise.resolve();
-        saving = true;
-        pending = (async () => {
-            while (baseline !== content) {
-                const next = content;
-                const stored = await vault.edit(original.entry.id, revision, next);
-                revision = stored.revision;
-                baseline = next;
-            }
-            problem = "";
-        })()
-            .catch((error) => {
-                problem = String(error instanceof Error ? error.message : error);
-                throw error;
-            })
-            .finally(() => {
-                saving = false;
-                pending = undefined;
-            });
-        return pending;
-    }
-
-    export async function refresh() {
-        await pending?.catch(() => {});
-        const snapshot = await vault.snapshot(original.entry.id);
-        if (
-            dead ||
-            isDirty() ||
-            !snapshot ||
-            (revision === snapshot.entry.revision && loadedPath === snapshot.entry.path)
-        )
-            return;
-        await show(snapshot);
-    }
     export function insertAttachment(path: string) {
         if (!view) return;
         view.dispatch(view.state.replaceSelection(attachmentLink(entry.path, path)));
         view.focus();
     }
-
     async function recover() {
-        try {
-            await pending?.catch(() => {});
-            const draft = content;
-            const name = titleOf(entry.path);
-            let path = name + " (draft).md";
-            for (let i = 2; files.some((f) => f.path === path); i++)
-                path = name + " (draft " + i + ").md";
-            const copy = await vault.create(path, encoder.encode(draft));
-            // Navigation is safe only after the current draft has been committed.
-            if (content !== draft) return;
-            baseline = content;
-            problem = "";
-            onopen(copy.id);
-        } catch (e) {
-            report(e);
-        }
+        const copy = await session.saveCopy();
+        if (copy) onopen(copy.id);
     }
-
-    async function download() {
-        try {
-            const blob = editable ? new Blob([content]) : (await vault.snapshot(original.entry.id))?.blob;
-            if (!blob) throw new Error("This file is no longer in the vault.");
-            const temp = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = temp;
-            a.download = basename(entry.path);
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(temp), 30000);
-        } catch (e) {
-            report(e);
-        }
+    async function discard() {
+        if (!(await session.discard())) onmissing();
     }
-
+    function download() {
+        const temp = URL.createObjectURL(
+            editable ? new Blob([session.text]) : session.snapshot.blob
+        );
+        const a = document.createElement("a");
+        a.href = temp;
+        a.download = basename(entry.path);
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(temp), 30000);
+    }
     const formats = [
         ["heading", "Heading", Heading2],
         ["bold", "Bold", Bold],
@@ -191,30 +180,27 @@
         ["bullet", "Bulleted list", List],
         ["task", "Task list", ListTodo]
     ] as const;
-    onMount(() => {
-        void show(original).then(refresh).catch(report);
-    });
-    onDestroy(() => {
-        dead = true;
-        view?.destroy();
-        releaseURL();
-    });
+    const lineMoves = [
+        [moveLineUp, "Move line up", ArrowUp],
+        [moveLineDown, "Move line down", ArrowDown]
+    ] as const;
 </script>
 
+<svelte:document bind:visibilityState={visibility} />
 <article class="document">
     <div class="doc-meta">
         <span class="eyeline">{editable ? "Note" : "File"}</span><span class="meta-dot">/</span
-        >{folderOf(entry.path) || "Workspace"}
-    </div>
-    <div class="doc-title">
-        <h1>{titleOf(entry.path)}</h1>
-        <button class="icon" title="Rename or move" aria-label="Rename or move" onclick={onrename}
-            ><Pencil size={16} /></button
+        ><button class="text-btn" onclick={() => onfolder(folderOf(entry.path))}
+            >{folderOf(entry.path) || "Workspace"}</button
         >
     </div>
+    <FileTitle path={entry.path} rename={(from, to) => session.rename(from, to)} {report} />
     <div class="doc-info">
-        <span>{basename(entry.path)}</span><span>·</span><span>{formatBytes(entry.size)}</span>
+        <span>{formatBytes(entry.size)}</span>
         <div class="flex-space"></div>
+        <button class="icon" title="Move file" aria-label="Move file" onclick={onmove}
+            ><FolderInput size={17} /></button
+        >
         <button
             class:starred={entry.starred}
             class="icon"
@@ -223,18 +209,21 @@
             onclick={() => vault.star(entry.path).catch(report)}
             ><Star size={17} fill={entry.starred ? "currentColor" : "none"} /></button
         >
-        <button class="icon" title="Download" aria-label="Download" onclick={download}
-            ><Download size={17} /></button
-        >
+        {#if canDownloadFile}
+            <button class="icon" title="Download" aria-label="Download" onclick={download}
+                ><Download size={17} /></button
+            >
+        {/if}
         <button class="icon" title="Delete file" aria-label="Delete file" onclick={ondelete}
             ><Trash2 size={16} /></button
         >
     </div>
-    {#if problem}
+    {#if session.problem}
         <div class="notice" role="alert">
-            {problem} <button onclick={() => flush().catch(report)}>Retry</button>
-            <button onclick={recover}>Save draft as new note</button>
+            {session.problem} <button onclick={() => session.flush().catch(report)}>Retry</button>
+            <button onclick={() => recover().catch(report)}>Save draft as new note</button>
             <button onclick={download}>Download draft</button>
+            <button onclick={() => discard().catch(report)}>Discard draft</button>
         </div>
     {/if}
     {#if editable}
@@ -249,10 +238,24 @@
                     ><Icon size={18} /></button
                 >
             {/each}
+            {#each lineMoves as [move, label, Icon]}
+                <button
+                    class="icon"
+                    aria-label={label}
+                    title={label}
+                    onmousedown={(e) => e.preventDefault()}
+                    onclick={() => {
+                        if (view) {
+                            move(view);
+                            view.focus();
+                        }
+                    }}><Icon size={18} /></button
+                >
+            {/each}
             <i></i><button
                 class="icon"
-                aria-label="Attach file"
-                title="Attach file"
+                aria-label="Link a file"
+                title="Link a file"
                 onclick={onattach}><Paperclip size={17} /></button
             >
             <div class="flex-space"></div>
@@ -275,34 +278,37 @@
                 <span class="eyeline">Linked files</span>{#each linked as file (file.id)}<button
                         class="secondary"
                         onclick={() => onopen(file.id)}
-                        ><Paperclip size={14} />{basename(file.path)}</button
+                        ><Paperclip size={14} />{titleOf(file.path)}</button
                     >{/each}
             </div>
         {/if}
         <div class="editor-foot">
             <span
-                >{#if saving}<LoaderCircle size={13} />{:else}<Check size={14} />{/if}{problem
+                >{#if session.dirty}<LoaderCircle size={13} />{:else}<Check
+                        size={14}
+                    />{/if}{session.problem
                     ? "Draft needs saving"
-                    : saving
+                    : session.dirty
                       ? "Saving…"
-                      : "Saved on this device"}</span
-            ><span
-                >{content.trim() ? content.trim().split(/\s+/u).length.toLocaleString() : 0} words</span
-            >
+                      : savedLabel}</span
+            ><span>{words.toLocaleString()} {words === 1 ? "word" : "words"}</span>
         </div>
     {:else if url}
         <div class="preview">
             {#if mimeFor(entry.path).startsWith("image/")}<img
                     src={url}
-                    alt={basename(entry.path)}
+                    alt={titleOf(entry.path)}
                 />
             {:else if mimeFor(entry.path) === "application/pdf"}<iframe
-                    title={basename(entry.path)}
+                    title={titleOf(entry.path)}
                     src={url}
                 ></iframe>
             {:else}<File size={40} />
                 <p>{previewReason || "Download this file to open it in another app."}</p>{/if}
         </div>
-        <button class="secondary" onclick={download}><Download size={16} />Download file</button>
+        {#if canDownloadFile}
+            <button class="secondary" onclick={download}><Download size={16} />Download file</button
+            >
+        {/if}
     {/if}
 </article>

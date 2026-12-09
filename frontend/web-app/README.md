@@ -29,29 +29,37 @@ On iPhone or iPad, AirDrop `rootCA.pem`, install the downloaded profile in Setti
 npm run build -w vaultlink-web
 ```
 
-Serve the contents of `web-app/dist/` from a directory on an HTTPS static host, or use localhost. The production build precaches its own assets after the first online visit. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. When hosting separately from the sync server, include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
+Serve the contents of `web-app/dist/` from a directory on an HTTPS static host, or use localhost. The production build caches the app and its editor after the first online visit. The workspace reports an installation failure if a required asset cannot be cached. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. When hosting separately from the sync server, include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
 
 On iPhone or iPad, open the app in Safari and choose **Share → Add to Home Screen**. Connect the vault inside the installed app. Safari and the installed app can use separate storage partitions. The app targets modern browsers with IndexedDB, Web Locks, and the APIs used by sync-client, including `AbortSignal.any`.
 
 ## Editing and files
 
-- Start a note with **New note**. Include folders in its name, for example `Journal/Monday`. Use the pencil next to the title to rename or move a file.
+- The workspace opens in **Files**. Each folder lists its subfolders and files together. Use **New note**, **New folder**, **Import files**, or **Import folder** in the directory where you want them. Use **Move file** to choose another directory.
+- In the left sidebar, click a folder’s chevron to expand or collapse it. Select a folder name to browse its contents or a file name to open it. On a small screen, open the tree with **Toggle navigation**.
+- Inside a folder, use **Rename or move folder** to change its name or parent, or **Delete folder** to remove it and its contents. Empty folders you create stay on this device. Their files and paths sync to the connected vault.
+- Start a note with **New note**. Include folders in its name, for example `Journal/Monday`. Click or tap a file’s title to rename it inline. The title field hides the extension and preserves it when saving. Edit the folder portion of the path to move the file. Press Enter or leave the field to save, or press Escape to cancel. A move in the web app updates relative Markdown links in the same local transaction.
 - Type `/` at the start of a line for Markdown commands. The editor supports list continuation, task checkboxes, headings, bold, italic, undo/redo, and find within a note. Use Cmd/Ctrl-K to search filenames, folders, and note text.
-- Import notes and attachments through **Import files**. The editor’s paperclip inserts a relative Markdown link to an existing or newly imported file. Open linked files to preview images and PDFs or download the original bytes.
-- The browser stores files and sync-client metadata in separate IndexedDB stores. File content and its local revision commit together. An overlapping remote change preserves the unsaved editor draft and offers to save a copy or download it.
+- When sync is connected, colored carets and highlights show where other users and devices are editing the same note. Each caret is labeled with the user and device.
+- Use **Import files** for individual files and **Import folder** to preserve a directory tree and its relative links. Use **Link a file** in the editor to reference any vault file. Files imported through the editor are saved alongside the open note. Open linked files to preview images and PDFs or download the original bytes.
+- The browser stores files and sync-client metadata in separate IndexedDB stores. File content and its local revision commit together. An overlapping remote change preserves the unsaved editor draft and offers to retry, save a sibling copy, download the draft, or explicitly discard it. A note’s URL reopens it in the same browser workspace.
 
 ## Storage
 
 The browser sets the workspace’s storage capacity. The sidebar shows estimated usage and quota for the entire site, including files, sync metadata, and the offline app. If the browser cannot provide an estimate, the sidebar shows the total size of workspace files.
 
-Before writing a new or growing file, the app compares the additional bytes to the space remaining according to `navigator.storage.estimate()`. If the estimate is unavailable, it attempts the IndexedDB write. Actual free space may change between the check and the write. The editor reports a failed save and retains the draft. Creating or importing a file, or connecting a vault, requests persistent storage when the browser supports it. The browser decides whether to grant persistence. [WebKit storage policy](https://webkit.org/blog/14403/updates-to-storage-policy/)
+IndexedDB enforces the quota when it commits a write. If a save fails, the previous file stays intact and the editor keeps the draft for retry. Creating or importing a file, or connecting a vault, requests persistent storage when the browser supports it. The browser decides whether to grant persistence. [WebKit storage policy](https://webkit.org/blog/14403/updates-to-storage-policy/)
 
 ## Verify
 
-From `frontend/`, build first to generate sync-client’s browser bundle and declarations.
+From `frontend/`, run the web checks. The browser suite uses isolated Chromium and WebKit profiles and a disposable local sync server.
 
 ```sh
 npm run build -w vaultlink-web
 npm run check -w vaultlink-web
 npm run test -w vaultlink-web
+(cd ../sync-server && cargo build --locked)
+npx playwright install chromium webkit
+npm run test:browser -w vaultlink-web
+VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web
 ```

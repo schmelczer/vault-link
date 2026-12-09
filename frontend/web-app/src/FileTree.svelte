@@ -1,0 +1,204 @@
+<script lang="ts">
+    import { untrack } from "svelte";
+    import { SvelteSet } from "svelte/reactivity";
+    import ChevronRight from "@lucide/svelte/icons/chevron-right";
+    import Folder from "@lucide/svelte/icons/folder";
+    import FolderOpen from "@lucide/svelte/icons/folder-open";
+    import { basename, folderChain, folderOf, titleOf, withoutExtension } from "./files";
+    import type { Entry } from "./storage";
+
+    let {
+        files,
+        folders,
+        folder,
+        selectedPath,
+        ready,
+        openFolder,
+        openFile,
+        fileIcon
+    }: {
+        files: Entry[];
+        folders: string[];
+        folder: string;
+        selectedPath: string;
+        ready: boolean;
+        openFolder: (path: string) => void;
+        openFile: (id: string) => void;
+        fileIcon: (path: string) => typeof Folder;
+    } = $props();
+
+    type Item = { path: string; id?: string };
+    const root = { path: "" };
+    const expanded = new SvelteSet([""]);
+    let focusedPath = $state("");
+    let tree: HTMLDivElement;
+
+    // Vault folders include the parents of every file, as well as empty folders.
+    let children = $derived.by(() => {
+        const byParent = new Map<string, Item[]>([["", []]]);
+        for (const path of folders) byParent.set(path, []);
+        for (const path of folders) byParent.get(folderOf(path))!.push({ path });
+        for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path)))
+            byParent.get(folderOf(file.path))!.push(file);
+        return byParent;
+    });
+    let rows = $derived.by(() => {
+        const result: { item: Item; level: number; position: number; siblings: number }[] = [];
+        function visit(items: Item[], level: number) {
+            for (const [index, item] of items.entries()) {
+                result.push({ item, level, position: index + 1, siblings: items.length });
+                if (!item.id && expanded.has(item.path)) visit(children.get(item.path)!, level + 1);
+            }
+        }
+        visit([root], 1);
+        return result;
+    });
+    let tabPath = $derived(rows.some(({ item }) => item.path === focusedPath) ? focusedPath : "");
+
+    $effect(() => {
+        // Reveal a selection made in the main pane, search, history or another shortcut.
+        const ancestors = folderChain(folder);
+        focusedPath = selectedPath;
+        untrack(() => {
+            expanded.add("");
+            for (const ancestor of ancestors) expanded.add(ancestor);
+        });
+    });
+    $effect(() => {
+        const directories = children;
+        untrack(() => {
+            for (const path of expanded) if (!directories.has(path)) expanded.delete(path);
+        });
+    });
+
+    function toggle(path: string) {
+        if (!expanded.delete(path)) expanded.add(path);
+    }
+    function activate(event: MouseEvent, item: Item) {
+        if (item.id) openFile(item.id);
+        else if (
+            children.get(item.path)?.length &&
+            ((event.target instanceof Element && event.target.closest(".disclosure")) ||
+                selectedPath === item.path)
+        ) {
+            toggle(item.path);
+        } else {
+            expanded.add(item.path);
+            openFolder(item.path);
+        }
+    }
+    function keydown(event: KeyboardEvent, index: number) {
+        const { item } = rows[index];
+        let next = index;
+        switch (event.key) {
+            case "ArrowDown":
+                next = Math.min(index + 1, rows.length - 1);
+                break;
+            case "ArrowUp":
+                next = Math.max(index - 1, 0);
+                break;
+            case "Home":
+                next = 0;
+                break;
+            case "End":
+                next = rows.length - 1;
+                break;
+            case "ArrowRight":
+                if (children.get(item.path)?.length) {
+                    if (!expanded.has(item.path)) expanded.add(item.path);
+                    else next++;
+                }
+                break;
+            case "ArrowLeft":
+                if (!children.get(item.path)?.length || !expanded.delete(item.path))
+                    next = rows.findIndex(({ item: node }) => node.path === folderOf(item.path));
+                break;
+            default:
+                return;
+        }
+        event.preventDefault();
+        if (next !== index) (tree.children[next] as HTMLButtonElement).focus();
+    }
+</script>
+
+<nav aria-label="Workspace">
+    <div role="tree" aria-label="File tree" bind:this={tree}>
+        {#each rows as { item, level, position, siblings }, index (item.path)}
+            {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Files"}
+            {@const branch = !!children.get(item.path)?.length}
+            {@const isOpen = branch && expanded.has(item.path)}
+            {@const Icon = item.id ? fileIcon(item.path) : isOpen ? FolderOpen : Folder}
+            <button
+                class="tree-row"
+                role="treeitem"
+                class:active={selectedPath === item.path}
+                aria-label={label}
+                aria-current={selectedPath === item.path ? "page" : undefined}
+                aria-selected={selectedPath === item.path}
+                aria-expanded={branch ? isOpen : undefined}
+                aria-level={level}
+                aria-posinset={position}
+                aria-setsize={siblings}
+                title={item.id ? withoutExtension(item.path) : item.path || "Files"}
+                style:--depth={level - 1}
+                tabindex={item.path === tabPath ? 0 : -1}
+                disabled={!ready}
+                onfocus={() => (focusedPath = item.path)}
+                onkeydown={(event) => keydown(event, index)}
+                onclick={(event) => activate(event, item)}
+            >
+                <span
+                    class:disclosure={branch}
+                    class:expanded={isOpen}
+                    class="chevron"
+                    title={branch ? (isOpen ? "Collapse folder" : "Expand folder") : undefined}
+                >
+                    {#if branch}<ChevronRight size={13} />{/if}
+                </span>
+                <Icon size={16} /><span class="ellip">{label}</span>
+            </button>
+        {/each}
+    </div>
+</nav>
+
+<style>
+    .tree-row {
+        display: flex;
+        align-items: center;
+        width: 100%;
+        min-height: 32px;
+        padding: 0 8px 0 min(calc(var(--depth) * 13px), 40%);
+        gap: 6px;
+        text-align: left;
+        border-radius: 6px;
+        font-size: 13px;
+    }
+    .tree-row:hover {
+        background: #eeece6;
+    }
+    .tree-row.active {
+        background: #f1e3d9;
+        color: #873c28;
+        font-weight: 600;
+    }
+    .tree-row:focus-visible {
+        outline-offset: -2px;
+    }
+    .chevron {
+        flex: 0 0 22px;
+        align-self: stretch;
+        display: grid;
+        place-items: center;
+    }
+    .chevron.expanded :global(svg) {
+        transform: rotate(90deg);
+    }
+    @media (max-width: 760px) {
+        .tree-row {
+            min-height: 40px;
+        }
+        .chevron {
+            flex-basis: 30px;
+        }
+    }
+</style>

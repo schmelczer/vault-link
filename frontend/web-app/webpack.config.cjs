@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const crypto = require("node:crypto");
 const os = require("node:os");
 const { execFileSync } = require("node:child_process");
-const { Compilation, sources } = require("webpack");
+const { Compilation, sources, DefinePlugin } = require("webpack");
 const Html = require("html-webpack-plugin");
 const Copy = require("copy-webpack-plugin");
 const Css = require("mini-css-extract-plugin");
@@ -26,8 +26,14 @@ class OfflineShell {
                     const worker = fs
                         .readFileSync(path.join(__dirname, "worker.js"), "utf8")
                         .replace("__BUILD__", hash.digest("hex").slice(0, 16))
-                        .replace("__ASSETS__", JSON.stringify(assets.map((a) => a.name)));
-                    compilation.emitAsset("sw.js", new sources.RawSource(worker));
+                        .replace(
+                            "__ASSETS__",
+                            JSON.stringify(assets.map((a) => a.name))
+                        );
+                    compilation.emitAsset(
+                        "sw.js",
+                        new sources.RawSource(worker)
+                    );
                 }
             );
         });
@@ -40,7 +46,9 @@ function developmentServer() {
         .flat()
         .filter((entry) => entry.family === "IPv4" && !entry.internal)
         .map((entry) => entry.address);
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "vaultlink-https-"));
+    const directory = fs.mkdtempSync(
+        path.join(os.tmpdir(), "vaultlink-https-")
+    );
     const cert = path.join(directory, "cert.pem");
     const key = path.join(directory, "key.pem");
     try {
@@ -96,24 +104,44 @@ module.exports = (env, argv) => ({
         clean: true,
         publicPath: ""
     },
-    devtool: argv.mode === "development" ? "eval-cheap-module-source-map" : false,
+    devtool:
+        argv.mode === "development" ? "eval-cheap-module-source-map" : false,
     resolve: {
         // Obsidian pins a different CodeMirror runtime in this npm workspace.
         alias: {
+            "sync-client$": path.resolve(
+                __dirname,
+                "../sync-client/src/index.ts"
+            ),
+            ws$: false,
             "@codemirror/state$": path.join(
                 path.dirname(require.resolve("@codemirror/state")),
                 "index.js"
             )
         },
+        fallback: { path: require.resolve("path-browserify") },
         extensions: [".ts", ".js", ".svelte"],
         conditionNames: ["svelte", "browser", "..."]
     },
     module: {
         rules: [
             {
-                test: /\.ts$/,
+                test: /(?<!\.svelte)\.ts$/,
                 exclude: /node_modules/,
                 use: { loader: "ts-loader", options: { transpileOnly: true } }
+            },
+            {
+                test: /\.svelte\.ts$/,
+                use: [
+                    "svelte-loader",
+                    {
+                        loader: "ts-loader",
+                        options: {
+                            transpileOnly: true,
+                            compilerOptions: { target: "ESNext" }
+                        }
+                    }
+                ]
             },
             {
                 test: /\.(svelte|svelte\.js)$/,
@@ -131,6 +159,11 @@ module.exports = (env, argv) => ({
         ]
     },
     plugins: [
+        new DefinePlugin({
+            __CURRENT_VERSION__: JSON.stringify(
+                require("../sync-client/package.json").version
+            )
+        }),
         new Html({ template: "./index.html" }),
         new Copy({ patterns: [{ from: "public" }] }),
         new Css({ filename: "app.[contenthash:10].css" }),

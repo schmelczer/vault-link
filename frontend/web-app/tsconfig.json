@@ -7,6 +7,7 @@
         "strict": true,
         "skipLibCheck": true,
         "paths": {
+            "sync-client": ["../sync-client/src/index.ts"],
             "@codemirror/state": [
                 "./node_modules/@codemirror/state",
                 "../node_modules/@codemirror/state"
