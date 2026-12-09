@@ -36,10 +36,34 @@ jobs:
       - name: Install cross-compilation tools
         run: |
           apt update
-          apt install -y gcc-aarch64-linux-gnu musl-tools gcc-mingw-w64-x86-64 jq
+          apt install -y \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            musl-tools gcc-mingw-w64-x86-64 qemu-user jq
 
       - name: Build Linux and Windows binaries
         run: ./scripts/build-sync-server-binaries.sh
+
+      - name: Check Raspberry Pi release binaries
+        working-directory: sync-server/artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_vault() (
+            binary="$PWD/$1"
+            shift
+            dir=$(mktemp -d)
+            cd "$dir"
+            printf 'server: {host: 127.0.0.1}\nusers: [{name: test, token: pi-check}]\n' > config.yml
+            "$@" "$binary" config.yml &
+            pid=$!
+            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf "$dir"' EXIT
+            curl -fsS --retry 5 --retry-connrefused --max-time 10 \
+              -H 'Authorization: Bearer pi-check' http://127.0.0.1:3000/vaults/pi/vault-snapshot \
+              | jq -e '.headEventId == 0'
+          )
+          check_vault sync-server-linux-armv7 qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
+          check_vault sync-server-linux-aarch64 qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu
 
       - name: Create release
         env:
