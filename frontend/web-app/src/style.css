@@ -495,10 +495,27 @@ select {
     font-size: 20px;
     margin: 10px 0 4px;
 }
+.document-column {
+    width: min(100%, 930px);
+    padding-inline: clamp(24px, 5vw, 72px);
+    margin-inline: auto;
+}
 .document {
-    max-width: 930px;
-    padding: 47px clamp(24px, 5vw, 72px) 60px;
-    margin: auto;
+    padding-block: 47px 60px;
+}
+.main-scroll.note,
+.note .document,
+.editor-host {
+    display: flex;
+    flex-direction: column;
+}
+.note .document,
+.editor-host,
+.editor-host > .cm-editor {
+    flex: 1 0 auto;
+}
+.note .document {
+    padding-block-end: 0;
 }
 .doc-meta,
 .doc-info,
@@ -575,7 +592,6 @@ select {
     min-width: 34px;
 }
 .editor-host {
-    min-height: 40vh;
     cursor: text;
 }
 .cm-editor {
@@ -583,7 +599,6 @@ select {
         16px/1.7 "DM Sans",
         sans-serif;
     color: var(--ink);
-    min-height: 40vh;
 }
 .cm-editor.cm-focused {
     outline: 0;
@@ -591,7 +606,6 @@ select {
 .cm-editor .cm-content {
     padding: 24px 0 40px;
     caret-color: var(--coral);
-    min-height: 40vh;
 }
 .cm-editor .cm-scroller {
     font: inherit;
@@ -671,9 +685,12 @@ select {
 }
 .editor-foot {
     justify-content: space-between;
-    padding-top: 13px;
+    padding-block: 13px max(13px, env(safe-area-inset-bottom));
     border-top: 1px solid var(--line);
     font-size: 11px;
+}
+.editor-foot span:last-child {
+    white-space: nowrap;
 }
 .editor-foot span,
 .linked {
@@ -931,8 +948,11 @@ details p {
     .tile svg {
         width: 17px;
     }
+    .document-column {
+        padding-inline: 16px;
+    }
     .document {
-        padding: 24px 16px max(35px, env(safe-area-inset-bottom));
+        padding-block: 24px max(35px, env(safe-area-inset-bottom));
     }
     .doc-info {
         gap: 5px;

@@ -34,14 +34,14 @@ Omitting `allowed_vaults` grants access to every vault, including future vaults.
 
 ## Common settings
 
-| YAML key                            | Default              | What it controls                                                                                               |
-| ----------------------------------- | -------------------- | -------------------------------------------------------------------------------------------------------------- |
-| `server.host` / `server.port`       | `127.0.0.1` / `3000` | Listen address and port. The Docker image defaults to `0.0.0.0` inside the container.                          |
+| YAML key                            | Default               | What it controls                                                                                               |
+| ----------------------------------- | --------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `server.host` / `server.port`       | `127.0.0.1` / `3000`  | Listen address and port. The Docker image defaults to `0.0.0.0` inside the container.                          |
 | `server.mergeable_file_extensions`  | `[md, markdown, txt]` | Text file extensions eligible for automatic merging. Use lowercase names without a leading dot.                |
-| `server.max_body_size_mb`           | `512`                | Limit for both an encoded upload request and the reconstructed file, in MiB. Allow room for encoding overhead. |
-| `server.max_concurrent_uploads`     | `4`                  | Maximum simultaneous uploads across all vaults. A separate download pool uses the same limit.                  |
-| `server.cors_allowed_origins`       | `["*"]`              | Browser origins allowed to connect. If restricting access, include the origin each browser client sends.       |
-| `database.databases_directory_path` | `databases`          | Directory containing the per-vault SQLite databases, relative to the working directory by default.             |
+| `server.max_body_size_mb`           | `512`                 | Limit for both an encoded upload request and the reconstructed file, in MiB. Allow room for encoding overhead. |
+| `server.max_concurrent_uploads`     | `4`                   | Maximum simultaneous uploads across all vaults. A separate download pool uses the same limit.                  |
+| `server.cors_allowed_origins`       | `["*"]`               | Browser origins allowed to connect. If restricting access, include the origin each browser client sends.       |
+| `database.databases_directory_path` | `databases`           | Directory containing the per-vault SQLite databases, relative to the working directory by default.             |
 
 ## Back up the server
 

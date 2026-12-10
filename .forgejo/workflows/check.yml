@@ -12,24 +12,18 @@ env:
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
-  build:
+  server:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Setup Node.js environment
-        uses: actions/setup-node@v4
-        with:
-          node-version: "25.x"
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.1"
           components: clippy, rustfmt
+
+      - name: Check server and generated API bindings
+        run: scripts/check.sh server
 
       - name: Audit Rust dependencies
         working-directory: sync-server
@@ -37,5 +31,30 @@ jobs:
           cargo install cargo-audit --locked --version 0.23.0
           cargo audit
 
-      - name: Lint & test
-        run: scripts/check.sh
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Build, test and lint frontend workspaces
+        run: scripts/check.sh frontend
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.100.1"
+
+      - name: Test web app in Chromium and WebKit
+        run: scripts/check.sh browser

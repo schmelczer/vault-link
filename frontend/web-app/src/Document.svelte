@@ -20,11 +20,10 @@
     import Paperclip from "@lucide/svelte/icons/paperclip";
     import File from "@lucide/svelte/icons/file";
     import FolderInput from "@lucide/svelte/icons/folder-input";
+    import History from "@lucide/svelte/icons/history";
     import Download from "@lucide/svelte/icons/download";
     import Star from "@lucide/svelte/icons/star";
     import Trash2 from "@lucide/svelte/icons/trash-2";
-    import Check from "@lucide/svelte/icons/check";
-    import LoaderCircle from "@lucide/svelte/icons/loader-circle";
     import { createEditor, applyIncoming, format, type Format } from "./editor";
     import { basename, folderOf, formatBytes, isMarkdown, isNote, mimeFor, titleOf } from "./files";
     import FileTitle from "./FileTitle.svelte";
@@ -36,9 +35,10 @@
         session,
         entry,
         client,
+        lastEditor,
+        fileSynced,
         remoteCursors,
         queued,
-        savedLabel,
         onmissing,
         vault,
         files,
@@ -47,15 +47,17 @@
         onopen,
         onfolder,
         onmove,
+        onhistory,
         report,
         focusBody = false
     }: {
         session: DocumentSession;
         entry: Entry;
         client?: SyncClient;
+        lastEditor?: string;
+        fileSynced: boolean;
         remoteCursors: MaybeOutdatedClientCursors[];
         queued: boolean;
-        savedLabel: string;
         onmissing: () => void;
         vault: Vault;
         files: Entry[];
@@ -64,6 +66,7 @@
         onopen: (id: string) => void;
         onfolder: (path: string) => void;
         onmove: () => void;
+        onhistory: () => void;
         report: (err: unknown) => void;
         focusBody?: boolean;
     } = $props();
@@ -90,7 +93,6 @@
     let linked = $derived(
         Array.from(paths, (path) => filesByPath.get(path)).filter((file) => file !== undefined)
     );
-    let words = $derived(session.savedText.match(/\S+/gu)?.length ?? 0);
 
     $effect(() => {
         const host = editorHost;
@@ -187,7 +189,7 @@
 </script>
 
 <svelte:document bind:visibilityState={visibility} />
-<article class="document">
+<article class="document document-column">
     <div class="doc-meta">
         <span class="eyeline">{editable ? "Note" : "File"}</span><span class="meta-dot">/</span
         ><button class="text-btn" onclick={() => onfolder(folderOf(entry.path))}
@@ -196,8 +198,16 @@
     </div>
     <FileTitle path={entry.path} rename={(from, to) => session.rename(from, to)} {report} />
     <div class="doc-info">
-        <span>{formatBytes(entry.size)}</span>
+        <span>
+            {formatBytes(entry.size)}
+            {#if lastEditor}
+                · {fileSynced ? "Last edited by" : "Last synced edit by"} <strong>{lastEditor}</strong>
+            {/if}
+        </span>
         <div class="flex-space"></div>
+        <button class="icon" title="File history" aria-label="File history" onclick={onhistory}
+            ><History size={17} /></button
+        >
         <button class="icon" title="Move file" aria-label="Move file" onclick={onmove}
             ><FolderInput size={17} /></button
         >
@@ -282,17 +292,6 @@
                     >{/each}
             </div>
         {/if}
-        <div class="editor-foot">
-            <span
-                >{#if session.dirty}<LoaderCircle size={13} />{:else}<Check
-                        size={14}
-                    />{/if}{session.problem
-                    ? "Draft needs saving"
-                    : session.dirty
-                      ? "Saving…"
-                      : savedLabel}</span
-            ><span>{words.toLocaleString()} {words === 1 ? "word" : "words"}</span>
-        </div>
     {:else if url}
         <div class="preview">
             {#if mimeFor(entry.path).startsWith("image/")}<img

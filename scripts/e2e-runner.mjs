@@ -5,7 +5,6 @@ import {
     mkdirSync,
     mkdtempSync,
     writeFileSync,
-    readdirSync,
     readFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -29,10 +28,14 @@ export function parseOptions(env = process.env) {
         throw new Error("E2E_SEED range must fit uint32");
     }
 
+    const iterations = positive(env.E2E_ITERATIONS ?? "25", "E2E_ITERATIONS");
+    if (iterations > 10000)
+        throw new Error("E2E_ITERATIONS must be at most 10000");
+
     return {
         workers,
         seed,
-        iterations: positive(env.E2E_ITERATIONS ?? "25", "E2E_ITERATIONS"),
+        iterations,
         timeout:
             positive(env.E2E_TIMEOUT_SECONDS ?? "900", "E2E_TIMEOUT_SECONDS") *
             1000,
@@ -159,7 +162,7 @@ async function main() {
     });
 
     const results = [];
-    const run = async (name, command, args, cwd = root) => {
+    const run = async (name, command, args, cwd = root, env = process.env) => {
         if (interrupted) {
             throw new Error("Interrupted");
         }
@@ -170,7 +173,7 @@ async function main() {
             logPath,
             timeout: options.timeout,
             active,
-            env: { ...process.env, E2E_ARTIFACTS: artifacts },
+            env,
         });
         results.push({ name, ...result });
         writeFileSync(
@@ -182,108 +185,60 @@ async function main() {
     };
     const frontend = join(root, "frontend");
 
-    if (!(await run("build-clients", "npm", ["run", "build"], frontend))) {
+    if (
+        !(await run(
+            "build-client",
+            "npm",
+            ["run", "build", "-w", "sync-client"],
+            frontend,
+        ))
+    ) {
         throw new Error(
-            "Client build failed (run npm ci in frontend if dependencies are missing)",
+            "Client build failed. Install dependencies with npm ci in frontend/.",
         );
     }
 
-    if (
-        !(await run(
-            "build-server",
-            "cargo",
-            ["build", "--release"],
-            join(root, "sync-server"),
-        ))
-    ) {
-        throw new Error("Server build failed");
-    }
-
-    await run(
-        "server-unit-tests",
-        "cargo",
-        ["test"],
-        join(root, "sync-server"),
-    );
-    await run(
-        "client-unit-tests",
-        "npm",
-        ["run", "test", "--workspace", "sync-client"],
-        frontend,
-    );
-    await run(
-        "adapter-unit-tests",
-        "npm",
-        [
-            "run",
-            "test",
-            "--workspace",
-            "vault-link-obsidian-plugin",
-            "--workspace",
-            "local-client-cli",
-            "--workspace",
-            "test-client",
-        ],
-        frontend,
-    );
-    await run("harness-self-tests", "npm", ["run", "test:harness"], frontend);
-    await run("crash-and-protocol", "npm", ["run", "test:protocol"], frontend);
-    await run("adversarial-fuzz", "npm", ["run", "test:fuzz-adversarial"], frontend);
-
-    await run("deterministic", process.execPath, [
-        join(frontend, "deterministic-tests/dist/cli.js"),
-        "--concurrency",
-        String(options.workers),
-    ]);
-
-    // Concrete regression traces are stable even when the generator evolves.
-    const corpus = join(frontend, "test-client/corpus");
-    for (const file of readdirSync(corpus)
-        .filter((file) => file.endsWith(".json"))
-        .sort()) {
-        const name = `corpus-${file.replace(/\.json$/, "")}`;
-        await run(name, process.execPath, [
-            join(frontend, "test-client/dist/cli.js"),
-            "--replay",
-            join(corpus, file),
-            "--artifacts",
-            join(artifacts, name),
-        ]);
-    }
-
-    // Execute all suites even if one reports a regression; failure is never
-    // inferred from log text and successful workers cannot mask failed ones.
-    await Promise.all(
-        Array.from({ length: options.workers }, (_, i) =>
-            run(`fuzz-${options.seed + i}`, process.execPath, [
-                join(frontend, "test-client/dist/cli.js"),
-                "--seed",
-                String(options.seed + i),
-                "--iterations",
-                String(options.iterations),
-                "--artifacts",
-                join(artifacts, `fuzz-${options.seed + i}`),
-            ]),
-        ),
-    );
-    const coverage = {};
-    for (const entry of readdirSync(artifacts, { withFileTypes: true }).filter(
-        (entry) => entry.isDirectory(),
-    )) {
-        const directory = join(artifacts, entry.name);
-        for (const file of readdirSync(directory).filter((file) =>
-            /^result-.*\.json$/.test(file),
-        )) {
-            const result = JSON.parse(
-                readFileSync(join(directory, file), "utf8"),
-            );
-            for (const [key, count] of Object.entries(result.coverage ?? {}))
-                coverage[key] = (coverage[key] ?? 0) + count;
+    // Share the same release image across workers without racing on a mutable Docker tag.
+    let image = process.env.SYNC_FUZZ_IMAGE;
+    if (!image) {
+        const imageFile = join(artifacts, "server-image.id");
+        if (
+            !(await run("build-server", "docker", [
+                "build",
+                "--iidfile",
+                imageFile,
+                "-f",
+                "sync-server/Dockerfile",
+                ".",
+            ]))
+        ) {
+            throw new Error("Server image build failed");
         }
+        image = readFileSync(imageFile, "utf8").trim();
     }
-    writeFileSync(
-        join(artifacts, "coverage.json"),
-        JSON.stringify(coverage, null, 2),
+
+    await Promise.all(
+        Array.from({ length: options.workers }, (_, i) => {
+            const seed = options.seed + i;
+            const name = `fuzz-${seed}`;
+            return run(
+                name,
+                process.execPath,
+                [
+                    join(frontend, "sync-fuzz/run.ts"),
+                    "--seed",
+                    String(seed),
+                    "--cases",
+                    "1",
+                    "--rounds",
+                    String(options.iterations),
+                    "--artifacts",
+                    join(artifacts, name),
+                ],
+                root,
+                { ...process.env, SYNC_FUZZ_IMAGE: image },
+            );
+        }),
     );
     if (interrupted || results.some((result) => !result.success)) {
         throw new Error(
@@ -291,13 +246,10 @@ async function main() {
         );
     }
 
-    console.log("All harness suites passed");
+    console.log("All E2E workers passed");
 }
 
-if (
-    process.argv[1] &&
-    resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-) {
+if (import.meta.main) {
     main().catch((error) => {
         console.error(error.message);
         process.exitCode = 1;

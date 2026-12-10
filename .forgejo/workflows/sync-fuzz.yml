@@ -1,34 +1,53 @@
 name: Sync fault scenarios
+
 on:
-    pull_request:
-    push:
-        branches: [main]
-    schedule:
-        - cron: "23 2 * * *"
-    workflow_dispatch:
+  pull_request:
+  push:
+    branches: ["main"]
+  schedule:
+    - cron: "23 2 * * *"
+  workflow_dispatch:
 
 jobs:
-    scenarios:
-        runs-on: ubuntu-latest
-        timeout-minutes: 60
-        steps:
-            - uses: actions/checkout@v4
-            - uses: actions/setup-node@v4
-              with:
-                  node-version: "25.x"
-            - working-directory: frontend
-              run: |
-                  npm ci --workspace sync-client --workspace local-client-cli
-                  npm run build --workspace sync-client
-            - run: frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
-            - run: node --test frontend/sync-fuzz/*.test.ts
-            - run: bash frontend/sync-fuzz/test-media.sh
-            - run: node frontend/sync-fuzz/run.ts --corpus --races --cases 4 --artifacts logs/sync-fuzz
-            - if: github.event_name == 'schedule'
-              run: node frontend/sync-fuzz/run.ts --sweep --cases 16 --clients 6 --join-files 28 --file-bytes 32768 --artifacts logs/sync-fuzz
-            - if: always()
-              uses: actions/upload-artifact@v4
-              with:
-                  name: sync-fuzz-traces
-                  path: logs/sync-fuzz
-                  retention-days: 14
+  scenarios:
+    runs-on: ubuntu-docker
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install and build sync client
+        working-directory: frontend
+        run: |
+          npm ci --workspace sync-client --workspace local-client-cli
+          npm run build --workspace sync-client
+
+      - name: Check scenario runner
+        run: |
+          frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
+          node --test frontend/sync-fuzz/*.test.ts
+          bash frontend/sync-fuzz/test-media.sh
+
+      - name: Replay corpus and exercise race schedules
+        run: node frontend/sync-fuzz/run.ts --corpus --races --cases 4 --artifacts logs/sync-fuzz
+
+      - name: Sweep crash boundaries and larger cases
+        if: github.event_name == 'schedule'
+        run: >-
+          node frontend/sync-fuzz/run.ts --sweep --cases 16 --clients 6
+          --join-files 28 --file-bytes 32768 --artifacts logs/sync-fuzz
+
+      - name: Upload replay traces
+        if: always()
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: sync-fuzz-traces
+          path: logs/sync-fuzz
+          retention-days: 14

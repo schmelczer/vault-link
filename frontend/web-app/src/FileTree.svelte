@@ -88,6 +88,7 @@
         }
     }
     function keydown(event: KeyboardEvent, index: number) {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         const { item } = rows[index];
         let next = index;
         switch (event.key) {
@@ -129,7 +130,7 @@
             {@const isOpen = branch && expanded.has(item.path)}
             {@const Icon = item.id ? fileIcon(item.path) : isOpen ? FolderOpen : Folder}
             <button
-                class="tree-row"
+                class="nav-item tree-row"
                 role="treeitem"
                 class:active={selectedPath === item.path}
                 aria-label={label}
@@ -163,23 +164,10 @@
 
 <style>
     .tree-row {
-        display: flex;
-        align-items: center;
-        width: 100%;
         min-height: 32px;
         padding: 0 8px 0 min(calc(var(--depth) * 13px), 40%);
+        margin: 0;
         gap: 6px;
-        text-align: left;
-        border-radius: 6px;
-        font-size: 13px;
-    }
-    .tree-row:hover {
-        background: #eeece6;
-    }
-    .tree-row.active {
-        background: #f1e3d9;
-        color: #873c28;
-        font-weight: 600;
     }
     .tree-row:focus-visible {
         outline-offset: -2px;

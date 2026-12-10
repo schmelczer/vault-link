@@ -85,12 +85,16 @@ async function typeNote(page, text, savedLabel = "Saved on this device") {
     await page.getByText(savedLabel, { exact: true }).waitFor();
 }
 
-test("the note footer stays at the bottom on desktop and mobile", async (t) => {
+test("the note footer follows long notes and fills the window for short notes", async (t) => {
     const { page } = await workspace(t);
     await createNote(page, "Footer layout");
     const footer = page.locator(".editor-foot");
     const scroller = page.locator(".main-scroll");
-    const viewports = [{ width: 1440, height: 900 }, { width: 390, height: 844 }];
+    const viewports = [
+        { width: 1440, height: 900 },
+        { width: 1024, height: 480 },
+        { width: 390, height: 844 }
+    ];
 
     async function assertFooterAtBottom(height) {
         const box = await footer.boundingBox();
@@ -100,6 +104,7 @@ test("the note footer stays at the bottom on desktop and mobile", async (t) => {
     await typeNote(page, "A short note");
     for (const viewport of viewports) {
         await page.setViewportSize(viewport);
+        assert.ok(await scroller.evaluate((el) => el.scrollHeight <= el.clientHeight));
         await assertFooterAtBottom(viewport.height);
     }
 
@@ -108,7 +113,8 @@ test("the note footer stays at the bottom on desktop and mobile", async (t) => {
     for (const viewport of viewports) {
         await page.setViewportSize(viewport);
         await scroller.evaluate((el) => el.scrollTo(0, 0));
-        await assertFooterAtBottom(viewport.height);
+        const box = await footer.boundingBox();
+        assert.ok(box && box.y >= viewport.height);
         await scroller.evaluate((el) => el.scrollTo(0, el.scrollHeight));
         assert.ok(await scroller.evaluate((el) => el.scrollTop > 0));
         await assertFooterAtBottom(viewport.height);
@@ -357,6 +363,76 @@ test("the editor shows other users and devices selecting the same note", async (
     await otherUser.waitFor({ state: "detached" });
 });
 
+test("file history follows a rename and restoring an older page appends an attributed edit", async (t) => {
+    const token = crypto.randomUUID();
+    const server = await syncServer(t, [{ name: "Taylor", token }]);
+    const id = crypto.randomUUID();
+    const original = "First draft\r\nSecond line";
+    await server.publish(id, "Draft.md", original);
+    for (let i = 1; i <= 20; i++) {
+        await server.publish(id, "Draft.md", "Edit " + i);
+    }
+    const url = `${server.url}/vaults/default/documents/${id}`;
+    const history = async () => (await fetch(url + "/history", { headers: server.headers })).json();
+    const previous = await history();
+    const oldest = previous.at(-1).vaultUpdateId;
+    const { page } = await workspace(t);
+    await server.connect(page, token);
+    await page.locator(".recent-nav").getByRole("button", { name: "Draft", exact: true }).click();
+    await page.getByText(/Last edited by browser-test/u).waitFor();
+    await page.getByRole("heading", { name: "Draft", exact: true }).click();
+    await page.getByLabel("File path").fill("Renamed");
+    await page.getByLabel("File path").press("Enter");
+    await until(async () => (await server.snapshot()).documents[0]?.path === "Renamed.md");
+    await page.getByRole("button", { name: "File history" }).click();
+    const versions = page.getByRole("list", { name: "File versions" }).getByRole("listitem");
+    await page.getByRole("button", { name: "Load older versions" }).click();
+    const restore = page.getByRole("button", { name: `Restore version ${oldest}`, exact: true });
+    await restore.waitFor();
+    assert.equal(await versions.count(), previous.length);
+    await restore.click();
+    await versions.first().getByText("Taylor", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+    await page.getByLabel("Note body").getByText("First draft", { exact: true }).waitFor();
+    await page.getByText(/Last edited by Taylor/u).waitFor();
+    const [restored, ...older] = await history();
+    assert.deepEqual(older, previous);
+    assert.equal(restored.userId, "Taylor");
+    assert.ok(restored.vaultUpdateId > previous[0].vaultUpdateId);
+    const content = await fetch(url + `/versions/${restored.vaultUpdateId}/content`, { headers: server.headers });
+    assert.equal(await content.text(), original);
+});
+
+test("restoring binary content preserves the bytes and rejects a concurrent edit", async (t) => {
+    const server = await syncServer(t);
+    const id = crypto.randomUUID();
+    const original = Buffer.from([0, 255, 128, 13, 10]);
+    await server.publish(id, "Archive.bin", original);
+    const first = (await server.snapshot()).documents[0].contentVersion;
+    await server.publish(id, "Archive.bin", Buffer.from([1, 2]));
+    const { page } = await workspace(t, undefined, { serviceWorkers: "block" });
+    await server.connect(page);
+    await page.locator(".recent-nav").getByRole("button", { name: "Archive", exact: true }).click();
+    await page.getByRole("button", { name: "File history" }).click();
+    const url = `${server.url}/vaults/default/documents/${id}`;
+    const restore = page.getByRole("button", { name: `Restore version ${first}`, exact: true });
+    await page.route(url, async (route) => {
+        await server.publish(id, "Archive.bin", Buffer.from([3]));
+        await route.continue();
+    }, { times: 1 });
+    await restore.click();
+    await page.getByRole("alert").filter({ hasText: "The file changed" }).waitFor();
+    assert.equal((await (await fetch(url + "/history", { headers: server.headers })).json()).length, 3);
+    await restore.click();
+    await page.getByText(`Restored version ${first} as a new edit.`).waitFor();
+    await page.getByRole("button", { name: "Close dialog" }).click();
+    await page.locator(".doc-info").getByText(/5 B/u).waitFor();
+    const downloadEvent = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Download file", exact: true }).click();
+    const download = await downloadEvent;
+    assert.deepEqual(await readFile(await download.path()), original);
+});
+
 test("the note footer confirms both saves only after the server accepts the edit", async (t) => {
     const server = await syncServer(t);
     const { page, context } = await workspace(t, undefined, {
@@ -365,9 +441,15 @@ test("the note footer confirms both saves only after the server accepts the edit
     await createNote(page, "Status");
     const footer = page.locator(".editor-foot");
     const synced = footer.getByText(syncedLabel, { exact: true });
+    const historyButton = page.getByRole("button", { name: "File history" });
+    const close = page.getByRole("button", { name: "Close dialog" });
     await footer.getByText("Saved on this device", { exact: true }).waitFor();
+    await historyButton.click();
+    await page.getByText("Connect this workspace to a sync server to see file history.").waitFor();
+    await close.click();
     await server.connect(page);
     await synced.waitFor();
+    await typeNote(page, "First edit", syncedLabel);
 
     const { documentId, version } = (await server.snapshot()).documents.find(
         (doc) => doc.path === "Status.md"
@@ -388,6 +470,11 @@ test("the note footer confirms both saves only after the server accepts the edit
             typeNote(page, "online edit", "Saved on this device · Sync pending")
         ]);
         assert.equal(await synced.count(), 0);
+        await historyButton.click();
+        const restore = page.getByRole("button", { name: /^Restore version/u }).first();
+        await restore.waitFor();
+        assert.ok(await restore.isDisabled());
+        await close.click();
     } finally {
         release.resolve();
     }
@@ -400,6 +487,10 @@ test("the note footer confirms both saves only after the server accepts the edit
 
     await context.setOffline(true);
     await typeNote(page, " offline edit", "Saved on this device · Offline");
+    await page.getByText(/Last synced edit by browser-test/u).waitFor();
+    await historyButton.click();
+    await page.getByText("Reconnect to the server to see file history.").waitFor();
+    await close.click();
     await context.setOffline(false);
     await synced.waitFor();
 });

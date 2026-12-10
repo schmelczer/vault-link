@@ -91,11 +91,11 @@ The latest event ID and its random token form the vault's `stateTag`. The reques
 
 If another write has already changed the parent version, the server returns `Conflict`. The client fetches the current snapshot and reconciles again.
 
-| Concurrent change                                           | Outcome                                                                                                                     |
-| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Concurrent change                                           | Outcome                                                                                                                                                  |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Both devices edit mergeable text                            | The client automatically merges both edits into one file, including overlapping replacements. It uses an empty base when no shared version is available. |
-| Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path. |
-| Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                           |
+| Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path.                 |
+| Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                        |
 
 By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. [Configure mergeable extensions](../config/server#common-settings)
 

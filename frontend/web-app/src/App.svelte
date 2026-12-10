@@ -23,12 +23,15 @@
     import ImageIcon from "@lucide/svelte/icons/image";
     import File from "@lucide/svelte/icons/file";
     import Info from "@lucide/svelte/icons/info";
+    import Check from "@lucide/svelte/icons/check";
+    import LoaderCircle from "@lucide/svelte/icons/loader-circle";
     import SearchFiles from "./SearchFiles.svelte";
     import type DocumentView from "./Document.svelte";
     import { DocumentSession } from "./document-session.svelte";
     import SettingsForm from "./SettingsForm.svelte";
     import FileForm from "./FileForm.svelte";
     import FolderForm from "./FolderForm.svelte";
+    import FileHistory from "./FileHistory.svelte";
     import FileBrowser from "./FileBrowser.svelte";
     import FileTree from "./FileTree.svelte";
     import { serverURL } from "./endpoint";
@@ -55,6 +58,7 @@
         | "edit-folder"
         | "delete-folder"
         | "move-file"
+        | "history"
         | null;
     let db: Vault = $state.raw()!,
         client = $state.raw<SyncClient>();
@@ -127,14 +131,21 @@
                     ? "Syncing…"
                     : "Up to date"
     );
+    let currentSync = $derived.by(() => {
+        if (!client || !currentFile) return;
+        return {
+            attempt: syncStatus,
+            queued: changedPaths.has(currentFile.path),
+            upToDate: client.getDocumentSyncingStatus(currentFile.path) === DocumentSyncStatus.UP_TO_DATE,
+            document: client.getSyncedDocument(currentFile.path, currentFile.id)
+        };
+    });
+    let fileSynced = $derived(!!currentSync?.upToDate && !currentSync.queued && !current?.dirty);
     let savedLabel = $derived.by(() => {
         const local = "Saved on this device";
-        if (!client || !prefs.isSyncEnabled || !currentFile) return local;
-
-        const { path } = currentFile;
-        const attempt = syncStatus;
-        const queued = changedPaths.has(path);
-        if (!queued && client.getDocumentSyncingStatus(path) === DocumentSyncStatus.UP_TO_DATE) {
+        if (!prefs.isSyncEnabled || !currentSync) return local;
+        const { attempt, queued, upToDate } = currentSync;
+        if (!queued && upToDate) {
             return local + " and synced to the server";
         }
         if (!online) return local + " · Offline";
@@ -639,6 +650,7 @@
         </header>
         <div
             class="main-scroll"
+            class:note={current?.snapshot.text !== undefined}
             class:scrolled
             onscroll={(event) => (scrolled = event.currentTarget.scrollTop > 0)}
         >
@@ -674,9 +686,10 @@
                         session={current}
                         entry={currentFile ?? current.snapshot.entry}
                         client={currentFile && prefs.isSyncEnabled ? client : undefined}
+                        lastEditor={currentSync?.document?.userId}
+                        {fileSynced}
                         {remoteCursors}
                         queued={!!currentFile && changedPaths.has(currentFile.path)}
-                        {savedLabel}
                         onmissing={() => openFolder(folder, false)}
                         vault={db}
                         {files}
@@ -686,8 +699,21 @@
                         onopen={openFile}
                         onfolder={openFolder}
                         onmove={() => openModal("move-file", currentFile)}
+                        onhistory={() => openModal("history")}
                         onattach={() => openModal("link")}
                     />{/key}
+            {/if}
+            {#if current?.snapshot.text !== undefined}
+                {@const words = current.savedText.match(/\S+/gu)?.length ?? 0}
+                <footer class="document-column">
+                    <div class="editor-foot">
+                        <span>
+                            {#if current.dirty}<LoaderCircle size={13} />{:else}<Check size={14} />{/if}
+                            {current.problem ? "Draft needs saving" : current.dirty ? "Saving…" : savedLabel}
+                        </span>
+                        <span>{words.toLocaleString()} {words === 1 ? "word" : "words"}</span>
+                    </div>
+                </footer>
             {/if}
         </div>
     </main>
@@ -711,6 +737,7 @@
                     "edit-folder": "Rename or move folder",
                     "delete-folder": "Delete folder?",
                     "move-file": "Move file",
+                    history: "File history",
                     settings: "Workspace settings",
                     search: "Search workspace",
                     link: "Link a file"
@@ -738,6 +765,25 @@
                 row={fileRow}
                 open={modal === "link" ? linkFile : openFile}
             />
+        {:else if modal === "history"}
+            {#if !prefs.isSyncEnabled || !client}
+                <p>Connect this workspace to a sync server to see file history.</p>
+            {:else if !online}
+                <p>Reconnect to the server to see file history.</p>
+            {:else if currentSync?.document && currentFile}
+                {#key currentSync.document.documentId}
+                    <FileHistory
+                        {client}
+                        path={currentFile.path}
+                        documentId={currentSync.document.documentId}
+                        contentVersion={currentSync.document.contentVersion}
+                        canRestore={fileSynced}
+                        bind:busy
+                    />
+                {/key}
+            {:else}
+                <p>History will appear after this file syncs to the server.</p>
+            {/if}
         {:else if modal === "settings"}
             <SettingsForm
                 {client}

@@ -80,10 +80,10 @@ For smol, extract the archive into `/volumes/local-client-cli/` and place the YA
 
 ```yaml
 local-client-cli:
-  directory: ../local-client-cli
-  binary: node
-  args: [cli.js, --config, client.yaml]
-  health_check: [node, cli.js, healthcheck, --config, client.yaml]
+    directory: ../local-client-cli
+    binary: node
+    args: [cli.js, --config, client.yaml]
+    health_check: [node, cli.js, healthcheck, --config, client.yaml]
 ```
 
 ## Choose what to sync

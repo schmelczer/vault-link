@@ -17,6 +17,7 @@
         "Caddy",
         "Traefik",
         "systemd",
+        "smol",
         "localhost",
         "vaultlink",
         "Axum",

@@ -1,58 +1,90 @@
 #!/usr/bin/env bash
+set -euo pipefail
 
-set -e
+cd "$(dirname "$0")/.."
 
-FIX_MODE=false
-if [[ "$1" == "--fix" ]]; then
-    FIX_MODE=true
-    echo "Running in fix mode - will automatically fix linting and formatting issues"
+usage() {
+    echo "Usage: $0 [--fix] [server|frontend|browser]" >&2
+    exit 2
+}
+
+fix=false
+if [[ ${1:-} == --fix ]]; then
+    fix=true
+    shift
 fi
+(( $# <= 1 )) || usage
 
-./scripts/utils/check-node.sh
-
-echo "Running checks in sync-server"
-
-(
+check_server() (
     cd sync-server
-    cargo test --locked --verbose
-
-    if [[ "$FIX_MODE" == true ]]; then
+    # The binding check runs the export tests in an empty directory.
+    cargo test --locked -- --skip export_bindings
+    if "$fix"; then
         cargo clippy --locked --all-targets --all-features --fix --allow-dirty --allow-staged
         cargo fmt --all
+        ../scripts/update-api-types.sh
     else
         cargo clippy --locked --all-targets --all-features
         cargo fmt --all -- --check
+        ../scripts/update-api-types.sh --check
     fi
-
-    which cargo-machete || cargo install cargo-machete
-    cargo machete --with-metadata
+    command -v cargo-machete >/dev/null || cargo install cargo-machete --locked --version 0.9.1
+    cargo machete
 )
 
-scripts/update-api-types.sh # this will dirty up the git state if not up-to-date
-
-echo "Running checks in frontend"
-(
-    cd frontend
-
-    if [[ "$FIX_MODE" == true ]]; then
-        npm install
+install_frontend() {
+    scripts/utils/check-node.sh
+    if "$fix"; then
+        npm --prefix frontend install
     else
-        npm ci
+        npm --prefix frontend ci
     fi
+}
 
+check_frontend() (
+    cd frontend
     npm run build
-    npm run test
-    npm run lint
+    npm run check --workspaces --if-present
+    npm test
+    npm run test:eslint
+    node --test ../scripts/e2e-runner.test.mjs
+
+    # Report both style checks even when one fails or still needs manual fixes.
+    lint_command=(npm run lint)
+    format=--check
+    if "$fix"; then
+        lint_command+=(-- --fix)
+        format=--write
+    fi
+    status=0
+    "${lint_command[@]}" || status=1
+    cd ..
+    frontend/node_modules/.bin/prettier "$format" --ignore-path .gitignore --ignore-path .prettierignore \
+        '**/*.{ts,js,json,md,yml,yaml}' || status=1
+    exit "$status"
 )
 
-# Format all files across the project (frontend and backend)
-# Prettier respects .gitignore by default
-npx -C frontend prettier --write "**/*.{ts,js,json,md,yml,yaml}"
+check_browsers() (
+    (cd sync-server && cargo build --locked)
+    cd frontend
+    npm exec -- playwright install --with-deps chromium webkit
+    VAULTLINK_TEST_BROWSER=chromium npm run test:browser -w vaultlink-web
+    VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web
+)
 
-if [[ "$FIX_MODE" == false ]] && [[ $(git status --porcelain) ]]; then
-    git status --porcelain
-    echo "Failing CI because the working directory is not clean after linting"
-    exit 1
-fi
-
-echo "Success"
+case ${1:-all} in
+    server)   check_server ;;
+    frontend) install_frontend; check_frontend ;;
+    browser)
+        install_frontend
+        (cd frontend && npm run build -w vaultlink-web)
+        check_browsers
+        ;;
+    all)
+        check_server
+        install_frontend
+        check_frontend
+        check_browsers
+        ;;
+    *) usage ;;
+esac

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, readFileSync, symlinkSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseOptions, runCommand } from "./e2e-runner.mjs";
@@ -47,7 +48,9 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
     // Guard the workflow/runner contract without requiring a CI service or
     // installing dependencies just to run the runner's own tests.
     const steps = workflow.split(/^      - /m);
-    const install = steps.findIndex((step) => /run: npm ci\s*$/m.test(step));
+    const install = steps.findIndex((step) =>
+        /run: npm ci\b[^\n]*$/m.test(step),
+    );
     const e2e = steps.findIndex((step) =>
         /run: scripts\/e2e\.sh\s*$/m.test(step),
     );
@@ -55,9 +58,7 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
     assert.match(steps[install], /working-directory: frontend\s*$/m);
     assert.match(workflow, /^  E2E_ARTIFACTS: logs\/e2e\s*$/m);
     assert.match(workflow, /^  E2E_WORKERS: 8\s*$/m);
-    const upload = steps.find((step) =>
-        step.includes("uses: actions/upload-artifact@"),
-    );
+    const upload = steps.find((step) => step.includes("/upload-artifact@"));
     assert(upload, "CI must collect diagnostics");
     assert.match(upload, /if: always\(\)/);
     assert.match(upload, /path: \$\{\{ env\.E2E_ARTIFACTS \}\}/);
@@ -119,37 +120,6 @@ test("e2e observes exit codes, spawn errors, logs and bounded timeout", async ()
     }
 });
 
-test("E2E includes both peers' unit suites and the permanent audit regressions", () => {
-    const runner = readFileSync(
-        new URL("./e2e-runner.mjs", import.meta.url),
-        "utf8",
-    );
-    assert.match(
-        runner.replace(/\s+/g, ""),
-        /run\("server-unit-tests","cargo",\["test"\]/,
-    );
-    assert.match(
-        runner.replace(/\s+/g, ""),
-        /run\("client-unit-tests","npm",\["run","test","--workspace","sync-client"\]/,
-    );
-    const scripts = JSON.parse(
-        readFileSync(
-            new URL("../frontend/package.json", import.meta.url),
-            "utf8",
-        ),
-    ).scripts;
-    for (const file of ["engine-regressions", "sync-audit"])
-        assert(
-            scripts["test:harness"].includes(`'test-support/${file}.test.ts'`),
-            `${file} must be an individually quoted test argument`,
-        );
-    assert(
-        scripts["test:protocol"].includes(
-            "'test-support/protocol-audit.test.ts'",
-        ),
-    );
-});
-
 test("campaigns support replayable explicit seeds and fresh default seeds", () => {
     const explicit = parseOptions({ E2E_SEED: "42", E2E_WORKERS: "8" });
     assert.equal(explicit.seed, 42);
@@ -164,17 +134,34 @@ test("campaigns support replayable explicit seeds and fresh default seeds", () =
         () => parseOptions({ E2E_WORKERS: "2", E2E_SEED: "4294967295" }),
         /uint32/,
     );
-    const runner = readFileSync(
-        new URL("./e2e-runner.mjs", import.meta.url),
-        "utf8",
+    assert.throws(
+        () => parseOptions({ E2E_ITERATIONS: "10001" }),
+        /at most 10000/,
     );
-    assert.match(runner, /test-client\/corpus/);
-    assert.match(runner, /coverage\.json/);
     const workflow = readFileSync(
         new URL("../.forgejo/workflows/e2e.yml", import.meta.url),
         "utf8",
     );
     const scheduledIterations = /E2E_ITERATIONS=(\d+)/.exec(workflow);
-    assert(scheduledIterations, "Scheduled campaigns must configure an iteration count");
+    assert(
+        scheduledIterations,
+        "Scheduled campaigns must configure an iteration count",
+    );
     assert(Number(scheduledIterations[1]) > parseOptions({}).iterations);
+});
+
+test("invoking the runner through a symlink propagates startup failures", () => {
+    const directory = mkdtempSync(join(tmpdir(), "vault-link-launch-"));
+    try {
+        const entry = join(directory, "runner.mjs");
+        symlinkSync(new URL("./e2e-runner.mjs", import.meta.url), entry);
+        const result = spawnSync(process.execPath, [entry], {
+            env: { ...process.env, E2E_WORKERS: "0" },
+            encoding: "utf8",
+        });
+        assert.equal(result.status, 1);
+        assert.match(result.stderr, /E2E_WORKERS must be a positive integer/);
+    } finally {
+        rmSync(directory, { recursive: true });
+    }
 });

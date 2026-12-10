@@ -1,5 +1,8 @@
 import native, { writeFileSync } from "node:fs";
-import { createIgnoreMatcher } from "sync-client";
+import {
+    createIgnoreMatcher,
+    LocalChangesDuringReconciliation
+} from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "fs/promises";
@@ -307,7 +310,7 @@ test("a subtree scan reports both files when an interrupted edit's path is occup
     assert.deepEqual(await disk.listFilesRecursively("notes"), files);
 });
 
-test("unsupported hard links leave the original namespace and contents intact", async (t) => {
+test("on a volume without hard-link support, guarded deletes still work and failed publications preserve the original", async (t) => {
     const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "vaultlink-linkless-")
     );
@@ -329,14 +332,17 @@ test("unsupported hard links leave the original namespace and contents intact", 
         }),
         /hard-link support/
     );
-    await assert.rejects(
-        disk.deleteIfUnchanged("note", bytes),
-        /hard-link support/
-    );
     await assert.rejects(disk.rename("note", "moved"), /hard-link support/);
+    await assert.rejects(
+        disk.deleteIfUnchanged("note", Buffer.from("stale")),
+        LocalChangesDuringReconciliation
+    );
     assert.deepEqual(await disk.listFilesRecursively(), ["note"]);
     assert.deepEqual(await fs.readdir(root), ["note"]);
     assert.deepEqual(await fs.readFile(note), bytes);
+    await disk.deleteIfUnchanged("note", bytes);
+    await disk.deleteIfUnchanged("note", bytes);
+    assert.deepEqual(await fs.readdir(root), []);
 });
 
 test("a local save at the deletion boundary survives a guarded delete", async (t) => {
@@ -351,7 +357,8 @@ test("a local save at the deletion boundary survives a guarded delete", async (t
         }
     });
     await assert.rejects(
-        disk.deleteIfUnchanged("note", Buffer.from("original"))
+        disk.deleteIfUnchanged("note", Buffer.from("original")),
+        LocalChangesDuringReconciliation
     );
     assert.equal(await fs.readFile(note, "utf8"), "local edit");
     assert.deepEqual(await fs.readdir(root), ["note"]);

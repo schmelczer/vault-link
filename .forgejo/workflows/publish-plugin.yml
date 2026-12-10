@@ -1,4 +1,4 @@
-name: Publish Obsidian plugin
+name: Draft VaultLink release
 
 on:
   push:
@@ -10,96 +10,60 @@ env:
 jobs:
   publish-plugin:
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
-      - name: Setup Node.js environment
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "25.x"
+          node-version-file: .nvmrc
 
-      - name: Build plugin
+      - name: Build plugin and CLI
+        working-directory: frontend
         run: |
-          cd frontend
           npm ci
-          npm run build
+          npm run build -w sync-client -w vault-link-obsidian-plugin -w local-client-cli
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.100.1"
-          components: clippy, rustfmt
 
-      - name: Install cross-compilation tools
-        run: |
-          apt update
-          apt install -y \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross \
-            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-            musl-tools gcc-mingw-w64-x86-64 qemu-user jq
-
-      - name: Build Linux and Windows binaries
-        run: ./scripts/build-sync-server-binaries.sh
-
-      - name: Package Linux ARM64 client
-        run: ./scripts/package-linux-arm64-cli.sh release
-
-      - name: Check Raspberry Pi release binaries
-        working-directory: sync-server/artifacts
+      - name: Install cross-compilation and smoke-test tools
         shell: bash
         run: |
-          set -euo pipefail
-          web_dist="$PWD/../../frontend/web-app/dist"
-          cli_archive="$PWD/../../release/local-client-cli-linux-aarch64.tar.gz"
-          check_vault() (
-            binary="$PWD/$1"
-            shift
-            dir=$(mktemp -d)
-            cd "$dir"
-            printf 'server: {host: 127.0.0.1}\nusers: [{name: test, token: pi-check}]\n' > config.yml
-            "$@" "$binary" config.yml &
-            pid=$!
-            trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf "$dir"' EXIT
-            curl -fsS --retry 5 --retry-connrefused --max-time 10 \
-              -H 'Authorization: Bearer pi-check' http://127.0.0.1:3000/vaults/pi/vault-snapshot \
-              | jq -e '.headEventId == 0'
-            curl -fsS http://127.0.0.1:3000/ | cmp - "$web_dist/index.html"
-            curl -fsS http://127.0.0.1:3000/sw.js | cmp - "$web_dist/sw.js"
-            if [[ "${binary##*/}" == sync-server-linux-aarch64 ]]; then
-              "$GITHUB_WORKSPACE/scripts/check-cli-archive.sh" "$cli_archive" "$@"
-            fi
-          )
-          check_vault sync-server-linux-armv7 qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
-          check_vault sync-server-linux-aarch64 qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu
+          apt=(apt-get)
+          if (( EUID != 0 )); then apt=(sudo apt-get); fi
+          "${apt[@]}" update
+          "${apt[@]}" install -y \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross \
+            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            musl-tools gcc-mingw-w64-x86-64 qemu-user curl jq
 
-      - name: Create release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SERVER_URL: ${{ github.server_url }}
-          REPO: ${{ github.repository }}
+      - name: Embed web app and build server binaries
+        run: scripts/build-sync-server-binaries.sh
+
+      - name: Package Linux ARM64 client
+        run: scripts/package-linux-arm64-cli.sh release
+
+      - name: Check Raspberry Pi release binaries
+        run: scripts/check-pi-release.sh release/local-client-cli-linux-aarch64.tar.gz
+
+      - name: Assemble release assets
+        shell: bash
         run: |
-          tag="${GITHUB_REF#refs/tags/}"
-
-          cp frontend/obsidian-plugin/dist/* release/
+          cp frontend/obsidian-plugin/dist/{main.js,manifest.json,styles.css} release/
           cp sync-server/artifacts/sync-server-* release/
           (cd release && sha256sum sync-server-* local-client-cli-linux-aarch64.tar.gz > SHA256SUMS)
 
-          # Create draft release via Forgejo API
-          RELEASE_ID=$(curl -fsS -X POST \
-            "${SERVER_URL}/api/v1/repos/${REPO}/releases" \
-            -H "Authorization: token ${GITHUB_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"tag_name\": \"${tag}\", \"name\": \"${tag}\", \"draft\": true}" \
-            | jq -er '.id')
-
-          # Upload release assets
+      - name: Create draft release and upload assets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          releases="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/releases"
+          auth="Authorization: token $GITHUB_TOKEN"
+          payload=$(jq -n --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, name: $tag, draft: true}')
+          id=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' --data "$payload" "$releases" | jq -er '.id')
           for file in release/*; do
-            filename=$(basename "$file")
-            curl -fsS -X POST \
-              "${SERVER_URL}/api/v1/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${filename}" \
-              -H "Authorization: token ${GITHUB_TOKEN}" \
-              -F "attachment=@${file}"
+            curl -fsS -H "$auth" -F "attachment=@$file" "$releases/$id/assets?name=${file##*/}"
           done

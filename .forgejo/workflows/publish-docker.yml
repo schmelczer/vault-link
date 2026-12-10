@@ -1,0 +1,75 @@
+name: Build and publish Docker images
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["*"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  image:
+    name: Build ${{ matrix.image }} image
+    runs-on: ubuntu-docker
+    env:
+      PUBLISH_IMAGE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: server
+            suffix: ""
+            context: .
+            dockerfile: sync-server/Dockerfile
+            platforms: linux/amd64,linux/arm64,linux/arm/v7
+            emulators: arm,arm64
+          - image: CLI
+            suffix: "-cli"
+            context: frontend
+            dockerfile: frontend/local-client-cli/Dockerfile
+            platforms: linux/amd64,linux/arm64
+            emulators: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve registry and image name
+        id: registry
+        env:
+          IMAGE_SUFFIX: ${{ matrix.suffix }}
+        run: |
+          host=${GITHUB_SERVER_URL#*://}
+          host=${host%%/*}
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          echo "image=$host/$GITHUB_REPOSITORY$IMAGE_SUFFIX" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ${{ matrix.emulators }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log into container registry
+        if: env.PUBLISH_IMAGE == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ steps.registry.outputs.host }}
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.registry.outputs.image }}
+
+      - name: Build image and publish tagged releases
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: ${{ matrix.platforms }}
+          push: ${{ env.PUBLISH_IMAGE }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ steps.registry.outputs.image }}:buildcache
+          cache-to: ${{ env.PUBLISH_IMAGE == 'true' && format('type=registry,ref={0}:buildcache,mode=max', steps.registry.outputs.image) || '' }}
