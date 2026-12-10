@@ -3,7 +3,7 @@ import type { SchedulePoint } from "./types.ts";
 
 export const isAsyncBoundary = (pattern: string) =>
     /^(?:(?:before|after) (?:fs|metadata|http)|deliver http|before timer|before watcher notify|before ws (?:send|receive)) /.test(
-        pattern,
+        pattern
     );
 
 // A grant orders passage through a boundary. Including both ends of an operation
@@ -22,7 +22,7 @@ export class BoundarySchedule {
     constructor(
         points: SchedulePoint[],
         mode: "record" | "replay",
-        grant: BoundarySchedule["grant"],
+        grant: BoundarySchedule["grant"]
     ) {
         this.points = points;
         this.mode = mode;
@@ -36,7 +36,9 @@ export class BoundarySchedule {
         void this.pump();
     }
     private async pump() {
-        if (this.pumping || this.failed) return;
+        if (this.pumping || this.failed) {
+            return;
+        }
         this.pumping = true;
         try {
             while (this.granted < this.points.length) {
@@ -44,16 +46,19 @@ export class BoundarySchedule {
                     this.mode === "replay"
                         ? this.granted
                         : this.ready.keys().next().value;
-                if (index === undefined || !this.ready.has(index)) return;
+                if (index === undefined || !this.ready.has(index)) {
+                    return;
+                }
                 const label = this.ready.get(index)!;
                 this.ready.delete(index);
                 const observed = this.points[index][2];
-                if (observed !== undefined)
+                if (observed !== undefined) {
                     assert.equal(
                         label,
                         observed,
-                        "scheduled operation diverged",
+                        "scheduled operation diverged"
                     );
+                }
                 await this.grant(index, label);
                 this.granted++;
             }
@@ -74,7 +79,7 @@ export class BoundarySchedule {
             total: this.points.length,
             next:
                 this.mode === "replay" ? this.points[this.granted] : undefined,
-            waiting: [...this.ready.values()],
+            waiting: [...this.ready.values()]
         });
     }
 }

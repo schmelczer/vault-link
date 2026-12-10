@@ -14,7 +14,7 @@ export default {
             "B",
             "old-position",
             "before ws receive cursorPositions",
-            "defer",
+            "defer"
         ],
         ["cursor", "A", { "note.md": [{ start: 1, end: 3 }] }],
         ["hit", "old-position"],
@@ -27,13 +27,13 @@ export default {
             "A",
             "heartbeat",
             "before ws send cursorPositions",
-            "duplicate",
+            "duplicate"
         ],
         ["tick", "A", 15000],
         ["hit", "heartbeat"],
         ["cursor", "A", {}],
         ["disconnect", "A"],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

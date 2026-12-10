@@ -21,6 +21,6 @@ export default {
         ["expect", "note.md", "before backup"],
         ["server", "start"],
         ["start", "A"],
-        ["settle"],
-    ],
+        ["settle"]
+    ]
 } satisfies Scenario;

@@ -17,6 +17,6 @@ export default {
         ["settle"],
         ["events", 3],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

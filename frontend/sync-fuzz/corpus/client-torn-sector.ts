@@ -23,8 +23,8 @@ export default {
             "A",
             {
                 "note.md": edited.slice(0, 512) + original.slice(512),
-                "replace.md": original,
-            },
+                "replace.md": original
+            }
         ],
         // The user resaves the complete edit after observing the tear.
         ["write", "A", "note.md", edited],
@@ -32,6 +32,6 @@ export default {
         ["start", "A"],
         ["settle"],
         ["events", 4],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

@@ -15,6 +15,6 @@ export default {
         ["release", "unlink"],
         ["settle"],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

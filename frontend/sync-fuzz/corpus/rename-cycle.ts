@@ -15,18 +15,18 @@ export const rotation: Step[] = [
     ["idle", "A"],
     ["arm", "A", "fetch", "before http GET vault-snapshot", "defer"],
     ["notify", "A", "left.bin"],
-    ["hit", "fetch"],
+    ["hit", "fetch"]
 ];
 for (const [from, to] of [
     ["left.bin", "parking.bin"],
     ["middle.bin", "left.bin"],
     ["right.bin", "middle.bin"],
-    ["parking.bin", "right.bin"],
+    ["parking.bin", "right.bin"]
 ]) {
     rotation.push(
         ["move", "B", from, to],
         ["notify", "B", to, from],
-        ["settle", ["B"]],
+        ["settle", ["B"]]
     );
 }
 
@@ -42,6 +42,6 @@ export default {
         ["start", "Fresh"],
         ["settle"],
         ["events", 7],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

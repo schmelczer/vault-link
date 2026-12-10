@@ -8,7 +8,7 @@ test("each worker and direction replays its delay stream independently", () => {
         "http-in",
         "http-out",
         "ws-in",
-        "ws-out",
+        "ws-out"
     ] as const) {
         const run = new Latency("A/1"),
             replay = new Latency("A/1");
@@ -31,7 +31,7 @@ test("each worker and direction replays its delay stream independently", () => {
         } else {
             assert(delays.every((ms) => ms >= 12 && ms <= 250));
             assert(
-                delays.some((ms) => ms >= 100) && delays.some((ms) => ms < 66),
+                delays.some((ms) => ms >= 100) && delays.some((ms) => ms < 66)
             );
         }
     }

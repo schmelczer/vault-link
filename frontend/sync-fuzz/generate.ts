@@ -8,7 +8,7 @@ export function generate(
     rounds = 4,
     clients?: number,
     joinFiles?: number,
-    fileBytes = 1024,
+    fileBytes = 1024
 ): Scenario {
     let state = seed >>> 0;
     function pick(n: number) {
@@ -19,7 +19,7 @@ export function generate(
     pick(256);
     const names = Array.from(
         { length: clients ?? 2 + pick(4) },
-        (_, i) => "C" + i,
+        (_, i) => "C" + i
     );
     names[0] = "A";
     const shared = "shared.md",
@@ -32,7 +32,7 @@ export function generate(
     const steps: Step[] = [
         ["write", "A", shared, sharedText()],
         ["start", "A"],
-        ["settle"],
+        ["settle"]
     ];
     for (const a of names.slice(1)) {
         const count = joinFiles ?? 1 + pick(10);
@@ -44,13 +44,13 @@ export function generate(
                 "write",
                 a,
                 a + "-" + i + ".bin",
-                { base64: data.toString("base64") },
+                { base64: data.toString("base64") }
             ]);
         }
     }
     steps.push(
         ["parallel", names.slice(1).map((a): ClientAction => ["start", a])],
-        ["settle"],
+        ["settle"]
     );
     let powerProfile: Scenario["powerProfile"];
     for (let i = 0; i < rounds; i++) {
@@ -68,14 +68,14 @@ export function generate(
                     ["watch", a, "automatic"],
                     ["write", a, file, body],
                     ["atomic", a, file, body + "/updated"],
-                    ["watch", a, "manual"],
+                    ["watch", a, "manual"]
                 );
                 break;
             case 0:
                 steps.push(
                     ["pause", a],
                     ["write", a, file, body],
-                    ["resume", a],
+                    ["resume", a]
                 );
                 break;
             case 1:
@@ -89,7 +89,7 @@ export function generate(
                     ["notify", a, file],
                     ["hit", tag],
                     ["kill", a],
-                    ["start", a],
+                    ["start", a]
                 );
                 break;
             }
@@ -99,7 +99,7 @@ export function generate(
                     ["notify", a, file],
                     ["settle"],
                     ["move", b, file, file + ".moved"],
-                    ["notify", b, file + ".moved", file],
+                    ["notify", b, file + ".moved", file]
                 );
                 break;
             case 4:
@@ -108,7 +108,7 @@ export function generate(
                     ["write", a, file, body],
                     ["notify", a, file],
                     ["server", "start"],
-                    ["reload", b],
+                    ["reload", b]
                 );
                 break;
             case 5:
@@ -117,7 +117,7 @@ export function generate(
                     ["notify", a, file],
                     ["settle"],
                     ["remove", b, file],
-                    ["notify", b, file],
+                    ["notify", b, file]
                 );
                 break;
             case 6: {
@@ -129,7 +129,7 @@ export function generate(
                     ["edit", b, shared, slot(b, rev[b]), slot(b, ++rev[b])],
                     ["notify", b, shared],
                     ["network", a, "online"],
-                    ["expect", shared, sharedText()],
+                    ["expect", shared, sharedText()]
                 );
                 break;
             }
@@ -138,7 +138,7 @@ export function generate(
                 const point = [
                     "before fs read " + file,
                     "after metadata save",
-                    "before http PUT documents/*",
+                    "before http PUT documents/*"
                 ][pick(3)];
                 steps.push(
                     [
@@ -146,13 +146,15 @@ export function generate(
                         a,
                         tag,
                         point,
-                        { error: ["EIO", "ETIMEDOUT", "ENOSPC"][pick(3)] },
+                        { error: ["EIO", "ETIMEDOUT", "ENOSPC"][pick(3)] }
                     ],
                     ["atomic", a, file, body],
                     ["notify", a, file],
-                    ["hit", tag],
+                    ["hit", tag]
                 );
-                if (pick(2)) steps.push(["kill", a], ["start", a]);
+                if (pick(2)) {
+                    steps.push(["kill", a], ["start", a]);
+                }
                 break;
             }
             case 8: {
@@ -164,17 +166,21 @@ export function generate(
                     const owner = pick(2) ? a : b,
                         p = file + "-" + k;
                     steps.push(["write", owner, p, body + "/" + k]);
-                    if (pick(2))
+                    if (pick(2)) {
                         steps.push([
                             "atomic",
                             owner,
                             p,
-                            body + "/" + k + "/edited",
+                            body + "/" + k + "/edited"
                         ]);
+                    }
                     const move = pick(2);
-                    if (move) steps.push(["move", owner, p, p + ".renamed"]);
-                    if (owner === b)
+                    if (move) {
+                        steps.push(["move", owner, p, p + ".renamed"]);
+                    }
+                    if (owner === b) {
                         steps.push(["notify", b, move ? p + ".renamed" : p]);
+                    }
                 }
                 steps.push(["start", a]);
                 break;
@@ -187,7 +193,7 @@ export function generate(
                     ["notify", a, dir],
                     ["delta", 0],
                     ["rmdir", a, dir],
-                    ["notify", a, dir],
+                    ["notify", a, dir]
                 );
                 break;
             }
@@ -202,7 +208,7 @@ export function generate(
                     ["kill", a],
                     ["powerloss", "server"],
                     ["server", "start"],
-                    ["start", a],
+                    ["start", a]
                 );
                 break;
             }
@@ -216,8 +222,8 @@ export function generate(
                         a,
                         b,
                         "conflict-" + i,
-                        pick(6),
-                    ),
+                        pick(6)
+                    )
                 );
                 break;
             }
@@ -227,38 +233,40 @@ export function generate(
                     second = first === a ? b : a;
                 const gate = (actor: string) => actor + "-put-" + i;
                 // Both CAS requests must be prepared against the same parent.
-                for (const actor of [a, b])
+                for (const actor of [a, b]) {
                     steps.push([
                         "arm",
                         actor,
                         gate(actor),
                         "before http PUT documents/*",
-                        "defer",
+                        "defer"
                     ]);
-                for (const actor of [a, b])
+                }
+                for (const actor of [a, b]) {
                     steps.push([
                         "edit",
                         actor,
                         shared,
                         slot(actor, rev[actor]),
-                        slot(actor, ++rev[actor]),
+                        slot(actor, ++rev[actor])
                     ]);
+                }
                 steps.push(
                     [
                         "parallel",
                         [
                             ["notify", a, shared],
-                            ["notify", b, shared],
-                        ],
+                            ["notify", b, shared]
+                        ]
                     ],
                     ["hit", gate(a)],
                     ["hit", gate(b)],
                     ...overlapPuts(gate(first), gate(second), "commit-" + i, [
                         [second, "after http PUT documents/* 200"],
-                        [first, "after http PUT documents/* 200"],
+                        [first, "after http PUT documents/* 200"]
                     ]),
                     ["drain"],
-                    ["expect", shared, sharedText()],
+                    ["expect", shared, sharedText()]
                 );
                 break;
             }
@@ -268,13 +276,13 @@ export function generate(
     steps.push(
         ["parallel", names.map((a): ClientAction => ["reload", a])],
         ["start", "Fresh"],
-        ["quiet"],
+        ["quiet"]
     );
     return {
         version: 1,
         idSeed: seed,
         latency: "wan",
         ...(powerProfile && { powerProfile }),
-        steps,
+        steps
     };
 }

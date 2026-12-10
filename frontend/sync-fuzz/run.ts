@@ -3,7 +3,7 @@ import {
     type Observation,
     type Step,
     type SchedulePoint,
-    type Scenario,
+    type Scenario
 } from "./types.ts";
 import type { Sandbox } from "./server.ts";
 import assert from "node:assert/strict";
@@ -17,7 +17,7 @@ import {
     renameSync,
     readdirSync,
     mkdirSync,
-    rmSync,
+    rmSync
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -28,7 +28,7 @@ import {
     competingWriteOrders,
     raceKinds,
     threeWriterOrders,
-    threePreparedWriterOrders,
+    threePreparedWriterOrders
 } from "./corpus/recorded-race.ts";
 import { snapshotRuntime } from "./runtime.ts";
 import { exploreSchedules } from "./races.ts";
@@ -57,21 +57,21 @@ const { values, positionals } = parseArgs({
         artifacts: { type: "string" },
         runtime: { type: "string" },
         corpus: { type: "boolean" },
-        shrink: { type: "boolean" },
-    },
+        shrink: { type: "boolean" }
+    }
 });
 function integer(value: number | string, min: number, max: number) {
     const n = Number(value);
     assert(
         Number.isSafeInteger(n) && n >= min && n <= max,
-        "integer out of range: " + value,
+        "integer out of range: " + value
     );
     return n;
 }
 const seed = integer(
     values.seed ?? randomBytes(4).readUInt32LE(),
     0,
-    0xffffffff,
+    0xffffffff
 );
 const budget = integer(values.budget ?? 32_000_000, 1, Number.MAX_SAFE_INTEGER);
 const rounds = integer(values.rounds ?? 4, 1, 10000);
@@ -91,13 +91,13 @@ const files = [...positionals];
 if (values.corpus) {
     for (const folder of ["corpus", "witnesses"]) {
         const dir = fileURLToPath(
-            new URL("./" + folder + "/", import.meta.url),
+            new URL("./" + folder + "/", import.meta.url)
         );
         files.push(
             ...readdirSync(dir)
                 .filter((f) => f.endsWith(".ts") || f.endsWith(".json"))
                 .sort()
-                .map((f) => join(dir, f)),
+                .map((f) => join(dir, f))
         );
     }
 }
@@ -107,16 +107,16 @@ const duration =
         : integer(values["duration-seconds"], 1, 7 * 86400);
 assert(
     duration === undefined || values.cases === undefined,
-    "choose a case count or a duration",
+    "choose a case count or a duration"
 );
 const cases = integer(
     values.cases ?? (files.length || values.sweep || values.races ? 0 : 1),
     0,
-    100000,
+    100000
 );
 assert(
     files.length + cases > 0 || values.sweep || values.races,
-    "empty campaign",
+    "empty campaign"
 );
 process.once("SIGINT", () => process.exit(130));
 process.once("SIGTERM", () => process.exit(143));
@@ -129,36 +129,41 @@ const runtime = snapshotRuntime(root, values.runtime);
 async function run(
     trace: Scenario,
     label: string,
-    onEvent?: (event: Observation) => void,
+    onEvent?: (event: Observation) => void
 ) {
     const dir = mkdtempSync(join(root, label + "-"));
     writeFileSync(
         join(dir, "trace.json"),
-        JSON.stringify(trace, null, 2) + "\n",
+        JSON.stringify(trace, null, 2) + "\n"
     );
     // Keep trace.json as the original input. Flush the replayable grant prefix
     // before unblocking each recorded operation, even on a later timeout.
     const replayTrace = structuredClone(trace);
     const recording = trace.steps.some(
-        ([op, mode]) => op === "schedule" && mode === "record",
+        ([op, mode]) => op === "schedule" && mode === "record"
     );
     function saveReplay() {
         writeFileSync(
             join(dir, "replay.tmp"),
-            JSON.stringify(replayTrace, null, 2),
+            JSON.stringify(replayTrace, null, 2)
         );
         renameSync(join(dir, "replay.tmp"), join(dir, "replay.json"));
     }
     const scheduled = trace.steps.some(([op]) => op === "schedule");
     if (scheduled) {
-        for (const step of replayTrace.steps)
-            if (step[0] === "schedule") step[1] = "replay";
+        for (const step of replayTrace.steps) {
+            if (step[0] === "schedule") {
+                step[1] = "replay";
+            }
+        }
         saveReplay();
     }
     const grants = new Map<number, Map<number, SchedulePoint>>();
     const observations: (number | [number, string, string])[] = [];
     const record = (e: Observation) => {
-        if ("settled" in e) observations.push(e.settled);
+        if ("settled" in e) {
+            observations.push(e.settled);
+        }
         if ("scheduleStep" in e) {
             observations.push([e.scheduleStep, e.point[0], e.label]);
             const command = trace.steps[e.scheduleStep];
@@ -173,8 +178,8 @@ async function run(
                 "replay",
                 [
                     ...order.values(),
-                    ...points.filter((_, index) => !order.has(index)),
-                ],
+                    ...points.filter((_, index) => !order.has(index))
+                ]
             ];
             saveReplay();
         }
@@ -192,7 +197,7 @@ async function run(
         failure = failure
             ? new AggregateError(
                   [failure, e],
-                  failure.message + "; " + e.message,
+                  failure.message + "; " + e.message
               )
             : e;
     }
@@ -202,7 +207,7 @@ async function run(
             (step) =>
                 step[1] === "server" &&
                 (step[0] === "powerloss" ||
-                    (step[0] === "arm" && step[3].endsWith(" sector"))),
+                    (step[0] === "arm" && step[3].endsWith(" sector")))
         );
         server = await sandbox(
             image,
@@ -214,7 +219,7 @@ async function run(
                 ? disk
                 : undefined,
             power ? (trace.powerProfile ?? "discard") : undefined,
-            trace.steps.some(([op]) => op === "server-prepared"),
+            trace.steps.some(([op]) => op === "server-prepared")
         );
         head = await replay(trace, server, disk, record, runtime.worker);
     } catch (e) {
@@ -261,11 +266,11 @@ async function run(
         counters,
         peakBytes: peak,
         budgetBytes: budget,
-        error: failure?.message,
+        error: failure?.message
     };
     writeFileSync(
         join(dir, "result.json"),
-        JSON.stringify(result, null, 2) + "\n",
+        JSON.stringify(result, null, 2) + "\n"
     );
     console.log(failure ? "FAIL" : "PASS", label, dir, JSON.stringify(result));
     return { failure, replayTrace, recording, scheduled, dir, observations };
@@ -282,7 +287,7 @@ function signature(error: Error | undefined, shrinking = false) {
               ?.replace(/^step \d+ /, "")
               .replace(
                   /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi,
-                  "<uuid>",
+                  "<uuid>"
               )
         : message;
 }
@@ -308,25 +313,27 @@ function saveReproducer(result: Awaited<ReturnType<typeof run>>) {
                 trace +
                 '" --runtime "$runtime" --budget ' +
                 budget,
-            "",
+            ""
         ].join("\n"),
-        { mode: 0o755 },
+        { mode: 0o755 }
     );
 }
 
 async function execute(
     trace: Scenario,
     label: string,
-    onEvent?: (event: Observation) => void,
+    onEvent?: (event: Observation) => void
 ) {
     const result = await run(trace, label, onEvent);
     const error = result.failure;
-    if (error) saveReproducer(result);
+    if (error) {
+        saveReproducer(result);
+    }
     if (result.recording || error) {
         const repeat = await run(result.replayTrace, label + "-verify");
         const sameObservations = isDeepStrictEqual(
             result.observations,
-            repeat.observations,
+            repeat.observations
         );
         const matched =
             sameObservations && signature(error) === signature(repeat.failure);
@@ -341,31 +348,37 @@ async function execute(
                     replayDirectory: repeat.dir,
                     trace: join(
                         result.dir,
-                        result.scheduled ? "replay.json" : "trace.json",
+                        result.scheduled ? "replay.json" : "trace.json"
                     ),
                     runtime: runtime.directory,
                     image,
-                    budget,
+                    budget
                 },
                 null,
-                2,
-            ),
+                2
+            )
         );
         if (!matched) {
             saveReproducer(result);
             console.error(
                 "Replay outcome diverged; compare",
                 result.dir,
-                repeat.dir,
+                repeat.dir
             );
             process.exitCode = 1;
             return false;
         }
-        if (error) console.log("Reproduced failure", label);
+        if (error) {
+            console.log("Reproduced failure", label);
+        }
     }
-    if (!error) return true;
+    if (!error) {
+        return true;
+    }
     process.exitCode = 1;
-    if (!values.shrink) return false;
+    if (!values.shrink) {
+        return false;
+    }
     let best = result.replayTrace,
         width = Math.floor(trace.steps.length / 2);
     while (width >= 1) {
@@ -373,7 +386,7 @@ async function execute(
         for (let i = 0; i + width < best.steps.length; i++) {
             const smaller = {
                 ...best,
-                steps: best.steps.filter((_, j) => j < i || j >= i + width),
+                steps: best.steps.filter((_, j) => j < i || j >= i + width)
             };
             try {
                 validate(smaller);
@@ -389,16 +402,18 @@ async function execute(
                 break;
             }
         }
-        if (!reduced) width = Math.floor(width / 2);
+        if (!reduced) {
+            width = Math.floor(width / 2);
+        }
     }
     writeFileSync(
         join(root, label + "-minimal.json"),
-        JSON.stringify(best, null, 2) + "\n",
+        JSON.stringify(best, null, 2) + "\n"
     );
     return false;
 }
 const builtInRacePath = fileURLToPath(
-    new URL("./corpus/recorded-race.ts", import.meta.url),
+    new URL("./corpus/recorded-race.ts", import.meta.url)
 );
 for (const [i, file] of files.entries()) {
     // Authored TypeScript modules export a scenario; saved JSON traces are data.
@@ -410,14 +425,16 @@ for (const [i, file] of files.entries()) {
         values.races &&
         positionals.includes(file) &&
         trace.steps.some(([op]) => op === "schedule")
-    )
+    ) {
         await explore(
             resolve(file) === builtInRacePath
                 ? competingWriteOrders()
                 : exploreSchedules(trace),
-            "replay-" + i,
+            "replay-" + i
         );
-    else await execute(trace, "replay-" + i);
+    } else {
+        await execute(trace, "replay-" + i);
+    }
 }
 async function explore(candidates: Iterable<Scenario>, label: string) {
     let count = 0;
@@ -427,7 +444,7 @@ async function explore(candidates: Iterable<Scenario>, label: string) {
             console.error(
                 label,
                 "incomplete exploration at --max-schedules",
-                count,
+                count
             );
             return;
         }
@@ -438,10 +455,11 @@ async function explore(candidates: Iterable<Scenario>, label: string) {
 if (values.races && positionals.length === 0) {
     await explore(
         [competingRenames("A"), competingRenames("B")],
-        "race-multi-file-renames",
+        "race-multi-file-renames"
     );
-    for (const kind of raceKinds)
+    for (const kind of raceKinds) {
         await explore(competingWriteOrders(kind), "race-" + kind);
+    }
     await explore(exploreSchedules(firstWriters), "race-first-writers");
     await explore(threeWriterOrders(), "race-three-writers");
     await explore(threePreparedWriterOrders(), "race-three-prepared");
@@ -453,7 +471,7 @@ async function crashSweep(
     label: string,
     prefix: Step[],
     trigger: Step,
-    events: number,
+    events: number
 ) {
     let counts: Record<string, number> | undefined;
     const baseline: Scenario = {
@@ -464,33 +482,37 @@ async function crashSweep(
             trigger,
             ["settle"],
             ["report", "A"],
-            ["quiet"],
-        ],
+            ["quiet"]
+        ]
     };
     if (
         !(await execute(baseline, label + "-baseline", (e) => {
-            if ("counts" in e) counts = e.counts;
+            if ("counts" in e) {
+                counts = e.counts;
+            }
         }))
-    )
+    ) {
         return;
+    }
     assert(counts, "missing boundary counters");
     const occurrences = new Map<string, number>();
     for (const [name, n] of Object.entries(counts)) {
         if (
             !/^(?:(?:before|after) (?:fs|metadata|http) |deliver http |native:)/.test(
-                name,
+                name
             )
-        )
+        ) {
             continue;
+        }
         const pattern = name.replace(
             /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi,
-            "*",
+            "*"
         );
         occurrences.set(pattern, (occurrences.get(pattern) ?? 0) + n);
         if (pattern.startsWith("native:staging:")) {
             const partial = pattern.replace(
                 "native:staging:",
-                "native:partial:",
+                "native:partial:"
             );
             occurrences.set(partial, (occurrences.get(partial) ?? 0) + n);
         }
@@ -509,7 +531,7 @@ async function crashSweep(
                             "cut",
                             pattern,
                             pattern.startsWith("native:") ? "hold" : "defer",
-                            nth,
+                            nth
                         ],
                         trigger,
                         ["hit", "cut"],
@@ -518,10 +540,10 @@ async function crashSweep(
                         ["start", "Fresh"],
                         ["settle"],
                         ["events", events],
-                        ["quiet"],
-                    ],
+                        ["quiet"]
+                    ]
                 },
-                label + "-cut-" + ++cut,
+                label + "-cut-" + ++cut
             );
         }
     }
@@ -530,8 +552,9 @@ async function crashSweep(
 }
 if (values.sweep) {
     let recoveryCut = 0;
-    for (const trace of recoveryCuts())
+    for (const trace of recoveryCuts()) {
         await execute(trace, "second-recovery-cut-" + ++recoveryCut);
+    }
     await crashSweep(
         "publish",
         [
@@ -540,10 +563,10 @@ if (values.sweep) {
             ["settle"],
             ["disconnect", "A"],
             ["idle", "A"],
-            ["write", "A", "sweep.md", "one durable edit"],
+            ["write", "A", "sweep.md", "one durable edit"]
         ],
         ["notify", "A", "sweep.md"],
-        1,
+        1
     );
     await crashSweep(
         "conflict",
@@ -561,10 +584,10 @@ if (values.sweep) {
             ["write", "A", "sweep.bin", "local edit"],
             ["write", "B", "sweep.bin", "remote edit"],
             ["notify", "B", "sweep.bin"],
-            ["settle", ["B"]],
+            ["settle", ["B"]]
         ],
         ["release", "fetch"],
-        3,
+        3
     );
     await crashSweep("rotation", rotation, ["release", "fetch"], 7);
 }
@@ -574,7 +597,9 @@ const startedAt = new Date().toISOString();
 let consecutive = 0;
 let attempted = 0;
 function saveCampaign(status: "running" | "failed" | "passed") {
-    if (duration === undefined) return;
+    if (duration === undefined) {
+        return;
+    }
     const data = {
         status,
         startedAt,
@@ -585,11 +610,11 @@ function saveCampaign(status: "running" | "failed" | "passed") {
         attempted,
         consecutive,
         image,
-        runtime: runtime.directory,
+        runtime: runtime.directory
     };
     writeFileSync(
         join(root, "campaign.tmp"),
-        JSON.stringify(data, null, 2) + "\n",
+        JSON.stringify(data, null, 2) + "\n"
     );
     renameSync(join(root, "campaign.tmp"), join(root, "campaign.json"));
 }
@@ -604,7 +629,7 @@ try {
         console.log("Seed", s);
         const passed = await execute(
             generate(s, rounds, clients, joinFiles, fileBytes),
-            "seed-" + s,
+            "seed-" + s
         );
         consecutive = passed ? consecutive + 1 : 0;
         saveCampaign(passed ? "running" : "failed");

@@ -38,26 +38,38 @@
     }
 
     async function save() {
-        if (source === undefined || saving) return;
+        if (source === undefined || saving) {
+            return;
+        }
         saving = true;
         try {
             const destination = pathForTitle(source, draft);
-            if (destination !== source) await rename(source, destination);
+            if (destination !== source) {
+                await rename(source, destination);
+            }
             await finish();
         } catch (e) {
-            if (field?.isConnected) error = e instanceof Error ? e.message : String(e);
-            else report(e);
+            if (field?.isConnected) {
+                error = e instanceof Error ? e.message : String(e);
+            } else {
+                report(e);
+            }
         } finally {
             saving = false;
         }
     }
 
     function keydown(event: KeyboardEvent) {
-        if (event.isComposing || saving) return;
+        if (event.isComposing || saving) {
+            return;
+        }
         if (event.key === "Enter" || event.key === "Escape") {
             event.preventDefault();
-            if (event.key === "Escape") void finish();
-            else void save();
+            if (event.key === "Escape") {
+                void finish();
+            } else {
+                void save();
+            }
         }
     }
 </script>

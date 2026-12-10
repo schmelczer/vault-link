@@ -20,6 +20,6 @@ export default {
         ["reload", "A"],
         ["settle"],
         ["events", 2],
-        ["settle"],
-    ],
+        ["settle"]
+    ]
 } satisfies Scenario;

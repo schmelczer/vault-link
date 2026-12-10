@@ -22,6 +22,6 @@ export default {
         ["disk", "B", { "pending.md": "offline", "remote.tmp": "public" }],
         ["settings", "A", { ignorePatterns: [] }],
         ["delta", 1],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

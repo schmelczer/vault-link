@@ -9,7 +9,9 @@ export const decoder = new TextDecoder("utf-8", {
 const ignored = createIgnoreMatcher([]);
 
 export function decodeNote(bytes: Uint8Array): string | undefined {
-    if (bytes.includes(0)) return undefined;
+    if (bytes.includes(0)) {
+        return undefined;
+    }
     try {
         return decoder.decode(bytes);
     } catch {
@@ -17,29 +19,44 @@ export function decodeNote(bytes: Uint8Array): string | undefined {
     }
 }
 
-export const isMarkdown = (path: string): boolean => /\.(md|markdown)$/iu.test(path);
-export const isNote = (path: string): boolean => isMarkdown(path) || /\.txt$/iu.test(path);
-export const basename = (path: string): string => path.split("/").at(-1) ?? path;
+export const isMarkdown = (path: string): boolean =>
+    /\.(md|markdown)$/iu.test(path);
+export const isNote = (path: string): boolean =>
+    isMarkdown(path) || /\.txt$/iu.test(path);
+export const basename = (path: string): string =>
+    path.split("/").at(-1) ?? path;
 export const withoutExtension = (path: string): string =>
     path.slice(0, path.length - posix.extname(path).length);
-export const titleOf = (path: string): string => basename(withoutExtension(path));
+export const titleOf = (path: string): string =>
+    basename(withoutExtension(path));
 
 export function pathForTitle(source: string, draft: string): string {
-    if (draft === withoutExtension(source)) return source;
+    if (draft === withoutExtension(source)) {
+        return source;
+    }
     const name = draft.trim().normalize("NFC");
-    if (!basename(name)) throw new Error("Enter a filename.");
+    if (!basename(name)) {
+        throw new Error("Enter a filename.");
+    }
     const extension = posix.extname(source);
-    if (!extension && posix.extname(name))
-        throw new Error("This file has no extension. Choose a name without a suffix.");
+    if (!extension && posix.extname(name)) {
+        throw new Error(
+            "This file has no extension. Choose a name without a suffix."
+        );
+    }
     return name + extension;
 }
 
-export const folderOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
-export const inFolder = (folder: string, name: string): string => (folder ? folder + "/" + name : name);
+export const folderOf = (path: string): string =>
+    path.slice(0, Math.max(0, path.lastIndexOf("/")));
+export const inFolder = (folder: string, name: string): string =>
+    folder ? folder + "/" + name : name;
 
 export function folderChain(folder: string): string[] {
     const chain: string[] = [];
-    for (let path = folder; path; path = folderOf(path)) chain.push(path);
+    for (let path = folder; path; path = folderOf(path)) {
+        chain.push(path);
+    }
     return chain.reverse();
 }
 
@@ -61,28 +78,42 @@ export function validatePath(
     otherPaths: Iterable<string>,
     folders: Iterable<string> = []
 ): void {
-    if (!path.isWellFormed() || path !== path.normalize("NFC") || ignored(path)) {
-        throw new Error("Choose a different filename. This path is reserved or invalid.");
+    if (
+        !path.isWellFormed() ||
+        path !== path.normalize("NFC") ||
+        ignored(path)
+    ) {
+        throw new Error(
+            "Choose a different filename. This path is reserved or invalid."
+        );
     }
     for (const part of path.split("/")) {
         if (
             !part ||
             /[<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) ||
-            /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/iu.test(part) ||
+            /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/iu.test(
+                part
+            ) ||
             encoder.encode(part).length > 255
         ) {
-            throw new Error("Use a portable filename with up to 255 bytes per folder or filename.");
+            throw new Error(
+                "Use a portable filename with up to 255 bytes per folder or filename."
+            );
         }
     }
     for (const other of otherPaths) {
-        if (pathsConflict(path, other))
+        if (pathsConflict(path, other)) {
             throw new Error(
                 `The path conflicts with “${withoutExtension(other)}”. Choose another name.`
             );
+        }
     }
     for (const folder of folders) {
-        if (conflictsWithFolder(path, folder))
-            throw new Error(`The path conflicts with folder “${folder}”. Choose another name.`);
+        if (conflictsWithFolder(path, folder)) {
+            throw new Error(
+                `The path conflicts with folder “${folder}”. Choose another name.`
+            );
+        }
     }
 }
 
@@ -97,5 +128,7 @@ export function mimeFor(path: string): string {
         pdf: "application/pdf"
     };
     const extension = path.split(".").at(-1)?.toLowerCase() ?? "";
-    return Object.hasOwn(types, extension) ? types[extension] : "application/octet-stream";
+    return Object.hasOwn(types, extension)
+        ? types[extension]
+        : "application/octet-stream";
 }

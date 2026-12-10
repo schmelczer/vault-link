@@ -96,13 +96,17 @@
 
     $effect(() => {
         const host = editorHost;
-        if (!host) return;
+        if (!host) {
+            return;
+        }
         const editor = untrack(() =>
             createEditor(host, session.text, (read) => session.edit(read), (next) => (selection = next))
         );
         selection = editor.state.selection;
         view = editor;
-        if (untrack(() => focusBody)) editor.focus();
+        if (untrack(() => focusBody)) {
+            editor.focus();
+        }
         return () => {
             editor.destroy();
             view = undefined;
@@ -111,7 +115,9 @@
     $effect(() => {
         const { text, blob, entry } = session.snapshot;
         if (text !== undefined) {
-            if (view) applyIncoming(view, text);
+            if (view) {
+                applyIncoming(view, text);
+            }
             return;
         }
         const objectURL = URL.createObjectURL(blob.slice(0, blob.size, mimeFor(entry.path)));
@@ -122,14 +128,20 @@
     $effect(() => {
         const sync = client;
         const path = cursorPath;
-        if (!view || !sync || visibility !== "visible") return;
+        if (!view || !sync || visibility !== "visible") {
+            return;
+        }
         let timer: ReturnType<typeof setTimeout> | undefined;
         $effect(() => {
-            if (!selection || session.dirty || queued || timer !== undefined) return;
+            if (!selection || session.dirty || queued || timer !== undefined) {
+                return;
+            }
             timer = setTimeout(() => {
                 timer = undefined;
                 // The sync client can version these offsets once it knows about the edit.
-                if (!selection || session.dirty || queued) return;
+                if (!selection || session.dirty || queued) {
+                    return;
+                }
                 const spans = selection.ranges.map(({ from, to }) => ({
                     start: from, end: to
                 }));
@@ -154,16 +166,22 @@
     });
 
     export function insertAttachment(path: string) {
-        if (!view) return;
+        if (!view) {
+            return;
+        }
         view.dispatch(view.state.replaceSelection(attachmentLink(entry.path, path)));
         view.focus();
     }
     async function recover() {
         const copy = await session.saveCopy();
-        if (copy) onopen(copy.id);
+        if (copy) {
+            onopen(copy.id);
+        }
     }
     async function discard() {
-        if (!(await session.discard())) onmissing();
+        if (!(await session.discard())) {
+            onmissing();
+        }
     }
     function download() {
         const temp = URL.createObjectURL(

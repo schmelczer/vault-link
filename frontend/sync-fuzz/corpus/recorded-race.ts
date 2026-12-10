@@ -7,14 +7,14 @@ export const raceKinds = [
     "overlap",
     "delete-edit",
     "create-create",
-    "delete-delete",
+    "delete-delete"
 ] as const;
 export type RaceKind = (typeof raceKinds)[number];
 
 function lanes(...actors: string[]): SchedulePoint[][] {
     return actors.map((actor) => [
         [actor, "deliver http PUT documents/*"],
-        [actor, "after http PUT documents/* 200"],
+        [actor, "after http PUT documents/* 200"]
     ]);
 }
 const base = "Left.\n\nKeep this paragraph.\n\nRight.";
@@ -26,7 +26,7 @@ export function raceSteps(
     b: string,
     path: string,
     tag: string,
-    order?: SchedulePoint[],
+    order?: SchedulePoint[]
 ): Step[] {
     const left = tag + "-left",
         right = tag + "-right";
@@ -38,25 +38,25 @@ export function raceSteps(
                   gate(points[0][0]),
                   gate(points[1][0]),
                   tag + "-commit",
-                  points.slice(2),
+                  points.slice(2)
               )
             : [
                   ["schedule", order ? "replay" : "record", points],
                   ["release", left],
-                  ["release", right],
+                  ["release", right]
               ];
     let edits: Step[];
     let merged: string | undefined;
     if (kind === "overlap") {
         edits = [
             ["edit", a, path, "Monday", "Tuesday"],
-            ["edit", b, path, "Monday", "Friday"],
+            ["edit", b, path, "Monday", "Friday"]
         ];
         merged = "Due Friday Tuesday";
     } else if (kind === "disjoint") {
         edits = [
             ["edit", a, path, "Left.", "Changed left."],
-            ["edit", b, path, "Right.", "Changed right."],
+            ["edit", b, path, "Right.", "Changed right."]
         ];
         merged = "Changed left.\n\nKeep this paragraph.\n\nChanged right.";
     } else {
@@ -66,7 +66,7 @@ export function raceSteps(
                 : ["write", a, path, "replacement A"],
             kind === "delete-delete"
                 ? ["remove", b, path]
-                : ["write", b, path, "replacement B"],
+                : ["write", b, path, "replacement B"]
         ];
     }
     return [
@@ -77,15 +77,15 @@ export function raceSteps(
             "parallel",
             [
                 ["notify", a, path],
-                ["notify", b, path],
-            ],
+                ["notify", b, path]
+            ]
         ],
         ["hit", left],
         ["hit", right],
         ...window,
         ["drain"],
         ...(merged === undefined ? [] : [["expect", path, merged] as Step]),
-        ["settle"],
+        ["settle"]
     ];
 }
 function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
@@ -98,7 +98,7 @@ function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
                 "write",
                 "A",
                 kind === "create-create" ? "existing.md" : path,
-                initialText(kind),
+                initialText(kind)
             ],
             ["start", "A"],
             ["settle"],
@@ -109,13 +109,14 @@ function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
                 ? []
                 : [["events", kind === "delete-delete" ? 2 : 3] as Step]),
             ["start", "Fresh"],
-            ["quiet"],
-        ],
+            ["quiet"]
+        ]
     };
 }
 export function* competingWriteOrders(kind: RaceKind = "disjoint") {
-    for (const order of interleavings(lanes("A", "B")))
+    for (const order of interleavings(lanes("A", "B"))) {
         yield competingWrites(kind, order);
+    }
 }
 const writers = ["A", "B", "C"];
 function threeWriters(window: Step[]): Scenario {
@@ -128,39 +129,43 @@ function threeWriters(window: Step[]): Scenario {
             "parallel",
             [
                 ["start", "B"],
-                ["start", "C"],
-            ],
+                ["start", "C"]
+            ]
         ],
-        ["settle"],
+        ["settle"]
     ];
-    for (const actor of writers)
+    for (const actor of writers) {
         steps.push(
             ["arm", actor, actor, "before http PUT documents/*", "defer"],
-            ["write", actor, path, "version " + actor],
+            ["write", actor, path, "version " + actor]
         );
+    }
     steps.push([
         "parallel",
-        writers.map((actor): ClientAction => ["notify", actor, path]),
+        writers.map((actor): ClientAction => ["notify", actor, path])
     ]);
-    for (const actor of writers) steps.push(["hit", actor]);
+    for (const actor of writers) {
+        steps.push(["hit", actor]);
+    }
     steps.push(
         ...window,
         ["drain"],
         ["settle"],
         ["events", 4],
         ["start", "Fresh"],
-        ["quiet"],
+        ["quiet"]
     );
     return { version: 1, steps };
 }
 
 // All 6!/(2!^3) logical request delivery and client-visible reply orders.
 export function* threeWriterOrders(): Generator<Scenario> {
-    for (const order of interleavings(lanes(...writers)))
+    for (const order of interleavings(lanes(...writers))) {
         yield threeWriters([
             ["schedule", "replay", order],
-            ...writers.map((actor): Step => ["release", actor]),
+            ...writers.map((actor): Step => ["release", actor])
         ]);
+    }
 }
 
 // Force all three transactions past their read-side checks while the first
@@ -177,15 +182,16 @@ export function* threePreparedWriterOrders(): Generator<Scenario> {
                     replies.map(
                         (actor): SchedulePoint => [
                             actor,
-                            "after http PUT documents/* 200",
-                        ],
-                    ),
+                            "after http PUT documents/* 200"
+                        ]
+                    )
                 ],
                 ["release", first],
-                ["hit", "commit"],
+                ["hit", "commit"]
             ];
-            for (const actor of rest)
+            for (const actor of rest) {
                 window.push(["release", actor], ["server-prepared", actor]);
+            }
             window.push(["release", "commit"]);
             yield threeWriters(window);
         }
@@ -196,7 +202,7 @@ export function randomConflict(
     a: string,
     b: string,
     tag: string,
-    order: number,
+    order: number
 ): Step[] {
     const path = tag + (kind === "binary" ? ".bin" : ".md");
     const orders = [...interleavings(lanes(a, b))];
@@ -204,7 +210,7 @@ export function randomConflict(
         ["write", a, path, initialText(kind)],
         ["notify", a, path],
         ["settle"],
-        ...raceSteps(kind, a, b, path, tag, orders[order]),
+        ...raceSteps(kind, a, b, path, tag, orders[order])
     ];
 }
 export default competingWrites("disjoint");

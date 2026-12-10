@@ -12,8 +12,14 @@
         "typeRoots": ["../node_modules/@types"],
         "paths": {
             "sync-client": ["../sync-client"],
-            "reconcile-text": ["../sync-client/node_modules/reconcile-text", "../node_modules/reconcile-text"],
-            "minimatch": ["../sync-client/node_modules/minimatch", "../node_modules/minimatch"]
+            "reconcile-text": [
+                "../sync-client/node_modules/reconcile-text",
+                "../node_modules/reconcile-text"
+            ],
+            "minimatch": [
+                "../sync-client/node_modules/minimatch",
+                "../node_modules/minimatch"
+            ]
         }
     },
     "include": ["**/*.ts"]

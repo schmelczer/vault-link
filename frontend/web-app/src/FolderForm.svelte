@@ -35,13 +35,18 @@
 
     async function submit(event: SubmitEvent) {
         event.preventDefault();
-        if (busy) return;
+        if (busy) {
+            return;
+        }
         busy = true;
         try {
-            if (kind === "delete-folder") await save(source);
-            else {
+            if (kind === "delete-folder") {
+                await save(source);
+            } else {
                 const leaf = kind === "move-file" ? name : name.trim().normalize("NFC");
-                if (!leaf) throw new Error("Enter a folder name.");
+                if (!leaf) {
+                    throw new Error("Enter a folder name.");
+                }
                 await save(inFolder(parent, leaf));
             }
             close();

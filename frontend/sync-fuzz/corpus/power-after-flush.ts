@@ -6,9 +6,12 @@ import type { Scenario, Step } from "../types.ts";
 export default {
     version: 1,
     steps: before.steps.map((step): Step => {
-        if (step[0] === "arm")
+        if (step[0] === "arm") {
             return ["arm", "server", "dirty", "after wal sync", "hold"];
-        if (step[0] === "events") return ["events", 2];
+        }
+        if (step[0] === "events") {
+            return ["events", 2];
+        }
         return step;
-    }),
+    })
 } satisfies Scenario;

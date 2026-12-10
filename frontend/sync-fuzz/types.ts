@@ -20,7 +20,7 @@ type Cursors = Record<string, CursorSpan[]>;
 export type ClientAction =
     | [
           "start" | "pause" | "resume" | "reset" | "reload" | "idle",
-          actor: string,
+          actor: string
       ]
     | ["notify", actor: string, path: string, oldPath?: string]
     | ["settings", actor: string, change: Settings]
@@ -31,7 +31,7 @@ export type ClientAction =
 export type SchedulePoint = [
     actor: string,
     boundary: string,
-    observed?: string,
+    observed?: string
 ];
 export type PowerProfile = "discard" | "sector-prefix";
 
@@ -49,7 +49,7 @@ export type Step =
           actor: string,
           from: string,
           to: string,
-          winningPath: string,
+          winningPath: string
       ]
     | ["remove" | "mkdir" | "rmdir", actor: string, path: string]
     | ["kill" | "observe" | "report" | "disconnect", actor: string]
@@ -60,11 +60,11 @@ export type Step =
           tag: string,
           pattern: string,
           effect: Fault,
-          occurrence?: number,
+          occurrence?: number
       ]
     | [
           "hit" | "release" | "backup" | "prepared" | "server-prepared",
-          name: string,
+          name: string
       ]
     | ["restore", name: string, mode?: "branch"]
     | ["server", action: "kill" | "start"]
@@ -95,7 +95,7 @@ export type WorkerCommand =
           metadata: string,
           base: string,
           token: string,
-          latency?: "wan",
+          latency?: "wan"
       ]
     | ["arm", tag: string, pattern: string, effect: Fault, nth: number]
     | ["freeze"]

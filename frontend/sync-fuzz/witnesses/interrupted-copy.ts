@@ -11,13 +11,9 @@ export default {
         ["move", "B", "old.md", "new.md"],
         ["notify", "B", "new.md", "old.md"],
         ["hit", "copied"],
-        [
-            "disk",
-            "A",
-            { "old.md": "unchanged content", "new.md": "unchanged content" },
-        ],
+        ["disk", "A", { "new.md": "unchanged content" }],
         ["kill", "A"],
         ["start", "A"],
-        ["settle"],
-    ],
+        ["settle"]
+    ]
 } satisfies Scenario;

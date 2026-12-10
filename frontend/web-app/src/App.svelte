@@ -116,7 +116,9 @@
     async function refreshStorage() {
         const request = ++storageRequest;
         const estimate = await estimateStorage();
-        if (request === storageRequest) storage = estimate;
+        if (request === storageRequest) {
+            storage = estimate;
+        }
     }
     let stateLabel = $derived(
         syncUnavailable
@@ -132,7 +134,9 @@
                     : "Up to date"
     );
     let currentSync = $derived.by(() => {
-        if (!client || !currentFile) return;
+        if (!client || !currentFile) {
+            return;
+        }
         return {
             attempt: syncStatus,
             queued: changedPaths.has(currentFile.path),
@@ -143,14 +147,22 @@
     let fileSynced = $derived(!!currentSync?.upToDate && !currentSync.queued && !current?.dirty);
     let savedLabel = $derived.by(() => {
         const local = "Saved on this device";
-        if (!prefs.isSyncEnabled || !currentSync) return local;
+        if (!prefs.isSyncEnabled || !currentSync) {
+            return local;
+        }
         const { attempt, queued, upToDate } = currentSync;
         if (!queued && upToDate) {
             return local + " and synced to the server";
         }
-        if (!online) return local + " · Offline";
-        if (attempt === "failed") return local + " · Sync needs attention";
-        if (queued || attempt === "syncing") return local + " · Sync pending";
+        if (!online) {
+            return local + " · Offline";
+        }
+        if (attempt === "failed") {
+            return local + " · Sync needs attention";
+        }
+        if (queued || attempt === "syncing") {
+            return local + " · Sync pending";
+        }
         return local;
     });
 
@@ -168,29 +180,46 @@
     }
     function recordRoute(id: string | undefined, push: boolean) {
         const hash = id ? "#file=" + id : folder ? "#folder=" + encodeURIComponent(folder) : "";
-        if (location.hash === hash) return;
+        if (location.hash === hash) {
+            return;
+        }
         const url = location.pathname + location.search + hash;
         const state = { vaultlink: { back: push || !!history.state?.vaultlink?.back } };
-        if (push) history.pushState(state, "", url);
-        else history.replaceState(state, "", url);
+        if (push) {
+            history.pushState(state, "", url);
+        } else {
+            history.replaceState(state, "", url);
+        }
     }
     async function restoreRoute() {
-        if (!ready) return;
+        if (!ready) {
+            return;
+        }
         const params = new URLSearchParams(location.hash.slice(1));
         const id = params.get("file");
         const request = generation + 1;
         closeModal();
-        if (id && db.entry(id)) await openFile(id, false, false);
-        else await openFolder(params.get("folder") ?? "", false);
+        if (id && db.entry(id)) {
+            await openFile(id, false, false);
+        } else {
+            await openFolder(params.get("folder") ?? "", false);
+        }
         // A failed local save can veto navigation after the browser has already moved back.
-        if (generation === request) recordRoute(current?.id, false);
+        if (generation === request) {
+            recordRoute(current?.id, false);
+        }
     }
     function goBack() {
-        if (history.state?.vaultlink?.back) history.back();
-        else void openFolder(folder, false);
+        if (history.state?.vaultlink?.back) {
+            history.back();
+        } else {
+            void openFolder(folder, false);
+        }
     }
     function status() {
-        if (!client) return;
+        if (!client) {
+            return;
+        }
         bound = client.isVaultBound;
         prefs = client.settings;
         syncStatus = client.syncAttemptStatus;
@@ -203,7 +232,9 @@
         let syncTimer: ReturnType<typeof setTimeout> | undefined;
         db.onChange = (changes, origin) => {
             currentFile = current && db.entry(current.id);
-            if (currentFile) folder = folderOf(currentFile.path);
+            if (currentFile) {
+                folder = folderOf(currentFile.path);
+            }
             const entry = changes.length === 1 ? changes[0].content : undefined;
             if (entry && current && !modal) {
                 recentFive = [entry, ...recentFive.filter((f) => f.id !== entry.id)]
@@ -220,20 +251,26 @@
             if (origin === "local" && changes.length && client) {
                 for (const change of changes) {
                     changedPaths.add(change.path);
-                    if (change.oldPath) changedPaths.add(change.oldPath);
+                    if (change.oldPath) {
+                        changedPaths.add(change.oldPath);
+                    }
                 }
-                if (!syncTimer)
+                if (!syncTimer) {
                     syncTimer = setTimeout(() => {
                         syncTimer = undefined;
-                        for (const relativePath of changedPaths)
+                        for (const relativePath of changedPaths) {
                             void client?.syncLocallyUpdatedFile({ relativePath }).catch(report);
+                        }
                         changedPaths.clear();
                     }, 350);
+                }
             }
             if (current && origin !== "metadata") {
-                if (!db.entry(current.id) && !current.dirty) void openFolder(folder, false);
-                else if (origin === "engine" || changes.some((change) => change.oldPath))
+                if (!db.entry(current.id) && !current.dirty) {
+                    void openFolder(folder, false);
+                } else if (origin === "engine" || changes.some((change) => change.oldPath)) {
                     void current.refresh().catch(report);
+                }
             }
         };
         ready = true;
@@ -241,7 +278,9 @@
         try {
             const sync = await SyncClient.create({ fs: db, persistence: db.persistence });
             sync.logger.onLogEmitted.add((line) => {
-                if (line.level === LogLevel.ERROR) lastSyncError = line.message;
+                if (line.level === LogLevel.ERROR) {
+                    lastSyncError = line.message;
+                }
             });
             sync.onSettingsChanged.add(status);
             sync.onSyncAttemptStatusChanged.add(status);
@@ -286,21 +325,30 @@
             .catch((e) => (fatal = message(e)));
         const connectivity = () => {
             online = navigator.onLine;
-            if (online) client?.requestSync();
+            if (online) {
+                client?.requestSync();
+            }
         };
         const resume = () => {
-            if (document.hidden) void current?.flush().catch(report);
-            else {
+            if (document.hidden) {
+                void current?.flush().catch(report);
+            } else {
                 void refreshStorage();
-                if (navigator.onLine) client?.requestSync();
+                if (navigator.onLine) {
+                    client?.requestSync();
+                }
             }
         };
         const leave = (event: BeforeUnloadEvent) => {
-            if (current?.dirty) event.preventDefault();
+            if (current?.dirty) {
+                event.preventDefault();
+            }
         };
         const width = window.matchMedia(mobileWidth);
         const resized = () => {
-            if (!width.matches) mobileNav = false;
+            if (!width.matches) {
+                mobileNav = false;
+            }
         };
         width.addEventListener("change", resized);
         online = navigator.onLine;
@@ -323,7 +371,9 @@
     });
 
     function existingFolder(path: string) {
-        while (path && !folders.includes(path)) path = folderOf(path);
+        while (path && !folders.includes(path)) {
+            path = folderOf(path);
+        }
         return path;
     }
     async function transition(id?: string, focus = false, push = true, nextFolder = "") {
@@ -335,18 +385,28 @@
                     db.snapshot(id),
                     import("./Document.svelte")
                 ]);
-                if (request !== generation) return;
-                if (!snapshot) throw new Error("This file has moved or was deleted.");
+                if (request !== generation) {
+                    return;
+                }
+                if (!snapshot) {
+                    throw new Error("This file has moved or was deleted.");
+                }
                 Document = module.default;
                 destination = new DocumentSession(db, snapshot);
             }
             // Nothing asynchronous may run between the final clean check and handing off the editor.
             while (current?.dirty) {
                 await current.flush();
-                if (request !== generation) return;
+                if (request !== generation) {
+                    return;
+                }
             }
-            if (request !== generation) return;
-            if (id && !db.entry(id)) throw new Error("This file was deleted.");
+            if (request !== generation) {
+                return;
+            }
+            if (id && !db.entry(id)) {
+                throw new Error("This file was deleted.");
+            }
             current = id ? destination : undefined;
             currentFile = current && db.entry(current.id);
             publishFiles();
@@ -355,7 +415,9 @@
             mobileNav = false;
             recordRoute(id, push);
             closeModal();
-            if (current) void current.refresh().catch(report);
+            if (current) {
+                void current.refresh().catch(report);
+            }
         } catch (e) {
             if (request === generation) {
                 closeModal();
@@ -374,31 +436,45 @@
         modal = null;
     }
     async function openModal(next: Exclude<Modal, null>, file?: Entry) {
-        if (!ready || busy) return;
-        if (next === "settings" && !client && !syncUnavailable) return;
+        if (!ready || busy) {
+            return;
+        }
+        if (next === "settings" && !client && !syncUnavailable) {
+            return;
+        }
         publishFiles();
         actionPath = file?.path ?? folder;
         moveSource = file;
-        if (next === "settings") void refreshStorage();
+        if (next === "settings") {
+            void refreshStorage();
+        }
         if (next === "new") {
             const occupied = new Set(
                 [...files.map((f) => f.path), ...folders].map((path) => path.toLowerCase())
             );
             input = "Untitled";
-            for (let n = 2; occupied.has(inFolder(actionPath, input + ".md").toLowerCase()); n++)
+            for (let n = 2; occupied.has(inFolder(actionPath, input + ".md").toLowerCase()); n++) {
                 input = "Untitled " + n;
+            }
         }
         modal = next;
         mobileNav = false;
         await tick();
-        if (!dialog.open) dialog.showModal();
-        if (next === "search" || next === "link") dialog.querySelector("input")?.focus();
+        if (!dialog.open) {
+            dialog.showModal();
+        }
+        if (next === "search" || next === "link") {
+            dialog.querySelector("input")?.focus();
+        }
     }
     async function saveFolderAction(path: string) {
         const source = actionPath;
         if (modal === "move-file" && moveSource) {
-            if (current?.id === moveSource.id) await current.rename(source, path);
-            else await db.rename(source, path, "local", moveSource.id);
+            if (current?.id === moveSource.id) {
+                await current.rename(source, path);
+            } else {
+                await db.rename(source, path, "local", moveSource.id);
+            }
         } else if (modal === "new-folder") {
             requestPersistence();
             await db.createFolder(path);
@@ -420,21 +496,26 @@
         } else if (modal === "delete" && currentFile) {
             const source = currentFile;
             await current?.flush();
-            if (db.entry(source.id)?.path !== source.path)
+            if (db.entry(source.id)?.path !== source.path) {
                 throw new Error("The file has moved or was deleted.");
+            }
             await db.deleteFile(source.path, "local");
             await openFolder(folderOf(source.path), false);
         }
     }
     function linkFile(id: string) {
         const entry = db.entry(id);
-        if (!entry) return;
+        if (!entry) {
+            return;
+        }
         closeModal();
         doc?.insertAttachment(entry.path);
     }
     let requestedPersistence = false;
     function requestPersistence() {
-        if (requestedPersistence) return;
+        if (requestedPersistence) {
+            return;
+        }
         requestedPersistence = true;
         void navigator.storage?.persist?.().catch(() => false);
     }
@@ -453,26 +534,38 @@
         const target = attachTo;
         const destination = folder;
         attachTo = undefined;
-        if (!list?.length) return;
+        if (!list?.length) {
+            return;
+        }
         requestPersistence();
         const failures: string[] = [];
         for (const file of Array.from(list)) {
             try {
                 const name = (file.webkitRelativePath || file.name).normalize("NFC");
                 const imported = await db.create(inFolder(destination, name), file);
-                if (target && currentFile?.id === target) doc?.insertAttachment(imported.path);
+                if (target && currentFile?.id === target) {
+                    doc?.insertAttachment(imported.path);
+                }
             } catch (e) {
                 failures.push(file.name + " — " + message(e));
             }
         }
-        if (!target && current && request === generation) await openFolder(destination);
-        if (failures.length) report(failures.join("\n"));
+        if (!target && current && request === generation) {
+            await openFolder(destination);
+        }
+        if (failures.length) {
+            report(failures.join("\n"));
+        }
     }
     function dropFiles(event: DragEvent) {
-        if (!event.dataTransfer?.types.includes("Files")) return;
+        if (!event.dataTransfer?.types.includes("Files")) {
+            return;
+        }
         event.preventDefault();
         event.stopPropagation();
-        if (event.type !== "drop" || !ready || modal) return;
+        if (event.type !== "drop" || !ready || modal) {
+            return;
+        }
         if (
             Array.from(event.dataTransfer.items).some(
                 (item) => item.webkitGetAsEntry?.()?.isDirectory
@@ -492,15 +585,20 @@
             !event.clipboardData?.files.length ||
             !(event.target instanceof Element) ||
             !event.target.closest(".cm-content")
-        )
+        ) {
             return;
+        }
         event.preventDefault();
         attachTo = currentFile.id;
         void importFiles(event.clipboardData.files);
     }
     function keys(event: KeyboardEvent) {
-        if (event.key === "Escape" && mobileNav) mobileNav = false;
-        if (!ready || modal || !(event.metaKey || event.ctrlKey)) return;
+        if (event.key === "Escape" && mobileNav) {
+            mobileNav = false;
+        }
+        if (!ready || modal || !(event.metaKey || event.ctrlKey)) {
+            return;
+        }
         if (event.key.toLowerCase() === "k") {
             event.preventDefault();
             void openModal("search");
@@ -625,8 +723,11 @@
                 class="icon nav-toggle"
                 aria-label="Toggle navigation"
                 onclick={() => {
-                    if (window.matchMedia(mobileWidth).matches) mobileNav = !mobileNav;
-                    else collapsed = !collapsed;
+                    if (window.matchMedia(mobileWidth).matches) {
+                        mobileNav = !mobileNav;
+                    } else {
+                        collapsed = !collapsed;
+                    }
                 }}><PanelLeft size={18} /></button
             >
             {#if current}<button class="icon" aria-label="Go back" title="Go back" onclick={goBack}
@@ -724,8 +825,11 @@
     aria-labelledby="dialog-title"
     bind:this={dialog}
     oncancel={(e) => {
-        if (busy) e.preventDefault();
-        else closeModal();
+        if (busy) {
+            e.preventDefault();
+        } else {
+            closeModal();
+        }
     }}
 >
     {#if modal}

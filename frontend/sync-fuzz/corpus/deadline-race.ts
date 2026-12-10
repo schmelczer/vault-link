@@ -9,7 +9,7 @@ export default {
         [
             "settings",
             "A",
-            { requestTimeoutMs: 200, networkRetryIntervalMs: 100 },
+            { requestTimeoutMs: 200, networkRetryIntervalMs: 100 }
         ],
         ["settle"],
         ["arm", "A", "late", "after http PUT documents/* 200", "defer"],
@@ -23,6 +23,6 @@ export default {
         ["tick", "A", 100],
         ["settle"],
         ["events", 1],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

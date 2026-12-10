@@ -16,7 +16,7 @@ function relativeHref(note: string, target: string): string {
 }
 
 export function attachmentLink(note: string, target: string): string {
-    const label = titleOf(target).replace(/[\\\[\]]/gu, "\\$&");
+    const label = titleOf(target).replace(/[\\[\]]/gu, "\\$&");
     const prefix = mimeFor(target).startsWith("image/") ? "!" : "";
     return prefix + "[" + label + "](<" + relativeHref(note, target) + ">)";
 }
@@ -26,10 +26,14 @@ function resolveHref(note: string, href: string): string | undefined {
     try {
         for (const part of href.split("/")) {
             if (part === "..") {
-                if (!parts.length) return;
+                if (!parts.length) {
+                    return;
+                }
                 parts.pop();
             } else if (part && part !== ".") {
-                parts.push(decodeURIComponent(part.replace(/\\([\p{P}\p{S}])/gu, "$1")));
+                parts.push(
+                    decodeURIComponent(part.replace(/\\([\p{P}\p{S}])/gu, "$1"))
+                );
             }
         }
     } catch {
@@ -38,20 +42,21 @@ function resolveHref(note: string, href: string): string | undefined {
     return parts.join("/");
 }
 
+interface LinkDestination {
+    from: number;
+    to: number;
+    target: string;
+    href: string;
+    suffix: string;
+    definition?: string;
+}
 function destinations(
     text: string,
     note: string,
     tree = markdown.parse(text),
     referencedOnly = false
 ): LinkDestination[] {
-    const links: {
-        from: number;
-        to: number;
-        target: string;
-        href: string;
-        suffix: string;
-        definition?: string;
-    }[] = [];
+    const links: LinkDestination[] = [];
     const references = new Set<string>();
     const definitions = new Set<string>();
     const label = (from: number, to: number): string =>
@@ -72,27 +77,38 @@ function destinations(
                     );
                 }
             }
-            if (node.name !== "URL") return;
-            const {parent} = node.node;
+            if (node.name !== "URL") {
+                return;
+            }
+            const { parent } = node.node;
             if (
                 !parent ||
                 !["Link", "Image", "LinkReference"].includes(parent.name)
-            )
+            ) {
                 return;
-            let definition: string | undefined;
+            }
+            let definition: string | undefined = undefined;
             if (referencedOnly && parent.name === "LinkReference") {
                 const key = parent.getChild("LinkLabel");
-                if (!key) return;
+                if (!key) {
+                    return;
+                }
                 definition = label(key.from + 1, key.to - 1);
-                if (definitions.has(definition)) return;
+                if (definitions.has(definition)) {
+                    return;
+                }
                 definitions.add(definition);
             }
             const raw = text.slice(node.from, node.to).replace(/^<|>$/gu, "");
-            if (!raw || /^(?:[a-z][a-z\d+.-]*:|\/|#|\?)/iu.test(raw)) return;
+            if (!raw || /^(?:[a-z][a-z\d+.-]*:|\/|#|\?)/iu.test(raw)) {
+                return;
+            }
             const at = raw.search(/[?#]/u);
             const href = at < 0 ? raw : raw.slice(0, at);
             const target = resolveHref(note, href);
-            if (target === undefined) return;
+            if (target === undefined) {
+                return;
+            }
             links.push({
                 from: node.from,
                 to: node.to,
@@ -131,10 +147,13 @@ export function linksAfterMove(
     const chunks: string[] = [];
     for (const link of destinations(text, note)) {
         const target = moves.get(link.target) ?? link.target;
-        if (target === link.target && folderOf(note) === folderOf(nextNote))
+        if (target === link.target && folderOf(note) === folderOf(nextNote)) {
             continue;
+        }
         // Preserve the original spelling when it still resolves from the new location.
-        if (resolveHref(nextNote, link.href) === target) continue;
+        if (resolveHref(nextNote, link.href) === target) {
+            continue;
+        }
         const href = relativeHref(nextNote, target);
         chunks.push(text.slice(end, link.from), "<" + href + link.suffix + ">");
         end = link.to;

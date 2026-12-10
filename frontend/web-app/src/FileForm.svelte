@@ -24,12 +24,18 @@
         field?.select();
     });
     async function submit() {
-        if (busy) return;
+        if (busy) {
+            return;
+        }
         busy = true;
         try {
             let name = path.trim().normalize("NFC");
-            if (!name) throw new Error("Enter a filename.");
-            if (kind === "new" && !isNote(name)) name += ".md";
+            if (!name) {
+                throw new Error("Enter a filename.");
+            }
+            if (kind === "new" && !isNote(name)) {
+                name += ".md";
+            }
             await save(kind === "new" ? inFolder(folder, name) : name);
             close();
         } catch (e) {

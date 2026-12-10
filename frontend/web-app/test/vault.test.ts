@@ -3,10 +3,22 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
 import { FileKind } from "sync-client";
-import { Vault } from "../src/storage";
-import { decoder, encoder, pathForTitle, titleOf, validatePath, withoutExtension } from "../src/files";
+import { Vault, type Schema } from "../src/storage";
+import {
+    decoder,
+    encoder,
+    pathForTitle,
+    titleOf,
+    validatePath,
+    withoutExtension
+} from "../src/files";
 import { attachmentLink, linkedPaths } from "../src/links";
 import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
+
+function present<T>(value: T | undefined): T {
+    assert.ok(value !== undefined, "Expected the entry to exist");
+    return value;
+}
 
 test("binary files, fingerprints and sync metadata survive reopening", async () => {
     const name = crypto.randomUUID();
@@ -84,11 +96,11 @@ test("older sync metadata recovers a renamed file's stable identity on upgrade",
     const reopened = await Vault.open(name);
     const docs = (await reopened.persistence.load())?.sync?.docs;
     assert.equal(docs?.existing.localId, note.id);
-    assert.equal(docs?.unmaterialized.localId, undefined);
-    assert.equal(docs?.stale.localId, undefined);
-    const db = await openDB(name);
+    assert.equal(docs.unmaterialized.localId, undefined);
+    assert.equal(docs.stale.localId, undefined);
+    const db = await openDB<Schema>(name);
     assert.equal(
-        (await db.get("client", "metadata")).sync.docs.existing.localId,
+        (await db.get("client", "metadata"))?.sync?.docs.existing.localId,
         note.id
     );
     db.close();
@@ -124,12 +136,18 @@ test("editing a title preserves the original extension and dots in folders and n
     const path = "Trips.2026/receipt.v1.JPEG";
     assert.equal(titleOf(path), "receipt.v1");
     assert.equal(withoutExtension(path), "Trips.2026/receipt.v1");
-    assert.equal(pathForTitle(path, "Archive/receipt.v2"), "Archive/receipt.v2.JPEG");
+    assert.equal(
+        pathForTitle(path, "Archive/receipt.v2"),
+        "Archive/receipt.v2.JPEG"
+    );
     assert.throws(() => pathForTitle(path, "Archive/"), /filename/u);
     assert.equal(titleOf(".env"), ".env");
     assert.equal(pathForTitle(".env", "Config/.local"), "Config/.local");
     assert.equal(pathForTitle("LICENSE", "Docs.v2/License"), "Docs.v2/License");
-    assert.throws(() => pathForTitle("LICENSE", "License.txt"), /no extension/u);
+    assert.throws(
+        () => pathForTitle("LICENSE", "License.txt"),
+        /no extension/u
+    );
 });
 
 test("portable names and Markdown attachments preserve nested paths and encoded filenames", () => {
@@ -144,7 +162,9 @@ test("portable names and Markdown attachments preserve nested paths and encoded 
         "é".repeat(128),
         "A?.jpg"
     ]) {
-        assert.throws(() => { validatePath(path, []); }, Error);
+        assert.throws(() => {
+            validatePath(path, []);
+        }, Error);
     }
     const file = "Attachments/Field [spring] (1).png";
     const link = attachmentLink("Journal/2026/Trip.md", file);
@@ -179,7 +199,7 @@ test("imports, edits and sync writes succeed even when the estimate reports no s
 test("a workspace beyond the former file count and byte caps accepts imports and sync writes", async () => {
     const name = crypto.randomUUID();
     await Vault.open(name);
-    const db = await openDB(name);
+    const db = await openDB<Schema>(name);
     const tx = db.transaction(["entries", "bytes"], "readwrite");
     const legacy = encoder.encode("old note");
     for (let i = 0; i < 5000; i++) {
@@ -224,16 +244,17 @@ test("an aborted file write preserves the saved revision and can be retried", as
     const note = await vault.create("Note.md", encoder.encode("original"));
     const notify = t.mock.fn();
     vault.onChange = notify;
-    const {put} = IDBObjectStore.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock invokes the original method with the intercepted object store.
+    const { put } = IDBObjectStore.prototype;
     const failure = t.mock.method(
         IDBObjectStore.prototype,
         "put",
         function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
             const request = put.apply(this, args);
             if (this.name === "bytes") {
-                request.addEventListener("success", () =>
-                    { this.transaction.abort(); }
-                );
+                request.addEventListener("success", () => {
+                    this.transaction.abort();
+                });
             }
             return request;
         }
@@ -254,7 +275,7 @@ test("an aborted file write preserves the saved revision and can be retried", as
 test("a remote plan cannot delete or replace a file edited since its scan", async () => {
     const vault = await Vault.open(crypto.randomUUID());
     const note = await vault.create("Note.md", encoder.encode("before"));
-    const scanned = (await vault.read(note.path))!.content;
+    const scanned = present(await vault.read(note.path)).content;
     await vault.edit(note.id, note.revision, "after");
     await assert.rejects(
         vault.deleteIfUnchanged(note.path, scanned),
@@ -270,7 +291,7 @@ test("a remote plan cannot delete or replace a file edited since its scan", asyn
         decoder.decode((await vault.read(note.path))?.content),
         "after"
     );
-    const rescanned = (await vault.read(note.path))!.content;
+    const rescanned = present(await vault.read(note.path)).content;
     await vault.rename(note.path, "Renamed.md");
     await vault.writeIfUnchanged("Renamed.md", rescanned, {
         content: encoder.encode("updated")
@@ -289,13 +310,15 @@ test("a request that throws during a linked file move rolls back the whole trans
         "Note.md",
         new Blob(["![picture](image.png)"])
     );
-    const {put} = IDBObjectStore.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock invokes the original method with the intercepted object store.
+    const { put } = IDBObjectStore.prototype;
     t.mock.method(
         IDBObjectStore.prototype,
         "put",
         function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
-            if (this.name === "bytes")
+            if (this.name === "bytes") {
                 throw new DOMException("Full", "QuotaExceededError");
+            }
             return put.apply(this, args);
         }
     );
@@ -475,7 +498,9 @@ test("moving a folder preserves mixed files, local identities, empty subfolders 
     const vault = await Vault.open(name);
     const note = await vault.create(
         "Trip/Log.md",
-        new Blob(["[photo](Media/pic.png) [again](../Trip/Media/pic.png) [home](../Home.md#top)"])
+        new Blob([
+            "[photo](Media/pic.png) [again](../Trip/Media/pic.png) [home](../Home.md#top)"
+        ])
     );
     const photo = await vault.create(
         "Trip/Media/pic.png",
@@ -488,7 +513,7 @@ test("moving a folder preserves mixed files, local identities, empty subfolders 
     );
     await vault.createFolder("Trip/Empty");
     await vault.create("Tripod/keep.txt", new Blob(["keep"]));
-    const changed = t.mock.fn();
+    const changed = t.mock.fn<NonNullable<Vault["onChange"]>>();
     vault.onChange = changed;
     for (const destination of [
         "Trip/Child",
@@ -556,17 +581,19 @@ test("a failed folder move rolls back every file, link and folder before notifyi
         "Index.md",
         new Blob(["[link](Old/file.bin)"])
     );
-    const {put} = IDBObjectStore.prototype;
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock invokes the original method with the intercepted object store.
+    const { put } = IDBObjectStore.prototype;
     const failure = t.mock.method(
         IDBObjectStore.prototype,
         "put",
         function (this: IDBObjectStore, ...args: Parameters<typeof put>) {
-            if (this.name === "bytes")
+            if (this.name === "bytes") {
                 throw new DOMException("Full", "QuotaExceededError");
+            }
             return put.apply(this, args);
         }
     );
-    const changed = t.mock.fn();
+    const changed = t.mock.fn<NonNullable<Vault["onChange"]>>();
     vault.onChange = changed;
     await assert.rejects(vault.moveFolder("Old", "New"), {
         name: "QuotaExceededError"

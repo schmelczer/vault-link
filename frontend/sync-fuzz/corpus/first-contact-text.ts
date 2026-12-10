@@ -12,6 +12,6 @@ export default {
         ["disk", "B", { "note.md": "Due Friday Tuesday" }],
         ["events", 2],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

@@ -6,14 +6,19 @@ export async function installShell(): Promise<void> {
     try {
         const registration = await navigator.serviceWorker.register("./sw.js");
         function observe(): void {
-            if (registration.active) offlineShell.set("ready");
+            if (registration.active) {
+                offlineShell.set("ready");
+            }
             const worker = registration.installing ?? registration.waiting;
-            if (!worker) return;
+            if (!worker) {
+                return;
+            }
             const update = (): void => {
-                if (worker.state === "activated" || registration.active)
+                if (worker.state === "activated" || registration.active) {
                     offlineShell.set("ready");
-                else if (worker.state === "redundant")
+                } else if (worker.state === "redundant") {
                     offlineShell.set("failed");
+                }
             };
             worker.addEventListener("statechange", update);
             update();

@@ -22,11 +22,15 @@ export class LogicalClock implements SyncClock {
         let cancelled = false;
         const fire = () => {
             const pending = this.gate?.("before timer " + kind + " " + ms);
-            if (pending)
+            if (pending) {
                 void pending.then(() => {
-                    if (!cancelled) run();
+                    if (!cancelled) {
+                        run();
+                    }
                 });
-            else run();
+            } else {
+                run();
+            }
         };
         this.timers.set(id, { due: this.now + ms, repeat, run: fire });
         return () => {
@@ -44,8 +48,8 @@ export class LogicalClock implements SyncClock {
         const controller = new AbortController();
         this.add("deadline", ms, () =>
             controller.abort(
-                new DOMException("Request timed out", "TimeoutError"),
-            ),
+                new DOMException("Request timed out", "TimeoutError")
+            )
         );
         return controller.signal;
     }
@@ -53,7 +57,7 @@ export class LogicalClock implements SyncClock {
         assert(
             Number.isSafeInteger(ms) &&
                 ms >= 0 &&
-                Number.isSafeInteger(this.now + ms),
+                Number.isSafeInteger(this.now + ms)
         );
         assert(!this.ticking, "overlapping ticks on one clock");
         this.ticking = true;
@@ -63,11 +67,16 @@ export class LogicalClock implements SyncClock {
                 const next = [...this.timers]
                     .filter(([, t]) => t.due <= end)
                     .sort(([i, a], [j, b]) => a.due - b.due || i - j)[0];
-                if (!next) break;
+                if (!next) {
+                    break;
+                }
                 const [id, timer] = next;
                 this.now = timer.due;
-                if (timer.repeat) timer.due += timer.repeat;
-                else this.timers.delete(id);
+                if (timer.repeat) {
+                    timer.due += timer.repeat;
+                } else {
+                    this.timers.delete(id);
+                }
                 timer.run();
                 // Allow promise continuations from each callback to arm/cancel timers.
                 await setImmediate();

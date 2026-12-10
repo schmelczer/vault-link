@@ -8,14 +8,24 @@ test("separate edits show one line of context on either side", () => {
     const before = "A\nB\nC\nD\nE\nF\nG\nH\nI\n";
     const after = before.replace("B", "🌲").replace("H", "八");
     assert.deepEqual(compactDiff(encode(before), encode(after)).lines, [
-        "@@ -1,3 +1,3 @@", " A", "-B", "+🌲", " C",
-        "@@ -7,3 +7,3 @@", " G", "-H", "+八", " I"
+        "@@ -1,3 +1,3 @@",
+        " A",
+        "-B",
+        "+🌲",
+        " C",
+        "@@ -7,3 +7,3 @@",
+        " G",
+        "-H",
+        "+八",
+        " I"
     ]);
 });
 
 test("creation, empty files and changed line endings remain distinguishable", () => {
     assert.deepEqual(compactDiff(encode(""), encode("")).lines, []);
-    assert.ok(compactDiff(encode(""), encode("first")).lines.includes("+first"));
+    assert.ok(
+        compactDiff(encode(""), encode("first")).lines.includes("+first")
+    );
     const { lines } = compactDiff(encode("first\r\n"), encode("first"));
     assert.ok(lines.includes("-first␍"));
     assert.ok(lines.includes("\\ No newline at end of file"));

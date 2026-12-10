@@ -15,7 +15,7 @@ import {
     bytes,
     safePath,
     inspect,
-    replaceOnce,
+    replaceOnce
 } from "./oracle.ts";
 import { validate } from "./scenario.ts";
 import { generate } from "./generate.ts";
@@ -27,10 +27,12 @@ test("converging on missing, duplicated, or misplaced bytes fails the independen
     for (const [path, value] of [
         ["d/a", ""],
         ["d/c", "B"],
-        ["d/b", "A"],
+        ["d/b", "A"]
     ]) {
         const actual = new Tree();
-        for (const [p, v] of expected.files) actual.write(p, v);
+        for (const [p, v] of expected.files) {
+            actual.write(p, v);
+        }
         actual.write(path, bytes(value));
         assert.throws(() => expected.compare(actual, "replica"), /replica:/);
     }
@@ -41,13 +43,14 @@ test("converging on missing, duplicated, or misplaced bytes fails the independen
 test("wire diffs count Unicode scalars, omit the suffix and reject nonexistent parents' ranges", () => {
     assert.equal(
         applyDiff(bytes("🌍一😀A"), [1, -1, "⛄", 1]).toString(),
-        "🌍⛄😀",
+        "🌍⛄😀"
     );
     assert.throws(() => applyDiff(bytes("😀"), [2]));
 });
 test("malformed programs fail before acquiring a sandbox", () => {
-    for (const path of ["../oops", "/absolute", "a//b", "a\\b"])
+    for (const path of ["../oops", "/absolute", "a//b", "a\\b"]) {
         assert.throws(() => safePath(path));
+    }
     for (const step of [
         ["write", "../escape", "a", "x"],
         ["arm", "A", "k", "before fs read", "duplicate"],
@@ -59,16 +62,18 @@ test("malformed programs fail before acquiring a sandbox", () => {
             "parallel",
             [
                 ["reset", "A"],
-                ["notify", "A", "p"],
-            ],
-        ],
+                ["notify", "A", "p"]
+            ]
+        ]
     ]) {
         assert.throws(() =>
-            validate({ version: 1, steps: [step, ["settle"]] }),
+            validate({ version: 1, steps: [step, ["settle"]] })
         );
     }
     assert.throws(() => validate({ version: 1, steps: [["settle", ["A"]]] }));
-    for (let i = 0; i < 256; i++) validate(generate(i, 8));
+    for (let i = 0; i < 256; i++) {
+        validate(generate(i, 8));
+    }
     assert.deepEqual(generate(21), generate(21));
 });
 const first: VaultDocument = {
@@ -79,7 +84,7 @@ const first: VaultDocument = {
     contentSize: 1,
     userId: "test",
     deviceId: "A",
-    updatedDate: "2026-01-01T00:00:00Z",
+    updatedDate: "2026-01-01T00:00:00Z"
 };
 const renamed = { ...first, path: "b.md", version: 2 };
 const edited = { ...renamed, version: 3, contentVersion: 3, contentSize: 2 };
@@ -91,9 +96,9 @@ const mutations: AcceptedWrite[] = [
             requestId: "create",
             path: first.path,
             parentVersionId: null,
-            content: { type: "Snapshot", value: "YQ==" },
+            content: { type: "Snapshot", value: "YQ==" }
         },
-        ack: { type: "Accepted", document: first, stateTag: "one" },
+        ack: { type: "Accepted", document: first, stateTag: "one" }
     },
     {
         documentId: "d",
@@ -101,9 +106,9 @@ const mutations: AcceptedWrite[] = [
             baseStateTag: "one",
             requestId: "rename",
             path: renamed.path,
-            parentVersionId: 1,
+            parentVersionId: 1
         },
-        ack: { type: "Accepted", document: renamed, stateTag: "two" },
+        ack: { type: "Accepted", document: renamed, stateTag: "two" }
     },
     {
         documentId: "d",
@@ -112,9 +117,9 @@ const mutations: AcceptedWrite[] = [
             requestId: "edit",
             path: edited.path,
             parentVersionId: 2,
-            content: { type: "Diff", value: [1, "b"] },
+            content: { type: "Diff", value: [1, "b"] }
         },
-        ack: { type: "Accepted", document: edited, stateTag: "three" },
+        ack: { type: "Accepted", document: edited, stateTag: "three" }
     },
     {
         documentId: "d",
@@ -122,15 +127,15 @@ const mutations: AcceptedWrite[] = [
             baseStateTag: "three",
             requestId: "delete",
             path: null,
-            parentVersionId: 3,
+            parentVersionId: 3
         },
         ack: {
             type: "Deleted",
             documentId: "d",
             vaultUpdateId: 4,
-            stateTag: "four",
-        },
-    },
+            stateTag: "four"
+        }
+    }
 ];
 function receipts(writes: AcceptedWrite[]) {
     return { acks: new Map(writes.map((w) => [w.request.requestId, w])) };
@@ -147,19 +152,19 @@ function makeServer(snapshot: VaultSnapshot, firstBytes = "a") {
                     return new Response("ab");
                 case "/documents/d/history?before=3&page_size=1":
                     return Response.json([
-                        { documentId: "d", vaultUpdateId: 1 },
+                        { documentId: "d", vaultUpdateId: 1 }
                     ]);
                 default:
                     throw Error("unexpected API call " + path);
             }
-        },
+        }
     };
 }
 test("a diff after a rename uses immutable content, including when the rename reply was lost", async () => {
     const snapshot = { headEventId: 3, stateTag: "three", documents: [edited] };
     for (const writes of [
         mutations.slice(0, 3),
-        [mutations[0], mutations[2]],
+        [mutations[0], mutations[2]]
     ]) {
         const { tree } = await inspect(makeServer(snapshot), receipts(writes));
         assert.deepEqual([...tree.files], [["b.md", bytes("ab")]]);
@@ -170,57 +175,57 @@ test("deletes remove live membership and retain acknowledged content", async () 
     const ledger = receipts(mutations);
     assert.equal(
         (await inspect(makeServer(snapshot), ledger)).tree.files.size,
-        0,
+        0
     );
     await assert.rejects(
         inspect(makeServer({ ...snapshot, documents: [edited] }), ledger),
-        /deletion still live/,
+        /deletion still live/
     );
     await assert.rejects(
         inspect(makeServer(snapshot, "z"), ledger),
-        /immutable acknowledged bytes/,
+        /immutable acknowledged bytes/
     );
 });
 test("rejects a lost ACK, reused version, wrong parent, or replaced snapshot", async () => {
     const snapshot = { headEventId: 0, stateTag: "empty", documents: [] };
     await assert.rejects(
         inspect(makeServer(snapshot), receipts([mutations[0]])),
-        /acknowledged request missing/,
+        /acknowledged request missing/
     );
     await assert.rejects(
         inspect(makeServer(snapshot), {
             ...receipts([]),
-            snapshot: { ...snapshot, headEventId: 1 },
+            snapshot: { ...snapshot, headEventId: 1 }
         }),
-        /head rolled back/,
+        /head rolled back/
     );
     await assert.rejects(
         inspect(makeServer(snapshot), {
             ...receipts([]),
-            snapshot: { ...snapshot, stateTag: "replaced" },
+            snapshot: { ...snapshot, stateTag: "replaced" }
         }),
-        /observed snapshot changed/,
+        /observed snapshot changed/
     );
     const server = makeServer({
         headEventId: 2,
         stateTag: "two",
-        documents: [renamed],
+        documents: [renamed]
     });
     const duplicate = {
         ...mutations[0],
-        request: { ...mutations[0].request, requestId: "duplicate" },
+        request: { ...mutations[0].request, requestId: "duplicate" }
     };
     await assert.rejects(
         inspect(server, receipts([mutations[0], duplicate])),
-        /duplicate or invalid acknowledged version/,
+        /duplicate or invalid acknowledged version/
     );
     const wrongParent = {
         ...mutations[1],
-        request: { ...mutations[1].request, parentVersionId: null },
+        request: { ...mutations[1].request, parentVersionId: null }
     };
     await assert.rejects(
         inspect(server, receipts([mutations[0], wrongParent])),
-        /wrong parent/,
+        /wrong parent/
     );
 });
 
@@ -231,7 +236,7 @@ test("the memory gate rejects a brief excess, missing telemetry, swap, or OOM ev
         "memory.max": "29999104",
         "memory.swap.max": "0",
         oom: "0",
-        oom_kill: "0",
+        oom_kill: "0"
     };
     assert.equal(verifyMemory(counters, 32_000_000), 15_000_000);
     for (const change of [
@@ -240,10 +245,10 @@ test("the memory gate rejects a brief excess, missing telemetry, swap, or OOM ev
         { "memory.max": "max" },
         { "memory.swap.max": "1" },
         { oom: "1" },
-        { oom_kill: "1" },
+        { oom_kill: "1" }
     ]) {
         assert.throws(() =>
-            verifyMemory({ ...counters, ...change }, 32_000_000),
+            verifyMemory({ ...counters, ...change }, 32_000_000)
         );
     }
 });
@@ -255,7 +260,7 @@ test("every observed commit has a portable, exclusive file namespace", async () 
             documentId: "second",
             path: collidingPath,
             version: 2,
-            contentVersion: 2,
+            contentVersion: 2
         };
         const moved = { ...occupied, path: "free.md", version: 3 };
         const create: AcceptedWrite = {
@@ -263,9 +268,9 @@ test("every observed commit has a portable, exclusive file namespace", async () 
             request: {
                 ...mutations[0].request,
                 requestId: "second",
-                path: collidingPath,
+                path: collidingPath
             },
-            ack: { type: "Accepted", document: occupied, stateTag: "two" },
+            ack: { type: "Accepted", document: occupied, stateTag: "two" }
         };
         const move: AcceptedWrite = {
             documentId: "second",
@@ -273,9 +278,9 @@ test("every observed commit has a portable, exclusive file namespace", async () 
                 ...mutations[1].request,
                 requestId: "move",
                 path: "free.md",
-                parentVersionId: 2,
+                parentVersionId: 2
             },
-            ack: { type: "Accepted", document: moved, stateTag: "three" },
+            ack: { type: "Accepted", document: moved, stateTag: "three" }
         };
         const server = {
             get: async (path: string) =>
@@ -283,18 +288,18 @@ test("every observed commit has a portable, exclusive file namespace", async () 
                     ? Response.json({
                           headEventId: 3,
                           stateTag: "three",
-                          documents: [first, moved],
+                          documents: [first, moved]
                       })
-                    : new Response("a"),
+                    : new Response("a")
         };
         await assert.rejects(
             inspect(server, receipts([mutations[0], create, move])),
-            /conflicting live path/,
+            /conflicting live path/
         );
         // The final snapshot proves the original owner remained there from v1.
         await assert.rejects(
             inspect(server, receipts([create, move])),
-            /conflicting live path/,
+            /conflicting live path/
         );
     }
 });
@@ -303,16 +308,16 @@ test("the receipt ledger catches rejected real retries across workers and distin
     const ledger = receipts([mutations[0], mutations[1]]);
     for (const rejected of [
         { status: 503 },
-        { status: 200, conflictHead: 2 },
+        { status: 200, conflictHead: 2 }
     ]) {
         assert.throws(
             () =>
                 recordPutReply(ledger, {
                     documentId: "d",
                     request: mutations[0].request,
-                    ...rejected,
+                    ...rejected
                 }),
-            /lost its acknowledgement/,
+            /lost its acknowledgement/
         );
     }
     recordPutReply(ledger, structuredClone(mutations[0]));
@@ -320,23 +325,23 @@ test("the receipt ledger catches rejected real retries across workers and distin
         documentId: "d",
         request: mutations[1].request,
         status: 200,
-        conflictHead: 3,
+        conflictHead: 3
     });
     await assert.rejects(
         inspect(
             makeServer({
                 headEventId: 3,
                 stateTag: "three",
-                documents: [renamed],
+                documents: [renamed]
             }),
-            ledger,
+            ledger
         ),
-        /unsuperseded rename/,
+        /unsuperseded rename/
     );
     recordPutReply(ledger, mutations[2]);
     await inspect(
         makeServer({ headEventId: 3, stateTag: "three", documents: [edited] }),
-        ledger,
+        ledger
     );
 });
 
@@ -347,7 +352,7 @@ test("settled recovery metadata is anchored to each live identity, path, version
         path: first.path,
         version: 2,
         contentVersion: 1,
-        contentSize: 1,
+        contentSize: 1
     };
     const hash = createHash("sha256").update("a").digest("hex");
     const doc = {
@@ -355,7 +360,7 @@ test("settled recovery metadata is anchored to each live identity, path, version
         basePath: first.path,
         baseVersion: 2,
         baseContent: { version: 1, hash },
-        observedHash: hash,
+        observedHash: hash
     };
     const sync = { vaultKey: "v", remoteDocs: { d: remote }, docs: { d: doc } };
     const check = (state: NonNullable<StoredClient["sync"]>) =>
@@ -368,16 +373,17 @@ test("settled recovery metadata is anchored to each live identity, path, version
         { baseContent: { version: 2, hash } },
         { baseContent: { version: 1, hash: "wrong" } },
         { observedHash: "bad" },
-        { pendingMerge: { base: { version: 1, hash }, resultHash: hash } },
-    ])
+        { pendingMerge: { base: { version: 1, hash }, resultHash: hash } }
+    ]) {
         assert.throws(
             () => check({ ...sync, docs: { d: { ...doc, ...field } } }),
-            /recovery metadata/,
+            /recovery metadata/
         );
+    }
     assert.throws(() => check({ ...sync, docs: {} }), /missing recovery/);
     assert.throws(
         () => check({ ...sync, docs: { d: doc, orphan: doc } }),
-        /stale recovery/,
+        /stale recovery/
     );
 });
 
@@ -409,7 +415,7 @@ test("concurrent deadline edits require the exact merged note when both writers 
     check();
     actual.write(
         "note (conflict 12345678-0000-0000-0000-000000000001).md",
-        bytes("Due Friday"),
+        bytes("Due Friday")
     );
     assert.throws(check, /inventory/);
 });
@@ -432,7 +438,9 @@ test("conflict retention binds bytes to this document and permits either recover
     model.change("A", source, left, { overwrite: true, seen: bytes("base") });
     model.retain(right, source);
     const actual = new Tree();
-    for (const p of [unrelated, preexisting]) actual.write(p, right);
+    for (const p of [unrelated, preexisting]) {
+        actual.write(p, right);
+    }
     actual.write(source, left);
     const check = () =>
         model.shared(["A", "B"], actual).tree.compareFiles(actual, "server");
@@ -453,7 +461,7 @@ test("recovery may park the original identity at a fresh sibling exactly once", 
     const recovery = new Map([[first.path, new Set([parked.path])]]);
     assert.throws(
         () => checkIdentities(prior, [replacement], recovery),
-        /identity changed/,
+        /identity changed/
     );
     checkIdentities(prior, [parked, replacement], recovery);
     assert.throws(
@@ -461,9 +469,9 @@ test("recovery may park the original identity at a fresh sibling exactly once", 
             checkIdentities(
                 prior,
                 [first, { ...parked, documentId: "new" }],
-                recovery,
+                recovery
             ),
-        /identity changed/,
+        /identity changed/
     );
 });
 
@@ -501,7 +509,7 @@ test("a stale delete must preserve unseen bytes even when a third replica is off
     model.change("A", "x.bin", undefined, { overwrite: true, seen: base });
     assert.throws(
         () => model.shared(["A", "B"], new Tree()),
-        /retained edit absent/,
+        /retained edit absent/
     );
     const live = new Tree();
     live.write("x.bin", edit);

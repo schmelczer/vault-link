@@ -11,7 +11,7 @@ export default {
             "A",
             "conditional",
             "before http GET vault-snapshot",
-            { status: 304 },
+            { status: 304 }
         ],
         ["notify", "A", "absent"],
         ["hit", "conditional"],
@@ -21,7 +21,7 @@ export default {
             "A",
             "busy",
             "deliver http PUT documents/*",
-            { status: 503, body: "busy" },
+            { status: 503, body: "busy" }
         ],
         ["write", "A", "note.md", "retry once"],
         ["notify", "A", "note.md"],
@@ -32,6 +32,6 @@ export default {
         ["tick", "A", 120],
         ["settle"],
         ["events", 1],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

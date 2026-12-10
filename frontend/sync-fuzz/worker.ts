@@ -12,7 +12,7 @@ import {
     type Diagnostics,
     type Fault,
     type WorkerCommand,
-    type WorkerReply,
+    type WorkerReply
 } from "./types.ts";
 
 import { setTimeout as sleep } from "node:timers/promises";
@@ -22,7 +22,7 @@ import { LogicalClock } from "./clock.ts";
 let clock: LogicalClock | undefined;
 
 const req = createRequire(
-    new URL("../../frontend/local-client-cli/package.json", import.meta.url),
+    new URL("../../frontend/local-client-cli/package.json", import.meta.url)
 );
 // The private worker allocates stable document, request and staging UUIDs.
 // Keep the server credentials and all production processes on their normal RNG.
@@ -42,27 +42,31 @@ if (identitySeed) {
             hex.slice(8, 12),
             hex.slice(12, 16),
             hex.slice(16, 20),
-            hex.slice(20),
+            hex.slice(20)
         ].join("-");
     };
 }
 const compiled = existsSync(
     new URL(
         "../../frontend/sync-client/node/node-filesystem.cjs",
-        import.meta.url,
-    ),
+        import.meta.url
+    )
 );
-if (!compiled) req(process.env.SYNC_FUZZ_TSX ?? "tsx/cjs");
+if (!compiled) {
+    req(process.env.SYNC_FUZZ_TSX ?? "tsx/cjs");
+}
 const adapterExtension = compiled ? ".cjs" : ".ts";
 const { SyncClient }: typeof import("sync-client") = req("sync-client");
 const {
-    NodeFileSystemOperations,
-}: typeof import("../../frontend/sync-client/node/node-filesystem.ts") =
-    req("../sync-client/node/node-filesystem" + adapterExtension);
+    NodeFileSystemOperations
+}: typeof import("../../frontend/sync-client/node/node-filesystem.ts") = req(
+    "../sync-client/node/node-filesystem" + adapterExtension
+);
 const {
-    ClientPersistence,
-}: typeof import("../../frontend/sync-client/node/client-persistence.ts") =
-    req("../sync-client/node/client-persistence" + adapterExtension);
+    ClientPersistence
+}: typeof import("../../frontend/sync-client/node/client-persistence.ts") = req(
+    "../sync-client/node/client-persistence" + adapterExtension
+);
 
 let client: Client | undefined,
     startup: Promise<void> | undefined,
@@ -107,18 +111,22 @@ function point(
     label: string,
     observation?: () => string,
     onDelivery?: (tag: string) => void,
-    requestId?: string,
+    requestId?: string
 ) {
     counts.set(label, (counts.get(label) || 0) + 1);
     const i = rules.findIndex((r) => r.matcher.test(label));
-    if (i < 0 || --rules[i].nth > 0) return;
+    if (i < 0 || --rules[i].nth > 0) {
+        return;
+    }
     const [{ effect, tag, scheduled }] = rules.splice(i, 1);
-    if (scheduled) onDelivery?.(tag);
+    if (scheduled) {
+        onDelivery?.(tag);
+    }
     send({
         hit: tag,
         label,
         observed: scheduled ? observation?.() : undefined,
-        requestId,
+        requestId
     });
     if (effect === "hold") {
         // The extra pipe releases synchronous native probes as well as async I/O.
@@ -130,21 +138,25 @@ function point(
     } else if (typeof effect === "object" && "error" in effect) {
         throw Object.assign(
             new Error("injected " + effect.error + " at " + label),
-            { code: effect.error },
+            { code: effect.error }
         );
-    } else return effect;
+    } else {
+        return effect;
+    }
 }
 
 function instrument<T extends object>(object: T, kind: string): T {
     return new Proxy(object, {
         get(target, key) {
             const method: unknown = Reflect.get(target, key);
-            if (typeof method !== "function") return method;
+            if (typeof method !== "function") {
+                return method;
+            }
             return async (...args: unknown[]) => {
                 const label = [
                     kind,
                     key,
-                    typeof args[0] === "string" ? args[0] : "",
+                    typeof args[0] === "string" ? args[0] : ""
                 ]
                     .join(" ")
                     .trimEnd();
@@ -153,13 +165,13 @@ function instrument<T extends object>(object: T, kind: string): T {
                 await point("after " + label);
                 return result;
             };
-        },
+        }
     });
 }
 
 const transport: typeof fetch = async (url, options = {}) => {
     const path = new URL(url instanceof Request ? url.url : url).pathname.split(
-        "/vaults/test/",
+        "/vaults/test/"
     )[1];
     const label = "http " + options.method + " " + path;
     const put: PutDocument | undefined =
@@ -171,12 +183,13 @@ const transport: typeof fetch = async (url, options = {}) => {
         // made before workers allocated deterministic request and document IDs.
         const endpoint = label.replace(
             /(documents\/)[0-9a-f-]{36}(?=\/|$)/,
-            "$1<id>",
+            "$1<id>"
         );
-        if (options.method !== "PUT" || typeof options.body !== "string")
+        if (options.method !== "PUT" || typeof options.body !== "string") {
             return phase + " " + endpoint;
+        }
         const { path, parentVersionId, content } = JSON.parse(
-            options.body,
+            options.body
         ) as PutDocument;
         const digest = createHash("sha256")
             .update(JSON.stringify([path, parentVersionId, content]))
@@ -187,32 +200,39 @@ const transport: typeof fetch = async (url, options = {}) => {
     const signal = AbortSignal.any(
         options.signal
             ? [options.signal, connection.signal]
-            : [connection.signal],
+            : [connection.signal]
     );
     const before = await point(
         "before " + label,
         () => observed("before"),
         undefined,
-        put?.requestId,
+        put?.requestId
     );
-    if (!online) throw Error("partition");
-    if (latency) await transit("http-out", signal);
+    if (!online) {
+        throw Error("partition");
+    }
+    if (latency) {
+        await transit("http-out", signal);
+    }
     const reply = (effect: Extract<Fault, { status: number }>) =>
         new Response(effect.body || null, {
             status: effect.status,
-            headers: effect.headers,
+            headers: effect.headers
         });
     async function receive(response: Response) {
-        if (latency) await transit("http-in", signal);
+        if (latency) {
+            await transit("http-in", signal);
+        }
         signal.throwIfAborted();
         return response;
     }
-    if (typeof before === "object" && "status" in before)
+    if (typeof before === "object" && "status" in before) {
         return receive(reply(before));
+    }
     const request = () =>
         fetch(url, {
             ...options,
-            signal,
+            signal
         });
 
     let replyType: string | undefined;
@@ -225,16 +245,19 @@ const transport: typeof fetch = async (url, options = {}) => {
             const ack: DocumentUpdateResponse | undefined = res.ok
                 ? await res.clone().json()
                 : undefined;
-            if (!duplicate) replyType = ack?.type;
-            if (ack && ack.type !== "Conflict")
+            if (!duplicate) {
+                replyType = ack?.type;
+            }
+            if (ack && ack.type !== "Conflict") {
                 send({ documentId, request: put, ack });
-            else
+            } else {
                 send({
                     documentId,
                     request: put,
                     status: res.status,
-                    conflictHead: ack?.headEventId,
+                    conflictHead: ack?.headEventId
                 });
+            }
         }
         return res;
     }
@@ -246,17 +269,21 @@ const transport: typeof fetch = async (url, options = {}) => {
         (tag) => {
             delivered = tag;
         },
-        put?.requestId,
+        put?.requestId
     );
     let res: Response;
     try {
-        if (typeof delivery === "object" && "status" in delivery)
+        if (typeof delivery === "object" && "status" in delivery) {
             return receive(reply(delivery));
+        }
         res = await observeRequest();
-        if (before === "duplicate")
+        if (before === "duplicate") {
             await (await observeRequest(true)).arrayBuffer();
+        }
     } finally {
-        if (delivered) send({ delivered });
+        if (delivered) {
+            send({ delivered });
+        }
     }
     const aborted = () => {
         point("abort " + label);
@@ -271,10 +298,10 @@ const transport: typeof fetch = async (url, options = {}) => {
                 res.status +
                 (replyType ? " " + replyType : ""),
             undefined,
-            put?.requestId,
+            put?.requestId
         );
         return await receive(
-            typeof after === "object" && "status" in after ? reply(after) : res,
+            typeof after === "object" && "status" in after ? reply(after) : res
         );
     } finally {
         signal.removeEventListener("abort", aborted);
@@ -285,12 +312,16 @@ class Socket extends WebSocket {
     private readonly outgoing = new OrderedDelivery();
     private readonly incoming = new OrderedDelivery();
     constructor(...args: ConstructorParameters<typeof WebSocket>) {
-        if (!online) throw Error("partition");
+        if (!online) {
+            throw Error("partition");
+        }
         point("before ws connect");
         super(...args);
         socket = this;
         this.addEventListener("message", (event) => {
-            if (!this.onmessage) return;
+            if (!this.onmessage) {
+                return;
+            }
             const label = "before ws receive " + JSON.parse(event.data).type;
             if (latency) {
                 event.stopImmediatePropagation();
@@ -300,10 +331,13 @@ class Socket extends WebSocket {
                         if (
                             this.readyState !== WebSocket.OPEN ||
                             effect === "drop"
-                        )
+                        ) {
                             return;
+                        }
                         this.onmessage?.(event);
-                        if (effect === "duplicate") this.onmessage?.(event);
+                        if (effect === "duplicate") {
+                            this.onmessage?.(event);
+                        }
                     })
                     .catch(reportDeliveryFailure);
                 return;
@@ -313,8 +347,12 @@ class Socket extends WebSocket {
                 event.stopImmediatePropagation();
                 void effect.then(() => this.onmessage?.(event));
             }
-            if (effect === "drop") event.stopImmediatePropagation();
-            if (effect === "duplicate") this.onmessage?.(event);
+            if (effect === "drop") {
+                event.stopImmediatePropagation();
+            }
+            if (effect === "duplicate") {
+                this.onmessage?.(event);
+            }
         });
     }
     send(data: Parameters<WebSocket["send"]>[0]) {
@@ -324,22 +362,34 @@ class Socket extends WebSocket {
             void this.outgoing
                 .enqueue(transit("ws-out"), async () => {
                     const action = await effect;
-                    if (this.readyState !== WebSocket.OPEN || action === "drop")
+                    if (
+                        this.readyState !== WebSocket.OPEN ||
+                        action === "drop"
+                    ) {
                         return;
+                    }
                     super.send(data);
-                    if (action === "duplicate") super.send(data);
+                    if (action === "duplicate") {
+                        super.send(data);
+                    }
                 })
                 .catch(reportDeliveryFailure);
             return;
         }
         if (effect instanceof Promise) {
             void effect.then(() => {
-                if (this.readyState === WebSocket.OPEN) super.send(data);
+                if (this.readyState === WebSocket.OPEN) {
+                    super.send(data);
+                }
             });
             return;
         }
-        if (effect !== "drop") super.send(data);
-        if (effect === "duplicate") super.send(data);
+        if (effect !== "drop") {
+            super.send(data);
+        }
+        if (effect === "duplicate") {
+            super.send(data);
+        }
     }
 }
 function arm(
@@ -347,25 +397,28 @@ function arm(
     pattern: string,
     effect: Fault,
     nth: number,
-    scheduled = false,
+    scheduled = false
 ) {
     const escape = (s: string) => s.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
     rules.push({
         tag,
         matcher: new RegExp(
             "^" + pattern.split("*").map(escape).join(".*") + "$",
-            "su",
+            "su"
         ),
         effect,
         nth,
-        scheduled,
+        scheduled
     });
 }
 
 async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
     const [op, a, b] = cmd;
-    if (["idle", "notify", "settings", "reset", "cursor", "close"].includes(op))
+    if (
+        ["idle", "notify", "settings", "reset", "cursor", "close"].includes(op)
+    ) {
         await startup;
+    }
     switch (op) {
         case "arm": {
             const [, tag, pattern, effect, nth] = cmd;
@@ -381,11 +434,13 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
         case "freeze":
             assert(
                 !startup && !clock,
-                "freeze the clock before starting the actor",
+                "freeze the clock before starting the actor"
             );
             clock = new LogicalClock((label) => {
                 const effect = point(label);
-                if (effect instanceof Promise) return effect;
+                if (effect instanceof Promise) {
+                    return effect;
+                }
             });
             break;
         case "tick":
@@ -396,36 +451,39 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             const [, root, metadata, base, token] = cmd;
             assert(!startup);
             validToken = token;
-            if (cmd[5] === "wan")
+            if (cmd[5] === "wan") {
                 latency = new Latency(identitySeed ?? "standalone");
+            }
             let writing: string | undefined;
             const disk = new NodeFileSystemOperations(root, {
                 checkpoint(label) {
-                    if (label.startsWith("native:staging:"))
+                    if (label.startsWith("native:staging:")) {
                         writing = label.slice("native:staging:".length);
+                    }
                     point(label);
                 },
                 write(fd, data) {
                     const label = "native:partial:" + writing;
-                    if (!rules.some((rule) => rule.matcher.test(label)))
+                    if (!rules.some((rule) => rule.matcher.test(label))) {
                         return writeFileSync(fd, data);
+                    }
                     const raw =
                         typeof data === "string"
                             ? Buffer.from(data)
                             : Buffer.from(
                                   data.buffer,
                                   data.byteOffset,
-                                  data.byteLength,
+                                  data.byteLength
                               );
                     assert(
                         raw.length >= 2,
-                        "partial write requires at least two bytes",
+                        "partial write requires at least two bytes"
                     );
                     const cut = Math.floor(raw.length / 2);
                     writeFileSync(fd, raw.subarray(0, cut));
                     point(label);
                     writeFileSync(fd, raw.subarray(cut));
-                },
+                }
             });
             const persistence = new ClientPersistence(metadata);
             startup = (async () => {
@@ -443,8 +501,8 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                             isSyncEnabled: true,
                             networkRetryIntervalMs: 120,
                             webSocketRetryIntervalMs: 120,
-                            ...data?.settings,
-                        },
+                            ...data?.settings
+                        }
                     };
                 };
                 client = await SyncClient.create({
@@ -452,7 +510,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     persistence: instrument(persistence, "metadata"),
                     fetch: transport,
                     webSocket: Socket,
-                    clock,
+                    clock
                 });
                 client.start().catch(reportStartupFailure);
             })();
@@ -470,14 +528,16 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     await point("before watcher notify " + a);
                     await activeClient().syncLocallyUpdatedFile({
                         relativePath: a,
-                        oldPath: b,
+                        oldPath: b
                     });
                 };
                 if (latency) {
                     void watcher
                         .enqueue(transit("watcher"), notify)
                         .catch(reportDeliveryFailure);
-                } else await notify();
+                } else {
+                    await notify();
+                }
             }
             break;
         case "settings": {
@@ -488,8 +548,8 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     token:
                         credential === "valid"
                             ? validToken
-                            : "invalid-fuzz-credential",
-                }),
+                            : "invalid-fuzz-credential"
+                })
             });
             break;
         }
@@ -502,7 +562,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
         case "message":
             assert(socket?.onmessage);
             socket.dispatchEvent(
-                new MessageEvent("message", { data: JSON.stringify(a) }),
+                new MessageEvent("message", { data: JSON.stringify(a) })
             );
             break;
         case "network":
@@ -510,8 +570,9 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             if (!online) {
                 connection.abort();
                 socket?.close();
-            } else if (connection.signal.aborted)
+            } else if (connection.signal.aborted) {
                 connection = new AbortController();
+            }
             break;
         case "close":
             await watcher.drained;
@@ -528,8 +589,8 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             if (current.readyState !== WebSocket.CLOSED) {
                 const closed = new Promise<void>((done) =>
                     current.addEventListener("close", () => done(), {
-                        once: true,
-                    }),
+                        once: true
+                    })
                 );
                 current.close();
                 await closed;
@@ -554,5 +615,5 @@ process.on(
         } catch (e) {
             send({ id, error: errorOf(e).stack ?? String(e) });
         }
-    },
+    }
 );

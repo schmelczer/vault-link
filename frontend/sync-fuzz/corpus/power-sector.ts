@@ -8,6 +8,6 @@ export default {
         (step): Step =>
             step[0] === "arm"
                 ? ["arm", "server", "dirty", "after wal sector", "hold"]
-                : step,
-    ),
+                : step
+    )
 } satisfies Scenario;

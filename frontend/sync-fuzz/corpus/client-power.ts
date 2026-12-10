@@ -17,6 +17,6 @@ export default {
         ["disk", "A", { "durable.md": "on the device" }],
         ["start", "A"],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

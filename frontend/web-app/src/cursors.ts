@@ -44,8 +44,9 @@ function decorationsFor(
     const label =
         userName + " · " + (device ? device[2] + " " + device[1] : deviceId);
     let hash = 0;
-    for (const ch of deviceId)
+    for (const ch of deviceId) {
         hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
+    }
     const color = `hsl(${(hash >>> 0) % 360} 62% 36%)`;
     const caret = new RemoteCaret(label, color);
     const ranges: Range<Decoration>[] = [];
@@ -80,19 +81,24 @@ export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
             );
         }
         for (const effect of tr.effects) {
-            if (!effect.is(setRemoteCursors)) continue;
+            if (!effect.is(setRemoteCursors)) {
+                continue;
+            }
             const next = new Map<string, DecorationSet>();
             for (const client of effect.value.clients) {
                 const doc = client.documentsWithCursors.find(
-                    (doc) => doc.relativePath === effect.value.path
+                    (candidate) => candidate.relativePath === effect.value.path
                 );
-                if ((doc?.cursors.length) == null) continue;
+                if (!doc || doc.cursors.length === 0) {
+                    continue;
+                }
                 // While versions diverge, retain the positions mapped through local edits.
                 const mapped = previous.get(client.deviceId);
                 next.set(
                     client.deviceId,
                     (client.isOutdated || effect.value.localEdits) &&
-                        ((mapped?.size) != null)
+                        mapped &&
+                        mapped.size > 0
                         ? mapped
                         : decorationsFor(client, doc.cursors, tr.newDoc.length)
                 );

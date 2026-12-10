@@ -2,7 +2,7 @@ import {
     eventId,
     type Ledger,
     type AcceptedWrite,
-    type RejectedWrite,
+    type RejectedWrite
 } from "./types.ts";
 import type { Sandbox } from "./server.ts";
 import type { DocumentVersionWithoutContent } from "../../frontend/sync-client/src/services/types/DocumentVersionWithoutContent.ts";
@@ -15,14 +15,16 @@ import { readdir, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
 
 export function bytes(value: unknown) {
-    if (typeof value === "string") return Buffer.from(value);
+    if (typeof value === "string") {
+        return Buffer.from(value);
+    }
     assert(
         value !== null &&
             typeof value === "object" &&
             "base64" in value &&
             typeof value.base64 === "string" &&
             Object.keys(value).length === 1,
-        "expected text or {base64}",
+        "expected text or {base64}"
     );
     const data = Buffer.from(value.base64, "base64");
     assert.equal(data.toString("base64"), value.base64, "noncanonical base64");
@@ -35,9 +37,9 @@ export function safePath(path: unknown) {
             path
                 .split("/")
                 .every(
-                    (s) => s && s !== "." && s !== ".." && !/[\\\0]/.test(s),
+                    (s) => s && s !== "." && s !== ".." && !/[\\\0]/.test(s)
                 ),
-        "invalid vault-relative path",
+        "invalid vault-relative path"
     );
     return path;
 }
@@ -45,17 +47,17 @@ export function safePath(path: unknown) {
 export function replaceOnce(
     data: Buffer | undefined,
     from: string,
-    to: string,
+    to: string
 ) {
     assert(typeof from === "string" && from.length && typeof to === "string");
     assert(data, "missing file for edit");
     const text = new TextDecoder("utf8", {
         fatal: true,
-        ignoreBOM: true,
+        ignoreBOM: true
     }).decode(data);
     assert(
         text.includes(from) && text.indexOf(from) === text.lastIndexOf(from),
-        "edit requires a unique source substring: " + from,
+        "edit requires a unique source substring: " + from
     );
     return Buffer.from(text.replace(from, () => to));
 }
@@ -77,7 +79,7 @@ export class Tree {
         assert.deepEqual(
             [...other.dirs].sort(),
             [...this.dirs].sort(),
-            where + ": directories",
+            where + ": directories"
         );
         this.compareFiles(other, where);
     }
@@ -85,13 +87,13 @@ export class Tree {
         assert.deepEqual(
             [...other.files.keys()].sort(),
             [...this.files.keys()].sort(),
-            where + ": file inventory",
+            where + ": file inventory"
         );
         for (const [path, expected] of this.files) {
             assert.deepEqual(
                 other.files.get(path),
                 expected,
-                where + ": bytes of " + path,
+                where + ": bytes of " + path
             );
         }
     }
@@ -101,15 +103,16 @@ export async function readDisk(root: string) {
     const tree = new Tree();
     async function visit(dir: string) {
         for (const e of await readdir(join(root, dir), {
-            withFileTypes: true,
+            withFileTypes: true
         })) {
             // A killed atomic replacement can leave a private same-directory staging file.
             if (
                 /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu.test(
-                    e.name,
+                    e.name
                 )
-            )
+            ) {
                 continue;
+            }
             const path = posix.join(dir, e.name);
             if (e.isDirectory()) {
                 tree.mkdir(path);
@@ -135,11 +138,14 @@ class Namespace {
 
     remove(id: string) {
         const old = this.paths.get(id);
-        if (!old) return;
+        if (!old) {
+            return;
+        }
         for (const prefix of this.components(old)) {
             const key = this.key(prefix);
-            if (--this.prefixes.get(key)!.count === 0)
+            if (--this.prefixes.get(key)!.count === 0) {
                 this.prefixes.delete(key);
+            }
         }
         this.paths.delete(id);
     }
@@ -166,10 +172,12 @@ class Namespace {
             if (existing) {
                 assert(
                     !file && !existing.file && existing.spelling === prefix,
-                    "conflicting live path at commit: " + path,
+                    "conflicting live path at commit: " + path
                 );
                 existing.count++;
-            } else this.prefixes.set(key, { spelling: prefix, count: 1, file });
+            } else {
+                this.prefixes.set(key, { spelling: prefix, count: 1, file });
+            }
         }
         this.paths.set(id, path);
     }
@@ -180,7 +188,7 @@ class Namespace {
 // if an unrelated writer's receipt was lost.
 function checkNamespaceHistory(
     writes: AcceptedWrite[],
-    snapshots: VaultSnapshot[],
+    snapshots: VaultSnapshot[]
 ) {
     const events = new Map<
         number,
@@ -190,29 +198,34 @@ function checkNamespaceHistory(
         version: number,
         id: string,
         path: string | null,
-        until: number,
+        until: number
     ) {
         const old = events.get(version);
         if (old) {
             assert(
                 old.id === id && old.path === path,
-                "inconsistent path or owner at version " + version,
+                "inconsistent path or owner at version " + version
             );
             old.until = Math.max(old.until, until);
-        } else events.set(version, { id, path, until });
+        } else {
+            events.set(version, { id, path, until });
+        }
     }
-    for (const w of writes)
+    for (const w of writes) {
         add(eventId(w), w.documentId, w.request.path, eventId(w));
-    for (const snapshot of snapshots)
-        for (const doc of snapshot.documents)
+    }
+    for (const snapshot of snapshots) {
+        for (const doc of snapshot.documents) {
             add(doc.version, doc.documentId, doc.path, snapshot.headEventId);
+        }
+    }
     for (const w of writes) {
         const prior = events.get(w.request.parentVersionId ?? 0);
         if (prior) {
             assert.equal(
                 prior.id,
                 w.documentId,
-                "CAS parent belongs to another document",
+                "CAS parent belongs to another document"
             );
             prior.until = Math.max(prior.until, eventId(w) - 1);
         }
@@ -222,15 +235,18 @@ function checkNamespaceHistory(
     const knownUntil = new Map<string, number>();
     let previous = 0;
     for (const [version, event] of [...events].sort(([a], [b]) => a - b)) {
-        if (version > previous + 1)
+        if (version > previous + 1) {
             for (const [id, until] of knownUntil) {
-                if (until >= version - 1) continue;
+                if (until >= version - 1) {
+                    continue;
+                }
                 namespace.remove(id);
                 knownUntil.delete(id);
             }
+        }
         assert(
             (knownUntil.get(event.id) ?? 0) < version,
-            "document changed inside a confirmed ownership interval",
+            "document changed inside a confirmed ownership interval"
         );
         if (event.path === null) {
             namespace.remove(event.id);
@@ -245,35 +261,36 @@ function checkNamespaceHistory(
 
 export function recordPutReply(
     ledger: Ledger,
-    reply: AcceptedWrite | RejectedWrite,
+    reply: AcceptedWrite | RejectedWrite
 ) {
     const id = reply.request.requestId;
     const previous = ledger.acks.get(id);
     if ("ack" in reply) {
-        if (previous)
+        if (previous) {
             assert.deepEqual(
                 reply,
                 previous,
-                "same request produced different acceptance",
+                "same request produced different acceptance"
             );
+        }
         ledger.acks.set(id, reply);
     } else if (previous) {
         assert.deepEqual(
             reply.request,
             previous.request,
-            "retry changed its payload",
+            "retry changed its payload"
         );
         assert.equal(
             reply.documentId,
             previous.documentId,
-            "retry changed its document",
+            "retry changed its document"
         );
         assert(
             previous.ack.type === "Accepted" &&
                 previous.request.content === undefined &&
                 reply.conflictHead !== undefined &&
                 reply.conflictHead > eventId(previous),
-            "retry lost its acknowledgement: " + id,
+            "retry lost its acknowledgement: " + id
         );
         (ledger.renameConflicts ??= []).push({ id, head: reply.conflictHead });
     }
@@ -282,12 +299,14 @@ export function recordPutReply(
 export function checkIdentities(
     prior: Map<string, string>,
     documents: VaultDocument[],
-    recoveryPaths: Map<string, Set<string>>,
+    recoveryPaths: Map<string, Set<string>>
 ) {
     const byId = new Map(documents.map((doc) => [doc.documentId, doc.path]));
     for (const { path, documentId } of documents) {
         const old = prior.get(path);
-        if (!old || old === documentId) continue;
+        if (!old || old === documentId) {
+            continue;
+        }
         const movedTo = byId.get(old);
         // Recovery may park the original identity at a newly allocated sibling.
         // Once both names have settled, both bindings are stable again.
@@ -295,10 +314,12 @@ export function checkIdentities(
             movedTo &&
                 !prior.has(movedTo) &&
                 recoveryPaths.get(path)?.has(movedTo),
-            "document identity changed at " + path,
+            "document identity changed at " + path
         );
     }
-    for (const { path, documentId } of documents) prior.set(path, documentId);
+    for (const { path, documentId } of documents) {
+        prior.set(path, documentId);
+    }
 }
 
 type DurableSync = NonNullable<StoredClient["sync"]>;
@@ -307,10 +328,12 @@ export function checkRecoveryMetadata(
     server: Tree,
     disk: Tree,
     protectedPath: (path: string) => boolean,
-    where: string,
+    where: string
 ) {
     for (const [id, remote] of Object.entries(sync.remoteDocs)) {
-        if (protectedPath(remote.path)) continue;
+        if (protectedPath(remote.path)) {
+            continue;
+        }
         const doc = sync.docs[id];
         assert(doc, where + ": missing recovery document " + id);
         const hash = createHash("sha256")
@@ -323,16 +346,18 @@ export function checkRecoveryMetadata(
         assert.deepEqual(
             doc.baseContent,
             { version: remote.contentVersion, hash },
-            label,
+            label
         );
         assert.equal(doc.observedHash, hash, label);
         assert.equal(doc.pendingMerge, undefined, label);
     }
     for (const [id, doc] of Object.entries(sync.docs)) {
-        if (Object.hasOwn(sync.remoteDocs, id)) continue;
+        if (Object.hasOwn(sync.remoteDocs, id)) {
+            continue;
+        }
         assert(
             doc.path && disk.files.has(doc.path) && protectedPath(doc.path),
-            where + ": stale recovery document " + id,
+            where + ": stale recovery document " + id
         );
     }
 }
@@ -348,19 +373,20 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         Number.isSafeInteger(head) &&
             head >= 0 &&
             typeof stateTag === "string" &&
-            stateTag.length,
+            stateTag.length
     );
     if (ledger.snapshot) {
         assert(
             head >= ledger.snapshot.headEventId,
-            "previously observed head rolled back",
+            "previously observed head rolled back"
         );
-        if (head === ledger.snapshot.headEventId)
+        if (head === ledger.snapshot.headEventId) {
             assert.deepEqual(
                 snapshot,
                 ledger.snapshot,
-                "previously observed snapshot changed",
+                "previously observed snapshot changed"
             );
+        }
     }
 
     const immutable = new Map<string, Buffer>();
@@ -379,7 +405,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
     for (const doc of documents) {
         assert(
             !live.has(doc.documentId),
-            "duplicate document " + doc.documentId,
+            "duplicate document " + doc.documentId
         );
         assert(!tree.files.has(doc.path), "duplicate path " + doc.path);
         assert(
@@ -389,7 +415,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
                 doc.contentVersion > 0 &&
                 doc.contentVersion <= doc.version &&
                 doc.version <= head,
-            "invalid snapshot document version",
+            "invalid snapshot document version"
         );
         const data = await content(doc.documentId, doc.contentVersion);
         assert.equal(data.length, doc.contentSize, "snapshot content size");
@@ -403,7 +429,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
     // final live document are known. Across a gap the public content history
     // still supplies the immutable diff base, even when the parent was a rename.
     const writes = [...ledger.acks.values()].sort(
-        (a, b) => eventId(a) - eventId(b),
+        (a, b) => eventId(a) - eventId(b)
     );
     const latest = new Map<string, VaultDocument | null>();
     const observedVersions = new Set<number>();
@@ -414,30 +440,32 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         const version = eventId(write);
         assert(
             Number.isSafeInteger(version) && version > previous,
-            "duplicate or invalid acknowledged version",
+            "duplicate or invalid acknowledged version"
         );
         assert(version <= head, "acknowledged request missing");
         if (version > previous + 1) {
             lastGap = version - 1;
         }
         previous = version;
-        if (version === head)
+        if (version === head) {
             assert.equal(ack.stateTag, stateTag, "acknowledged state tag");
+        }
         const prior = latest.get(documentId);
         const parent = request.parentVersionId;
         assert(prior !== null, "deleted identity reused");
         assert(
             parent === null || (parent > 0 && parent < version),
-            "invalid CAS parent",
+            "invalid CAS parent"
         );
-        if (parent !== (prior?.version ?? null))
+        if (parent !== (prior?.version ?? null)) {
             assert(
                 parent !== null &&
                     parent > (prior?.version ?? 0) &&
                     parent <= lastGap &&
                     !observedVersions.has(parent),
-                "accepted against the wrong parent",
+                "accepted against the wrong parent"
             );
+        }
         observedVersions.add(version);
 
         if (ack.type === "Deleted") {
@@ -445,7 +473,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
             assert(
                 parent !== null &&
                     request.path === null &&
-                    request.content === undefined,
+                    request.content === undefined
             );
             latest.set(documentId, null);
             continue;
@@ -455,13 +483,14 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         assert.equal(doc.path, request.path, "acknowledged path");
         const data = await content(documentId, doc.contentVersion);
         assert.equal(data.length, doc.contentSize);
-        if (request.content)
+        if (request.content) {
             assert.equal(doc.contentVersion, version, "content write version");
+        }
         if (request.content?.type === "Snapshot") {
             assert.deepEqual(
                 data,
                 bytes({ base64: request.content.value }),
-                "immutable acknowledged bytes",
+                "immutable acknowledged bytes"
             );
         } else {
             assert(parent !== null, "diff or rename without a parent");
@@ -469,86 +498,101 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
             if (prior?.version !== parent) {
                 const history: DocumentVersionWithoutContent[] = await (
                     await server.get(
-                        `/documents/${documentId}/history?before=${version}&page_size=1`,
+                        `/documents/${documentId}/history?before=${version}&page_size=1`
                     )
                 ).json();
                 const row = history[0];
                 assert(
                     row?.documentId === documentId &&
                         row.vaultUpdateId <= parent,
-                    "missing parent content",
+                    "missing parent content"
                 );
                 base = row.vaultUpdateId;
             }
             assert(base !== undefined);
-            if (request.content)
+            if (request.content) {
                 assert.deepEqual(
                     data,
                     applyDiff(
                         await content(documentId, base),
-                        request.content.value,
+                        request.content.value
                     ),
-                    "immutable acknowledged bytes",
+                    "immutable acknowledged bytes"
                 );
-            else
+            } else {
                 assert.equal(
                     doc.contentVersion,
                     base,
-                    "rename changed content version",
+                    "rename changed content version"
                 );
+            }
         }
         latest.set(documentId, doc);
     }
-    if (head > previous) lastGap = head;
+    if (head > previous) {
+        lastGap = head;
+    }
     for (const [id, doc] of latest) {
         const actual = live.get(id);
-        if (!doc) assert(!actual, "acknowledged deletion still live");
-        else if (
+        if (!doc) {
+            assert(!actual, "acknowledged deletion still live");
+        } else if (
             doc.version >= lastGap ||
             (actual && actual.version <= doc.version)
-        )
+        ) {
             assert.deepEqual(
                 actual,
                 doc,
-                "acknowledged document differs from snapshot",
+                "acknowledged document differs from snapshot"
             );
+        }
     }
-    if (lastGap === 0)
-        for (const id of live.keys())
+    if (lastGap === 0) {
+        for (const id of live.keys()) {
             assert(latest.has(id), "document without a committed write");
+        }
+    }
 
     checkNamespaceHistory(
         writes,
-        ledger.snapshot ? [ledger.snapshot, snapshot] : [snapshot],
+        ledger.snapshot ? [ledger.snapshot, snapshot] : [snapshot]
     );
     for (const conflict of ledger.renameConflicts ?? []) {
         assert(conflict.head <= head, "rename conflict reported a future head");
         const rename = ledger.acks.get(conflict.id)!;
         const version = eventId(rename);
         const subsequent = writes.filter(
-            (w) => eventId(w) > version && eventId(w) <= conflict.head,
+            (w) => eventId(w) > version && eventId(w) <= conflict.head
         );
         // A gap may contain a superseding change. In a fully observed interval
         // another document advancing the head cannot supersede this rename.
-        if (subsequent.length === conflict.head - version)
+        if (subsequent.length === conflict.head - version) {
             assert(
                 subsequent.some((w) => w.documentId === rename.documentId),
-                "unsuperseded rename lost its receipt",
+                "unsuperseded rename lost its receipt"
             );
+        }
         const current = live.get(rename.documentId);
         assert(
             !current || current.version > version,
-            "unsuperseded rename lost its receipt",
+            "unsuperseded rename lost its receipt"
         );
     }
 
     const remoteDocs = Object.fromEntries(
         documents.map(
-            ({ documentId, path, version, contentVersion, contentSize, userId }) => [
+            ({
                 documentId,
-                { path, version, contentVersion, contentSize, userId },
-            ],
-        ),
+                path,
+                version,
+                contentVersion,
+                contentSize,
+                userId
+            }) => [
+                documentId,
+                { path, version, contentVersion, contentSize, userId }
+            ]
+        )
     );
     return { tree, head, snapshot, remoteDocs };
 }
@@ -556,21 +600,21 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
 // Wire diff counts are Unicode scalar values. An omitted suffix is discarded.
 export function applyDiff(parent: Buffer, operations: (string | number)[]) {
     const original = Array.from(
-        new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(
-            parent,
-        ),
+        new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(parent)
     );
     const pieces = [];
     let offset = 0;
     for (const op of operations) {
-        if (typeof op === "string") pieces.push(op);
-        else {
+        if (typeof op === "string") {
+            pieces.push(op);
+        } else {
             assert(
                 Number.isSafeInteger(op) &&
-                    offset + Math.abs(op) <= original.length,
+                    offset + Math.abs(op) <= original.length
             );
-            if (op > 0)
+            if (op > 0) {
                 pieces.push(original.slice(offset, offset + op).join(""));
+            }
             offset += Math.abs(op);
         }
     }

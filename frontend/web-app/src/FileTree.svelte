@@ -36,10 +36,15 @@
     // Vault folders include the parents of every file, as well as empty folders.
     let children = $derived.by(() => {
         const byParent = new Map<string, Item[]>([["", []]]);
-        for (const path of folders) byParent.set(path, []);
-        for (const path of folders) byParent.get(folderOf(path))!.push({ path });
-        for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path)))
+        for (const path of folders) {
+            byParent.set(path, []);
+        }
+        for (const path of folders) {
+            byParent.get(folderOf(path))!.push({ path });
+        }
+        for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
             byParent.get(folderOf(file.path))!.push(file);
+        }
         return byParent;
     });
     let rows = $derived.by(() => {
@@ -47,7 +52,9 @@
         function visit(items: Item[], level: number) {
             for (const [index, item] of items.entries()) {
                 result.push({ item, level, position: index + 1, siblings: items.length });
-                if (!item.id && expanded.has(item.path)) visit(children.get(item.path)!, level + 1);
+                if (!item.id && expanded.has(item.path)) {
+                    visit(children.get(item.path)!, level + 1);
+                }
             }
         }
         visit([root], 1);
@@ -61,22 +68,31 @@
         focusedPath = selectedPath;
         untrack(() => {
             expanded.add("");
-            for (const ancestor of ancestors) expanded.add(ancestor);
+            for (const ancestor of ancestors) {
+                expanded.add(ancestor);
+            }
         });
     });
     $effect(() => {
         const directories = children;
         untrack(() => {
-            for (const path of expanded) if (!directories.has(path)) expanded.delete(path);
+            for (const path of expanded) {
+                if (!directories.has(path)) {
+                    expanded.delete(path);
+                }
+            }
         });
     });
 
     function toggle(path: string) {
-        if (!expanded.delete(path)) expanded.add(path);
+        if (!expanded.delete(path)) {
+            expanded.add(path);
+        }
     }
     function activate(event: MouseEvent, item: Item) {
-        if (item.id) openFile(item.id);
-        else if (
+        if (item.id) {
+            openFile(item.id);
+        } else if (
             children.get(item.path)?.length &&
             ((event.target instanceof Element && event.target.closest(".disclosure")) ||
                 selectedPath === item.path)
@@ -88,7 +104,9 @@
         }
     }
     function keydown(event: KeyboardEvent, index: number) {
-        if (event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.altKey || event.ctrlKey || event.metaKey) {
+            return;
+        }
         const { item } = rows[index];
         let next = index;
         switch (event.key) {
@@ -106,19 +124,25 @@
                 break;
             case "ArrowRight":
                 if (children.get(item.path)?.length) {
-                    if (!expanded.has(item.path)) expanded.add(item.path);
-                    else next++;
+                    if (!expanded.has(item.path)) {
+                        expanded.add(item.path);
+                    } else {
+                        next++;
+                    }
                 }
                 break;
             case "ArrowLeft":
-                if (!children.get(item.path)?.length || !expanded.delete(item.path))
+                if (!children.get(item.path)?.length || !expanded.delete(item.path)) {
                     next = rows.findIndex(({ item: node }) => node.path === folderOf(item.path));
+                }
                 break;
             default:
                 return;
         }
         event.preventDefault();
-        if (next !== index) (tree.children[next] as HTMLButtonElement).focus();
+        if (next !== index) {
+            (tree.children[next] as HTMLButtonElement).focus();
+        }
     }
 </script>
 

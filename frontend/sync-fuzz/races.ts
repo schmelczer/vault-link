@@ -7,11 +7,15 @@ export function* interleavings<T>(lanes: T[][]): Generator<T[]> {
         return;
     }
     for (const [index, lane] of lanes.entries()) {
-        if (!lane.length) continue;
+        if (!lane.length) {
+            continue;
+        }
         const rest = lanes.map((other, i) =>
-            i === index ? other.slice(1) : other,
+            i === index ? other.slice(1) : other
         );
-        for (const tail of interleavings(rest)) yield [lane[0], ...tail];
+        for (const tail of interleavings(rest)) {
+            yield [lane[0], ...tail];
+        }
     }
 }
 
@@ -21,7 +25,7 @@ export function overlapPuts(
     first: string,
     second: string,
     commit: string,
-    replies: SchedulePoint[],
+    replies: SchedulePoint[]
 ): Step[] {
     return [
         ["arm", "server", commit, "before wal sync", "hold"],
@@ -30,7 +34,7 @@ export function overlapPuts(
         ["hit", commit],
         ["release", second],
         ["server-prepared", second],
-        ["release", commit],
+        ["release", commit]
     ];
 }
 
@@ -38,17 +42,19 @@ export function overlapPuts(
 // allocating all permutations in memory.
 export function* exploreSchedules(
     trace: Scenario,
-    start = 0,
+    start = 0
 ): Generator<Scenario> {
     const i = trace.steps.findIndex(
-        ([op], index) => index >= start && op === "schedule",
+        ([op], index) => index >= start && op === "schedule"
     );
     if (i < 0) {
         yield trace;
         return;
     }
     const window = trace.steps[i];
-    if (window[0] !== "schedule") throw Error("invalid schedule");
+    if (window[0] !== "schedule") {
+        throw Error("invalid schedule");
+    }
     const lanes = new Map<string, SchedulePoint[]>();
     for (const [name, pattern] of window[2]) {
         const lane = lanes.get(name) ?? [];

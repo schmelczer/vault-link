@@ -22,24 +22,25 @@ function restartTwice(first: string, recovery: string): Scenario {
             ["start", "Fresh"],
             ["settle"],
             ["events", 2],
-            ["quiet"],
-        ],
+            ["quiet"]
+        ]
     };
 }
 
 export function* recoveryCuts() {
     for (const phase of ["move-staged", "copied", "unlinked"]) {
         const first = "native:" + phase + ":old.md->new.md";
-        for (const boundary of ["before", "after"])
+        for (const boundary of ["before", "after"]) {
             yield restartTwice(
                 first,
-                boundary + " fs recoverableRename old.md",
+                boundary + " fs recoverableRename old.md"
             );
+        }
     }
 }
 
-// Cut an actual recovery after unlink, before metadata records completion.
+// Restart with the old name detached, then interrupt publication during recovery.
 export default restartTwice(
-    "native:copied:old.md->new.md",
     "native:unlinked:old.md->new.md",
+    "native:copied:old.md->new.md"
 );

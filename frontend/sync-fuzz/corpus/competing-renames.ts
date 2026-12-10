@@ -11,7 +11,7 @@ export function competingRenames(first: "A" | "B"): Scenario {
         ["freeze", "B"],
         ["start", "A"],
         ["start", "B"],
-        ["settle"],
+        ["settle"]
     ];
     // Pin both clients to the same server snapshot while the two users work.
     for (const actor of ["A", "B"]) {
@@ -20,7 +20,7 @@ export function competingRenames(first: "A" | "B"): Scenario {
             ["idle", actor],
             ["arm", actor, actor, "after http GET vault-snapshot *", "defer"],
             ["notify", actor, "shared.md"],
-            ["hit", actor],
+            ["hit", actor]
         );
     }
     steps.push(
@@ -34,7 +34,7 @@ export function competingRenames(first: "A" | "B"): Scenario {
             second,
             "shared.md",
             second + "-shared.md",
-            winningPath,
+            winningPath
         ],
         ["release", first],
         ["idle", first],
@@ -51,10 +51,10 @@ export function competingRenames(first: "A" | "B"): Scenario {
             {
                 [winningPath]: "same identity",
                 "moved-alpha.md": "alpha edited by B",
-                "moved-beta.md": "beta edited by A",
-            },
+                "moved-beta.md": "beta edited by A"
+            }
         ],
-        ["quiet"],
+        ["quiet"]
     );
 
     return { version: 1, steps };

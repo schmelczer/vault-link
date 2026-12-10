@@ -9,24 +9,40 @@ interface CompactDiff {
     lines: string[];
 }
 
-function byteDiff(before: Uint8Array, after: Uint8Array, label: string): CompactDiff {
+function byteDiff(
+    before: Uint8Array,
+    after: Uint8Array,
+    label: string
+): CompactDiff {
     const shared = Math.min(before.length, after.length);
     let start = 0;
-    while (start < shared && before[start] === after[start]) start++;
+    while (start < shared && before[start] === after[start]) {
+        start++;
+    }
     if (start === before.length && start === after.length) {
         return { note: "No content changes.", lines: [] };
     }
 
     let tail = 0;
-    while (tail < shared - start && before[before.length - 1 - tail] === after[after.length - 1 - tail]) {
+    while (
+        tail < shared - start &&
+        before[before.length - 1 - tail] === after[after.length - 1 - tail]
+    ) {
         tail++;
     }
     const lines: string[] = [];
-    for (const [sign, bytes] of [["-", before], ["+", after]] as const) {
+    for (const [sign, bytes] of [
+        ["-", before],
+        ["+", after]
+    ] as const) {
         const end = bytes.length - tail;
-        if (start === end) continue;
+        if (start === end) {
+            continue;
+        }
         const excerpt = bytes.subarray(start, Math.min(start + 24, end));
-        const hex = Array.from(excerpt, (byte) => byte.toString(16).padStart(2, "0")).join(" ");
+        const hex = Array.from(excerpt, (byte) =>
+            byte.toString(16).padStart(2, "0")
+        ).join(" ");
         lines.push(sign + hex + (excerpt.length < end - start ? " …" : ""));
     }
     return {
@@ -35,7 +51,10 @@ function byteDiff(before: Uint8Array, after: Uint8Array, label: string): Compact
     };
 }
 
-export function compactDiff(before: Uint8Array, after: Uint8Array): CompactDiff {
+export function compactDiff(
+    before: Uint8Array,
+    after: Uint8Array
+): CompactDiff {
     if (before.length + after.length <= maxPatchBytes) {
         const oldText = decodeNote(before);
         const newText = decodeNote(after);

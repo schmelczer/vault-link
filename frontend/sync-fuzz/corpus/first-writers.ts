@@ -10,13 +10,13 @@ export default {
             "parallel",
             [
                 ["start", "A"],
-                ["start", "B"],
-            ],
+                ["start", "B"]
+            ]
         ],
         ["settle"],
         ...raceSteps("create-create", "A", "B", "new.md", "first"),
         ["events", 2],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

@@ -31,18 +31,24 @@
     let token = $state(prefs?.token || "");
     let error = $state("");
     async function save(pause = false) {
-        if (!client || busy) return;
+        if (!client || busy) {
+            return;
+        }
         busy = true;
         error = "";
         try {
-            if (pause) await client.setSetting("isSyncEnabled", false);
-            else {
+            if (pause) {
+                await client.setSetting("isSyncEnabled", false);
+            } else {
                 const name = vaultName.trim();
-                if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(name))
+                if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(name)) {
                     throw new Error(
                         "Enter a vault name without path separators or control characters."
                     );
-                if (!token.trim()) throw new Error("Enter an access token.");
+                }
+                if (!token.trim()) {
+                    throw new Error("Enter an access token.");
+                }
                 await client.setSettings(
                     {
                         remoteUri: serverURL(endpoint),

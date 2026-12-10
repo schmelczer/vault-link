@@ -21,6 +21,6 @@ export default {
         ["hit", "delete"],
         ["delta", 1],
         ["start", "Fresh"],
-        ["quiet"],
-    ],
+        ["quiet"]
+    ]
 } satisfies Scenario;

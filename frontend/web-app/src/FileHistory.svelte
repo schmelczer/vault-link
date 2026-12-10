@@ -34,18 +34,28 @@
     async function loadPage(head: number, before?: number) {
         loading = true;
         error = "";
-        if (before === undefined) versions = [];
+        if (before === undefined) {
+            versions = [];
+        }
         try {
             const page = await client.getDocumentHistory(documentId, pageSize + 1, before);
-            if (contentVersion !== head) return;
+            if (contentVersion !== head) {
+                return;
+            }
             // The lookahead is also the predecessor of the last visible edit.
             nextVersion = page[pageSize];
             versions = [...versions, ...page.slice(0, pageSize)];
-            if (versions.length && versions[0].vaultUpdateId !== contentVersion) client.requestSync();
+            if (versions.length && versions[0].vaultUpdateId !== contentVersion) {
+                client.requestSync();
+            }
         } catch (e) {
-            if (contentVersion === head) error = e instanceof Error ? e.message : String(e);
+            if (contentVersion === head) {
+                error = e instanceof Error ? e.message : String(e);
+            }
         } finally {
-            if (contentVersion === head) loading = false;
+            if (contentVersion === head) {
+                loading = false;
+            }
         }
     }
     $effect(() => {
@@ -56,7 +66,9 @@
     }
 
     async function restore(version: DocumentVersionWithoutContent) {
-        if (busy || !readyToRestore) return;
+        if (busy || !readyToRestore) {
+            return;
+        }
         busy = true;
         restoreError = "";
         restored = undefined;

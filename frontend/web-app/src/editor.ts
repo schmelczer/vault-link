@@ -1,6 +1,7 @@
 import {
     autocompletion,
     completionKeymap,
+    type CompletionResult,
     type CompletionContext
 } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
@@ -65,7 +66,9 @@ const commands = [
 ];
 function slash(context: CompletionContext): CompletionResult | null {
     const m = context.matchBefore(/^\s*\/[\w ]*$/u);
-    if (!m) return null;
+    if (!m) {
+        return null;
+    }
     const from = m.from + m.text.indexOf("/");
     return {
         from,
@@ -93,7 +96,9 @@ class Checkbox extends WidgetType {
             "aria-label",
             this.checked ? "Mark task incomplete" : "Complete task"
         );
-        box.onmousedown = (event): void => { event.preventDefault(); };
+        box.onmousedown = (event): void => {
+            event.preventDefault();
+        };
         box.onchange = (): void => {
             const from = view.posAtDOM(box);
             view.dispatch({
@@ -172,109 +177,6 @@ const tasks = ViewPlugin.fromClass(
     { decorations: (value) => value.decorations }
 );
 
-export function createEditor(
-    parent: HTMLElement,
-    text: string,
-    change: (read: () => string) => void,
-    selectionChanged: (selection: EditorSelection) => void
-): EditorView {
-    return new EditorView({
-        parent,
-        state: EditorState.create({
-            doc: text,
-            extensions: [
-                lineEnding.of(EditorState.lineSeparator.of(separator(text))),
-                EditorView.contentAttributes.of({
-                    "aria-label": "Note body",
-                    spellcheck: "true",
-                    autocapitalize: "sentences"
-                }),
-                history(),
-                markdown({ base: markdownLanguage, addKeymap: false }),
-                Prec.high(
-                    keymap.of([
-                        {
-                            key: "Enter",
-                            run: insertNewlineContinueMarkupCommand({
-                                nonTightLists: false
-                            })
-                        },
-                        { key: "Backspace", run: deleteMarkupBackward }
-                    ])
-                ),
-                syntaxHighlighting(styles),
-                tasks,
-                remoteCursors,
-                EditorView.lineWrapping,
-                placeholder("Start writing, or type / for formatting…"),
-                search({ top: true }),
-                autocompletion({ override: [slash], icons: false }),
-                Prec.high(keymap.of(completionKeymap)),
-                keymap.of([
-                    {
-                        key: "Mod-b",
-                        run: (view): true => {
-                            format(view, "bold");
-                            return true;
-                        }
-                    },
-                    {
-                        key: "Mod-i",
-                        run: (view): true => {
-                            format(view, "italic");
-                            return true;
-                        }
-                    },
-                    ...defaultKeymap,
-                    ...historyKeymap,
-                    ...searchKeymap
-                ]),
-                EditorView.updateListener.of((update) => {
-                    if (
-                        update.docChanged &&
-                        !update.transactions.some((tr) =>
-                            tr.annotation(incoming) ?? false
-                        )
-                    ) {
-                        const {state} = update;
-                        change(() => state.sliceDoc());
-                    }
-                    if (update.selectionSet || update.docChanged) {
-                        selectionChanged(update.state.selection);
-                    }
-                })
-            ]
-        })
-    });
-}
-
-// Map the selection across incoming edits by leaving the shared prefix and suffix untouched.
-export function applyIncoming(view: EditorView, next: string): void {
-    const current = view.state.doc.toString();
-    const eol = separator(next);
-    const normalized = next.split(eol).join("\n");
-    if (current === normalized && view.state.lineBreak === eol) return;
-    let start = 0,
-        a = current.length,
-        b = normalized.length;
-    while (start < a && start < b && current[start] === normalized[start])
-        start++;
-    while (a > start && b > start && current[a - 1] === normalized[b - 1]) {
-        a--;
-        b--;
-    }
-    view.dispatch({
-        changes: {
-            from: start,
-            to: a,
-            insert: Text.of(normalized.slice(start, b).split("\n"))
-        },
-        effects: lineEnding.reconfigure(EditorState.lineSeparator.of(eol)),
-        annotations: [incoming.of(true), Transaction.addToHistory.of(false)]
-    });
-}
-
-export type Format = "bold" | "italic" | "heading" | "task" | "bullet";
 export function format(view: EditorView, command: Format): void {
     const { from, to } = view.state.selection.main;
     if (command === "bold" || command === "italic") {
@@ -335,3 +237,110 @@ export function format(view: EditorView, command: Format): void {
     }
     view.focus();
 }
+
+export function createEditor(
+    parent: HTMLElement,
+    text: string,
+    change: (read: () => string) => void,
+    selectionChanged: (selection: EditorSelection) => void
+): EditorView {
+    return new EditorView({
+        parent,
+        state: EditorState.create({
+            doc: text,
+            extensions: [
+                lineEnding.of(EditorState.lineSeparator.of(separator(text))),
+                EditorView.contentAttributes.of({
+                    "aria-label": "Note body",
+                    spellcheck: "true",
+                    autocapitalize: "sentences"
+                }),
+                history(),
+                markdown({ base: markdownLanguage, addKeymap: false }),
+                Prec.high(
+                    keymap.of([
+                        {
+                            key: "Enter",
+                            run: insertNewlineContinueMarkupCommand({
+                                nonTightLists: false
+                            })
+                        },
+                        { key: "Backspace", run: deleteMarkupBackward }
+                    ])
+                ),
+                syntaxHighlighting(styles),
+                tasks,
+                remoteCursors,
+                EditorView.lineWrapping,
+                placeholder("Start writing, or type / for formatting…"),
+                search({ top: true }),
+                autocompletion({ override: [slash], icons: false }),
+                Prec.high(keymap.of(completionKeymap)),
+                keymap.of([
+                    {
+                        key: "Mod-b",
+                        run: (view): true => {
+                            format(view, "bold");
+                            return true;
+                        }
+                    },
+                    {
+                        key: "Mod-i",
+                        run: (view): true => {
+                            format(view, "italic");
+                            return true;
+                        }
+                    },
+                    ...defaultKeymap,
+                    ...historyKeymap,
+                    ...searchKeymap
+                ]),
+                EditorView.updateListener.of((update) => {
+                    if (
+                        update.docChanged &&
+                        !update.transactions.some(
+                            (tr) => tr.annotation(incoming) ?? false
+                        )
+                    ) {
+                        const { state } = update;
+                        change(() => state.sliceDoc());
+                    }
+                    if (update.selectionSet || update.docChanged) {
+                        selectionChanged(update.state.selection);
+                    }
+                })
+            ]
+        })
+    });
+}
+
+// Map the selection across incoming edits by leaving the shared prefix and suffix untouched.
+export function applyIncoming(view: EditorView, next: string): void {
+    const current = view.state.doc.toString();
+    const eol = separator(next);
+    const normalized = next.split(eol).join("\n");
+    if (current === normalized && view.state.lineBreak === eol) {
+        return;
+    }
+    let start = 0,
+        a = current.length,
+        b = normalized.length;
+    while (start < a && start < b && current[start] === normalized[start]) {
+        start++;
+    }
+    while (a > start && b > start && current[a - 1] === normalized[b - 1]) {
+        a--;
+        b--;
+    }
+    view.dispatch({
+        changes: {
+            from: start,
+            to: a,
+            insert: Text.of(normalized.slice(start, b).split("\n"))
+        },
+        effects: lineEnding.reconfigure(EditorState.lineSeparator.of(eol)),
+        annotations: [incoming.of(true), Transaction.addToHistory.of(false)]
+    });
+}
+
+export type Format = "bold" | "italic" | "heading" | "task" | "bullet";
