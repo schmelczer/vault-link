@@ -1,6 +1,7 @@
 <script lang="ts">
     import type { DocumentVersionWithoutContent, SyncClient } from "sync-client";
     import { formatBytes } from "./files";
+    import VersionDiff from "./VersionDiff.svelte";
 
     let {
         client,
@@ -22,7 +23,8 @@
     const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
     let versions = $state.raw<DocumentVersionWithoutContent[]>([]);
     let loading = $state(true);
-    let hasMore = $state(false);
+    let nextVersion = $state.raw<DocumentVersionWithoutContent>();
+    let expanded = $state<number>();
     let error = $state("");
     let restoreError = $state("");
     let restored = $state<number>();
@@ -36,7 +38,8 @@
         try {
             const page = await client.getDocumentHistory(documentId, pageSize + 1, before);
             if (contentVersion !== head) return;
-            hasMore = page.length > pageSize;
+            // The lookahead is also the predecessor of the last visible edit.
+            nextVersion = page[pageSize];
             versions = [...versions, ...page.slice(0, pageSize)];
             if (versions.length && versions[0].vaultUpdateId !== contentVersion) client.requestSync();
         } catch (e) {
@@ -88,6 +91,12 @@
                     <strong>{version.userId}</strong>
                     <time datetime={version.updatedDate}>{dates.format(new Date(version.updatedDate))}</time>
                     <span>Version {version.vaultUpdateId} · {formatBytes(version.contentSize)}</span>
+                    <button
+                        class="text-btn changes"
+                        aria-expanded={expanded === version.vaultUpdateId}
+                        aria-label={`${expanded === version.vaultUpdateId ? "Hide" : "Show"} changes for version ${version.vaultUpdateId}`}
+                        onclick={() => (expanded = expanded === version.vaultUpdateId ? undefined : version.vaultUpdateId)}
+                    >{expanded === version.vaultUpdateId ? "Hide changes" : "Show changes"}</button>
                 </div>
                 {#if index === 0}
                     <span class="current">Latest</span>
@@ -99,6 +108,9 @@
                         onclick={() => restore(version)}
                     >{restoring === version.vaultUpdateId ? "Restoring…" : "Restore"}</button>
                 {/if}
+                {#if expanded === version.vaultUpdateId}
+                    <VersionDiff {client} {version} previous={versions[index + 1] ?? nextVersion} />
+                {/if}
             </li>
         {/each}
     </ol>
@@ -108,7 +120,7 @@
     <button class="secondary" onclick={loadMore}>Retry</button>
 {:else if loading}
     <p class="hint" role="status">Loading versions…</p>
-{:else if hasMore}
+{:else if nextVersion}
     <button class="secondary" onclick={loadMore}>Load older versions</button>
 {:else if !versions.length}
     <p>No synced versions yet.</p>
@@ -125,10 +137,10 @@
         padding: 0;
     }
     li {
-        display: flex;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
         align-items: center;
-        justify-content: space-between;
-        gap: 12px;
+        gap: 8px 12px;
         padding: 12px 0;
         border-top: 1px solid var(--line);
     }
@@ -140,4 +152,5 @@
     li strong { font-size: 14px; }
     li time, li span { color: var(--dim); font-size: 12px; }
     .current { font-weight: 600; }
+    .changes { justify-self: start; }
 </style>

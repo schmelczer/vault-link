@@ -386,12 +386,25 @@ test("file history follows a rename and restoring an older page appends an attri
     await until(async () => (await server.snapshot()).documents[0]?.path === "Renamed.md");
     await page.getByRole("button", { name: "File history" }).click();
     const versions = page.getByRole("list", { name: "File versions" }).getByRole("listitem");
+    const diff = page.getByLabel("Compact diff", { exact: true });
+    await versions.last().getByRole("button", { name: /Show changes/u }).click();
+    await diff.waitFor();
+    assert.match(await diff.textContent(), /-First draft␍\n-Second line/u);
+    assert.match(await diff.textContent(), /\+Edit 1\n/u);
     await page.getByRole("button", { name: "Load older versions" }).click();
     const restore = page.getByRole("button", { name: `Restore version ${oldest}`, exact: true });
     await restore.waitFor();
     assert.equal(await versions.count(), previous.length);
+    await versions.last().getByRole("button", { name: /Show changes/u }).click();
+    await page.getByText("File created", { exact: true }).waitFor();
+    await diff.waitFor();
+    assert.match(await diff.textContent(), /\+First draft␍\n\+Second line/u);
     await restore.click();
     await versions.first().getByText("Taylor", { exact: true }).waitFor();
+    await versions.first().getByRole("button", { name: /Show changes/u }).click();
+    await diff.waitFor();
+    assert.match(await diff.textContent(), /-Edit 20/u);
+    assert.match(await diff.textContent(), /\+First draft/u);
     await page.getByRole("button", { name: "Close dialog" }).click();
     await page.getByLabel("Note body").getByText("First draft", { exact: true }).waitFor();
     await page.getByText(/Last edited by Taylor/u).waitFor();
@@ -416,6 +429,12 @@ test("restoring binary content preserves the bytes and rejects a concurrent edit
     await page.getByRole("button", { name: "File history" }).click();
     const url = `${server.url}/vaults/default/documents/${id}`;
     const restore = page.getByRole("button", { name: `Restore version ${first}`, exact: true });
+    const contentUrl = `${url}/versions/${first}/content`;
+    await page.route(contentUrl, (route) => route.abort(), { times: 1 });
+    await page.getByRole("button", { name: /Show changes/u }).first().click();
+    await page.getByRole("button", { name: "Retry comparison" }).click();
+    await page.getByText(/Binary content · 5 B → 2 B/u).waitFor();
+    assert.match(await page.getByLabel("Compact diff").textContent(), /-00 ff 80 0d 0a\n\+01 02/u);
     await page.route(url, async (route) => {
         await server.publish(id, "Archive.bin", Buffer.from([3]));
         await route.continue();

@@ -18,7 +18,7 @@ function header({
     remoteDocs: _remote,
     inFlight: _receipts,
     ...fields
-}: State) {
+}: State): Omit<State, (typeof tables)[number]> {
     return fields;
 }
 
@@ -68,7 +68,7 @@ export class VaultState implements MetadataPersistenceProvider {
             if (lstatSync(file + suffix, { throwIfNoEntry: false }))
                 pinPath(file + suffix, false);
         }
-        const verify = () => {
+        const verify = (): void => {
             verifyRoot();
             verifyDirectory();
             verifyFile();

@@ -720,6 +720,7 @@
 </div>
 
 <dialog
+    class:history-dialog={modal === "history"}
     aria-labelledby="dialog-title"
     bind:this={dialog}
     oncancel={(e) => {

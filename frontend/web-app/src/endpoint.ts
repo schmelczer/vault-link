@@ -1,4 +1,4 @@
-export function serverURL(value: string) {
+export function serverURL(value: string): string {
     const uri = new URL(value.trim());
     if (
         uri.username ||

@@ -2,14 +2,14 @@ import { writable } from "svelte/store";
 
 export const offlineShell = writable<"pending" | "ready" | "failed">("pending");
 
-export async function installShell() {
+export async function installShell(): Promise<void> {
     try {
         const registration = await navigator.serviceWorker.register("./sw.js");
-        function observe() {
+        function observe(): void {
             if (registration.active) offlineShell.set("ready");
             const worker = registration.installing ?? registration.waiting;
             if (!worker) return;
-            const update = () => {
+            const update = (): void => {
                 if (worker.state === "activated" || registration.active)
                     offlineShell.set("ready");
                 else if (worker.state === "redundant")

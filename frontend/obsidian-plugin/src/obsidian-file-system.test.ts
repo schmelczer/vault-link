@@ -10,8 +10,8 @@ import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem
 import { ObsidianFileSystemOperations } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 
-const bytes = (text: string) => new TextEncoder().encode(text);
-const text = (content: Uint8Array) => new TextDecoder().decode(content);
+const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+const text = (content: Uint8Array): string => new TextDecoder().decode(content);
 
 test("Obsidian snapshots include unsaved editor text and restore merged selections", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-editor-"));
@@ -35,8 +35,8 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     let openPath = "note.md";
     const note = {
         editor,
-        save: async () => disk.write(openPath, { content: bytes(value) }),
-        rename: async (to: string) => {
+        save: async (): Promise<void> => disk.write(openPath, { content: bytes(value) }),
+        rename: async (to: string): Promise<void> => {
             await disk.rename(openPath, to);
             openPath = to;
             value += " while moving";
@@ -140,12 +140,12 @@ test("a remote edit stays pending until Obsidian saves, even after switching tab
     } as unknown as Editor;
     const note = {
         editor,
-        save: async () => {
+        save: async (): Promise<void> => {
             saving.resolve();
             await resume.promise;
             await disk.write("note.md", { content: bytes(value) });
         },
-        rename: async () => assert.fail("unexpected rename")
+        rename: async (): Promise<never> => assert.fail("unexpected rename")
     };
     const adapter = new ObsidianFileSystemOperations(disk, (file) =>
         open && file === "note.md" ? note : undefined
@@ -174,7 +174,7 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
     let loadedText = "a\r\nb";
     const end = { line: 1, ch: 1 };
     const note = {
-        get loadedText() {
+        get loadedText(): string {
             return loadedText;
         },
         editor: {
@@ -184,13 +184,13 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
             },
             listSelections: () => [{ anchor: end, head: end }],
             setSelections: (positions: EditorSelection[]) =>
-                assert.deepEqual(positions, [{ anchor: end, head: end }])
+                { assert.deepEqual(positions, [{ anchor: end, head: end }]); }
         } as unknown as Editor,
-        save: async () => {
+        save: async (): Promise<void> => {
             loadedText = value;
             await disk.write("note.md", { content: bytes(value) });
         },
-        rename: async () => assert.fail("unexpected rename")
+        rename: async (): Promise<never> => assert.fail("unexpected rename")
     };
     const adapter = new ObsidianFileSystemOperations(disk, () => note);
     await adapter.atomicUpdateText("note.md", ({ text: saved, cursors }) => {
@@ -236,7 +236,7 @@ test("a desktop scan prunes ignored folders before inspecting their contents", a
 
 // A storage host with Obsidian's documented semantics: writes replace, copies
 // reject existing destinations. No runtime Obsidian module is needed in Node.
-async function mobile(root: string) {
+async function mobile(root: string): Promise<{adapter: MobileFileSystemOperations; host: DataAdapter}> {
     const disk = new NodeFileSystemOperations(root);
     const host = {
         stat: async (p: string) => {
@@ -366,7 +366,7 @@ test("mobile scans propagate storage errors and snapshots reject read races", as
 
 test("a guarded replacement observes typing during the editor lookup", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-guard-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("base") });
     let value = "base";
@@ -379,8 +379,8 @@ test("a guarded replacement observes typing during the editor lookup", async (t)
     } as unknown as Editor;
     const adapter = new ObsidianFileSystemOperations(disk, () => ({
         editor,
-        save: async () => disk.write("note.md", { content: bytes(value) }),
-        rename: async () => {}
+        save: async (): Promise<void> => disk.write("note.md", { content: bytes(value) }),
+        rename: async (): Promise<void> => {}
     }));
     const stat = disk.stat.bind(disk);
     t.mock.method(disk, "stat", async (file: string) => {
@@ -399,7 +399,7 @@ test("a guarded replacement observes typing during the editor lookup", async (t)
 
 test("opening a note during a disk read returns the editor text and selections", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-open-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("stale disk") });
     const reading = Promise.withResolvers<void>();
@@ -418,8 +418,8 @@ test("opening a note during a disk read returns the editor text and selections",
             getValue: () => "typed 🌱\nx",
             listSelections: () => [{ anchor: caret, head: caret }]
         } as unknown as Editor,
-        save: async () => assert.fail("snapshot saved the note"),
-        rename: async () => assert.fail("snapshot moved the note")
+        save: async (): Promise<never> => assert.fail("snapshot saved the note"),
+        rename: async (): Promise<never> => assert.fail("snapshot moved the note")
     };
     const adapter = new ObsidianFileSystemOperations(disk, () =>
         open ? note : undefined
@@ -440,7 +440,7 @@ test("a guarded delete preserves typing while the previous editor save is pendin
     const root = await fs.mkdtemp(
         path.join(tmpdir(), "vaultlink-guard-delete-")
     );
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("base") });
     let live = "base";
@@ -451,13 +451,13 @@ test("a guarded delete preserves typing while the previous editor save is pendin
             getValue: () => live,
             listSelections: () => []
         } as unknown as Editor,
-        save: async () => {
+        save: async (): Promise<void> => {
             const snapshot = bytes(live);
             saving.resolve();
             await release.promise;
             await disk.write("note.md", { content: snapshot });
         },
-        rename: async () => assert.fail("unexpected move")
+        rename: async (): Promise<never> => assert.fail("unexpected move")
     };
     const adapter = new ObsidianFileSystemOperations(disk, () => note);
     const deletion = adapter.deleteIfUnchanged("note.md", bytes("base"));

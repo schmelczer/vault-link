@@ -17,7 +17,7 @@ const host = registerHooks({
             : next(specifier, context);
     }
 });
-after(() => host.deregister());
+after(() => { host.deregister(); });
 
 test("unloading cancels queued startup and disposes a client created after unload", async () => {
     const { default: VaultLink } = await import("./vault-link-plugin");
@@ -25,7 +25,7 @@ test("unloading cancels queued startup and disposes a client created after unloa
         let ready: () => Promise<void> = () =>
             assert.fail("missing layout callback");
         const workspace = {
-            onLayoutReady: (callback: typeof ready) => {
+            onLayoutReady: (callback: typeof ready): void => {
                 ready = callback;
             }
         };
@@ -41,8 +41,8 @@ test("unloading cancels queued startup and disposes a client created after unloa
                 creates++;
                 await created.promise;
                 return {
-                    start: () => assert.fail("started after unload"),
-                    destroy: () => {
+                    start: (): never => assert.fail("started after unload"),
+                    destroy: (): void => {
                         destroys++;
                     }
                 };
@@ -72,7 +72,7 @@ test("remote selections map once in each split and stay fixed in other notes", a
         })
     );
     const workspace = {
-        getLeavesOfType: () => views.map((view) => ({ view }))
+        getLeavesOfType: (): typeof leaves => views.map((view) => ({ view }))
     };
     const app = { workspace } as unknown as App;
     RemoteCursorsPluginValue.setCursors(

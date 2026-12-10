@@ -47,7 +47,7 @@ async function run(): Promise<void> {
         );
     await mkdir(root, { recursive: true });
     const disk = new NodeFileSystemOperations(root, {
-        unsupported: (name) => logger.warn(`Skipping unsupported file: ${name}`)
+        unsupported: (name): void => { logger.warn(`Skipping unsupported file: ${name}`); }
     });
     await disk.createDirectory(".vaultlink");
     const settings = {
@@ -70,10 +70,10 @@ async function run(): Promise<void> {
         /* webpackMode: "eager" */ "./vault-state"
     );
     const config =
-        args.configPath &&
+        (args.configPath ?? "") &&
         path.relative(await realpath(root), await realpath(args.configPath));
     const vaultConfig =
-        config &&
+        (config ?? "") &&
         !path.isAbsolute(config) &&
         config !== ".." &&
         !config.startsWith(".." + path.sep)
@@ -86,9 +86,9 @@ async function run(): Promise<void> {
         vaultConfig
     );
     const cleanup = new AsyncDisposableStack();
-    cleanup.defer(() => state.close());
+    cleanup.defer(() => { state.close(); });
     const stopped = Promise.withResolvers<void>();
-    const stop = () => stopped.resolve();
+    const stop = (): void => { stopped.resolve(); };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
     cleanup.defer(() => {
@@ -102,7 +102,7 @@ async function run(): Promise<void> {
             logger,
             historyLimit: 0
         });
-        cleanup.defer(() => client.destroy());
+        cleanup.defer(async () => client.destroy());
         let watching = false;
         let lastSuccess: number | undefined;
         const status = (): string => {

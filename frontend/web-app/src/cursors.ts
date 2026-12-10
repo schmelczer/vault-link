@@ -8,18 +8,18 @@ import {
 import type { CursorSpan, MaybeOutdatedClientCursors } from "sync-client";
 
 class RemoteCaret extends WidgetType {
-    constructor(
-        readonly label: string,
-        readonly color: string
+    public constructor(
+        public readonly label: string,
+        public readonly color: string
     ) {
         super();
     }
 
-    eq(other: RemoteCaret) {
+    public eq(other: RemoteCaret): boolean {
         return this.label === other.label && this.color === other.color;
     }
 
-    toDOM() {
+    public toDOM(): HTMLSpanElement {
         const caret = document.createElement("span");
         caret.className = "remote-caret";
         caret.style.setProperty("--cursor-color", this.color);
@@ -35,7 +35,7 @@ function decorationsFor(
     { userName, deviceId }: MaybeOutdatedClientCursors,
     spans: CursorSpan[],
     length: number
-) {
+): DecorationSet {
     // VaultLink device IDs contain a session UUID and platform. Other clients
     // may supply a device name directly.
     const device = /^vault-link\/\S+ \(([\da-f]{8})-[\da-f-]+; (.+)\)$/iu.exec(
@@ -86,13 +86,13 @@ export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
                 const doc = client.documentsWithCursors.find(
                     (doc) => doc.relativePath === effect.value.path
                 );
-                if (!doc?.cursors.length) continue;
+                if ((doc?.cursors.length) == null) continue;
                 // While versions diverge, retain the positions mapped through local edits.
                 const mapped = previous.get(client.deviceId);
                 next.set(
                     client.deviceId,
                     (client.isOutdated || effect.value.localEdits) &&
-                        mapped?.size
+                        ((mapped?.size) != null)
                         ? mapped
                         : decorationsFor(client, doc.cursors, tr.newDoc.length)
                 );

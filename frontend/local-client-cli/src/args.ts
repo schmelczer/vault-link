@@ -52,7 +52,7 @@ function vaultName(value: string): string {
 }
 
 function required(value: string | undefined, flag: string): string {
-    if (!value?.trim())
+    if (!((value?.trim()) ?? ""))
         throw new Error(`required option '${flag}' not specified`);
     return value;
 }
@@ -152,9 +152,9 @@ export function parseArgs(argv: string[]): Options {
     const logLevel = Object.values(LogLevel).find(
         (level) => level === (options.logLevel ?? LogLevel.INFO).toUpperCase()
     );
-    if (!logLevel) throw Error("Invalid --log-level");
+    if (logLevel == null) throw Error("Invalid --log-level");
     return {
-        ...(overrides.config && { configPath: overrides.config }),
+        ...((overrides.config ?? "") && { configPath: overrides.config }),
         localPath: required(options.localPath, "--local-path"),
         remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
         vaultName: vaultName(required(options.vaultName, "--vault-name")),

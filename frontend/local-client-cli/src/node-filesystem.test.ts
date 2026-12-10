@@ -12,7 +12,7 @@ import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem
 
 test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-files-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     const file = "one/two/file.md";
     assert.equal(await disk.stat(file), undefined);
@@ -20,7 +20,7 @@ test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) 
     await disk.write(file, { content });
     const before = await disk.stat(file);
     assert.equal(before?.size, content.length);
-    assert.ok(before?.fingerprint);
+    assert.ok((before?.fingerprint) ?? "");
     assert.deepEqual(Buffer.from((await disk.read(file))!.content), content);
     await disk.write(file, { content: Buffer.from("changed") });
     assert.notEqual((await disk.stat(file))?.fingerprint, before.fingerprint);
@@ -114,7 +114,7 @@ test("partial text and binary writes preserve existing files and leave new desti
     const note = path.join(root, "note.md");
     await fs.writeFile(note, "local edit");
     const disk = new NodeFileSystemOperations(root, {
-        write(fd) {
+        write(fd): never {
             writeFileSync(fd, "partial");
             throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
         }
@@ -164,12 +164,12 @@ test("interrupted moves preserve independent edits to source and destination at 
                 const root = await fs.mkdtemp(
                     path.join(os.tmpdir(), "vaultlink-move-")
                 );
-                row.after(() => fs.rm(root, { recursive: true, force: true }));
+                row.after(async () => fs.rm(root, { recursive: true, force: true }));
                 const source = path.join(root, "source.md");
                 const destination = path.join(root, "target.md");
                 await fs.writeFile(source, "original");
                 const interrupted = new NodeFileSystemOperations(root, {
-                    checkpoint(label) {
+                    checkpoint(label): void {
                         if (
                             label ===
                             "native:" + boundary + ":source.md->target.md"
@@ -231,7 +231,7 @@ test("interrupted moves preserve independent edits to source and destination at 
 
 test("recovery requires publication evidence and keeps it until the caller commits", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-proof-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     const ticket = "11111111-2222-4333-8444-555555555555";
     await fs.writeFile(path.join(root, "unrelated"), "a");
@@ -250,7 +250,7 @@ test("recovery requires publication evidence and keeps it until the caller commi
 
 test("scan restores interrupted edits, reclaims abandoned staging and reports protected links", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-reclaim-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const ticket = "11111111-2222-4333-8444-555555555555";
     const edit = path.join(root, `.vaultlink-edit-${ticket}.tmp`);
     await fs.mkdir(edit);
@@ -276,7 +276,7 @@ test("scan restores interrupted edits, reclaims abandoned staging and reports pr
 
 test("a subtree scan reports both files when an interrupted edit's path is occupied", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-recover-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const folder = path.join(root, "notes");
     const capture = path.join(
         folder,
@@ -314,7 +314,7 @@ test("on a volume without hard-link support, guarded deletes still work and fail
     const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "vaultlink-linkless-")
     );
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const note = path.join(root, "note");
     const bytes = Buffer.from("original");
     await fs.writeFile(note, bytes);
@@ -347,11 +347,11 @@ test("on a volume without hard-link support, guarded deletes still work and fail
 
 test("a local save at the deletion boundary survives a guarded delete", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-delete-"));
-    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const note = path.join(root, "note");
     await fs.writeFile(note, "original");
     const disk = new NodeFileSystemOperations(root, {
-        checkpoint(label) {
+        checkpoint(label): void {
             if (label === "native:before-unlink:note")
                 writeFileSync(note, "local edit");
         }

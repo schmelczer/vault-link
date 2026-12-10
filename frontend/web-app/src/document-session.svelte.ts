@@ -2,17 +2,17 @@ import type { Vault, VaultSnapshot } from "./storage";
 
 /** Owns the unsaved editor state until a write commits or the user discards it. */
 export class DocumentSession {
-    readonly id: string;
-    snapshot = $state.raw<VaultSnapshot>()!;
-    savedText = $state("");
-    problem = $state("");
+    public readonly id: string;
+    public snapshot = $state.raw<VaultSnapshot>()!;
+    public savedText = $state("");
+    public problem = $state("");
     private revision: string;
     private draft = $state.raw<(() => string) | undefined>();
     private pending?: Promise<void>;
     private timer?: ReturnType<typeof setTimeout>;
 
-    constructor(
-        private vault: Vault,
+    public constructor(
+        private readonly vault: Vault,
         snapshot: VaultSnapshot
     ) {
         this.id = snapshot.entry.id;
@@ -20,21 +20,21 @@ export class DocumentSession {
         this.load(snapshot);
     }
 
-    private load(snapshot: VaultSnapshot) {
+    private load(snapshot: VaultSnapshot): void {
         this.snapshot = snapshot;
         this.revision = snapshot.entry.revision;
         this.savedText = snapshot.text ?? "";
         this.problem = "";
     }
 
-    get dirty() {
+    public get dirty(): boolean {
         return this.draft !== undefined;
     }
-    get text() {
+    public get text(): string {
         return this.draft ? this.draft() : this.savedText;
     }
 
-    edit(read: () => string) {
+    public edit(read: () => string): void {
         this.draft = read;
         if (!this.timer && !this.pending) {
             this.timer = setTimeout(
@@ -44,7 +44,7 @@ export class DocumentSession {
         }
     }
 
-    flush(): Promise<void> {
+    public async flush(): Promise<void> {
         clearTimeout(this.timer);
         this.timer = undefined;
         if (this.pending) return this.pending;
@@ -56,7 +56,7 @@ export class DocumentSession {
         return this.pending;
     }
 
-    private async save() {
+    private async save(): Promise<void> {
         try {
             while (this.draft) {
                 const read = this.draft;
@@ -80,13 +80,13 @@ export class DocumentSession {
         }
     }
 
-    async rename(from: string, to: string) {
+    public async rename(from: string, to: string): Promise<void> {
         await this.flush();
         await this.vault.rename(from, to, "local", this.id);
         await this.refresh();
     }
 
-    async refresh() {
+    public async refresh(): Promise<void> {
         await this.pending?.catch(() => {});
         const entry = this.vault.entry(this.id);
         if (
@@ -105,8 +105,8 @@ export class DocumentSession {
             this.load(snapshot);
     }
 
-    async discard() {
-        const draft = this.draft;
+    public async discard(): Promise<boolean> {
+        const {draft} = this;
         await this.pending?.catch(() => {});
         const snapshot = await this.vault.snapshot(this.id);
         if (this.draft !== draft) return true;
@@ -117,9 +117,9 @@ export class DocumentSession {
         return !!snapshot;
     }
 
-    async saveCopy() {
+    public async saveCopy(): Promise<Entry | undefined> {
         await this.pending?.catch(() => {});
-        const draft = this.draft;
+        const {draft} = this;
         const copy = await this.vault.saveDraft(
             this.vault.entry(this.id)?.path ?? this.snapshot.entry.path,
             this.text

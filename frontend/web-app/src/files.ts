@@ -8,7 +8,7 @@ export const decoder = new TextDecoder("utf-8", {
 });
 const ignored = createIgnoreMatcher([]);
 
-export function decodeNote(bytes: Uint8Array) {
+export function decodeNote(bytes: Uint8Array): string | undefined {
     if (bytes.includes(0)) return undefined;
     try {
         return decoder.decode(bytes);
@@ -17,14 +17,14 @@ export function decodeNote(bytes: Uint8Array) {
     }
 }
 
-export const isMarkdown = (path: string) => /\.(md|markdown)$/iu.test(path);
-export const isNote = (path: string) => isMarkdown(path) || /\.txt$/iu.test(path);
-export const basename = (path: string) => path.split("/").at(-1) ?? path;
-export const withoutExtension = (path: string) =>
+export const isMarkdown = (path: string): boolean => /\.(md|markdown)$/iu.test(path);
+export const isNote = (path: string): boolean => isMarkdown(path) || /\.txt$/iu.test(path);
+export const basename = (path: string): string => path.split("/").at(-1) ?? path;
+export const withoutExtension = (path: string): string =>
     path.slice(0, path.length - posix.extname(path).length);
-export const titleOf = (path: string) => basename(withoutExtension(path));
+export const titleOf = (path: string): string => basename(withoutExtension(path));
 
-export function pathForTitle(source: string, draft: string) {
+export function pathForTitle(source: string, draft: string): string {
     if (draft === withoutExtension(source)) return source;
     const name = draft.trim().normalize("NFC");
     if (!basename(name)) throw new Error("Enter a filename.");
@@ -34,8 +34,8 @@ export function pathForTitle(source: string, draft: string) {
     return name + extension;
 }
 
-export const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
-export const inFolder = (folder: string, name: string) => (folder ? folder + "/" + name : name);
+export const folderOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+export const inFolder = (folder: string, name: string): string => (folder ? folder + "/" + name : name);
 
 export function folderChain(folder: string): string[] {
     const chain: string[] = [];
@@ -43,10 +43,10 @@ export function folderChain(folder: string): string[] {
     return chain.reverse();
 }
 
-export function conflictsWithFolder(path: string, folder: string) {
+export function conflictsWithFolder(path: string, folder: string): boolean {
     return !path.startsWith(folder + "/") && pathsConflict(path, folder);
 }
-export function formatBytes(size: number) {
+export function formatBytes(size: number): string {
     const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let unit = 0;
     while (size >= 1024 && unit < units.length - 1) {

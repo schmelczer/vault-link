@@ -3,7 +3,7 @@ import { folderOf, mimeFor, titleOf } from "./files";
 
 const markdown = parser.configure(GFM);
 
-function relativeHref(note: string, target: string) {
+function relativeHref(note: string, target: string): string {
     const base = folderOf(note).split("/").filter(Boolean);
     const parts = target.split("/");
     while (base.length && base[0] === parts[0]) {
@@ -15,13 +15,13 @@ function relativeHref(note: string, target: string) {
     );
 }
 
-export function attachmentLink(note: string, target: string) {
+export function attachmentLink(note: string, target: string): string {
     const label = titleOf(target).replace(/[\\\[\]]/gu, "\\$&");
     const prefix = mimeFor(target).startsWith("image/") ? "!" : "";
     return prefix + "[" + label + "](<" + relativeHref(note, target) + ">)";
 }
 
-function resolveHref(note: string, href: string) {
+function resolveHref(note: string, href: string): string | undefined {
     const parts = folderOf(note).split("/").filter(Boolean);
     try {
         for (const part of href.split("/")) {
@@ -43,7 +43,7 @@ function destinations(
     note: string,
     tree = markdown.parse(text),
     referencedOnly = false
-) {
+): LinkDestination[] {
     const links: {
         from: number;
         to: number;
@@ -54,7 +54,7 @@ function destinations(
     }[] = [];
     const references = new Set<string>();
     const definitions = new Set<string>();
-    const label = (from: number, to: number) =>
+    const label = (from: number, to: number): string =>
         text.slice(from, to).trim().replace(/\s+/gu, " ").toUpperCase();
     tree.iterate({
         enter(node) {
@@ -73,7 +73,7 @@ function destinations(
                 }
             }
             if (node.name !== "URL") return;
-            const parent = node.node.parent;
+            const {parent} = node.node;
             if (
                 !parent ||
                 !["Link", "Image", "LinkReference"].includes(parent.name)
@@ -115,7 +115,7 @@ export function linkedPaths(
     text: string,
     note: string,
     tree?: ReturnType<typeof markdown.parse>
-) {
+): Set<string> {
     return new Set(
         destinations(text, note, tree, true).map((link) => link.target)
     );
@@ -125,7 +125,7 @@ export function linksAfterMove(
     text: string,
     note: string,
     moves: ReadonlyMap<string, string>
-) {
+): string {
     const nextNote = moves.get(note) ?? note;
     let end = 0;
     const chunks: string[] = [];

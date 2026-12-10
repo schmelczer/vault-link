@@ -20,7 +20,7 @@ import {
     validatePath
 } from "./files";
 
-export async function estimateStorage() {
+export async function estimateStorage(): Promise<{ usage: number; quota: number } | undefined> {
     try {
         const estimate = await globalThis.navigator?.storage?.estimate?.();
         const { usage, quota } = estimate ?? {};
@@ -38,7 +38,7 @@ export async function estimateStorage() {
     }
 }
 
-function asBlob(content: Uint8Array | Blob) {
+function asBlob(content: Uint8Array | Blob): Blob {
     if (content instanceof Blob) return content;
     const bytes =
         content.buffer instanceof ArrayBuffer
@@ -70,21 +70,21 @@ interface Schema extends DBSchema {
     client: { key: string; value: StoredClient };
     folders: { key: string; value: string };
 }
-type Change = { path: string; oldPath?: string; content?: Entry };
+interface Change { path: string; oldPath?: string; content?: Entry }
 type Origin = "local" | "engine";
-type ContentUpdate = { entry: Entry; blob: Blob };
-type FolderChanges = { add: string[]; remove: string[] };
+interface ContentUpdate { entry: Entry; blob: Blob }
+interface FolderChanges { add: string[]; remove: string[] }
 
 export class Vault implements FileSystemOperations {
-    private entries = new Map<string, Entry>();
+    private readonly entries = new Map<string, Entry>();
     private explicitFolders = new Set<string>();
     private tail = Promise.resolve();
-    private byId = new Map<string, Entry>();
+    private readonly byId = new Map<string, Entry>();
     private totalBytes = 0;
     private supportsBlobs?: boolean;
-    onChange?: (changes: Change[], origin: Origin | "metadata") => void;
+    public onChange?: (changes: Change[], origin: Origin | "metadata") => void;
 
-    private index(entry: Entry) {
+    private index(entry: Entry): void {
         const prior = this.byId.get(entry.id);
         if (prior && prior.path !== entry.path) this.entries.delete(prior.path);
         this.totalBytes += entry.size - (prior?.size ?? 0);
@@ -92,13 +92,13 @@ export class Vault implements FileSystemOperations {
         this.byId.set(entry.id, entry);
     }
 
-    entry(id: string) {
+    public entry(id: string): Entry | undefined {
         return this.byId.get(id);
     }
 
-    private constructor(private db: IDBPDatabase<Schema>) {}
+    private constructor(private readonly db: IDBPDatabase<Schema>) {}
 
-    static async open(name = "vaultlink-web-v1") {
+    public static async open(name = "vaultlink-web-v1"): Promise<Vault> {
         const db = await openDB<Schema>(name, 2, {
             upgrade(db, oldVersion) {
                 if (oldVersion < 1) {
@@ -115,10 +115,10 @@ export class Vault implements FileSystemOperations {
         return vault;
     }
 
-    get files() {
+    public get files(): Entry[] {
         return [...this.entries.values()];
     }
-    get folders() {
+    public get folders(): string[] {
         const paths = new Set(this.explicitFolders);
         for (const path of this.entries.keys()) {
             for (
@@ -130,12 +130,12 @@ export class Vault implements FileSystemOperations {
         }
         return [...paths].sort((a, b) => a.localeCompare(b));
     }
-    get used() {
+    public get used(): number {
         return this.totalBytes;
     }
-    get persistence(): MetadataPersistenceProvider {
+    public get persistence(): MetadataPersistenceProvider {
         return {
-            load: async () => {
+            load: async (): Promise<StoredClient> => {
                 const stored = await this.db.get("client", "metadata");
                 // Older clients recorded a content revision but no stable local identity.
                 // Backfill only materialized documents whose saved revision still matches.
@@ -152,8 +152,8 @@ export class Vault implements FileSystemOperations {
                     let changed = false;
                     for (const doc of legacy) {
                         const id =
-                            doc.fingerprint && byRevision.get(doc.fingerprint);
-                        if (id) {
+                            (doc.fingerprint ?? "") && byRevision.get(doc.fingerprint);
+                        if (id ?? "") {
                             doc.localId = id;
                             changed = true;
                         }
@@ -167,13 +167,13 @@ export class Vault implements FileSystemOperations {
                     settings: { ...stored?.settings, maxFileSizeMB: Infinity }
                 };
             },
-            save: async (value) => {
+            save: async (value): Promise<void> => {
                 await this.db.put("client", value, "metadata");
             }
         };
     }
 
-    private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    private async serialize<T>(operation: () => Promise<T>): Promise<T> {
         const result = this.tail.then(operation);
         this.tail = result.then(
             () => {},
@@ -182,17 +182,17 @@ export class Vault implements FileSystemOperations {
         return result;
     }
 
-    async listFilesRecursively(
+    public async listFilesRecursively(
         root = "",
         skip?: (path: string) => boolean,
         observe?: (path: string, stat: FileStat) => void
-    ) {
+    ): Promise<string[]> {
         await this.tail;
         const paths: string[] = [];
         for (const file of this.entries.values()) {
             if (
                 (root && !file.path.startsWith(root + "/")) ||
-                skip?.(file.path)
+                ((skip?.(file.path)) ?? false)
             )
                 continue;
             paths.push(file.path);
@@ -201,7 +201,7 @@ export class Vault implements FileSystemOperations {
         return paths;
     }
 
-    private fileStat(file: Entry) {
+    private fileStat(file: Entry): FileStat {
         return {
             kind: FileKind.File,
             size: file.size,
@@ -210,7 +210,7 @@ export class Vault implements FileSystemOperations {
         };
     }
 
-    async stat(path: string) {
+    public async stat(path: string): Promise<FileStat | undefined> {
         await this.tail;
         const file = this.entries.get(path);
         if (file) return this.fileStat(file);
@@ -219,11 +219,11 @@ export class Vault implements FileSystemOperations {
         return undefined;
     }
 
-    private hasChildren(path: string) {
+    private hasChildren(path: string): boolean {
         return this.files.some((file) => file.path.startsWith(path + "/"));
     }
 
-    async findPathCollision(path: string) {
+    public async findPathCollision(path: string): Promise<string | undefined> {
         await this.tail;
         for (const other of this.entries.keys())
             if (pathsConflict(path, other)) return other;
@@ -232,7 +232,7 @@ export class Vault implements FileSystemOperations {
         return undefined;
     }
 
-    async read(path: string) {
+    public async read(path: string): Promise<FileSnapshot | undefined> {
         await this.tail;
         const file = this.entries.get(path);
         if (!file) return undefined;
@@ -240,7 +240,7 @@ export class Vault implements FileSystemOperations {
         return { content: new Uint8Array(await blob.arrayBuffer()) };
     }
 
-    snapshot(id: string): Promise<VaultSnapshot | undefined> {
+    public async snapshot(id: string): Promise<VaultSnapshot | undefined> {
         return this.serialize(async () => {
             const entry = this.entry(id);
             if (!entry) return undefined;
@@ -252,14 +252,14 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    private async contents(file: Entry) {
+    private async contents(file: Entry): Promise<Blob> {
         const bytes = await this.db.get("bytes", file.id);
         if (!bytes)
             throw new Error(`Missing stored content for “${file.path}”.`);
         return asBlob(bytes);
     }
 
-    async createDirectory(path: string) {
+    public async createDirectory(path: string): Promise<void> {
         await this.tail;
         // Sync creates directories implicitly through the files it writes.
         const parts = path.split("/");
@@ -270,7 +270,7 @@ export class Vault implements FileSystemOperations {
         }
     }
 
-    async removeEmptyDirectory(path: string) {
+    public async removeEmptyDirectory(path: string): Promise<boolean> {
         await this.tail;
         return (
             !this.explicitFolders.has(path) &&
@@ -279,7 +279,7 @@ export class Vault implements FileSystemOperations {
         );
     }
 
-    private async compareBytes(path: string, expected: Uint8Array | undefined) {
+    private async compareBytes(path: string, expected: Uint8Array | undefined): Promise<void> {
         const file = this.entries.get(path);
         if (!file && !expected) return;
         if (file && expected && file.size === expected.length) {
@@ -291,7 +291,7 @@ export class Vault implements FileSystemOperations {
         throw new LocalChangesDuringReconciliation(path);
     }
 
-    private async checkBlobStorage() {
+    private async checkBlobStorage(): Promise<boolean> {
         // WebKit's private store accepts byte arrays but can reject even an empty Blob.
         // Keep the probe and its cleanup in one transaction, separate from user data.
         const tx = this.db.transaction("bytes", "readwrite");
@@ -300,11 +300,11 @@ export class Vault implements FileSystemOperations {
         try {
             const key = "blob-support";
             const probe = bytes.put(new Blob(["."]), key);
-            probe.onsuccess = () => {
+            probe.onsuccess = (): void => {
                 accepted = true;
                 bytes.delete(key);
             };
-            probe.onerror = (event) => {
+            probe.onerror = (event): void => {
                 event.preventDefault();
                 event.stopPropagation();
             };
@@ -319,13 +319,13 @@ export class Vault implements FileSystemOperations {
         updates: ContentUpdate[],
         changePaths?: (entries: IDBObjectStore, bytes: IDBObjectStore) => void,
         folders?: FolderChanges
-    ) {
+    ): Promise<void> {
         if (updates.length)
             this.supportsBlobs ??= await this.checkBlobStorage();
         const values: (Blob | Uint8Array)[] = [];
         for (const { blob } of updates) {
             values.push(
-                this.supportsBlobs
+                (this.supportsBlobs ?? false)
                     ? blob
                     : new Uint8Array(await blob.arrayBuffer())
             );
@@ -348,7 +348,7 @@ export class Vault implements FileSystemOperations {
             for (const [index, { entry }] of updates.entries()) {
                 entries.put(entry);
                 const request = bytes.put(values[index], entry.id);
-                request.onerror = () => {
+                request.onerror = (): void => {
                     contentError ??= request.error;
                 };
             }
@@ -372,7 +372,7 @@ export class Vault implements FileSystemOperations {
         path: string,
         content: Uint8Array | Blob,
         origin: Origin
-    ) {
+    ): Promise<Entry> {
         const prior = this.entries.get(path);
         if (!prior)
             validatePath(path, this.entries.keys(), this.explicitFolders);
@@ -391,24 +391,24 @@ export class Vault implements FileSystemOperations {
         return entry;
     }
 
-    write(path: string, snapshot: FileSnapshot) {
+    public async write(path: string, snapshot: FileSnapshot): Promise<void> {
         return this.serialize(async () => {
             await this.put(path, snapshot.content, "engine");
         });
     }
 
-    writeIfUnchanged(
+    public async writeIfUnchanged(
         path: string,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot
-    ) {
+    ): Promise<void> {
         return this.serialize(async () => {
             await this.compareBytes(path, expected);
             await this.put(path, replacement.content, "engine");
         });
     }
 
-    saveDraft(note: string, text: string) {
+    public async saveDraft(note: string, text: string): Promise<Entry> {
         return this.serialize(async () => {
             let dir = folderOf(note);
             const filename = basename(note).replace(/\.[^.]+$/u, "") + ".md";
@@ -442,7 +442,7 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    create(path: string, content: Uint8Array | Blob) {
+    public async create(path: string, content: Uint8Array | Blob): Promise<Entry> {
         return this.serialize(async () => {
             if (this.entries.has(path))
                 throw new Error("A file with that name already exists.");
@@ -450,7 +450,7 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    createFolder(path: string) {
+    public async createFolder(path: string): Promise<void> {
         return this.serialize(async () => {
             validatePath(path, this.entries.keys(), this.explicitFolders);
             await this.commitFiles([], undefined, {
@@ -461,9 +461,9 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    moveFolder(from: string, to: string) {
+    public async moveFolder(from: string, to: string): Promise<void> {
         return this.serialize(async () => {
-            const folders = this.folders;
+            const {folders} = this;
             if (!folders.includes(from))
                 throw new Error("The folder has moved or was deleted.");
             if (from === to) return;
@@ -477,9 +477,9 @@ export class Vault implements FileSystemOperations {
             if (folders.includes(to))
                 throw new Error("A folder with that name already exists.");
 
-            const inside = (path: string) =>
+            const inside = (path: string): boolean =>
                 path === from || path.startsWith(from + "/");
-            const newPath = (path: string) => to + path.slice(from.length);
+            const newPath = (path: string): string => to + path.slice(from.length);
             const paths = [...this.entries.keys()];
             validatePath(
                 to,
@@ -501,7 +501,7 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    deleteFolder(path: string) {
+    public async deleteFolder(path: string): Promise<void> {
         return this.serialize(async () => {
             if (!this.folders.includes(path))
                 throw new Error("The folder has moved or was deleted.");
@@ -516,7 +516,7 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    edit(id: string, expected: string, next: string) {
+    public async edit(id: string, expected: string, next: string): Promise<Entry> {
         return this.serialize(async () => {
             const entry = this.entry(id);
             if (!entry || entry.revision !== expected) {
@@ -528,26 +528,26 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    rename(
+    public async rename(
         from: string,
         to: string,
         origin: Origin = "engine",
         expectedId?: string
-    ) {
-        return this.serialize(() => this.move(from, to, origin, expectedId));
+    ): Promise<void> {
+        return this.serialize(async () => this.move(from, to, origin, expectedId));
     }
 
-    renameIfUnchanged(
+    public async renameIfUnchanged(
         from: string,
         to: string,
         expected: Pick<FileStat, "localId" | "fingerprint">
-    ) {
+    ): Promise<void> {
         return this.serialize(async () => {
             const file = this.entries.get(from);
             if (
                 !file ||
-                (expected.localId && file.id !== expected.localId) ||
-                (expected.fingerprint && file.revision !== expected.fingerprint)
+                ((expected.localId ?? "") && file.id !== expected.localId) ||
+                ((expected.fingerprint ?? "") && file.revision !== expected.fingerprint)
             ) {
                 throw new LocalChangesDuringReconciliation(from);
             }
@@ -560,7 +560,7 @@ export class Vault implements FileSystemOperations {
         to: string,
         origin: Origin,
         expectedId?: string
-    ) {
+    ): Promise<void> {
         const file = this.entries.get(from);
         if (!file || (expectedId !== undefined && file.id !== expectedId))
             throw new Error("The file has moved or was deleted.");
@@ -577,7 +577,7 @@ export class Vault implements FileSystemOperations {
         moves: ReadonlyMap<string, string>,
         origin: Origin,
         folders?: FolderChanges
-    ) {
+    ): Promise<void> {
         const moved = Array.from(moves, ([from, path]) => ({
             ...this.entries.get(from)!,
             path
@@ -630,18 +630,18 @@ export class Vault implements FileSystemOperations {
         this.onChange?.(changes, origin);
     }
 
-    deleteFile(path: string, origin: Origin = "engine") {
-        return this.serialize(() => this.remove(path, origin));
+    public async deleteFile(path: string, origin: Origin = "engine"): Promise<void> {
+        return this.serialize(async () => this.remove(path, origin));
     }
 
-    deleteIfUnchanged(path: string, expected: Uint8Array) {
+    public async deleteIfUnchanged(path: string, expected: Uint8Array): Promise<void> {
         return this.serialize(async () => {
             await this.compareBytes(path, expected);
             await this.remove(path, "engine");
         });
     }
 
-    private async remove(path: string, origin: Origin) {
+    private async remove(path: string, origin: Origin): Promise<void> {
         const file = this.entries.get(path);
         if (file) await this.removeFiles([file], origin);
     }
@@ -650,7 +650,7 @@ export class Vault implements FileSystemOperations {
         files: Entry[],
         origin: Origin,
         folders?: FolderChanges
-    ) {
+    ): Promise<void> {
         await this.commitFiles(
             [],
             (entries, bytes) => {
@@ -672,7 +672,7 @@ export class Vault implements FileSystemOperations {
         );
     }
 
-    star(path: string) {
+    public async star(path: string): Promise<void> {
         return this.serialize(async () => {
             const prior = this.entries.get(path);
             if (!prior) throw new Error("The file has moved or was deleted.");

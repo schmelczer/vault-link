@@ -12,7 +12,7 @@ export function watchVault(
     status: (ready: boolean) => void
 ): () => void {
     const ignore = createIgnoreMatcher(patterns);
-    const relative = (name: string) =>
+    const relative = (name: string): string =>
         path.relative(root, name).split(path.sep).join("/");
     let watcher: Watcher | undefined;
     let retry: NodeJS.Timeout | undefined;
@@ -22,7 +22,7 @@ export function watchVault(
             depth: Infinity,
             renameDetection: false,
             ignoreInitial: true,
-            ignore: (name) => ignore(relative(name))
+            ignore: (name): boolean => ignore(relative(name))
         });
         watcher = active;
         active.on("ready", () => {
@@ -34,7 +34,7 @@ export function watchVault(
             if (watcher === active)
                 void client
                     .syncLocallyUpdatedFile({ relativePath: relative(name) })
-                    .catch((error) => client.logger.error(String(error)));
+                    .catch((error) => { client.logger.error(String(error)); });
         });
         active.on("error", (error: Error) => {
             if (watcher !== active) return;

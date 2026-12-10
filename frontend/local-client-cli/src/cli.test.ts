@@ -34,7 +34,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     await once(healthReservation, "listening");
     const health = (healthReservation.address() as AddressInfo).port;
     await new Promise<void>((resolve) =>
-        healthReservation.close(() => resolve())
+        healthReservation.close(() => { resolve(); })
     );
     let online = false;
     let configs = 0;
@@ -51,7 +51,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     >();
     const deletes: string[] = [];
     const server = createServer(async (req, res) => {
-        const send = (value: object) =>
+        const send = (value: object): void =>
             res
                 .writeHead(200, { "content-type": "application/json" })
                 .end(JSON.stringify(value));
@@ -59,7 +59,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             res.writeHead(401).end();
             return;
         }
-        if (req.url?.endsWith("/config")) {
+        if ((req.url?.endsWith("/config")) ?? false) {
             configs++;
             if (!online) {
                 res.writeHead(503).end();
@@ -71,7 +71,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
-        } else if (req.url?.includes("/vault-snapshot")) {
+        } else if ((req.url?.includes("/vault-snapshot")) ?? false) {
             send({
                 headEventId: head,
                 stateTag: head + ":test",
@@ -149,12 +149,12 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         for (const socket of sockets.clients) socket.terminate();
         sockets.close();
         server.closeAllConnections();
-        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await new Promise<void>((resolve) => server.close(() => { resolve(); }));
         await fs.rm(base, { recursive: true, force: true });
     });
-    const status = async () =>
+    const status = async (): Promise<number> =>
         (await fetch("http://127.0.0.1:" + health + "/health")).status;
-    const diagnostic = () => output;
+    const diagnostic = (): string => output;
     await until(() => configs > 0, diagnostic);
     assert.equal(await status(), 503);
     const competing = spawnSync(process.execPath, args, {

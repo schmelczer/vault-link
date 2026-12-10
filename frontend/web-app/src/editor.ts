@@ -40,7 +40,7 @@ import { tags } from "@lezer/highlight";
 import { remoteCursors } from "./cursors";
 
 const lineEnding = new Compartment();
-const separator = (text: string) =>
+const separator = (text: string): "\r\n" | "\n" =>
     text.includes("\r\n") && !/(?<!\r)\n/u.test(text) ? "\r\n" : "\n";
 const incoming = Annotation.define<boolean>();
 const styles = HighlightStyle.define([
@@ -63,7 +63,7 @@ const commands = [
     { label: "Numbered list", detail: "1.", apply: "1. " },
     { label: "Quote", detail: ">", apply: "> " }
 ];
-function slash(context: CompletionContext) {
+function slash(context: CompletionContext): CompletionResult | null {
     const m = context.matchBefore(/^\s*\/[\w ]*$/u);
     if (!m) return null;
     const from = m.from + m.text.indexOf("/");
@@ -79,13 +79,13 @@ function slash(context: CompletionContext) {
 }
 
 class Checkbox extends WidgetType {
-    constructor(readonly checked: boolean) {
+    public constructor(public readonly checked: boolean) {
         super();
     }
-    eq(other: Checkbox) {
+    public eq(other: Checkbox): boolean {
         return this.checked === other.checked;
     }
-    toDOM(view: EditorView) {
+    public toDOM(view: EditorView): HTMLInputElement {
         const box = document.createElement("input");
         box.type = "checkbox";
         box.checked = this.checked;
@@ -93,8 +93,8 @@ class Checkbox extends WidgetType {
             "aria-label",
             this.checked ? "Mark task incomplete" : "Complete task"
         );
-        box.onmousedown = (event) => event.preventDefault();
-        box.onchange = () => {
+        box.onmousedown = (event): void => { event.preventDefault(); };
+        box.onchange = (): void => {
             const from = view.posAtDOM(box);
             view.dispatch({
                 changes: {
@@ -108,7 +108,7 @@ class Checkbox extends WidgetType {
         return box;
     }
 }
-function decorate(view: EditorView) {
+function decorate(view: EditorView): DecorationSet {
     const marks: Range<Decoration>[] = [];
     for (const { from, to } of view.visibleRanges) {
         syntaxTree(view.state).iterate({
@@ -153,11 +153,11 @@ function decorate(view: EditorView) {
 }
 const tasks = ViewPlugin.fromClass(
     class {
-        decorations: DecorationSet;
-        constructor(view: EditorView) {
+        public decorations: DecorationSet;
+        public constructor(view: EditorView) {
             this.decorations = decorate(view);
         }
-        update(change: ViewUpdate) {
+        public update(change: ViewUpdate): void {
             if (
                 change.docChanged ||
                 change.viewportChanged ||
@@ -177,7 +177,7 @@ export function createEditor(
     text: string,
     change: (read: () => string) => void,
     selectionChanged: (selection: EditorSelection) => void
-) {
+): EditorView {
     return new EditorView({
         parent,
         state: EditorState.create({
@@ -213,14 +213,14 @@ export function createEditor(
                 keymap.of([
                     {
                         key: "Mod-b",
-                        run: (view) => {
+                        run: (view): true => {
                             format(view, "bold");
                             return true;
                         }
                     },
                     {
                         key: "Mod-i",
-                        run: (view) => {
+                        run: (view): true => {
                             format(view, "italic");
                             return true;
                         }
@@ -233,10 +233,10 @@ export function createEditor(
                     if (
                         update.docChanged &&
                         !update.transactions.some((tr) =>
-                            tr.annotation(incoming)
+                            tr.annotation(incoming) ?? false
                         )
                     ) {
-                        const state = update.state;
+                        const {state} = update;
                         change(() => state.sliceDoc());
                     }
                     if (update.selectionSet || update.docChanged) {
@@ -249,7 +249,7 @@ export function createEditor(
 }
 
 // Map the selection across incoming edits by leaving the shared prefix and suffix untouched.
-export function applyIncoming(view: EditorView, next: string) {
+export function applyIncoming(view: EditorView, next: string): void {
     const current = view.state.doc.toString();
     const eol = separator(next);
     const normalized = next.split(eol).join("\n");
@@ -275,7 +275,7 @@ export function applyIncoming(view: EditorView, next: string) {
 }
 
 export type Format = "bold" | "italic" | "heading" | "task" | "bullet";
-export function format(view: EditorView, command: Format) {
+export function format(view: EditorView, command: Format): void {
     const { from, to } = view.state.selection.main;
     if (command === "bold" || command === "italic") {
         const mark = command === "bold" ? "**" : "*";

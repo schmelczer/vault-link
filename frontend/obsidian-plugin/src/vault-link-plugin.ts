@@ -160,12 +160,12 @@ export default class VaultLinkPlugin extends Plugin {
         if (vault.adapter instanceof FileSystemAdapter) {
             // Keep Node modules unevaluated on mobile.
             const { NodeFileSystemOperations } =
-                require("../../local-client-cli/src/node-filesystem") as typeof import("../../local-client-cli/src/node-filesystem");
+                require("../../sync-client/node/node-filesystem") as typeof import("../../sync-client/node/node-filesystem");
             const { ClientPersistence } =
-                require("../../local-client-cli/src/client-persistence") as typeof import("../../local-client-cli/src/client-persistence");
+                require("../../sync-client/node/client-persistence") as typeof import("../../sync-client/node/client-persistence");
             const root = vault.adapter.getBasePath();
             disk = new NodeFileSystemOperations(root);
-            persistence = new ClientPersistence(`${root}/${metadataPath}`, {});
+            persistence = new ClientPersistence(`${root}/${metadataPath}`);
         } else {
             disk = new MobileFileSystemOperations(vault.adapter);
             persistence = {
@@ -233,7 +233,7 @@ export default class VaultLinkPlugin extends Plugin {
         if (!view || !file) return undefined;
         return {
             editor: view.editor,
-            get loadedText() {
+            get loadedText(): string {
                 return view.data;
             },
             save: async (): Promise<void> => {

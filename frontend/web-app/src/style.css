@@ -746,6 +746,9 @@ dialog {
     color: var(--ink);
     box-shadow: 0 20px 80px #2e261f30;
 }
+dialog.history-dialog {
+    width: min(640px, calc(100vw - 30px));
+}
 dialog::backdrop,
 .scrim {
     background: #302b274a;

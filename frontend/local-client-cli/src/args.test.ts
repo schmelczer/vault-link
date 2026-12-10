@@ -111,7 +111,7 @@ test("numeric limits", () => {
 
 function configFile(t: TestContext, contents: string): string {
     const directory = mkdtempSync(join(tmpdir(), "vaultlink-config-"));
-    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    t.after(() => { rmSync(directory, { recursive: true, force: true }); });
     const file = join(directory, "client.yaml");
     writeFileSync(file, contents);
     return file;

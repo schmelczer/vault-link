@@ -144,7 +144,7 @@ test("portable names and Markdown attachments preserve nested paths and encoded 
         "é".repeat(128),
         "A?.jpg"
     ]) {
-        assert.throws(() => validatePath(path, []), Error);
+        assert.throws(() => { validatePath(path, []); }, Error);
     }
     const file = "Attachments/Field [spring] (1).png";
     const link = attachmentLink("Journal/2026/Trip.md", file);
@@ -224,7 +224,7 @@ test("an aborted file write preserves the saved revision and can be retried", as
     const note = await vault.create("Note.md", encoder.encode("original"));
     const notify = t.mock.fn();
     vault.onChange = notify;
-    const put = IDBObjectStore.prototype.put;
+    const {put} = IDBObjectStore.prototype;
     const failure = t.mock.method(
         IDBObjectStore.prototype,
         "put",
@@ -232,7 +232,7 @@ test("an aborted file write preserves the saved revision and can be retried", as
             const request = put.apply(this, args);
             if (this.name === "bytes") {
                 request.addEventListener("success", () =>
-                    this.transaction.abort()
+                    { this.transaction.abort(); }
                 );
             }
             return request;
@@ -289,7 +289,7 @@ test("a request that throws during a linked file move rolls back the whole trans
         "Note.md",
         new Blob(["![picture](image.png)"])
     );
-    const put = IDBObjectStore.prototype.put;
+    const {put} = IDBObjectStore.prototype;
     t.mock.method(
         IDBObjectStore.prototype,
         "put",
@@ -556,7 +556,7 @@ test("a failed folder move rolls back every file, link and folder before notifyi
         "Index.md",
         new Blob(["[link](Old/file.bin)"])
     );
-    const put = IDBObjectStore.prototype.put;
+    const {put} = IDBObjectStore.prototype;
     const failure = t.mock.method(
         IDBObjectStore.prototype,
         "put",

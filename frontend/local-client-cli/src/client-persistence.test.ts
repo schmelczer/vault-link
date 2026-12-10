@@ -9,15 +9,15 @@ import { VaultState } from "./vault-state";
 import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
 import { ClientPersistence } from "../../sync-client/node/client-persistence";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext): Promise<StateFixture> {
     const base = await fs.mkdtemp(join(tmpdir(), "vaultlink-state-"));
-    t.after(() => fs.rm(base, { recursive: true, force: true }));
+    t.after(async () => fs.rm(base, { recursive: true, force: true }));
     const root = join(base, "notes");
     const dir = join(root, ".vaultlink");
     await fs.mkdir(dir, { recursive: true });
     const disk = new NodeFileSystemOperations(root);
     const settings = { ...DEFAULT_SETTINGS, token: "private-test-credential" };
-    const open = () => VaultState.open(dir, settings, disk.verifyRoot);
+    const open = (): VaultState => VaultState.open(dir, settings, disk.verifyRoot);
     return { root, dir, disk, settings, open };
 }
 

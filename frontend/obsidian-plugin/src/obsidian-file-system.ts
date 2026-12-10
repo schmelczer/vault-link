@@ -41,7 +41,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     ) {
         const recover = disk.recoverableRename?.bind(disk);
         if (recover) {
-            this.recoverableRename = async (from, to, ticket, recovering) => {
+            this.recoverableRename = async (from, to, ticket, recovering): Promise<boolean> => {
                 const note = this.findOpenNote(from);
                 if (!recovering && note) {
                     await this.rename(from, to);
@@ -63,7 +63,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         observe?: Parameters<FileSystemOperations["listFilesRecursively"]>[2]
     ): Promise<string[]> {
         // Open notes need a fresh editor stat. Never reuse their on-disk fingerprint.
-        return this.disk.listFilesRecursively(root, skip, observe && ((name, info) => {
+        return this.disk.listFilesRecursively(root, skip, observe && ((name, info): void => {
             if (!info || !this.findOpenNote(name)) observe(name, info);
         }));
     }
