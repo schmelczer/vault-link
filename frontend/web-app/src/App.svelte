@@ -78,6 +78,7 @@
     let scrolled = $state(false);
     let modal = $state<Modal>(null),
         dialog: HTMLDialogElement;
+    let pressedBackdrop = false;
     let input = $state(""),
         sort = $state("name"),
         busy = $state(false);
@@ -432,8 +433,16 @@
         return transition(id, focus, push);
     }
     function closeModal() {
+        pressedBackdrop = false;
         dialog?.close();
         modal = null;
+    }
+    function onBackdrop(event: MouseEvent) {
+        if (event.target !== dialog || !dialog.open) return false;
+        // The browser targets the dialog for both its padding and its backdrop.
+        const { left, right, top, bottom } = dialog.getBoundingClientRect();
+        return event.clientX < left || event.clientX >= right ||
+            event.clientY < top || event.clientY >= bottom;
     }
     async function openModal(next: Exclude<Modal, null>, file?: Entry) {
         if (!ready || busy) {
@@ -615,6 +624,11 @@
 </script>
 
 <svelte:window
+    onpointerdown={(event) => (pressedBackdrop = event.button === 0 && onBackdrop(event))}
+    onclick={(event) => {
+        if (pressedBackdrop && onBackdrop(event)) closeModal();
+        pressedBackdrop = false;
+    }}
     onkeydown={keys}
     ondragovercapture={dropFiles}
     ondropcapture={dropFiles}

@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-extraneous-class -- Obsidian uses these constructors as runtime type identifiers. */
 import type { App } from "obsidian";
 
 // Host classes needed to load the plugin in Node. Each test supplies its workspace.
@@ -8,7 +9,9 @@ export class Plugin {
         this.cleanups.push(cleanup);
     }
     public unload(): void {
-        for (const cleanup of this.cleanups.splice(0).reverse()) cleanup();
+        for (const cleanup of this.cleanups.splice(0).reverse()) {
+            cleanup();
+        }
     }
 }
 export class MarkdownView {}

@@ -88,8 +88,9 @@ export class RemoteCursorsPluginValue implements PluginValue {
         ) ?? []) {
             const { view } = leaf;
             // @ts-expect-error Obsidian exposes the CodeMirror view on the editor.
-            if (view instanceof MarkdownView && view.editor.cm === editor)
+            if (view instanceof MarkdownView && view.editor.cm === editor) {
                 return view.file?.path;
+            }
         }
         return undefined;
     }
@@ -100,7 +101,9 @@ export class RemoteCursorsPluginValue implements PluginValue {
         const decorations: Range<Decoration>[] = [];
 
         for (const cursor of RemoteCursorsPluginValue.cursors) {
-            if (cursor.path !== path) continue;
+            if (cursor.path !== path) {
+                continue;
+            }
             const previous =
                 this.path === path ? this.positions.get(cursor) : undefined;
             const { length } = update.state.doc;

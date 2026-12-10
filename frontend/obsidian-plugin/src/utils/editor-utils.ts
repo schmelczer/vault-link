@@ -16,11 +16,11 @@ export function lineAndColumnToPosition(
 ): number {
     const lines = text.replaceAll("\r", "").split("\n");
 
-    const selectedLine = lines[line];
-    if (selectedLine === undefined) {
+    if (!Number.isInteger(line) || line < 0 || line >= lines.length) {
         throw new Error(`Line number ${line} is out of range.`);
     }
 
+    const selectedLine = lines[line];
     if (column > selectedLine.length) {
         throw new Error(`Column number ${column} is out of range.`);
     }

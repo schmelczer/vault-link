@@ -7,6 +7,10 @@ node_modules
 # Frontend build folders
 frontend/*/dist
 
+# CI traces and release packages
+/logs/
+/release/
+
 # Rust build folders
 sync-server/target
 sync-server/artifacts

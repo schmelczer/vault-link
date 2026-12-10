@@ -63,8 +63,9 @@ export default class VaultLinkPlugin extends Plugin {
         });
         this.app.workspace.onLayoutReady(async () =>
             this.startSyncClient(lifetime.signal).catch((error: unknown) => {
-                if (!lifetime.signal.aborted)
+                if (!lifetime.signal.aborted) {
                     new Notice(`VaultLink could not start: ${String(error)}`);
+                }
             })
         );
     }
@@ -117,7 +118,9 @@ export default class VaultLinkPlugin extends Plugin {
     }
 
     private async startSyncClient(signal: AbortSignal): Promise<void> {
-        if (signal.aborted) return;
+        if (signal.aborted) {
+            return;
+        }
         // eslint-disable-next-line
         if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
             throw new Error(
@@ -155,24 +158,7 @@ export default class VaultLinkPlugin extends Plugin {
             this.manifest.dir ??
             `${vault.configDir}/plugins/${this.manifest.id}`;
         const metadataPath = `${pluginDir}/${CLIENT_DATA_FILENAME}`;
-        let disk: FileSystemOperations;
-        let persistence: MetadataPersistenceProvider;
-        if (vault.adapter instanceof FileSystemAdapter) {
-            // Keep Node modules unevaluated on mobile.
-            const { NodeFileSystemOperations } =
-                require("../../sync-client/node/node-filesystem") as typeof import("../../sync-client/node/node-filesystem");
-            const { ClientPersistence } =
-                require("../../sync-client/node/client-persistence") as typeof import("../../sync-client/node/client-persistence");
-            const root = vault.adapter.getBasePath();
-            disk = new NodeFileSystemOperations(root);
-            persistence = new ClientPersistence(`${root}/${metadataPath}`);
-        } else {
-            disk = new MobileFileSystemOperations(vault.adapter);
-            persistence = {
-                load: this.loadData.bind(this),
-                save: this.saveData.bind(this)
-            };
-        }
+        const { disk, persistence } = await this.storageAdapters(metadataPath);
         const client = await SyncClient.create({
             fs: new ObsidianFileSystemOperations(disk, (path) =>
                 this.findOpenNote(path)
@@ -214,6 +200,34 @@ export default class VaultLinkPlugin extends Plugin {
         return client;
     }
 
+    private async storageAdapters(metadataPath: string): Promise<{
+        disk: FileSystemOperations;
+        persistence: MetadataPersistenceProvider;
+    }> {
+        const { vault } = this.app;
+        if (vault.adapter instanceof FileSystemAdapter) {
+            // Keep Node modules unevaluated on mobile.
+            const { NodeFileSystemOperations } = await import(
+                /* webpackMode: "eager" */ "../../sync-client/node/node-filesystem"
+            );
+            const { ClientPersistence } = await import(
+                /* webpackMode: "eager" */ "../../sync-client/node/client-persistence"
+            );
+            const root = vault.adapter.getBasePath();
+            return {
+                disk: new NodeFileSystemOperations(root),
+                persistence: new ClientPersistence(`${root}/${metadataPath}`)
+            };
+        }
+        return {
+            disk: new MobileFileSystemOperations(vault.adapter),
+            persistence: {
+                load: this.loadData.bind(this),
+                save: this.saveData.bind(this)
+            }
+        };
+    }
+
     private findOpenNote(path: string): OpenNote | undefined {
         const { vault, workspace } = this.app;
         const active = workspace.getActiveViewOfType(MarkdownView);
@@ -230,18 +244,23 @@ export default class VaultLinkPlugin extends Plugin {
                               candidate.getMode() === "source"
                       );
         const file = view?.file;
-        if (!view || !file) return undefined;
+        if (!view || !file) {
+            return undefined;
+        }
         return {
             editor: view.editor,
             get loadedText(): string {
                 return view.data;
             },
             save: async (): Promise<void> => {
-                if (view.file === file) await view.save();
+                if (view.file === file) {
+                    await view.save();
+                }
             },
             rename: async (to): Promise<void> => {
-                if (file.path !== path || vault.getFileByPath(path) !== file)
+                if (file.path !== path || vault.getFileByPath(path) !== file) {
                     throw new Error(`File moved before rename: ${path}`);
+                }
                 await vault.rename(file, to);
             }
         };
@@ -359,7 +378,9 @@ export default class VaultLinkPlugin extends Plugin {
             this.rateLimitedUpdatesPerFile.set(
                 path,
                 rateLimit(async () => {
-                    if (this.syncClient !== client) return;
+                    if (this.syncClient !== client) {
+                        return;
+                    }
                     await client.syncLocallyUpdatedFile({
                         relativePath: path
                     });

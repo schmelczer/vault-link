@@ -7,8 +7,5 @@
         "**/.sqlx": true,
         "**/target": true
     },
-    "cSpell.words": [
-        "Renamer",
-        "Syncer"
-    ]
+    "cSpell.words": ["Renamer", "Syncer"]
 }

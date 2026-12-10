@@ -1,0 +1,13 @@
+**
+!sync-server/Cargo.toml
+!sync-server/Cargo.lock
+!sync-server/rust-toolchain.toml
+!sync-server/build.rs
+!sync-server/src/
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/sync-client/
+!frontend/web-app/
+**/node_modules
+**/dist
+**/.DS_Store

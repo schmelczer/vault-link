@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- The test host implements the Obsidian APIs exercised by these tests. */
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { after, test } from "node:test";
@@ -17,7 +18,9 @@ const host = registerHooks({
             : next(specifier, context);
     }
 });
-after(() => { host.deregister(); });
+after(() => {
+    host.deregister();
+});
 
 test("unloading cancels queued startup and disposes a client created after unload", async () => {
     const { default: VaultLink } = await import("./vault-link-plugin");
@@ -33,7 +36,7 @@ test("unloading cancels queued startup and disposes a client created after unloa
             { workspace } as unknown as App,
             {} as PluginManifest
         );
-        const created = Promise.withResolvers<void>();
+        const created = Promise.withResolvers<undefined>();
         let creates = 0;
         let destroys = 0;
         Object.assign(plugin, {
@@ -53,7 +56,7 @@ test("unloading cancels queued startup and disposes a client created after unloa
         await plugin.onload();
         const pending = layoutWasReady ? ready() : undefined;
         plugin.unload();
-        created.resolve();
+        created.resolve(undefined);
         await (pending ?? ready());
         assert.equal(creates, layoutWasReady ? 1 : 0);
         assert.equal(destroys, creates);
@@ -68,11 +71,12 @@ test("remote selections map once in each split and stay fixed in other notes", a
     const views = ["A.md", "B.md", "B.md"].map((path) =>
         Object.assign(new MarkdownView(), {
             file: { path },
-            editor: { cm: { dispatch: () => {} } }
+            editor: { cm: { dispatch: () => undefined } }
         })
     );
+    const leaves = views.map((view) => ({ view }));
     const workspace = {
-        getLeavesOfType: (): typeof leaves => views.map((view) => ({ view }))
+        getLeavesOfType: (): typeof leaves => leaves
     };
     const app = { workspace } as unknown as App;
     RemoteCursorsPluginValue.setCursors(

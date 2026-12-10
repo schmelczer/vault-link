@@ -85,6 +85,28 @@ async function typeNote(page, text, savedLabel = "Saved on this device") {
     await page.getByText(savedLabel, { exact: true }).waitFor();
 }
 
+test("a backdrop click or tap dismisses the popup without activating the page behind it", async (t) => {
+    const { page } = await workspace(t, undefined, { hasTouch: true });
+    await createNote(page, "History");
+    const dialog = page.getByRole("dialog");
+    for (const name of ["File history", "Workspace settings"]) {
+        await page.getByRole("button", { name, exact: true }).click();
+        const box = await dialog.boundingBox();
+        assert.ok(box);
+        const inside = { x: box.x + 8, y: box.y + 8 };
+        await page.mouse.click(inside.x, inside.y);
+        assert.ok(await dialog.isVisible());
+        await page.mouse.down();
+        await page.mouse.move(4, 4);
+        await page.mouse.up();
+        assert.ok(await dialog.isVisible());
+        if (name === "File history") await page.mouse.click(4, 4);
+        else await page.touchscreen.tap(4, 4);
+        await dialog.waitFor({ state: "hidden" });
+        await page.getByRole("heading", { name: "History", exact: true }).waitFor();
+    }
+});
+
 test("the note footer follows long notes and fills the window for short notes", async (t) => {
     const { page } = await workspace(t);
     await createNote(page, "Footer layout");
@@ -442,10 +464,25 @@ test("restoring binary content preserves the bytes and rejects a concurrent edit
     await restore.click();
     await page.getByRole("alert").filter({ hasText: "The file changed" }).waitFor();
     assert.equal((await (await fetch(url + "/history", { headers: server.headers })).json()).length, 3);
-    await restore.click();
-    await page.getByText(`Restored version ${first} as a new edit.`).waitFor();
-    await page.getByRole("button", { name: "Close dialog" }).click();
+    const held = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await page.route(url, async (route) => {
+        held.resolve();
+        await release.promise;
+        await route.continue();
+    }, { times: 1 });
+    try {
+        await restore.click();
+        await held.promise;
+        await page.mouse.click(4, 4);
+        await page.getByRole("dialog").waitFor({ state: "hidden" });
+    } finally {
+        release.resolve();
+    }
     await page.locator(".doc-info").getByText(/5 B/u).waitFor();
+    await page.getByRole("button", { name: "File history" }).click();
+    await page.getByRole("list", { name: "File versions" }).waitFor();
+    await page.getByRole("button", { name: "Close dialog" }).click();
     const downloadEvent = page.waitForEvent("download");
     await page.getByRole("button", { name: "Download file", exact: true }).click();
     const download = await downloadEvent;

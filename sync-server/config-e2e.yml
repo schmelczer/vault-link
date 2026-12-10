@@ -12,15 +12,15 @@ server:
   websocket_handshake_timeout: 5s
   websocket_ping_interval: 30s
   mergeable_file_extensions:
-  - md
-  - markdown
-  - txt
+    - md
+    - markdown
+    - txt
 users:
-- name: admin
-  token: test-token-change-me
-- name: other-admin
-  token: test-token-change-me2
-- name: test
-  token: other-test-token
-  allowed_vaults:
-  - default
+  - name: admin
+    token: test-token-change-me
+  - name: other-admin
+    token: test-token-change-me2
+  - name: test
+    token: other-test-token
+    allowed_vaults:
+      - default

@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- The test host implements the Obsidian APIs exercised by these tests. */
 import { createIgnoreMatcher, FileKind } from "sync-client";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -11,7 +12,13 @@ import { ObsidianFileSystemOperations } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
-const text = (content: Uint8Array): string => new TextDecoder().decode(content);
+const decode = (content: Uint8Array): string =>
+    new TextDecoder().decode(content);
+
+function present<T>(value: T | undefined): T {
+    assert.ok(value !== undefined, "Expected the entry to exist");
+    return value;
+}
 
 test("Obsidian snapshots include unsaved editor text and restore merged selections", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-editor-"));
@@ -35,7 +42,8 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     let openPath = "note.md";
     const note = {
         editor,
-        save: async (): Promise<void> => disk.write(openPath, { content: bytes(value) }),
+        save: async (): Promise<void> =>
+            disk.write(openPath, { content: bytes(value) }),
         rename: async (to: string): Promise<void> => {
             await disk.rename(openPath, to);
             openPath = to;
@@ -52,13 +60,14 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     assert.equal(saves.mock.callCount(), 0);
     diskReads.mock.restore();
     saves.mock.restore();
-    assert.equal(text((await disk.read("note.md"))!.content), "saved");
-    assert.equal(text(snapshot!.content), value);
-    assert.deepEqual(snapshot!.cursors, [
+    assert.equal(decode(present(await disk.read("note.md")).content), "saved");
+    assert.ok(snapshot);
+    assert.equal(decode(snapshot.content), value);
+    assert.deepEqual(snapshot.cursors, [
         { id: 0, position: 2 },
         { id: 1, position: 11 }
     ]);
-    const activeStat = (await adapter.stat("note.md"))!;
+    const activeStat = present(await adapter.stat("note.md"));
     assert.equal(activeStat.size, bytes(value).length);
     assert.equal(activeStat.fingerprint, undefined);
     await adapter.write("note.md", {
@@ -69,7 +78,7 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         ]
     });
     assert.equal(value, "new\ntext");
-    assert.equal(text((await disk.read("note.md"))!.content), value);
+    assert.equal(decode(present(await disk.read("note.md")).content), value);
     assert.deepEqual(selections, [
         { anchor: { line: 0, ch: 1 }, head: { line: 1, ch: 3 } }
     ]);
@@ -87,7 +96,7 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     });
     assert.equal(updated, "prefix unsaved again");
     assert.equal(value, updated);
-    assert.equal(text((await disk.read("note.md"))!.content), updated);
+    assert.equal(decode(present(await disk.read("note.md")).content), updated);
     assert.deepEqual(selections, [
         { anchor: { line: 0, ch: 7 }, head: { line: 0, ch: 9 } }
     ]);
@@ -101,7 +110,9 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     assert.equal(await disk.stat("moved.md"), undefined);
     failedSave.mock.restore();
     const interrupted = t.mock.method(note, "save", async () => {
-        if (openPath === "moved.md") throw new Error("destination save failed");
+        if (openPath === "moved.md") {
+            throw new Error("destination save failed");
+        }
         await disk.write(openPath, { content: bytes(value) });
     });
     await assert.rejects(
@@ -109,14 +120,17 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         /destination save failed/u
     );
     assert.equal(
-        text((await disk.read("moved.md"))!.content),
+        decode(present(await disk.read("moved.md")).content),
         "edited before rename"
     );
     interrupted.mock.restore();
-    assert.equal(text((await adapter.read("moved.md"))!.content), value);
+    assert.equal(
+        decode(present(await adapter.read("moved.md")).content),
+        value
+    );
     assert.equal(value, "edited before rename while moving");
     assert.equal(
-        text((await disk.read("moved.md"))!.content),
+        decode(present(await disk.read("moved.md")).content),
         "edited before rename"
     );
     assert.equal(await adapter.read("note.md"), undefined);
@@ -127,8 +141,8 @@ test("a remote edit stays pending until Obsidian saves, even after switching tab
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("old") });
-    const saving = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
+    const saving = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
     let value = "old";
     let open = true;
     const editor = {
@@ -141,7 +155,7 @@ test("a remote edit stays pending until Obsidian saves, even after switching tab
     const note = {
         editor,
         save: async (): Promise<void> => {
-            saving.resolve();
+            saving.resolve(undefined);
             await resume.promise;
             await disk.write("note.md", { content: bytes(value) });
         },
@@ -159,10 +173,13 @@ test("a remote edit stays pending until Obsidian saves, even after switching tab
     await saving.promise;
     open = false;
     assert.equal(applied, false);
-    assert.equal(text((await disk.read("note.md"))!.content), "old");
-    resume.resolve();
+    assert.equal(decode(present(await disk.read("note.md")).content), "old");
+    resume.resolve(undefined);
     await update;
-    assert.equal(text((await adapter.read("note.md"))!.content), "peer edit");
+    assert.equal(
+        decode(present(await adapter.read("note.md")).content),
+        "peer edit"
+    );
 });
 
 test("an open LF editor preserves CRLF file content and serialized cursor offsets", async (t) => {
@@ -183,8 +200,9 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
                 value = next.replaceAll("\r\n", "\n");
             },
             listSelections: () => [{ anchor: end, head: end }],
-            setSelections: (positions: EditorSelection[]) =>
-                { assert.deepEqual(positions, [{ anchor: end, head: end }]); }
+            setSelections: (positions: EditorSelection[]) => {
+                assert.deepEqual(positions, [{ anchor: end, head: end }]);
+            }
         } as unknown as Editor,
         save: async (): Promise<void> => {
             loadedText = value;
@@ -201,7 +219,10 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
         );
         return { text: "A\r\nb", cursors };
     });
-    assert.equal(text((await adapter.read("note.md"))!.content), "A\r\nb");
+    assert.equal(
+        decode(present(await adapter.read("note.md")).content),
+        "A\r\nb"
+    );
     assert.equal((await adapter.stat("note.md"))?.size, 4);
     // Another host save can change the serialized representation of this buffer.
     loadedText = "A\r\nb";
@@ -209,9 +230,12 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
         text: "A\nb",
         cursors: cursors.map((c) => ({ ...c, position: 3 }))
     }));
-    assert.equal(text((await adapter.read("note.md"))!.content), "A\nb");
+    assert.equal(
+        decode(present(await adapter.read("note.md")).content),
+        "A\nb"
+    );
     value = "typed before save\nb";
-    assert.equal(text((await adapter.read("note.md"))!.content), value);
+    assert.equal(decode(present(await adapter.read("note.md")).content), value);
 });
 
 test("a desktop scan prunes ignored folders before inspecting their contents", async (t) => {
@@ -236,7 +260,9 @@ test("a desktop scan prunes ignored folders before inspecting their contents", a
 
 // A storage host with Obsidian's documented semantics: writes replace, copies
 // reject existing destinations. No runtime Obsidian module is needed in Node.
-async function mobile(root: string): Promise<{adapter: MobileFileSystemOperations; host: DataAdapter}> {
+async function mobile(
+    root: string
+): Promise<{ adapter: MobileFileSystemOperations; host: DataAdapter }> {
     const disk = new NodeFileSystemOperations(root);
     const host = {
         stat: async (p: string) => {
@@ -252,7 +278,7 @@ async function mobile(root: string): Promise<{adapter: MobileFileSystemOperation
         },
         exists: async (p: string) => (await disk.stat(p)) !== undefined,
         readBinary: async (p: string) =>
-            new Uint8Array((await disk.read(p))!.content).buffer,
+            new Uint8Array(present(await disk.read(p)).content).buffer,
         writeBinary: async (p: string, content: ArrayBuffer) =>
             fs.writeFile(path.join(root, p), new Uint8Array(content)),
         process: async (p: string, updater: (text: string) => string) =>
@@ -299,11 +325,11 @@ for (const platform of ["desktop", "mobile"] as const) {
         await adapter.write("moved.md", { content: bytes("OCCUPIED") });
         await assert.rejects(adapter.rename("note.md", "moved.md"));
         assert.equal(
-            text((await adapter.read("note.md"))!.content),
+            decode(present(await adapter.read("note.md")).content),
             "LOCAL DOCUMENT"
         );
         assert.equal(
-            text((await adapter.read("moved.md"))!.content),
+            decode(present(await adapter.read("moved.md")).content),
             "OCCUPIED"
         );
     });
@@ -323,12 +349,12 @@ test("mobile updates files directly and moves preserve occupied destinations", a
         }),
         "second updated"
     );
-    const original = (await adapter.read("folder/note.md"))!;
+    const original = present(await adapter.read("folder/note.md"));
     await adapter.write("destination.md", { content: bytes("occupied") });
     await assert.rejects(adapter.rename("folder/note.md", "destination.md"));
     assert.deepEqual(await adapter.read("folder/note.md"), original);
     assert.equal(
-        text((await adapter.read("destination.md"))!.content),
+        decode(present(await adapter.read("destination.md")).content),
         "occupied"
     );
     assert.equal(await adapter.removeEmptyDirectory("folder"), false);
@@ -379,8 +405,9 @@ test("a guarded replacement observes typing during the editor lookup", async (t)
     } as unknown as Editor;
     const adapter = new ObsidianFileSystemOperations(disk, () => ({
         editor,
-        save: async (): Promise<void> => disk.write("note.md", { content: bytes(value) }),
-        rename: async (): Promise<void> => {}
+        save: async (): Promise<void> =>
+            disk.write("note.md", { content: bytes(value) }),
+        rename: async (): Promise<void> => undefined
     }));
     const stat = disk.stat.bind(disk);
     t.mock.method(disk, "stat", async (file: string) => {
@@ -394,7 +421,7 @@ test("a guarded replacement observes typing during the editor lookup", async (t)
         (error: Error) => error.message === "note.md"
     );
     assert.equal(value, "typed during lookup");
-    assert.equal(text((await disk.read("note.md"))!.content), "base");
+    assert.equal(decode(present(await disk.read("note.md")).content), "base");
 });
 
 test("opening a note during a disk read returns the editor text and selections", async (t) => {
@@ -402,12 +429,12 @@ test("opening a note during a disk read returns the editor text and selections",
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("stale disk") });
-    const reading = Promise.withResolvers<void>();
-    const complete = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<undefined>();
+    const complete = Promise.withResolvers<undefined>();
     const read = disk.read.bind(disk);
     t.mock.method(disk, "read", async (file: string) => {
         const snapshot = await read(file);
-        reading.resolve();
+        reading.resolve(undefined);
         await complete.promise;
         return snapshot;
     });
@@ -418,8 +445,10 @@ test("opening a note during a disk read returns the editor text and selections",
             getValue: () => "typed 🌱\nx",
             listSelections: () => [{ anchor: caret, head: caret }]
         } as unknown as Editor,
-        save: async (): Promise<never> => assert.fail("snapshot saved the note"),
-        rename: async (): Promise<never> => assert.fail("snapshot moved the note")
+        save: async (): Promise<never> =>
+            assert.fail("snapshot saved the note"),
+        rename: async (): Promise<never> =>
+            assert.fail("snapshot moved the note")
     };
     const adapter = new ObsidianFileSystemOperations(disk, () =>
         open ? note : undefined
@@ -427,10 +456,11 @@ test("opening a note during a disk read returns the editor text and selections",
     const pending = adapter.read("note.md");
     await reading.promise;
     open = true;
-    complete.resolve();
+    complete.resolve(undefined);
     const snapshot = await pending;
-    assert.equal(text(snapshot!.content), "typed 🌱\nx");
-    assert.deepEqual(snapshot!.cursors, [
+    assert.ok(snapshot);
+    assert.equal(decode(snapshot.content), "typed 🌱\nx");
+    assert.deepEqual(snapshot.cursors, [
         { id: 0, position: 10 },
         { id: 1, position: 10 }
     ]);
@@ -444,8 +474,8 @@ test("a guarded delete preserves typing while the previous editor save is pendin
     const disk = new NodeFileSystemOperations(root);
     await disk.write("note.md", { content: bytes("base") });
     let live = "base";
-    const saving = Promise.withResolvers<void>(),
-        release = Promise.withResolvers<void>();
+    const saving = Promise.withResolvers<undefined>(),
+        release = Promise.withResolvers<undefined>();
     const note = {
         editor: {
             getValue: () => live,
@@ -453,7 +483,7 @@ test("a guarded delete preserves typing while the previous editor save is pendin
         } as unknown as Editor,
         save: async (): Promise<void> => {
             const snapshot = bytes(live);
-            saving.resolve();
+            saving.resolve(undefined);
             await release.promise;
             await disk.write("note.md", { content: snapshot });
         },
@@ -463,8 +493,8 @@ test("a guarded delete preserves typing while the previous editor save is pendin
     const deletion = adapter.deleteIfUnchanged("note.md", bytes("base"));
     await saving.promise;
     live = "typed during save";
-    release.resolve();
+    release.resolve(undefined);
     await assert.rejects(deletion, { message: "note.md" });
-    assert.equal(text((await disk.read("note.md"))!.content), "base");
-    assert.equal(text((await adapter.read("note.md"))!.content), live);
+    assert.equal(decode(present(await disk.read("note.md")).content), "base");
+    assert.equal(decode(present(await adapter.read("note.md")).content), live);
 });

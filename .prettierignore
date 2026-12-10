@@ -1,0 +1,4 @@
+# ts-rs output is verified byte-for-byte by scripts/update-api-types.sh.
+frontend/sync-client/src/services/types/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
