@@ -210,7 +210,7 @@ export class WebSocketManager {
 
         this.closeSocket();
 
-        let socket: ManagedSocket;
+        let socket: ManagedSocket | undefined = undefined;
         try {
             const { remoteUri, vaultName } = this.getSettings();
             const wsUri = new URL(remoteUri);

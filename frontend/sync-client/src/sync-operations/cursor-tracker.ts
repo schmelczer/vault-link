@@ -122,7 +122,9 @@ export class CursorTracker {
     private startHeartbeat(): void {
         this.cancelHeartbeat = this.clock.every(
             CURSOR_HEARTBEAT_INTERVAL_MS,
-            () => this.publishLocalCursors(true),
+            () => {
+                this.publishLocalCursors(true);
+            },
             true
         );
     }

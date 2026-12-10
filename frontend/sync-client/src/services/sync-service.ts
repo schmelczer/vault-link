@@ -18,6 +18,7 @@ import {
 } from "../errors/errors";
 
 interface RequestOptions<T> {
+    signal?: AbortSignal | undefined;
     body?: PutDocument;
     headers?: Record<string, string>;
     sessionBound?: boolean;
@@ -127,19 +128,22 @@ export class SyncService {
             query.set("before", String(before));
         }
 
-        return this.request(`/documents/${documentId}/history?${query.toString()}`);
+        return this.request(
+            `/documents/${documentId}/history?${query.toString()}`
+        );
     }
 
-    public async getDocumentVersionContent({
-        documentId,
-        vaultUpdateId
-    }: {
-        documentId: DocumentId;
-        vaultUpdateId: VaultUpdateId;
-    }): Promise<Uint8Array> {
+    public async getDocumentVersionContent(
+        {
+            documentId,
+            vaultUpdateId
+        }: Pick<DocumentVersionWithoutContent, "documentId" | "vaultUpdateId">,
+        signal?: AbortSignal
+    ): Promise<Uint8Array> {
         return this.request(
             `/documents/${documentId}/versions/${vaultUpdateId}/content`,
             {
+                signal,
                 decode: async (response) =>
                     new Uint8Array(await response.arrayBuffer())
             }
@@ -156,6 +160,7 @@ export class SyncService {
         {
             body,
             headers,
+            signal: callerSignal,
             sessionBound = true,
             allowNotModified = false,
             decode = async (response): Promise<T> =>
@@ -167,9 +172,16 @@ export class SyncService {
             this.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
         const timeout = this.clock.timeoutSignal(requestTimeoutMs);
-        const signal = sessionBound
-            ? AbortSignal.any([timeout, this.session.signal])
-            : timeout;
+        const signals = [timeout];
+        if (sessionBound) {
+            signals.push(this.session.signal);
+        }
+
+        if (callerSignal) {
+            signals.push(callerSignal);
+        }
+
+        const signal = AbortSignal.any(signals);
 
         signal.throwIfAborted();
         try {

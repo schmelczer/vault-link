@@ -11,7 +11,11 @@ import { allocatePortablePath } from "../utils/portable-path";
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
 export function remoteDocMeta({
-    path, version, contentVersion, contentSize, userId
+    path,
+    version,
+    contentVersion,
+    contentSize,
+    userId
 }: VaultDocument): RemoteDocMeta {
     return { path, version, contentVersion, contentSize, userId };
 }

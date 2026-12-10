@@ -164,7 +164,7 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
         getSettings,
         async (input, init) => {
             const header = new Headers(init?.headers).get("If-None-Match");
-            const url = new URL(String(input));
+            const url = new URL(input instanceof Request ? input.url : input);
             assert.equal(url.pathname, "/vaults/test/vault-snapshot");
             assert.equal(
                 url.searchParams.get("baseStateTag"),
@@ -232,7 +232,7 @@ test("connection checks use GET /config even when paused", async () => {
 });
 
 test("browser fetch uses its global receiver", async (t) => {
-    t.mock.method(globalThis, "fetch", function (this: unknown) {
+    t.mock.method(globalThis, "fetch", async function (this: unknown) {
         assert.equal(this, globalThis);
         return Promise.resolve(Response.json(validConfig));
     });
@@ -267,17 +267,21 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             }
         }
     }
+
     assert.equal(new Set(orders.map((order) => order.join(" "))).size, 12);
     for (const [status, raw, errorClass] of outcomes) {
         for (const order of orders) {
             const label = JSON.stringify({ status, raw, order });
             const timeout = new AbortController();
             const headers = Promise.withResolvers<Response>();
-            let body!: ReadableStreamDefaultController<Uint8Array>;
+            const stream =
+                Promise.withResolvers<
+                    ReadableStreamDefaultController<Uint8Array>
+                >();
             const response = new Response(
                 new ReadableStream<Uint8Array>({
-                    start(controller) {
-                        body = controller;
+                    start(controller): void {
+                        stream.resolve(controller);
                     }
                 }),
                 { status }
@@ -285,10 +289,10 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             const service = new SyncService(
                 "device",
                 getSettings,
-                () => headers.promise,
+                async () => headers.promise,
                 {
                     ...systemClock,
-                    timeoutSignal: () => timeout.signal
+                    timeoutSignal: (): AbortSignal => timeout.signal
                 }
             );
             service.resume();
@@ -296,32 +300,46 @@ test("headers, body, deadline and session pause resolve in every legal order", a
                 .getVaultSnapshot()
                 .catch((error: unknown) => error);
             for (const event of order) {
-                if (event === "pause") service.pause();
-                if (event === "timeout")
+                if (event === "pause") {
+                    service.pause();
+                }
+
+                if (event === "timeout") {
                     timeout.abort(new DOMException("deadline", "TimeoutError"));
-                if (event === "headers") headers.resolve(response);
+                }
+
+                if (event === "headers") {
+                    headers.resolve(response);
+                }
+
                 if (event === "body") {
+                    const body = await stream.promise;
                     body.enqueue(new TextEncoder().encode(raw));
                     body.close();
                 }
+
                 await nextTurn();
             }
+
             const completed = await result;
             const firstTerminal = order.find((event) => event !== "headers");
-            if (firstTerminal === "pause")
+            if (firstTerminal === "pause") {
                 assert.ok(completed instanceof SyncResetError, label);
-            else if (firstTerminal === "timeout")
+            } else if (firstTerminal === "timeout") {
                 assert.equal(completed, timeout.signal.reason, label);
-            else if (errorClass) {
+            } else if (errorClass) {
                 assert.ok(completed instanceof Error, label);
                 assert.equal(completed.constructor, errorClass, label);
-                if (status !== 200)
+                if (status !== 200) {
                     assert.equal(
                         completed.message,
                         `HTTP ${status}: ${raw}`,
                         label
                     );
-            } else assert.deepEqual(completed, emptySnapshot, label);
+                }
+            } else {
+                assert.deepEqual(completed, emptySnapshot, label);
+            }
         }
     }
 });

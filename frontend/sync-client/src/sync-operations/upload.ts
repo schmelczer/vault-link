@@ -12,6 +12,7 @@ import type {
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
 import type { PushContent } from "../services/types/PushContent";
+import type { DocumentUpdateResponse } from "../services/types/DocumentUpdateResponse";
 import type { VaultDocument } from "../services/types/VaultDocument";
 import {
     LocalChangesDuringReconciliation,
@@ -63,7 +64,10 @@ export async function uploadChanges(
     const next = store.cloneSync();
     const changed = new Set<DocumentId>();
     async function commitProgress(): Promise<void> {
-        if (!changed.size) return;
+        if (!changed.size) {
+            return;
+        }
+
         await store.commitSync(next, changed);
         changed.clear();
     }
@@ -93,6 +97,7 @@ export async function uploadChanges(
             // pass validate its history and fetch the complete vault snapshot.
             next.pendingStateTag = stateTag;
         }
+
         return false;
     };
 
@@ -101,7 +106,7 @@ export async function uploadChanges(
         label: RelativePath,
         spec: Omit<InFlightDoc, "requestId" | "baseStateTag">,
         content?: PushContent
-    ) {
+    ): Promise<DocumentUpdateResponse> {
         const saved = next.inFlight?.[id];
         const retry =
             saved?.parentVersion === spec.parentVersion &&
@@ -120,7 +125,7 @@ export async function uploadChanges(
 
         await commitProgress();
 
-        const reply = await sendWithErrorHistory(history, label, () =>
+        const reply = await sendWithErrorHistory(history, label, async () =>
             service.putDocument(id, {
                 requestId,
                 baseStateTag,
@@ -146,7 +151,10 @@ export async function uploadChanges(
         ...Object.keys(next.docs),
         ...Object.keys(next.remoteDocs)
     ])) {
-        if (deferred.has(id)) continue;
+        if (deferred.has(id)) {
+            continue;
+        }
+
         const doc = next.docs[id];
         const remote = next.remoteDocs[id];
         if (isDocExcluded(doc, remote?.path, isIgnored, ignoredFiles)) {
@@ -277,8 +285,8 @@ export async function uploadChanges(
         const remote = next.remoteDocs[id];
         const parentVersionId =
             remote === undefined ? null : (doc.baseVersion ?? remote.version);
-        let contentHash: string | undefined;
-        let payload: PushContent | undefined;
+        let contentHash: string | undefined = undefined;
+        let payload: PushContent | undefined = undefined;
 
         if (needsContent) {
             const raw = await fs.read(targetPath);
@@ -302,7 +310,7 @@ export async function uploadChanges(
                 receipt.parentVersion === parentVersionId &&
                 receipt.path === targetPath &&
                 receipt.hash === contentHash;
-            let base: Uint8Array | undefined;
+            let base: Uint8Array | undefined = undefined;
             if (
                 !retryingSnapshot &&
                 remote !== undefined &&
@@ -381,11 +389,14 @@ export async function uploadChanges(
     if (next.inFlight !== undefined && Object.keys(next.inFlight).length > 0) {
         for (const id of Object.keys(next.inFlight)) {
             if (!deferred.has(id)) {
-                delete next.inFlight[id];
+                Reflect.deleteProperty(next.inFlight, id);
                 changed.add(id);
             }
         }
-        if (!Object.keys(next.inFlight).length) delete next.inFlight;
+
+        if (!Object.keys(next.inFlight).length) {
+            delete next.inFlight;
+        }
     }
 
     await commitProgress();
@@ -397,6 +408,7 @@ function requireStateTag(state: SyncState): string {
     if (state.stateTag === undefined) {
         throw new PermanentSyncError("Missing vault snapshot checkpoint");
     }
+
     return state.stateTag;
 }
 

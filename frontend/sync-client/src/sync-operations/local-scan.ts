@@ -12,7 +12,11 @@ import type {
     SyncState
 } from "../persistence/store";
 import { EMPTY_HASH, hash } from "../utils/content-utils";
-import { getPathKey, arePathAliases, isInternalPath } from "../utils/portable-path";
+import {
+    getPathKey,
+    arePathAliases,
+    isInternalPath
+} from "../utils/portable-path";
 import type { FileManifestEntries } from "./manifest";
 
 interface FileObservation {
@@ -31,21 +35,36 @@ export async function scanLocal(
     dirtyPaths?: ReadonlySet<RelativePath>,
     initialEntries?: FileManifestEntries,
     createId: () => DocumentId = uuid
-): Promise<{ state: SyncState; ignoredFiles: Set<RelativePath>; isBlocked: (path: string) => boolean }> {
+): Promise<{
+    state: SyncState;
+    ignoredFiles: Set<RelativePath>;
+    isBlocked: (path: string) => boolean;
+}> {
     const next: SyncState = structuredClone(baseState);
     const observedStats = new Map<string, FileStat>();
     const blocked = new Set<string>();
     const isBlocked = (path: string): boolean => {
-        if (!blocked.size) return false;
+        if (!blocked.size) {
+            return false;
+        }
+
         let prefix = getPathKey(path);
         for (;;) {
-            if (blocked.has(prefix)) return true;
+            if (blocked.has(prefix)) {
+                return true;
+            }
+
             const slash = prefix.lastIndexOf("/");
-            if (slash < 0) return false;
+            if (slash < 0) {
+                return false;
+            }
+
             prefix = prefix.slice(0, slash);
         }
     };
-    const isIgnored = (path: RelativePath): boolean => policy.isIgnored(path) || isBlocked(path);
+
+    const isIgnored = (path: RelativePath): boolean =>
+        policy.isIgnored(path) || isBlocked(path);
 
     const knownByPath = new Map<RelativePath, FileObservation>();
     for (const doc of Object.values(next.docs)) {
@@ -63,18 +82,29 @@ export async function scanLocal(
     }
 
     const ignoredFiles = new Set<RelativePath>();
-    const reportedFiles = await fs.listFilesRecursively("", (path) => {
-        if (isInternalPath(path)) return true;
-        if (!isIgnored(path)) return false;
-        ignoredFiles.add(path);
-        return true;
-    }, (path, info) => {
-        if (info) observedStats.set(path, info);
-        else {
-            blocked.add(getPathKey(path));
+    const reportedFiles = await fs.listFilesRecursively(
+        "",
+        (path) => {
+            if (isInternalPath(path)) {
+                return true;
+            }
+
+            if (!isIgnored(path)) {
+                return false;
+            }
+
             ignoredFiles.add(path);
+            return true;
+        },
+        (path, info) => {
+            if (info) {
+                observedStats.set(path, info);
+            } else {
+                blocked.add(getPathKey(path));
+                ignoredFiles.add(path);
+            }
         }
-    });
+    );
     const present = new Set<RelativePath>();
     const files = new Map<RelativePath, FileObservation>();
     const pathsById = new Map<string, RelativePath>();
@@ -92,7 +122,7 @@ export async function scanLocal(
         }
 
         // Capture stat BEFORE read so concurrent modifications can only cause safe misses.
-        const info = observedStats.get(path) ?? await fs.stat(path);
+        const info = observedStats.get(path) ?? (await fs.stat(path));
         if (info?.kind !== FileKind.File) {
             throw new Error(`File changed during scan: ${path}`);
         }
@@ -109,7 +139,7 @@ export async function scanLocal(
 
         const known = knownByPath.get(path);
         if (
-            !dirtyPaths?.has(path) &&
+            !(dirtyPaths?.has(path) ?? false) &&
             info.fingerprint !== undefined &&
             known !== undefined &&
             known.fingerprint === info.fingerprint
@@ -137,14 +167,25 @@ export async function scanLocal(
     // Place known files first. This also handles swaps and re-use of a vacated name.
     const claimed = new Set<RelativePath>();
     for (const doc of Object.values(next.docs)) {
-        const path = doc.localId && pathsById.get(doc.localId);
-        if (path && doc.observedHash !== undefined && doc.path !== undefined && !isIgnored(doc.path)) {
+        const path =
+            doc.localId === undefined ? undefined : pathsById.get(doc.localId);
+        if (
+            path !== undefined &&
+            doc.observedHash !== undefined &&
+            doc.path !== undefined &&
+            !isIgnored(doc.path)
+        ) {
             doc.path = path;
             claimed.add(path);
         }
     }
+
     for (const doc of Object.values(next.docs)) {
-        if (doc.path !== undefined && claimed.has(doc.path) && idsByPath.get(doc.path) !== doc.localId) {
+        if (
+            doc.path !== undefined &&
+            claimed.has(doc.path) &&
+            idsByPath.get(doc.path) !== doc.localId
+        ) {
             delete doc.path;
             delete doc.observedHash;
             delete doc.fingerprint;
@@ -184,7 +225,10 @@ export async function scanLocal(
         }
 
         const localId = idsByPath.get(path);
-        if (localId !== undefined) doc.localId = localId;
+        if (localId !== undefined) {
+            doc.localId = localId;
+        }
+
         doc.observedHash = digest;
         if (fingerprint !== undefined) {
             doc.fingerprint = fingerprint;
@@ -221,7 +265,10 @@ function assignFileIdentities(
             !present.has(doc.path)
         ) {
             missing.set(id, doc);
-            if (doc.localId !== undefined) continue;
+            if (doc.localId !== undefined) {
+                continue;
+            }
+
             // More than one missing document makes this hash ambiguous.
             const digest = doc.observedHash;
             missingByHash.set(

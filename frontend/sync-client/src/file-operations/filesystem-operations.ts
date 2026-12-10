@@ -34,7 +34,9 @@ export interface FileSystemOperations {
     stat: (path: RelativePath) => Promise<FileStat | undefined>;
 
     // Adapters with a portable namespace can also report collisions with differently spelled paths.
-    findPathCollision?: (path: RelativePath) => Promise<RelativePath | undefined>;
+    findPathCollision?: (
+        path: RelativePath
+    ) => Promise<RelativePath | undefined>;
 
     // Recursive, idempotent directory creation.
     createDirectory: (path: RelativePath) => Promise<void>;
@@ -62,7 +64,11 @@ export interface FileSystemOperations {
     // Move a file without replacing an existing destination.
     rename: (from: RelativePath, to: RelativePath) => Promise<void>;
 
-    renameIfUnchanged?: (from: RelativePath, to: RelativePath, expected: Pick<FileStat, "localId" | "fingerprint">) => Promise<void>;
+    renameIfUnchanged?: (
+        from: RelativePath,
+        to: RelativePath,
+        expected: Pick<FileStat, "localId" | "fingerprint">
+    ) => Promise<void>;
 
     // For copy-based moves, the caller persists this ticket before publication.
     // Recovery returns true if the intended file reached its destination.

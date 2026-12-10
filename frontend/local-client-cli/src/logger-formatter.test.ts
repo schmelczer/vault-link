@@ -13,7 +13,7 @@ test("headless logging filters at source, keeps no history and preserves message
     logger.error(message);
     assert.equal(lines.length, 1);
     assert.deepEqual(logger.getMessages(LogLevel.DEBUG), []);
-    const line = lines[0];
+    const [line] = lines;
     assert.equal(
         formatLogLine(line),
         `${line.timestamp.toISOString()} ERROR ${message}`

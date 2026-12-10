@@ -139,7 +139,11 @@ export function allocatePortablePath(
 }
 
 /** Fit generated names to the portable component limit without splitting a code point. */
-export function appendSuffix(name: string, suffix: string, isFile = true): string {
+export function appendSuffix(
+    name: string,
+    suffix: string,
+    isFile = true
+): string {
     const dot = isFile ? name.lastIndexOf(".") : -1;
     const stem = dot > 0 ? name.slice(0, dot) : name;
     const extension = dot > 0 ? name.slice(dot) : "";
@@ -149,9 +153,13 @@ export function appendSuffix(name: string, suffix: string, isFile = true): strin
         let result = "";
         for (const character of value) {
             budget -= encoder.encode(character).length;
-            if (budget < 0) break;
+            if (budget < 0) {
+                break;
+            }
+
             result += character;
         }
+
         return result;
     }
 

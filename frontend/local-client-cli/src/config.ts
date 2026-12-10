@@ -71,7 +71,7 @@ function isMapping(value: unknown): value is Record<string, unknown> {
 
 export function loadClientConfig(file: string): ClientOptions {
     const source = readFileSync(file, "utf8");
-    let document: unknown;
+    let document: unknown = undefined;
     try {
         document = parse(source, { prettyErrors: false, stringKeys: true });
     } catch {
@@ -92,8 +92,9 @@ export function loadClientConfig(file: string): ClientOptions {
                 );
                 break;
             case "health_port":
-                if (typeof value !== "number")
+                if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
+                }
                 options.healthPort = parseHealthPort(String(value));
                 break;
             case "remote_uri":
@@ -109,13 +110,15 @@ export function loadClientConfig(file: string): ClientOptions {
                 options.logLevel = nonemptyString(value, key);
                 break;
             case "max_file_size_mb":
-                if (typeof value !== "number")
+                if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
+                }
                 options.maxFileSizeMb = parseFileSize(String(value));
                 break;
             case "websocket_retry_interval_ms":
-                if (typeof value !== "number")
+                if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
+                }
                 options.websocketRetryIntervalMs = parseRetryInterval(
                     String(value)
                 );
@@ -133,8 +136,9 @@ export function loadClientConfig(file: string): ClientOptions {
                 options.ignorePattern = value;
                 break;
             case "quiet":
-                if (typeof value !== "boolean")
+                if (typeof value !== "boolean") {
                     throw new Error(`${key} must be a boolean`);
+                }
                 options.quiet = value;
                 break;
             default:

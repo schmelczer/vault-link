@@ -24,12 +24,10 @@ interface Options {
 }
 
 function baseUrl(value: string): string {
-    let url: URL;
-    try {
-        url = new URL(value);
-    } catch {
+    if (!URL.canParse(value)) {
         throw Error("Invalid --remote-uri");
     }
+    const url = new URL(value);
     if (
         !/^https?:\/\/[^/\s]/iu.test(value) ||
         !["http:", "https:"].includes(url.protocol) ||
@@ -37,23 +35,26 @@ function baseUrl(value: string): string {
         url.username ||
         url.password ||
         /[?#\\\p{Cc}]/u.test(value)
-    )
+    ) {
         throw Error(
             "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
+    }
     return url.href.replace(/\/+$/u, "");
 }
 
 function vaultName(value: string): string {
     const name = value.trim().toLowerCase();
-    if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(value))
+    if (!name || name === "." || name === ".." || /[/\\\p{Cc}]/u.test(value)) {
         throw Error("Invalid --vault-name");
+    }
     return name;
 }
 
 function required(value: string | undefined, flag: string): string {
-    if (!((value?.trim()) ?? ""))
+    if (value === undefined || value.trim().length === 0) {
         throw new Error(`required option '${flag}' not specified`);
+    }
     return value;
 }
 
@@ -76,7 +77,9 @@ export function parseArgs(argv: string[]): Options {
         const setting = new Option(flags, description).env(
             "VAULTLINK_" + variable
         );
-        if (parse) setting.argParser(parse);
+        if (parse) {
+            setting.argParser(parse);
+        }
         program.addOption(setting);
     }
     option(
@@ -116,7 +119,7 @@ export function parseArgs(argv: string[]): Options {
         overrides.ignorePattern === undefined &&
         process.env.VAULTLINK_IGNORE_PATTERNS !== undefined
     ) {
-        let globs: unknown;
+        let globs: unknown = undefined;
         try {
             globs = JSON.parse(process.env.VAULTLINK_IGNORE_PATTERNS);
         } catch {
@@ -128,10 +131,11 @@ export function parseArgs(argv: string[]): Options {
                 (p: unknown): p is string =>
                     typeof p === "string" && p.length > 0
             )
-        )
+        ) {
             throw Error(
                 "VAULTLINK_IGNORE_PATTERNS requires a JSON array of glob strings"
             );
+        }
         overrides.ignorePattern = globs;
     }
     if (
@@ -139,8 +143,9 @@ export function parseArgs(argv: string[]): Options {
         process.env.VAULTLINK_QUIET !== undefined
     ) {
         const value = process.env.VAULTLINK_QUIET.toLowerCase();
-        if (value !== "true" && value !== "false")
+        if (value !== "true" && value !== "false") {
             throw Error("VAULTLINK_QUIET must be true or false");
+        }
         overrides.quiet = value === "true";
     }
     const options = {
@@ -150,9 +155,13 @@ export function parseArgs(argv: string[]): Options {
         ...overrides
     };
     const logLevel = Object.values(LogLevel).find(
-        (level) => level === (options.logLevel ?? LogLevel.INFO).toUpperCase()
+        (level) =>
+            level.toUpperCase() ===
+            (options.logLevel ?? LogLevel.INFO).toUpperCase()
     );
-    if (logLevel == null) throw Error("Invalid --log-level");
+    if (logLevel === undefined) {
+        throw Error("Invalid --log-level");
+    }
     return {
         ...((overrides.config ?? "") && { configPath: overrides.config }),
         localPath: required(options.localPath, "--local-path"),

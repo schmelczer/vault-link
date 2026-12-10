@@ -39,7 +39,9 @@ jobs:
 
       - name: Expand scheduled fuzz campaigns
         if: github.event_name == 'schedule'
-        run: echo "E2E_ITERATIONS=500" >> "$GITHUB_ENV"
+        run: |
+          echo "E2E_ITERATIONS=500" >> "$GITHUB_ENV"
+          echo "E2E_TIMEOUT_SECONDS=10800" >> "$GITHUB_ENV"
 
       - name: E2E tests
         run: scripts/e2e.sh

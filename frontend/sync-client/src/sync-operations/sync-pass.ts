@@ -54,7 +54,9 @@ export async function runSyncPass(
         (doc) => doc.userId === undefined
     );
     const snapshot = await service.getVaultSnapshot(
-        current.pendingStateTag === undefined && !needsAuthors ? current.stateTag : undefined,
+        current.pendingStateTag === undefined && !needsAuthors
+            ? current.stateTag
+            : undefined,
         current.pendingStateTag ?? current.stateTag
     );
 
@@ -96,7 +98,8 @@ export async function runSyncPass(
     );
     onScanned(scan.ignoredFiles);
 
-    const isIgnored = (path: RelativePath): boolean => store.isIgnored(path) || scan.isBlocked(path);
+    const isIgnored = (path: RelativePath): boolean =>
+        store.isIgnored(path) || scan.isBlocked(path);
     // A remote deletion may race a local edit made from its parent. The
     // deleted identity stays deleted; publish the surviving local work anew.
     for (const [id, doc] of Object.entries(scan.state.docs)) {
@@ -113,10 +116,13 @@ export async function runSyncPass(
                 path: doc.path,
                 observedHash: doc.observedHash
             };
-            delete scan.state.docs[id];
-            if (scan.state.inFlight) delete scan.state.inFlight[id];
+            Reflect.deleteProperty(scan.state.docs, id);
+            if (scan.state.inFlight) {
+                Reflect.deleteProperty(scan.state.inFlight, id);
+            }
         }
     }
+
     const beforeEntries = localFileManifestEntries(scan.state);
     const next = reconcileManifest(
         scan.state,
@@ -132,7 +138,7 @@ export async function runSyncPass(
 
     const writes = new Map<DocumentId, PrepareContentWrite>();
     for (const [id, doc] of Object.entries(next.docs)) {
-        const path = doc.path;
+        const { path } = doc;
         const remote = next.remoteDocs[id];
         const scanned = scan.state.docs[id];
         const currentPath =
@@ -149,7 +155,7 @@ export async function runSyncPass(
         }
 
         const receipt = next.inFlight?.[id];
-        writes.set(id, (targetDoc) =>
+        writes.set(id, async (targetDoc) =>
             planDownload(
                 service,
                 fs,
@@ -217,7 +223,10 @@ export async function runSyncPass(
         isIgnored
     );
     if (deferred.size && !again) {
-        throw new Error(`Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`);
+        throw new Error(
+            `Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`
+        );
     }
+
     return again;
 }

@@ -15,7 +15,7 @@ export function printLog(line: LogLine): void {
             ? process.stderr
             : process.stdout;
     stream.write(
-        formatLogLine(line, Boolean(stream.isTTY && !(process.env.NO_COLOR ?? ""))) +
+        formatLogLine(line, stream.isTTY && !(process.env.NO_COLOR ?? "")) +
             "\n"
     );
 }

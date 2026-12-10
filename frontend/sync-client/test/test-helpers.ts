@@ -342,7 +342,7 @@ export async function createClientFixture(
         });
     }
 
-    let activeSocket: SilentWebSocket | undefined = undefined;
+    const sockets: { active?: SilentWebSocket } = {};
 
     class SilentWebSocket {
         public static OPEN = 1;
@@ -352,16 +352,18 @@ export async function createClientFixture(
         public onmessage: ((e: MessageEvent<string>) => void) | null = null;
         public onerror: ((e: Event) => void) | null = null;
         public constructor() {
-            activeSocket = this;
+            sockets.active = this;
         }
-        public send(): void {}
+        public send(): void {
+            /* The fixture receives server notifications only. */
+        }
         public close(): void {
             this.readyState = 3;
         }
     }
 
     const fakeFetch: typeof globalThis.fetch = async (input, init) => {
-        const url = new URL(String(input));
+        const url = new URL(input instanceof Request ? input.url : input);
         const suffix = url.pathname.replace(/^\/vaults\/[^/]+/u, "");
         const headers = new Headers(init?.headers);
 
@@ -426,8 +428,9 @@ export async function createClientFixture(
         const putMatch = /^\/documents\/([^/]+)$/u.exec(suffix);
         if (putMatch) {
             const documentId = putMatch[1] ?? "";
+            assert.ok(typeof init?.body === "string");
             // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The fixture handles requests serialized by SyncService.
-            const body = JSON.parse(String(init?.body)) as PutDocument;
+            const body = JSON.parse(init.body) as PutDocument;
             if (handlers.putDocument) {
                 const reply = await handlers.putDocument(documentId, body);
                 if (reply.type === "Accepted") {
@@ -493,7 +496,7 @@ export async function createClientFixture(
         persistence,
         client: await create(),
         emitVaultChanged: (headEventId: number): void => {
-            activeSocket?.onmessage?.(
+            sockets.active?.onmessage?.(
                 new MessageEvent("message", {
                     data: JSON.stringify({ type: "vaultChanged", headEventId })
                 })

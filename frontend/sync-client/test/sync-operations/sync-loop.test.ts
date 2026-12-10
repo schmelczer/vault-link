@@ -13,6 +13,53 @@ import type { VaultDocument } from "../../src/services/types/VaultDocument";
 import { undiff } from "reconcile-text";
 
 describe("SyncClient sync loop", () => {
+    it("fetches missing authors in an older workspace even when the vault has no new edits", async (context) => {
+        const document = vaultDoc("a", "a.md", 1, "first");
+        const tags: (string | null)[] = [];
+        const f = await fixture(
+            { "a.md": "first" },
+            {
+                getVaultSnapshot: async (etag, checkpoint) => {
+                    tags.push(etag);
+                    assert.equal(checkpoint, "1:head");
+                    if (etag !== null) {
+                        return undefined;
+                    }
+
+                    return {
+                        headEventId: 1,
+                        stateTag: "1:head",
+                        documents: [document]
+                    };
+                }
+            },
+            (state) => {
+                state.headEventId = 1;
+                state.stateTag = "1:head";
+                state.remoteDocs.a = {
+                    path: "a.md",
+                    version: 1,
+                    contentVersion: 1,
+                    contentSize: 5
+                };
+                const doc = state.docs.a;
+                assert.ok(doc?.observedHash !== undefined);
+                doc.baseVersion = 1;
+                doc.basePath = "a.md";
+                doc.baseContent = { version: 1, hash: doc.observedHash };
+            }
+        );
+        context.after(async () => f.client.destroy());
+        await f.client.start();
+        assert.equal(
+            f.persistence.snapshot().sync?.remoteDocs.a?.userId,
+            document.userId
+        );
+        f.client.requestSync();
+        await f.client.waitUntilFinished();
+        assert.deepEqual(tags, [null, '"1:head"']);
+    });
+
     it("lets a status listener wait for requests coalesced during a pass", async (context) => {
         let snapshots = 0;
         const f = await fixture(
@@ -636,12 +683,12 @@ describe("SyncClient sync loop", () => {
         await f.client.syncLocallyUpdatedFile({ relativePath: "new.md" });
         await f.client.waitUntilFinished();
         const savedAfterCreate = f.persistence.snapshot().sync;
-        const id = Object.keys(savedAfterCreate?.remoteDocs ?? {})[0];
+        const [id] = Object.keys(savedAfterCreate?.remoteDocs ?? {});
         assert.ok(id !== undefined);
         assert.equal(savedAfterCreate?.headEventId, 1);
-        assert.equal(savedAfterCreate?.docs[id]?.baseVersion, 1);
-        assert.equal(savedAfterCreate?.docs[id]?.baseContent?.version, 1);
-        assert.equal(savedAfterCreate?.remoteDocs[id]?.path, "new.md");
+        assert.equal(savedAfterCreate.docs[id]?.baseVersion, 1);
+        assert.equal(savedAfterCreate.docs[id].baseContent?.version, 1);
+        assert.equal(savedAfterCreate.remoteDocs[id]?.path, "new.md");
 
         // Pure local rename -> single rename-only PUT (no content payload).
         await f.disk.userRename("new.md", "moved.md");
@@ -652,8 +699,8 @@ describe("SyncClient sync loop", () => {
         await f.client.waitUntilFinished();
         const savedAfterMove = f.persistence.snapshot().sync;
         assert.equal(savedAfterMove?.headEventId, 2);
-        assert.equal(savedAfterMove?.remoteDocs[id]?.path, "moved.md");
-        assert.equal(savedAfterMove?.remoteDocs[id]?.contentVersion, 1);
+        assert.equal(savedAfterMove.remoteDocs[id]?.path, "moved.md");
+        assert.equal(savedAfterMove.remoteDocs[id].contentVersion, 1);
 
         // Local edit -> single PUT advancing contentVersion.
         await f.disk.userWrite("moved.md", bytes("v2"));
@@ -821,7 +868,10 @@ describe("SyncClient sync loop", () => {
                 { "a.bin": "discarded" },
                 {
                     getVaultSnapshot: async (etag, checkpoint) => {
-                        if (checkpoint === "3:new") return undefined;
+                        if (checkpoint === "3:new") {
+                            return undefined;
+                        }
+
                         assert.equal(
                             etag,
                             saved === "complete snapshot"
@@ -851,8 +901,10 @@ describe("SyncClient sync loop", () => {
                         saved === "complete snapshot"
                             ? "2:discarded"
                             : "1:common";
-                    if (saved === "pending acknowledgement")
+                    if (saved === "pending acknowledgement") {
                         state.pendingStateTag = "2:discarded";
+                    }
+
                     state.remoteDocs.a = {
                         path: "a.bin",
                         version: 2,
@@ -861,7 +913,10 @@ describe("SyncClient sync loop", () => {
                         userId: "test"
                     };
                     const doc = state.docs.a;
-                    assert.ok(doc?.observedHash);
+                    assert.ok(
+                        doc?.observedHash !== undefined &&
+                            doc.observedHash.length > 0
+                    );
                     doc.baseVersion = 2;
                     doc.baseContent = { version: 2, hash: doc.observedHash };
                     doc.basePath = "a.bin";
@@ -917,7 +972,10 @@ describe("SyncClient sync loop", () => {
             { "a.md": "hello" },
             {
                 getVaultSnapshot: async (etag) => {
-                    if (failDoc === 2 || etag === '"2:peer"') return undefined;
+                    if (failDoc === 2 || etag === '"2:peer"') {
+                        return undefined;
+                    }
+
                     return {
                         headEventId: 2,
                         stateTag: "2:peer",
@@ -949,7 +1007,7 @@ describe("SyncClient sync loop", () => {
 
         // First two document attempts fail; requestId is persisted and reused.
         await assert.rejects(f.client.start(), /offline/);
-        assert.ok(f.persistence.snapshot().sync?.inFlight?.a?.requestId);
+        assert.ok(f.persistence.snapshot().sync?.inFlight?.a?.requestId ?? "");
 
         f.client.requestSync();
         await assert.rejects(f.client.waitUntilFinished(), /offline/);

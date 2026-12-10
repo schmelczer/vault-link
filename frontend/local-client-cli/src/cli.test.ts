@@ -3,7 +3,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import type { Server } from "node:net";
+import type { ChildProcessByStdio } from "node:child_process";
+import type { Readable } from "node:stream";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -12,13 +15,21 @@ import { WebSocketServer } from "ws";
 
 const executable = path.resolve(__dirname, "../dist/cli.js");
 
+function portOf(server: Server): number {
+    const address = server.address();
+    assert.ok(address !== null && typeof address === "object");
+    return address.port;
+}
+
 async function until(
     check: () => boolean | Promise<boolean>,
     diagnostics: () => string
 ): Promise<void> {
     const deadline = Date.now() + 10_000;
     while (!(await check())) {
-        if (Date.now() > deadline) assert.fail(diagnostics());
+        if (Date.now() > deadline) {
+            assert.fail(diagnostics());
+        }
         await delay(40);
     }
 }
@@ -32,9 +43,11 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     const healthReservation = createServer();
     healthReservation.listen(0, "127.0.0.1");
     await once(healthReservation, "listening");
-    const health = (healthReservation.address() as AddressInfo).port;
+    const health = portOf(healthReservation);
     await new Promise<void>((resolve) =>
-        healthReservation.close(() => { resolve(); })
+        healthReservation.close(() => {
+            resolve();
+        })
     );
     let online = false;
     let configs = 0;
@@ -50,16 +63,20 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         }
     >();
     const deletes: string[] = [];
-    const server = createServer(async (req, res) => {
-        const send = (value: object): void =>
-            res
-                .writeHead(200, { "content-type": "application/json" })
-                .end(JSON.stringify(value));
+    async function handle(
+        req: IncomingMessage,
+        res: ServerResponse
+    ): Promise<void> {
+        const send = (value: object): void => {
+            res.writeHead(200, { "content-type": "application/json" }).end(
+                JSON.stringify(value)
+            );
+        };
         if (req.headers.authorization !== "Bearer test") {
             res.writeHead(401).end();
             return;
         }
-        if ((req.url?.endsWith("/config")) ?? false) {
+        if (req.url?.endsWith("/config") ?? false) {
             configs++;
             if (!online) {
                 res.writeHead(503).end();
@@ -71,7 +88,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
-        } else if ((req.url?.includes("/vault-snapshot")) ?? false) {
+        } else if (req.url?.includes("/vault-snapshot") ?? false) {
             send({
                 headEventId: head,
                 stateTag: head + ":test",
@@ -79,9 +96,18 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             });
         } else if (req.method === "PUT") {
             let text = "";
-            for await (const chunk of req) text += chunk;
-            const body = JSON.parse(text);
-            const id = req.url!.split("/").pop()!;
+            for await (const chunk of req) {
+                text += chunk;
+            }
+            const body: unknown = JSON.parse(text);
+            assert.ok(
+                body !== null &&
+                    typeof body === "object" &&
+                    "path" in body &&
+                    (body.path === null || typeof body.path === "string")
+            );
+            const id = req.url?.split("/").pop();
+            assert.ok(id !== undefined && id.length > 0);
             head++;
             if (body.path === null) {
                 deletes.push(id);
@@ -106,12 +132,19 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 docs.set(id, document);
                 send({ type: "Accepted", document, stateTag: head + ":test" });
             }
-        } else res.writeHead(404).end();
+        } else {
+            res.writeHead(404).end();
+        }
+    }
+    const server = createServer((req, res) => {
+        void handle(req, res).catch((error: unknown) =>
+            res.destroy(error instanceof Error ? error : Error(String(error)))
+        );
     });
     const sockets = new WebSocketServer({ server });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    const remote = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    const remote = "http://127.0.0.1:" + portOf(server);
     const env = Object.fromEntries(
         Object.entries(process.env).filter(
             ([key]) => !key.startsWith("VAULTLINK_")
@@ -132,7 +165,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         "--log-level",
         "DEBUG"
     ];
-    const start = () =>
+    const start = (): ChildProcessByStdio<null, Readable, Readable> =>
         spawn(process.execPath, args, {
             env,
             stdio: ["ignore", "pipe", "pipe"]
@@ -143,13 +176,20 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     child.stdout.on("data", (chunk) => (output += chunk));
     child.stderr.on("data", (chunk) => (output += chunk));
     t.after(async () => {
-        if (child.exitCode === null && child.signalCode === null)
+        if (child.exitCode === null && child.signalCode === null) {
             child.kill("SIGKILL");
+        }
         await exited;
-        for (const socket of sockets.clients) socket.terminate();
+        for (const socket of sockets.clients) {
+            socket.terminate();
+        }
         sockets.close();
         server.closeAllConnections();
-        await new Promise<void>((resolve) => server.close(() => { resolve(); }));
+        await new Promise<void>((resolve) =>
+            server.close(() => {
+                resolve();
+            })
+        );
         await fs.rm(base, { recursive: true, force: true });
     });
     const status = async (): Promise<number> =>
@@ -189,10 +229,11 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     assert.deepEqual(deletes, []);
     await fs.rename(root, root + "-saved");
     await fs.mkdir(root);
-    for (const socket of sockets.clients)
+    for (const socket of sockets.clients) {
         socket.send(
             JSON.stringify({ type: "vaultChanged", headEventId: head + 1 })
         );
+    }
     await until(
         async () => (await status()) === 503 && output.includes("replaced"),
         diagnostic
@@ -217,8 +258,9 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         restarted.kill("SIGINT");
         assert.deepEqual(await ended, [0, null]);
     } finally {
-        if (restarted.exitCode === null && restarted.signalCode === null)
+        if (restarted.exitCode === null && restarted.signalCode === null) {
             restarted.kill("SIGKILL");
+        }
         await ended;
     }
 });

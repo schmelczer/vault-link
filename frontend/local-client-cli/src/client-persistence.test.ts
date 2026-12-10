@@ -4,10 +4,22 @@ import * as fs from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_SETTINGS, type StoredClient } from "sync-client";
+import {
+    DEFAULT_SETTINGS,
+    type SyncSettings,
+    type StoredClient
+} from "sync-client";
 import { VaultState } from "./vault-state";
 import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
 import { ClientPersistence } from "../../sync-client/node/client-persistence";
+
+interface StateFixture {
+    root: string;
+    dir: string;
+    disk: NodeFileSystemOperations;
+    settings: SyncSettings;
+    open: () => VaultState;
+}
 
 async function fixture(t: TestContext): Promise<StateFixture> {
     const base = await fs.mkdtemp(join(tmpdir(), "vaultlink-state-"));
@@ -17,7 +29,8 @@ async function fixture(t: TestContext): Promise<StateFixture> {
     await fs.mkdir(dir, { recursive: true });
     const disk = new NodeFileSystemOperations(root);
     const settings = { ...DEFAULT_SETTINGS, token: "private-test-credential" };
-    const open = (): VaultState => VaultState.open(dir, settings, disk.verifyRoot);
+    const open = (): VaultState =>
+        VaultState.open(dir, settings, disk.verifyRoot);
     return { root, dir, disk, settings, open };
 }
 
@@ -162,7 +175,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
     const final = open();
     try {
         assert.equal(
-            (await final.load()).sync?.inFlight?.note?.requestId,
+            (await final.load()).sync?.inFlight?.note.requestId,
             "same-request"
         );
     } finally {

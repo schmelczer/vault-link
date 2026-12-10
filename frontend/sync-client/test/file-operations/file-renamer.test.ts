@@ -71,7 +71,8 @@ test("a case-only remote move retains its spelling when the source occupies the 
         new MemoryPersistence({ sync: initial })
     );
     const next = store.cloneSync();
-    next.docs.one!.path = "Note.md";
+    assert.ok(next.docs.one);
+    next.docs.one.path = "Note.md";
     await applyFilePlan(disk, store, next);
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
     assert.equal(store.state.docs.one?.path, "Note.md");

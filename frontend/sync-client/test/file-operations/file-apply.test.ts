@@ -7,7 +7,10 @@ import {
     getVaultKey
 } from "../../src/persistence/store";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
-import { applyFilePlan } from "../../src/file-operations/file-apply";
+import {
+    applyFilePlan,
+    type PlannedContentWrite
+} from "../../src/file-operations/file-apply";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -70,7 +73,7 @@ describe("applyFilePlan", () => {
             new Map([
                 [
                     "a",
-                    async () => ({
+                    async (): Promise<PlannedContentWrite> => ({
                         expected: local,
                         replacement: merged,
                         mergeableText: true
@@ -123,7 +126,7 @@ describe("applyFilePlan", () => {
         const target = store.cloneSync();
         assert.ok(target.docs.a);
         target.docs.a.baseContent = { version: 2, hash: remote.hash };
-        const apply = () =>
+        const apply = async (): Promise<ReadonlySet<string>> =>
             applyFilePlan(
                 minimalFs,
                 store,
@@ -131,7 +134,7 @@ describe("applyFilePlan", () => {
                 new Map([
                     [
                         "a",
-                        async () => ({
+                        async (): Promise<PlannedContentWrite> => ({
                             expected: base,
                             replacement: remote,
                             mergeableText: true
@@ -198,7 +201,7 @@ describe("applyFilePlan", () => {
                 new Map([
                     [
                         "note",
-                        async () => ({
+                        async (): Promise<PlannedContentWrite> => ({
                             expected: oldNote,
                             replacement: remoteNote,
                             mergeableText: true

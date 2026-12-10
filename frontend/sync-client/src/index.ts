@@ -35,4 +35,9 @@ export {
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
 export { pathsConflict, appendSuffix } from "./utils/portable-path";
-export { AuthenticationError, PermanentSyncError, ServerVersionMismatchError, LocalChangesDuringReconciliation } from "./errors/errors";
+export {
+    AuthenticationError,
+    PermanentSyncError,
+    ServerVersionMismatchError,
+    LocalChangesDuringReconciliation
+} from "./errors/errors";

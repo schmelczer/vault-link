@@ -87,7 +87,7 @@ describe("content reconciliation without file timestamps", () => {
         );
         assert.equal(merged?.preserveLocal, true);
         assert.deepEqual(merged.expected?.content, local.content);
-        assert.deepEqual(merged?.replacement.content, remote.content);
+        assert.deepEqual(merged.replacement.content, remote.content);
     });
 
     it("still merges independent text edits from both sides", async () => {
@@ -127,22 +127,25 @@ describe("content reconciliation without file timestamps", () => {
                     new TextDecoder().decode(result?.replacement.content),
                     "Due Friday Tuesday"
                 );
-                assert.ok(!result?.preserveLocal);
+                assert.ok(!(result?.preserveLocal ?? false));
             }
         }
     });
 
     it("automatically reconciles every pair of replacement ranges on a three-scalar Unicode base", async () => {
-        const scalars = [..."a🌍b"];
+        const scalars = Array.from("a🌍b");
         const base = await createSnapshot(scalars.join(""));
         const ranges = scalars.flatMap((_, start) =>
-            Array.from({ length: scalars.length - start + 1 }, (_, n) => ({
+            Array.from({ length: scalars.length - start + 1 }, (_value, n) => ({
                 start,
                 end: start + n
             }))
         );
         ranges.push({ start: scalars.length, end: scalars.length });
-        const replace = (range: { start: number; end: number }, text: string) =>
+        const replace = (
+            range: { start: number; end: number },
+            text: string
+        ): string =>
             [
                 ...scalars.slice(0, range.start),
                 text,
@@ -155,7 +158,8 @@ describe("content reconciliation without file timestamps", () => {
                 text: replace(range, insert)
             }))
         );
-        const text = (content: Uint8Array) => new TextDecoder().decode(content);
+        const text = (content: Uint8Array): string =>
+            new TextDecoder().decode(content);
         for (const left of edits) {
             for (const right of edits) {
                 const local = await createSnapshot(left.text);
@@ -174,7 +178,7 @@ describe("content reconciliation without file timestamps", () => {
                     reconcile(scalars.join(""), left.text, right.text).text,
                     label
                 );
-                assert.ok(!result?.preserveLocal, label);
+                assert.ok(!(result?.preserveLocal ?? false), label);
             }
         }
     });

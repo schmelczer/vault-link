@@ -48,6 +48,7 @@ export async function planContentWrite(
     if (local.hash === base?.hash) {
         return { expected: local, replacement: remote, mergeableText };
     }
+
     if (mergeableText) {
         const merged = reconcile(
             base ? decodeText(base.content) : "",
@@ -61,6 +62,7 @@ export async function planContentWrite(
             ? undefined
             : { expected: local, replacement, mergeableText };
     }
+
     return {
         expected: local,
         replacement: remote,
@@ -95,7 +97,7 @@ export async function planDownload(
     inFlight: InFlightDoc | undefined,
     discardedBranchHash?: string
 ): Promise<PlannedContentWrite | undefined> {
-    let local: HashedSnapshot | undefined;
+    let local: HashedSnapshot | undefined = undefined;
     if (currentPath !== undefined) {
         const snapshot = await fs.read(currentPath);
         if (
@@ -116,7 +118,7 @@ export async function planDownload(
     });
     const { mergeableFileExtensions } = await service.getConfig();
 
-    let base: HashedSnapshot | undefined;
+    let base: HashedSnapshot | undefined = undefined;
     if (local !== undefined) {
         if (local.hash === discardedBranchHash) {
             // An intentional server restore discards this already incorporated

@@ -41,13 +41,16 @@ async function run(): Promise<void> {
     const root = path.resolve(args.localPath);
     const logger = new Logger(0, args.logLevel);
     logger.onLogEmitted.add(printLog);
-    if (!args.quiet)
+    if (!args.quiet) {
         logger.info(
             `VaultLink ${packageJson.version}: ${root} ↔ ${args.remoteUri} (${args.vaultName})`
         );
+    }
     await mkdir(root, { recursive: true });
     const disk = new NodeFileSystemOperations(root, {
-        unsupported: (name): void => { logger.warn(`Skipping unsupported file: ${name}`); }
+        unsupported: (name): void => {
+            logger.warn(`Skipping unsupported file: ${name}`);
+        }
     });
     await disk.createDirectory(".vaultlink");
     const settings = {
@@ -70,10 +73,14 @@ async function run(): Promise<void> {
         /* webpackMode: "eager" */ "./vault-state"
     );
     const config =
-        (args.configPath ?? "") &&
-        path.relative(await realpath(root), await realpath(args.configPath));
+        args.configPath !== undefined && args.configPath.length > 0
+            ? path.relative(
+                  await realpath(root),
+                  await realpath(args.configPath)
+              )
+            : "";
     const vaultConfig =
-        (config ?? "") &&
+        config &&
         !path.isAbsolute(config) &&
         config !== ".." &&
         !config.startsWith(".." + path.sep)
@@ -86,9 +93,13 @@ async function run(): Promise<void> {
         vaultConfig
     );
     const cleanup = new AsyncDisposableStack();
-    cleanup.defer(() => { state.close(); });
-    const stopped = Promise.withResolvers<void>();
-    const stop = (): void => { stopped.resolve(); };
+    cleanup.defer(() => {
+        state.close();
+    });
+    const stopped = Promise.withResolvers<undefined>();
+    const stop = (): void => {
+        stopped.resolve(undefined);
+    };
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
     cleanup.defer(() => {
@@ -104,34 +115,45 @@ async function run(): Promise<void> {
         });
         cleanup.defer(async () => client.destroy());
         let watching = false;
-        let lastSuccess: number | undefined;
+        let lastSuccess: number | undefined = undefined;
         const status = (): string => {
-            if (!watching) return "watcher unavailable";
-            if (!client.isWebSocketConnected) return "server disconnected";
+            if (!watching) {
+                return "watcher unavailable";
+            }
+            if (!client.isWebSocketConnected) {
+                return "server disconnected";
+            }
             try {
                 state.verifyLocation();
             } catch {
                 return "vault unavailable";
             }
-            if (lastSuccess === undefined)
+            if (lastSuccess === undefined) {
                 return "awaiting successful reconciliation";
+            }
             if (
                 performance.now() - lastSuccess >
                 2 * settings.syncIntervalMs + settings.requestTimeoutMs
-            )
+            ) {
                 return "last successful reconciliation is overdue";
+            }
             return "healthy";
         };
         client.onSyncAttemptStatusChanged.add((current) => {
-            if (current === SyncAttemptStatus.IDLE)
+            if (current === SyncAttemptStatus.IDLE) {
                 lastSuccess = performance.now();
-            if (current === SyncAttemptStatus.FAILED) lastSuccess = undefined;
+            }
+            if (current === SyncAttemptStatus.FAILED) {
+                lastSuccess = undefined;
+            }
             logger.debug(`Sync status: ${current}`);
         });
         client.onWebSocketStatusChanged.add(() => {
             lastSuccess = undefined;
         });
-        if (port !== undefined) cleanup.defer(await serveHealth(port, status));
+        if (port !== undefined) {
+            cleanup.defer(await serveHealth(port, status));
+        }
         cleanup.defer(
             watchVault(root, client, settings.ignorePatterns, (ready) => {
                 watching = ready;
@@ -143,8 +165,9 @@ async function run(): Promise<void> {
                 error instanceof AuthenticationError ||
                 error instanceof ServerVersionMismatchError ||
                 error instanceof PermanentSyncError
-            )
+            ) {
                 stopped.reject(error);
+            }
             // The sync engine schedules retries for transient failures.
         });
         await stopped.promise;

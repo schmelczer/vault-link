@@ -32,15 +32,17 @@ export async function serveHealth(
 
 export async function checkHealth(configPort?: number): Promise<void> {
     const port = healthPort(configPort);
-    if (port === undefined)
+    if (port === undefined) {
         throw Error(
             "Set health_port in the YAML config or VAULTLINK_HEALTH_PORT to enable the health probe"
         );
+    }
     const result = await fetch(`http://127.0.0.1:${port}/health`, {
         signal: AbortSignal.timeout(4000)
     });
     const message = await result.text();
-    if (!result.ok || message !== "healthy")
+    if (!result.ok || message !== "healthy") {
         throw Error(`Unhealthy: ${message}`);
+    }
     console.log(message);
 }

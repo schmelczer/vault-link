@@ -8,14 +8,23 @@ import { LogLevel } from "sync-client";
 
 const original = { ...process.env };
 test.beforeEach(() => {
-    for (const key of Object.keys(process.env))
-        if (key.startsWith("VAULTLINK_")) delete process.env[key];
+    for (const key of Object.keys(process.env)) {
+        if (key.startsWith("VAULTLINK_")) {
+            Reflect.deleteProperty(process.env, key);
+        }
+    }
 });
 test.after(() => {
-    for (const key of Object.keys(process.env))
-        if (key.startsWith("VAULTLINK_")) delete process.env[key];
-    for (const [key, value] of Object.entries(original))
-        if (key.startsWith("VAULTLINK_")) process.env[key] = value;
+    for (const key of Object.keys(process.env)) {
+        if (key.startsWith("VAULTLINK_")) {
+            Reflect.deleteProperty(process.env, key);
+        }
+    }
+    for (const [key, value] of Object.entries(original)) {
+        if (key.startsWith("VAULTLINK_")) {
+            process.env[key] = value;
+        }
+    }
 });
 
 const required = [
@@ -54,8 +63,9 @@ test("required flags, canonical identity and defaults", () => {
     ]) {
         assert.throws(() => parseArgs([...required, "-r", uri]), /remote-uri/);
     }
-    for (const name of ["..", "x/y", "x\\y", "n\nx"])
+    for (const name of ["..", "x/y", "x\\y", "n\nx"]) {
         assert.throws(() => parseArgs([...required, "-v", name]), /vault-name/);
+    }
 });
 
 test("environment lists, booleans and CLI overrides", () => {
@@ -92,12 +102,13 @@ test("numeric limits", () => {
         ]).maxFileSizeMb,
         0.5
     );
-    for (const value of ["-1", "Infinity", "1e100"])
+    for (const value of ["-1", "Infinity", "1e100"]) {
         assert.throws(
             () => parseArgs([...required, "--max-file-size-mb", value]),
             /max-file-size/
         );
-    for (const value of ["0", "1.5", "2147483648", "12ms"])
+    }
+    for (const value of ["0", "1.5", "2147483648", "12ms"]) {
         assert.throws(
             () =>
                 parseArgs([
@@ -107,11 +118,14 @@ test("numeric limits", () => {
                 ]),
             /retry-interval/
         );
+    }
 });
 
 function configFile(t: TestContext, contents: string): string {
     const directory = mkdtempSync(join(tmpdir(), "vaultlink-config-"));
-    t.after(() => { rmSync(directory, { recursive: true, force: true }); });
+    t.after(() => {
+        rmSync(directory, { recursive: true, force: true });
+    });
     const file = join(directory, "client.yaml");
     writeFileSync(file, contents);
     return file;
@@ -158,8 +172,11 @@ test("flags override environment, environment overrides YAML, and override paths
     Object.assign(process.env, env);
     t.after(() => {
         for (const key of Object.keys(env)) {
-            if (saved[key] === undefined) delete process.env[key];
-            else process.env[key] = saved[key];
+            if (saved[key] === undefined) {
+                Reflect.deleteProperty(process.env, key);
+            } else {
+                process.env[key] = saved[key];
+            }
         }
     });
     const args = parseArgs([

@@ -76,9 +76,15 @@ export class SyncClient {
             history,
             logger,
             {
-                onServerConfigReady: () => webSocketManager.start(),
-                onPathsChanged: () => this.cursorTracker.refresh(),
-                onHistoryReset: () => this.cursorTracker.reset()
+                onServerConfigReady: (): void => {
+                    webSocketManager.start();
+                },
+                onPathsChanged: (): void => {
+                    this.cursorTracker.refresh();
+                },
+                onHistoryReset: (): void => {
+                    this.cursorTracker.reset();
+                }
             },
             clock
         );
@@ -160,7 +166,9 @@ export class SyncClient {
         );
         const history = new SyncHistory(logger);
 
-        if (historyLimit !== undefined) history.maxHistoryEntryCount = historyLimit;
+        if (historyLimit !== undefined) {
+            history.maxHistoryEntryCount = historyLimit;
+        }
 
         return new SyncClient(
             logger,
@@ -196,11 +204,16 @@ export class SyncClient {
         });
     }
 
-    public async setSettings(change: Partial<SyncSettings>, { waitForSync = true } = {}): Promise<void> {
+    public async setSettings(
+        change: Partial<SyncSettings>,
+        { waitForSync = true } = {}
+    ): Promise<void> {
         const update = structuredClone(change);
         const notification = await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
-            let saved: { current: SyncSettings; previous: SyncSettings };
+            let saved:
+                | { current: SyncSettings; previous: SyncSettings }
+                | undefined = undefined;
             try {
                 if (
                     this.phase === ClientPhase.STARTED &&
@@ -272,7 +285,10 @@ export class SyncClient {
         localId: string
     ): (RemoteDocMeta & { documentId: DocumentId }) | undefined {
         const id = this.store.findDocumentId(path);
-        if (id === undefined || this.store.state.docs[id]?.localId !== localId) {
+        if (
+            id === undefined ||
+            this.store.state.docs[id]?.localId !== localId
+        ) {
             return undefined;
         }
 
@@ -288,6 +304,16 @@ export class SyncClient {
         return this.service.getDocumentHistory(documentId, pageSize, before);
     }
 
+    public async getDocumentVersionContent(
+        version: Pick<
+            DocumentVersionWithoutContent,
+            "documentId" | "vaultUpdateId"
+        >,
+        signal?: AbortSignal
+    ): Promise<Uint8Array> {
+        return this.service.getDocumentVersionContent(version, signal);
+    }
+
     public async restoreDocumentVersion(
         { documentId, vaultUpdateId }: DocumentVersionWithoutContent,
         expectedContentVersion: VaultUpdateId
@@ -299,9 +325,12 @@ export class SyncClient {
             remote === undefined ||
             baseStateTag === undefined ||
             remote.contentVersion !== expectedContentVersion ||
-            this.getDocumentSyncingStatus(remote.path) !== DocumentSyncStatus.UP_TO_DATE
+            this.getDocumentSyncingStatus(remote.path) !==
+                DocumentSyncStatus.UP_TO_DATE
         ) {
-            throw new Error("Wait for the current file to sync before restoring a version.");
+            throw new Error(
+                "Wait for the current file to sync before restoring a version."
+            );
         }
 
         const bytes = await this.service.getDocumentVersionContent({
@@ -317,7 +346,9 @@ export class SyncClient {
                 content: createUploadPayload(bytes)
             });
             if (result.type !== "Accepted") {
-                throw new Error("The file changed before this version could be restored. Review its latest history and try again.");
+                throw new Error(
+                    "The file changed before this version could be restored. Review its latest history and try again."
+                );
             }
         } finally {
             // Fetch the committed edit even if its acknowledgement was lost.
@@ -363,7 +394,9 @@ export class SyncClient {
             this.service.resume();
             this.syncer.resume();
 
-            if (waitForSync) await this.waitUntilFinished();
+            if (waitForSync) {
+                await this.waitUntilFinished();
+            }
         }
     }
 

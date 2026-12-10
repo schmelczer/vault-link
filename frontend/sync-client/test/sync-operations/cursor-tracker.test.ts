@@ -102,7 +102,7 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
     assert.ok(store.state.docs.document);
     store.state.docs.document.baseContent = { version: 3, hash: "hash-v1" };
     tracker.refresh();
-    assert.equal(received[0]?.documentsWithCursors[0]?.vaultUpdateId, 3);
+    assert.equal(received[0].documentsWithCursors[0].vaultUpdateId, 3);
     assert.equal(received[0].documentsWithCursors[0].relativePath, "note.md");
 
     websocket.onRemoteCursorsUpdateReceived.trigger([]);

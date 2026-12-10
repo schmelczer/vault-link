@@ -457,11 +457,16 @@ export class ClientStore {
             const rows = { ...previous };
             for (const id of ids) {
                 const row = draft[id];
-                if (row === undefined) delete rows[id];
-                else rows[id] = structuredClone(row);
+                if (row === undefined) {
+                    Reflect.deleteProperty(rows, id);
+                } else {
+                    rows[id] = structuredClone(row);
+                }
             }
+
             return rows;
         }
+
         return {
             ...structuredClone(header),
             docs: updated(this.syncState.docs, docs),
