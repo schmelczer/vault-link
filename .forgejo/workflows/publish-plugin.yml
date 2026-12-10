@@ -37,18 +37,23 @@ jobs:
         run: |
           apt update
           apt install -y \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross \
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
             musl-tools gcc-mingw-w64-x86-64 qemu-user jq
 
       - name: Build Linux and Windows binaries
         run: ./scripts/build-sync-server-binaries.sh
 
+      - name: Package Linux ARM64 client
+        run: ./scripts/package-linux-arm64-cli.sh release
+
       - name: Check Raspberry Pi release binaries
         working-directory: sync-server/artifacts
         shell: bash
         run: |
           set -euo pipefail
+          web_dist="$PWD/../../frontend/web-app/dist"
+          cli_archive="$PWD/../../release/local-client-cli-linux-aarch64.tar.gz"
           check_vault() (
             binary="$PWD/$1"
             shift
@@ -61,6 +66,11 @@ jobs:
             curl -fsS --retry 5 --retry-connrefused --max-time 10 \
               -H 'Authorization: Bearer pi-check' http://127.0.0.1:3000/vaults/pi/vault-snapshot \
               | jq -e '.headEventId == 0'
+            curl -fsS http://127.0.0.1:3000/ | cmp - "$web_dist/index.html"
+            curl -fsS http://127.0.0.1:3000/sw.js | cmp - "$web_dist/sw.js"
+            if [[ "${binary##*/}" == sync-server-linux-aarch64 ]]; then
+              "$GITHUB_WORKSPACE/scripts/check-cli-archive.sh" "$cli_archive" "$@"
+            fi
           )
           check_vault sync-server-linux-armv7 qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
           check_vault sync-server-linux-aarch64 qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu
@@ -73,22 +83,22 @@ jobs:
         run: |
           tag="${GITHUB_REF#refs/tags/}"
 
-          mkdir -p release
           cp frontend/obsidian-plugin/dist/* release/
           cp sync-server/artifacts/sync-server-* release/
+          (cd release && sha256sum sync-server-* local-client-cli-linux-aarch64.tar.gz > SHA256SUMS)
 
           # Create draft release via Forgejo API
-          RELEASE_ID=$(curl -s -X POST \
+          RELEASE_ID=$(curl -fsS -X POST \
             "${SERVER_URL}/api/v1/repos/${REPO}/releases" \
             -H "Authorization: token ${GITHUB_TOKEN}" \
             -H "Content-Type: application/json" \
             -d "{\"tag_name\": \"${tag}\", \"name\": \"${tag}\", \"draft\": true}" \
-            | jq -r '.id')
+            | jq -er '.id')
 
           # Upload release assets
           for file in release/*; do
             filename=$(basename "$file")
-            curl -s -X POST \
+            curl -fsS -X POST \
               "${SERVER_URL}/api/v1/repos/${REPO}/releases/${RELEASE_ID}/assets?name=${filename}" \
               -H "Authorization: token ${GITHUB_TOKEN}" \
               -F "attachment=@${file}"

@@ -12,6 +12,7 @@ import type {
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
 import type { PushContent } from "../services/types/PushContent";
+import type { VaultDocument } from "../services/types/VaultDocument";
 import {
     LocalChangesDuringReconciliation,
     PermanentSyncError
@@ -31,7 +32,7 @@ import {
     findUnblockedMove
 } from "../utils/portable-path";
 import { createUploadPayload, fetchMergeBase } from "./content";
-import { isDocExcluded } from "./manifest";
+import { isDocExcluded, remoteDocMeta } from "./manifest";
 
 interface PendingDocUpload {
     id: DocumentId;
@@ -402,15 +403,10 @@ function requireStateTag(state: SyncState): string {
 function applyAcceptedDocument(
     state: SyncState,
     id: DocumentId,
-    document: RemoteDocMeta,
+    document: VaultDocument,
     contentHash?: string
 ): void {
-    state.remoteDocs[id] = {
-        path: document.path,
-        version: document.version,
-        contentVersion: document.contentVersion,
-        contentSize: document.contentSize
-    };
+    state.remoteDocs[id] = remoteDocMeta(document);
     const doc = (state.docs[id] ??= {});
     doc.basePath = document.path;
     doc.baseVersion = document.version;

@@ -85,6 +85,36 @@ async function typeNote(page, text, savedLabel = "Saved on this device") {
     await page.getByText(savedLabel, { exact: true }).waitFor();
 }
 
+test("the note footer stays at the bottom on desktop and mobile", async (t) => {
+    const { page } = await workspace(t);
+    await createNote(page, "Footer layout");
+    const footer = page.locator(".editor-foot");
+    const scroller = page.locator(".main-scroll");
+    const viewports = [{ width: 1440, height: 900 }, { width: 390, height: 844 }];
+
+    async function assertFooterAtBottom(height) {
+        const box = await footer.boundingBox();
+        assert.ok(box && Math.abs(box.y + box.height - height) <= 1);
+    }
+
+    await typeNote(page, "A short note");
+    for (const viewport of viewports) {
+        await page.setViewportSize(viewport);
+        await assertFooterAtBottom(viewport.height);
+    }
+
+    await typeNote(page, " More text".repeat(450));
+    await footer.getByText("903 words").waitFor();
+    for (const viewport of viewports) {
+        await page.setViewportSize(viewport);
+        await scroller.evaluate((el) => el.scrollTo(0, 0));
+        await assertFooterAtBottom(viewport.height);
+        await scroller.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+        assert.ok(await scroller.evaluate((el) => el.scrollTop > 0));
+        await assertFooterAtBottom(viewport.height);
+    }
+});
+
 test("Enter continues a list and exits an empty second item without inserting a blank line", async (t) => {
     const { page } = await workspace(t);
     await createNote(page, "List");
@@ -405,6 +435,7 @@ test("sync retains identity across an empty rename and adopts incoming line endi
     await path.press("Tab");
     await page
         .getByRole("heading", { name: "After restart", exact: true })
+        .getByRole("button")
         .waitFor();
     await page.reload();
     await page
@@ -840,13 +871,25 @@ test("the sidebar tree expands folders and opens notes and attachments on deskto
     await main.getByRole("button", { name: "New folder" }).click();
     await page.getByLabel("Folder name").fill("Projects/Library");
     await page.getByRole("button", { name: "Create folder" }).click();
-    await tree.getByRole("treeitem", { name: "Library", selected: true }).waitFor();
+    await tree
+        .getByRole("treeitem", { name: "Library", selected: true })
+        .waitFor();
 
     const chooser = page.waitForEvent("filechooser");
     await main.getByRole("button", { name: "Import files" }).click();
-    await (await chooser).setFiles([
-        { name: "Outline.md", mimeType: "text/markdown", buffer: Buffer.from("Field notes") },
-        { name: "Sample.bin", mimeType: "application/octet-stream", buffer: Buffer.from([0, 255]) }
+    await (
+        await chooser
+    ).setFiles([
+        {
+            name: "Outline.md",
+            mimeType: "text/markdown",
+            buffer: Buffer.from("Field notes")
+        },
+        {
+            name: "Sample.bin",
+            mimeType: "application/octet-stream",
+            buffer: Buffer.from([0, 255])
+        }
     ]);
     await item("Sample").waitFor();
     assert.equal(await item("Outline").getAttribute("aria-level"), "4");
@@ -879,6 +922,8 @@ test("the sidebar tree expands folders and opens notes and attachments on deskto
     await page.reload();
     await main.getByRole("heading", { name: "Sample", exact: true }).waitFor();
     await page.getByRole("button", { name: "Toggle navigation" }).click();
-    await tree.getByRole("treeitem", { name: "Sample", selected: true }).waitFor();
+    await tree
+        .getByRole("treeitem", { name: "Sample", selected: true })
+        .waitFor();
     assert.equal(await library.getAttribute("aria-expanded"), "true");
 });

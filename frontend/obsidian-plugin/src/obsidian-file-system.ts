@@ -53,11 +53,19 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         }
     }
 
+    public async finishRename(to: string, ticket: string): Promise<void> {
+        await this.disk.finishRename?.(to, ticket);
+    }
+
     public async listFilesRecursively(
         root?: string,
-        skip?: (path: string) => boolean
+        skip?: (path: string) => boolean,
+        observe?: Parameters<FileSystemOperations["listFilesRecursively"]>[2]
     ): Promise<string[]> {
-        return this.disk.listFilesRecursively(root, skip);
+        // Open notes need a fresh editor stat. Never reuse their on-disk fingerprint.
+        return this.disk.listFilesRecursively(root, skip, observe && ((name, info) => {
+            if (!info || !this.findOpenNote(name)) observe(name, info);
+        }));
     }
     public async createDirectory(path: string): Promise<void> {
         return this.disk.createDirectory(path);

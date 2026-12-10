@@ -5,9 +5,16 @@ import type {
     RemoteDocMeta,
     SyncState
 } from "../persistence/store";
+import type { VaultDocument } from "../services/types/VaultDocument";
 import { allocatePortablePath } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
+
+export function remoteDocMeta({
+    path, version, contentVersion, contentSize, userId
+}: VaultDocument): RemoteDocMeta {
+    return { path, version, contentVersion, contentSize, userId };
+}
 
 export function remoteDocPaths(
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>

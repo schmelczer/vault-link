@@ -57,12 +57,14 @@ export function snapshotRuntime(artifacts: string, source = project) {
         save(name, readFileSync(join(root, name)));
     const legacyAdapters = Boolean(archived?.[cli + "/src/node-filesystem.ts"]);
     const adapterDir = legacyAdapters ? cli + "/src" : "frontend/sync-client/node";
+    const stagingSource = adapterDir + "/file-staging.ts";
     for (const name of [
         client,
         "frontend/sync-client/package.json",
         cli + "/package.json",
         ...adapters.map((a) => adapterDir + "/" + a + ".ts"),
         ...(legacyAdapters ? [] : [adapterDir + "/fs-utils.ts"]),
+        ...(!archived || archived[stagingSource] ? [stagingSource] : []),
     ])
         copy(name);
 

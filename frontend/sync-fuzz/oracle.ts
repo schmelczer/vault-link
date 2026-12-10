@@ -544,9 +544,9 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
 
     const remoteDocs = Object.fromEntries(
         documents.map(
-            ({ documentId, path, version, contentVersion, contentSize }) => [
+            ({ documentId, path, version, contentVersion, contentSize, userId }) => [
                 documentId,
-                { path, version, contentVersion, contentSize },
+                { path, version, contentVersion, contentSize, userId },
             ],
         ),
     );

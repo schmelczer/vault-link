@@ -48,6 +48,7 @@ export interface RemoteDocMeta {
     version: VaultUpdateId;
     contentVersion: VaultUpdateId;
     contentSize: number;
+    userId?: string; // Absent in metadata persisted before file history was displayed.
 }
 
 export interface ContentBase {

@@ -20,12 +20,12 @@ jobs:
               run: |
                   npm ci --workspace sync-client --workspace local-client-cli
                   npm run build --workspace sync-client
-            - run: frontend/node_modules/.bin/tsc -p scripts/sync-fuzz
-            - run: node --test scripts/sync-fuzz/*.test.ts
-            - run: bash scripts/sync-fuzz/test-media.sh
-            - run: node scripts/sync-fuzz/run.ts --corpus --races --cases 4 --artifacts logs/sync-fuzz
+            - run: frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
+            - run: node --test frontend/sync-fuzz/*.test.ts
+            - run: bash frontend/sync-fuzz/test-media.sh
+            - run: node frontend/sync-fuzz/run.ts --corpus --races --cases 4 --artifacts logs/sync-fuzz
             - if: github.event_name == 'schedule'
-              run: node scripts/sync-fuzz/run.ts --sweep --cases 16 --clients 6 --join-files 28 --file-bytes 32768 --artifacts logs/sync-fuzz
+              run: node frontend/sync-fuzz/run.ts --sweep --cases 16 --clients 6 --join-files 28 --file-bytes 32768 --artifacts logs/sync-fuzz
             - if: always()
               uses: actions/upload-artifact@v4
               with:

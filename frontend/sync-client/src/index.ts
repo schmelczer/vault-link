@@ -24,6 +24,7 @@ export type { FileSnapshot } from "./utils/content-utils";
 export type { CursorSpan } from "./services/types/CursorSpan";
 export type { ClientCursors } from "./services/types/ClientCursors";
 export type { UserId } from "./services/types/UserId";
+export type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 export type { MaybeOutdatedClientCursors } from "./sync-operations/cursor-tracker";
 export {
     DocumentSyncStatus,

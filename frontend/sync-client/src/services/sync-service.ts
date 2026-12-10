@@ -6,6 +6,7 @@ import type {
     VaultUpdateId
 } from "../persistence/store";
 import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
+import type { DocumentVersionWithoutContent } from "./types/DocumentVersionWithoutContent";
 import type { PutDocument } from "./types/PutDocument";
 import type { ServerConfigResponse } from "./types/ServerConfigResponse";
 import type { VaultSnapshot } from "./types/VaultSnapshot";
@@ -114,6 +115,19 @@ export class SyncService {
         request: PutDocument
     ): Promise<DocumentUpdateResponse> {
         return this.request(`/documents/${id}`, { body: request });
+    }
+
+    public async getDocumentHistory(
+        documentId: DocumentId,
+        pageSize: number,
+        before?: VaultUpdateId
+    ): Promise<DocumentVersionWithoutContent[]> {
+        const query = new URLSearchParams({ page_size: String(pageSize) });
+        if (before !== undefined) {
+            query.set("before", String(before));
+        }
+
+        return this.request(`/documents/${documentId}/history?${query.toString()}`);
     }
 
     public async getDocumentVersionContent({

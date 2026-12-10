@@ -6,7 +6,7 @@ import { constants } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import type { DataAdapter, Editor, EditorSelection } from "obsidian";
-import { NodeFileSystemOperations } from "../../local-client-cli/src/node-filesystem";
+import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
 import { ObsidianFileSystemOperations } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 

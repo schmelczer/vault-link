@@ -271,6 +271,42 @@ test("scan restores interrupted edits, reclaims abandoned staging and reports pr
     assert.deepEqual((await fs.readdir(root)).sort(), ["note.md", "private"]);
 });
 
+test("a subtree scan reports both files when an interrupted edit's path is occupied", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-recover-"));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const folder = path.join(root, "notes");
+    const capture = path.join(
+        folder,
+        ".vaultlink-edit-11111111-2222-4333-8444-555555555555.tmp"
+    );
+    await fs.mkdir(capture, { recursive: true });
+    await fs.writeFile(path.join(capture, "one.md"), "captured");
+    await fs.writeFile(path.join(folder, "one.md"), "new");
+    await fs.writeFile(path.join(root, "outside.md"), "outside the scan");
+
+    const disk = new NodeFileSystemOperations(root);
+    const sizes = new Map<string, number | undefined>();
+    const files = await disk.listFilesRecursively(
+        "notes",
+        undefined,
+        (file, stat) => {
+            sizes.set(file, stat?.size);
+        }
+    );
+    assert.equal(files.length, 2);
+    const [original, recovered] = files;
+    assert.equal(original, "notes/one.md");
+    assert.match(recovered, /^notes\/recovered-[\da-f-]+\.md$/u);
+    assert.equal(sizes.get(original), "new".length);
+    assert.equal(sizes.get(recovered), "captured".length);
+    assert.equal(await fs.readFile(path.join(root, original), "utf8"), "new");
+    assert.equal(
+        await fs.readFile(path.join(root, recovered), "utf8"),
+        "captured"
+    );
+    assert.deepEqual(await disk.listFilesRecursively("notes"), files);
+});
+
 test("unsupported hard links leave the original namespace and contents intact", async (t) => {
     const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "vaultlink-linkless-")

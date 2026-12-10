@@ -23,6 +23,11 @@
         ],
         "noEmit": true
     },
-    "include": ["src/**/*.ts", "test/**/*.ts", "webpack.config.mts"],
+    "include": [
+        "src/**/*.ts",
+        "node/**/*.ts",
+        "test/**/*.ts",
+        "webpack.config.mts"
+    ],
     "exclude": ["./dist"]
 }

@@ -1,9 +1,13 @@
 import { systemClock, type SyncClock } from "./services/clock";
+import { v4 as uuid } from "uuid";
 import {
     ClientStore,
     isSyncStateEmpty,
+    type DocumentId,
+    type VaultUpdateId,
     type MetadataPersistenceProvider,
     type RelativePath,
+    type RemoteDocMeta,
     type SyncSettings
 } from "./persistence/store";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
@@ -15,9 +19,11 @@ import {
     type WebSocketConstructor
 } from "./services/websocket-manager";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
+import { createUploadPayload } from "./sync-operations/content";
+import type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 import {
     Syncer,
-    type DocumentSyncStatus,
+    DocumentSyncStatus,
     type SyncAttemptStatus
 } from "./sync-operations/syncer";
 import { EventListeners } from "./utils/data-structures/event-listeners";
@@ -259,6 +265,64 @@ export class SyncClient {
     public getDocumentSyncingStatus(path: RelativePath): DocumentSyncStatus {
         this.assertNotDestroyed();
         return this.syncer.getDocumentSyncingStatus(path);
+    }
+
+    public getSyncedDocument(
+        path: RelativePath,
+        localId: string
+    ): (RemoteDocMeta & { documentId: DocumentId }) | undefined {
+        const id = this.store.findDocumentId(path);
+        if (id === undefined || this.store.state.docs[id]?.localId !== localId) {
+            return undefined;
+        }
+
+        const remote = this.store.state.remoteDocs[id];
+        return remote === undefined ? undefined : { documentId: id, ...remote };
+    }
+
+    public async getDocumentHistory(
+        documentId: DocumentId,
+        pageSize: number,
+        before?: VaultUpdateId
+    ): Promise<DocumentVersionWithoutContent[]> {
+        return this.service.getDocumentHistory(documentId, pageSize, before);
+    }
+
+    public async restoreDocumentVersion(
+        { documentId, vaultUpdateId }: DocumentVersionWithoutContent,
+        expectedContentVersion: VaultUpdateId
+    ): Promise<void> {
+        const { state } = this.store;
+        const remote = state.remoteDocs[documentId];
+        const baseStateTag = state.pendingStateTag ?? state.stateTag;
+        if (
+            remote === undefined ||
+            baseStateTag === undefined ||
+            remote.contentVersion !== expectedContentVersion ||
+            this.getDocumentSyncingStatus(remote.path) !== DocumentSyncStatus.UP_TO_DATE
+        ) {
+            throw new Error("Wait for the current file to sync before restoring a version.");
+        }
+
+        const bytes = await this.service.getDocumentVersionContent({
+            documentId,
+            vaultUpdateId
+        });
+        try {
+            const result = await this.service.putDocument(documentId, {
+                requestId: uuid(),
+                baseStateTag,
+                parentVersionId: remote.version,
+                path: remote.path,
+                content: createUploadPayload(bytes)
+            });
+            if (result.type !== "Accepted") {
+                throw new Error("The file changed before this version could be restored. Review its latest history and try again.");
+            }
+        } finally {
+            // Fetch the committed edit even if its acknowledgement was lost.
+            this.requestSync();
+        }
     }
 
     public async waitUntilFinished(): Promise<void> {

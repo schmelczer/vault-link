@@ -28,6 +28,31 @@ describe("ClientStore", () => {
         assert.equal(hasInFlightUploads(store.state.inFlight), false);
     });
 
+    it("receipt commits preserve prior snapshots and isolate subsequent draft edits", async () => {
+        const store = await ClientStore.load(new MemoryPersistence());
+        const draft = store.cloneSync();
+        draft.docs.keep = { path: "keep.md" };
+        draft.docs.edit = { path: "edit.md" };
+        await store.commitSync(draft);
+        const initial = store.state;
+        draft.inFlight = {
+            edit: { requestId: "r", path: "edit.md", parentVersion: null }
+        };
+        await store.commitSync(draft, new Set(["edit"]));
+        const pending = store.state;
+        assert.equal(pending.docs.keep, initial.docs.keep);
+        assert.equal(initial.inFlight, undefined);
+        delete draft.inFlight.edit;
+        draft.docs.edit = {};
+        draft.headEventId = 1;
+        await store.commitSync(draft, new Set(["edit"]));
+        assert.equal(pending.inFlight?.edit?.requestId, "r");
+        assert.equal(pending.docs.edit?.path, "edit.md");
+        assert.equal(store.state.docs.edit, undefined);
+        assert.equal(store.state.inFlight, undefined);
+        assert.equal(store.state.headEventId, 1);
+    });
+
     it("persists settings and empty-store vaultKey binding atomically, and rejects switching once non-empty", async () => {
         let saveCount = 0;
         const persistence = new MemoryPersistence();

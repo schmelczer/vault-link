@@ -23,6 +23,7 @@ import {
     isDocExcluded,
     localFileManifestEntries,
     reconcileManifest,
+    remoteDocMeta,
     remoteDocPaths
 } from "./manifest";
 import { uploadChanges } from "./upload";
@@ -49,8 +50,11 @@ export async function runSyncPass(
 ): Promise<boolean> {
     await finishFileMove(fs, store, true);
     const current = store.state;
+    const needsAuthors = Object.values(current.remoteDocs).some(
+        (doc) => doc.userId === undefined
+    );
     const snapshot = await service.getVaultSnapshot(
-        current.pendingStateTag === undefined ? current.stateTag : undefined,
+        current.pendingStateTag === undefined && !needsAuthors ? current.stateTag : undefined,
         current.pendingStateTag ?? current.stateTag
     );
 
@@ -61,12 +65,7 @@ export async function runSyncPass(
     if (snapshot !== undefined) {
         remoteDocs = {};
         for (const doc of snapshot.documents) {
-            remoteDocs[doc.documentId] = {
-                path: doc.path,
-                version: doc.version,
-                contentVersion: doc.contentVersion,
-                contentSize: doc.contentSize
-            };
+            remoteDocs[doc.documentId] = remoteDocMeta(doc);
         }
 
         validatePortablePaths(Object.values(remoteDocPaths(remoteDocs)));

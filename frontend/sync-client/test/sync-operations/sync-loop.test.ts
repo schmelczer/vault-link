@@ -857,7 +857,8 @@ describe("SyncClient sync loop", () => {
                         path: "a.bin",
                         version: 2,
                         contentVersion: 2,
-                        contentSize: 9
+                        contentSize: 9,
+                        userId: "test"
                     };
                     const doc = state.docs.a;
                     assert.ok(doc?.observedHash);
