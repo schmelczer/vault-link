@@ -11,10 +11,16 @@ export class ClientPersistence implements MetadataPersistenceProvider {
 
     public async load(): Promise<StoredClient | undefined> {
         const entry = await fs.lstat(this.file).catch((error: unknown) => {
-            if (hasCode(error, "ENOENT")) return undefined;
+            if (hasCode(error, "ENOENT")) {
+                return undefined;
+            }
+
             throw error;
         });
-        if (!entry) return undefined;
+        if (!entry) {
+            return undefined;
+        }
+
         const verify = pinPath(this.file, false);
         const handle = await fs.open(
             this.file,
@@ -27,18 +33,15 @@ export class ClientPersistence implements MetadataPersistenceProvider {
                 opened.nlink !== 1 ||
                 opened.dev !== entry.dev ||
                 opened.ino !== entry.ino
-            )
+            ) {
                 throw Error("Metadata changed during open");
-            const record = JSON.parse(
-                await handle.readFile("utf8")
-            ) as StoredClient | null;
-            if (
-                !record ||
-                typeof record !== "object" ||
-                Array.isArray(record) ||
-                !("settings" in record || "sync" in record)
-            )
+            }
+
+            const record: unknown = JSON.parse(await handle.readFile("utf8"));
+            if (!isStoredClient(record)) {
                 throw Error("Unsupported metadata format");
+            }
+
             verify();
             return record;
         } catch (error) {
@@ -54,10 +57,14 @@ export class ClientPersistence implements MetadataPersistenceProvider {
         const directory = path.dirname(this.file);
         await fs.mkdir(directory, { recursive: true });
         const existing = await fs.lstat(this.file).catch((error: unknown) => {
-            if (!hasCode(error, "ENOENT")) throw error;
+            if (!hasCode(error, "ENOENT")) {
+                throw error;
+            }
         });
-        if (existing && (!existing.isFile() || existing.nlink !== 1))
+        if (existing && (!existing.isFile() || existing.nlink !== 1)) {
             throw Error(`Unsupported metadata file: ${this.file}`);
+        }
+
         const temporary = `${this.file}.${randomUUID()}.tmp`;
         const handle = await fs.open(temporary, "wx", 0o600);
         try {
@@ -67,10 +74,20 @@ export class ClientPersistence implements MetadataPersistenceProvider {
             } finally {
                 await handle.close();
             }
+
             await fs.rename(temporary, this.file);
             flush(directory, true);
         } finally {
             await fs.rm(temporary, { force: true });
         }
     }
+}
+
+function isStoredClient(record: unknown): record is StoredClient {
+    return (
+        record !== null &&
+        typeof record === "object" &&
+        !Array.isArray(record) &&
+        ("settings" in record || "sync" in record)
+    );
 }

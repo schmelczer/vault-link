@@ -13,6 +13,22 @@ type State = NonNullable<StoredClient["sync"]>;
 const tables = ["docs", "remoteDocs", "inFlight"] as const;
 type Region = (typeof tables)[number] | "checkpoint";
 
+// Rows are written by save() and contain the same JSON representation as the file store.
+function restoreRow<T>(
+    rows: Record<string, T>,
+    id: string,
+    value: string
+): void {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- SQLite stores each typed checkpoint row as JSON text.
+    rows[id] = JSON.parse(value) as T;
+}
+
+function emptyTable<T>(): Record<string, T> {
+    const rows: Record<string, T> = {};
+    Object.setPrototypeOf(rows, null);
+    return rows;
+}
+
 function header({
     docs: _docs,
     remoteDocs: _remote,
@@ -51,22 +67,26 @@ export class VaultState implements MetadataPersistenceProvider {
         const verifyDirectory = pinPath(directory, true);
         for (const name of ["sync-data.json", "data.json"]) {
             const old = join(directory, name);
-            if (lstatSync(old, { throwIfNoEntry: false }))
+            if (lstatSync(old, { throwIfNoEntry: false })) {
                 throw Error(
                     `Unsupported checkpoint at ${old}. Preserve this vault and use a new folder.`
                 );
+            }
         }
         const file = join(directory, "state.sqlite");
         try {
             closeSync(openSync(file, "wx", 0o600));
             flush(directory, true);
         } catch (error) {
-            if (!hasCode(error, "EEXIST")) throw error;
+            if (!hasCode(error, "EEXIST")) {
+                throw error;
+            }
         }
         const verifyFile = pinPath(file, false);
         for (const suffix of ["-journal", "-wal", "-shm"]) {
-            if (lstatSync(file + suffix, { throwIfNoEntry: false }))
+            if (lstatSync(file + suffix, { throwIfNoEntry: false })) {
                 pinPath(file + suffix, false);
+            }
         }
         const verify = (): void => {
             verifyRoot();
@@ -103,10 +123,11 @@ export class VaultState implements MetadataPersistenceProvider {
                 error instanceof Error &&
                 "errcode" in error &&
                 error.errcode === 5
-            )
+            ) {
                 throw Error(`Another client owns the vault at ${directory}`, {
                     cause: error
                 });
+            }
             throw Error(`Cannot open checkpoint ${file}: ${String(error)}`, {
                 cause: error
             });
@@ -118,30 +139,47 @@ export class VaultState implements MetadataPersistenceProvider {
         const rows = this.db
             .prepare("SELECT region, id, value FROM state")
             .all();
-        if (rows.length === 0) return { settings: this.settings };
+        if (rows.length === 0) {
+            return { settings: this.settings };
+        }
         const checkpoint = rows.find(
             (row) => row.region === "checkpoint" && row.id === ""
         );
-        if (!checkpoint || typeof checkpoint.value !== "string")
+        if (!checkpoint || typeof checkpoint.value !== "string") {
             throw Error("Missing vault checkpoint header");
+        }
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The checkpoint header is written by header() in save().
+        const fields = JSON.parse(checkpoint.value) as ReturnType<
+            typeof header
+        >;
         const sync: State = {
-            ...JSON.parse(checkpoint.value),
-            docs: Object.create(null),
-            remoteDocs: Object.create(null)
+            ...fields,
+            docs: emptyTable(),
+            remoteDocs: emptyTable()
         };
-        if (typeof sync.vaultKey !== "string")
+        if (typeof sync.vaultKey !== "string") {
             throw Error("Invalid vault checkpoint identity");
+        }
         for (const { region, id, value } of rows) {
-            if (region === "checkpoint" && id === "") continue;
+            if (region === "checkpoint" && id === "") {
+                continue;
+            }
             if (
                 (region !== "docs" &&
                     region !== "remoteDocs" &&
                     region !== "inFlight") ||
                 typeof id !== "string" ||
                 typeof value !== "string"
-            )
+            ) {
                 throw Error("Invalid vault checkpoint row");
-            (sync[region] ??= Object.create(null))[id] = JSON.parse(value);
+            }
+            if (region === "inFlight") {
+                restoreRow((sync.inFlight ??= emptyTable()), id, value);
+            } else if (region === "docs") {
+                restoreRow(sync.docs, id, value);
+            } else {
+                restoreRow(sync.remoteDocs, id, value);
+            }
         }
         this.previous = sync;
         return { settings: this.settings, sync };
@@ -151,7 +189,9 @@ export class VaultState implements MetadataPersistenceProvider {
         { sync }: StoredClient,
         changedIds?: ReadonlySet<string>
     ): Promise<void> {
-        if (!sync) throw Error("Missing vault sync state");
+        if (!sync) {
+            throw Error("Missing vault sync state");
+        }
         this.verifyLocation();
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -159,8 +199,9 @@ export class VaultState implements MetadataPersistenceProvider {
             if (
                 !this.previous ||
                 !isDeepStrictEqual(checkpoint, header(this.previous))
-            )
+            ) {
                 this.put("checkpoint", "", checkpoint);
+            }
             for (const region of tables) {
                 const old = this.previous?.[region] ?? {};
                 const current = sync[region] ?? {};
@@ -169,8 +210,10 @@ export class VaultState implements MetadataPersistenceProvider {
                     new Set([...Object.keys(old), ...Object.keys(current)]);
                 for (const id of ids) {
                     const value = current[id];
-                    if (value === undefined) {
-                        if (Object.hasOwn(old, id)) this.remove.run(region, id);
+                    if (!Object.hasOwn(current, id)) {
+                        if (Object.hasOwn(old, id)) {
+                            this.remove.run(region, id);
+                        }
                     } else if (!isDeepStrictEqual(value, old[id])) {
                         this.put(region, id, value);
                     }
@@ -180,15 +223,17 @@ export class VaultState implements MetadataPersistenceProvider {
             this.db.exec("COMMIT");
             this.previous = sync;
         } catch (error) {
-            if (this.db.isTransaction) this.db.exec("ROLLBACK");
+            if (this.db.isTransaction) {
+                this.db.exec("ROLLBACK");
+            }
             throw error;
         }
+    }
+    public close(): void {
+        this.db.close();
     }
 
     private put(region: Region, id: string, value: object): void {
         this.write.run(region, id, JSON.stringify(value));
-    }
-    public close(): void {
-        this.db.close();
     }
 }

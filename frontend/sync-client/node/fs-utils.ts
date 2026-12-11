@@ -21,7 +21,10 @@ export async function entryAt(name: string): Promise<BigIntStats | undefined> {
     try {
         return await lstat(name, { bigint: true });
     } catch (error) {
-        if (!hasCode(error, "ENOENT", "ENOTDIR")) throw error;
+        if (!hasCode(error, "ENOENT", "ENOTDIR")) {
+            throw error;
+        }
+
         return undefined;
     }
 }
@@ -56,7 +59,10 @@ export function hasCode(error: unknown, ...codes: string[]): boolean {
 }
 
 export function flush(name: string, directory = false): void {
-    if (directory && process.platform === "win32") return;
+    if (directory && process.platform === "win32") {
+        return;
+    }
+
     const fd = openSync(
         name,
         constants.O_RDONLY |
@@ -71,16 +77,19 @@ export function flush(name: string, directory = false): void {
 
 /** Pin the device and inode before opening a long-lived vault or its metadata. */
 export function pinPath(name: string, directory: boolean): () => void {
-    const checkType = (entry: BigIntStats) =>
+    const checkType = (entry: BigIntStats): boolean =>
         directory ? entry.isDirectory() : isIndependentFile(entry);
     const original = entryAtSync(name);
-    if (!original || !checkType(original))
+    if (!original || !checkType(original)) {
         throw Error(
             `Unsupported ${directory ? "directory" : "metadata file"}: ${name}`
         );
+    }
+
     return () => {
         const current = entryAtSync(name);
-        if (!current || !checkType(current) || !sameFile(original, current))
+        if (!current || !checkType(current) || !sameFile(original, current)) {
             throw Error(`Vault path was removed or replaced: ${name}`);
+        }
     };
 }

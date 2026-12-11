@@ -29,18 +29,18 @@ vaultlink --local-path ./notes --remote-uri https://sync.example.com --vault-nam
 
 Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI settings override environment variables, which override YAML values. Relative local paths in YAML resolve beside the config file. The client excludes its active YAML file and dot-suffixed backups such as `client.yaml.bak` when the file is inside the synced folder.
 
-| Option | Environment variable | Meaning |
-| --- | --- | --- |
-| `-l, --local-path` | `VAULTLINK_LOCAL_PATH` | Folder to sync |
-| `-r, --remote-uri` | `VAULTLINK_REMOTE_URI` | HTTP(S) base URL, optionally with a path prefix |
-| `-t, --token` | `VAULTLINK_TOKEN` | Server access token |
-| `-v, --vault-name` | `VAULTLINK_VAULT_NAME` | Trimmed, case-insensitive server vault name |
-| `--max-file-size-mb` | `VAULTLINK_MAX_FILE_SIZE_MB` | Maximum file size, default 10 MB |
-| `--ignore-pattern` | `VAULTLINK_IGNORE_PATTERNS` | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
-| `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms |
-| `--log-level` | `VAULTLINK_LOG_LEVEL` | DEBUG, INFO, WARNING, ERROR. Default INFO |
-| `-q, --quiet` | `VAULTLINK_QUIET` | Suppress the startup banner. The environment accepts true or false |
-| YAML `health_port` | `VAULTLINK_HEALTH_PORT` | Optional loopback health listener. Docker sets 8374 |
+| Option                          | Environment variable                    | Meaning                                                                                           |
+| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `-l, --local-path`              | `VAULTLINK_LOCAL_PATH`                  | Folder to sync                                                                                    |
+| `-r, --remote-uri`              | `VAULTLINK_REMOTE_URI`                  | HTTP(S) base URL, optionally with a path prefix                                                   |
+| `-t, --token`                   | `VAULTLINK_TOKEN`                       | Server access token                                                                               |
+| `-v, --vault-name`              | `VAULTLINK_VAULT_NAME`                  | Trimmed, case-insensitive server vault name                                                       |
+| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size, default 10 MB                                                                  |
+| `--ignore-pattern`              | `VAULTLINK_IGNORE_PATTERNS`             | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
+| `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms                                                                  |
+| `--log-level`                   | `VAULTLINK_LOG_LEVEL`                   | DEBUG, INFO, WARNING, ERROR. Default INFO                                                         |
+| `-q, --quiet`                   | `VAULTLINK_QUIET`                       | Suppress the startup banner. The environment accepts true or false                                |
+| YAML `health_port`              | `VAULTLINK_HEALTH_PORT`                 | Optional loopback health listener. Docker sets 8374                                               |
 
 The client excludes Git, Obsidian and VaultLink metadata directories at every depth, including case variants. Symlinks, hard links and special files are protected during reconciliation.
 
@@ -48,9 +48,11 @@ The client excludes Git, Obsidian and VaultLink metadata directories at every de
 
 The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. A vault from an older JSON-based CLI requires a new local folder. Preserve the old folder, particularly any unsynced edits, before starting fresh.
 
-Use a filesystem that supports SQLite locks and same-directory hard links. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned staging files and restores interrupted edits. When a new file already occupies the original path, the captured file is restored under a `recovered-…` sibling name.
+Use a filesystem that supports SQLite locks. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned staging files and restores interrupted edits. When a new file already occupies the original path, the captured file is restored under a `recovered-…` sibling name.
 
-The adapter compares content and captures the actual directory entry before a replacement or delete. An editor holding an open descriptor can still write to a detached inode after a completed operation. Editors that save by replacing the pathname avoid that limitation. On Windows, directory flushes are unavailable through Node.
+Moves stage a complete copy before removing the source and create the destination exclusively. Recovery uses the identity of the file the client created to recognize a completed move. If another file occupies the destination, recovery preserves the staged bytes under a `recovered-…` sibling name. Writes through an old open file descriptor continue to affect the old inode.
+
+Guarded deletes compare the live bytes immediately before unlinking. Replacements check the current file before renaming the staged content over it. A concurrent save between the check and the unlink or rename can be lost. Newly created files can be visible while their contents are being copied. On Windows, directory flushes are unavailable through Node.
 
 ## Monitoring and tests
 
