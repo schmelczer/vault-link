@@ -88,7 +88,7 @@ const mutations: AcceptedWrite[] = [
             requestId: "create",
             path: first.path,
             parentVersionId: null,
-            content: { type: "Snapshot", value: "YQ==" }
+            content: "YQ=="
         },
         ack: { type: "Accepted", document: first, stateTag: "one" }
     },
@@ -109,7 +109,7 @@ const mutations: AcceptedWrite[] = [
             requestId: "edit",
             path: edited.path,
             parentVersionId: 2,
-            content: { type: "Snapshot", value: "YWI=" }
+            content: "YWI="
         },
         ack: { type: "Accepted", document: edited, stateTag: "three" }
     },

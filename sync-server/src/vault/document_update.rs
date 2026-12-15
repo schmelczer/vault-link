@@ -1,5 +1,4 @@
 mod content;
-mod fingerprint;
 mod mutation;
 
 #[cfg(test)]
@@ -7,14 +6,14 @@ mod tests;
 
 use anyhow::anyhow;
 use content::decode_snapshot;
-use fingerprint::request_fingerprint;
+use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
 
 use crate::{
     errors::{ErrorKind, SyncServerError},
     presence::VaultHubs,
-    protocol::http::{DocumentUpdateResponse, PushContent, PutDocument},
+    protocol::http::{DocumentUpdateResponse, PutDocument},
     shutdown::ShutdownCoordinator,
     storage::{Database, document_byte_limit},
     vault::{
@@ -89,7 +88,6 @@ impl Upload {
         device_id: DeviceId,
         permit: OwnedSemaphorePermit,
     ) -> Result<Self, SyncServerError> {
-        let fingerprint = request_fingerprint(document_id, &push).map_err(anyhow::Error::from)?;
         let PutDocument {
             request_id,
             base_state_tag,
@@ -102,11 +100,18 @@ impl Upload {
                 ErrorKind::ClientError.error(anyhow!("parentVersionId must be nonnegative"))
             );
         }
+        // The request ID indexes the receipt. A retry may use a newer checkpoint.
+        // Stream just the operation into the hash without copying the base64 body.
+        let mut digest = digest_io::IoWrapper(Sha256::new());
+        serde_json::to_writer(&mut digest, &(document_id, parent, &path, &content))
+            .map_err(anyhow::Error::from)?;
+        let fingerprint = digest.0.finalize().into();
+
         let action = match (parent, path, content) {
             (None, None, _) => Err("Delete requires parentVersionId"),
             (_, None, Some(_)) => Err("Cannot provide content when deleting a document"),
             (None, Some(_), None) => Err("Creating a document requires content"),
-            (parent, Some(path), Some(PushContent::Snapshot(snapshot))) => {
+            (parent, Some(path), Some(snapshot)) => {
                 Ok(Action::Write(Destination::parse(path)?, parent, snapshot))
             }
             (Some(parent), Some(path), None) => {

@@ -308,10 +308,7 @@ async function syncServer(t, additionalUsers = []) {
                     state.documents.find((doc) => doc.documentId === id)
                         ?.version ?? null,
                 path,
-                content: {
-                    type: "Snapshot",
-                    value: Buffer.from(text).toString("base64")
-                }
+                content: Buffer.from(text).toString("base64")
             })
         });
         assert.equal((await response.json()).type, "Accepted");

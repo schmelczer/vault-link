@@ -23,7 +23,6 @@ import {
 import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 import { allocatePortablePath } from "../utils/portable-path";
 import { planMoves } from "./moves";
-import { createUploadPayload } from "./content";
 import { type Exclusion, remoteDocMeta } from "./manifest";
 
 interface PendingDocUpload {
@@ -118,15 +117,16 @@ export async function uploadChanges(
         await commitProgress();
 
         const reply = await sendWithErrorHistory(history, label, async () =>
-            service.putDocument(id, {
-                requestId: receipt.requestId,
-                baseStateTag: receipt.baseStateTag,
-                parentVersionId: spec.parentVersion,
-                path: spec.path,
-                ...(snapshot && {
-                    content: createUploadPayload(snapshot.content)
-                })
-            })
+            service.putDocument(
+                id,
+                {
+                    requestId: receipt.requestId,
+                    baseStateTag: receipt.baseStateTag,
+                    parentVersionId: spec.parentVersion,
+                    path: spec.path
+                },
+                snapshot?.content
+            )
         );
         changed.add(id);
         if (reply.type !== "Conflict" || spec.parentVersion !== null) {

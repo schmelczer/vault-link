@@ -107,7 +107,7 @@ export async function readDisk(root: string) {
         })) {
             // A killed atomic replacement can leave a private same-directory staging file.
             if (
-                /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu.test(
+                /^\.vaultlink-[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu.test(
                     e.name
                 )
             ) {
@@ -483,12 +483,12 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         assert.equal(doc.path, request.path, "acknowledged path");
         const data = await content(documentId, doc.contentVersion);
         assert.equal(data.length, doc.contentSize);
-        if (request.content) {
+        if (request.content !== undefined) {
             assert.equal(doc.contentVersion, version, "content write version");
-            assert.equal(request.content.type, "Snapshot");
+            assert.equal(typeof request.content, "string");
             assert.deepEqual(
                 data,
-                bytes({ base64: request.content.value }),
+                bytes({ base64: request.content }),
                 "immutable acknowledged bytes"
             );
         } else {

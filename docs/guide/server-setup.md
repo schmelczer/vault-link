@@ -2,11 +2,11 @@
 
 One server can host several vaults. It creates a private `config.yml` with a random access token on first start and stores each vault in its own SQLite database.
 
-When upgrading to API v5, update the server and clients together. Move any `database.cursor_timeout` setting to `server.cursor_timeout` before starting the server. File edits now upload full snapshots, so check that your reverse proxy accepts the largest file you sync after base64 encoding.
+Before upgrading to API v6, let pending sync operations finish, then update the server and clients together. The upload format and retry fingerprints have changed. Existing files and document history remain readable. Allow enough space in reverse proxy request limits for the largest file after base64 encoding.
 
 ## Start with Docker
 
-Use the server and clients from the same API v5 revision. On the published site, **Source** opens the revision for this guide. Download and unpack its source archive, or use your existing checkout. Run these commands from its root.
+Use the server and clients from the same API v6 revision. On the published site, **Source** opens the revision for this guide. Download and unpack its source archive, or use your existing checkout. Run these commands from its root.
 
 ```sh
 docker build -f sync-server/Dockerfile -t vaultlink-server .
@@ -21,7 +21,7 @@ curl -fsS http://127.0.0.1:3000/vaults/notes/config
 docker exec vaultlink cat /data/config.yml
 ```
 
-Look for `"supportedApiVersion":5` in the response. An unauthenticated request returns `"isAuthenticated":false`. Use `notes` as the vault name on each client. Open `http://127.0.0.1:3000/` to use the bundled VaultLink web app.
+Look for `"supportedApiVersion":6` in the response. An unauthenticated request returns `"isAuthenticated":false`. Use `notes` as the vault name on each client. Open `http://127.0.0.1:3000/` to use the bundled VaultLink web app.
 
 To use a different config file in the image, mount it and set `VAULT_LINK_CONFIG` to its container path. Both the server and the Docker health check read that setting.
 
@@ -41,7 +41,7 @@ sync.example.com {
 
 ## Run a native binary
 
-Use the executable from a matching API v5 build, or build it from the repository root with Node.js 25 and rustup.
+Use the executable from a matching API v6 build, or build it from the repository root with Node.js 25 and rustup.
 
 ```sh
 cd frontend

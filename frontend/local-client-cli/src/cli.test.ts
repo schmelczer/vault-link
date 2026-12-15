@@ -84,7 +84,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             }
             send({
                 serverVersion: "test",
-                supportedApiVersion: 5,
+                supportedApiVersion: 6,
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });

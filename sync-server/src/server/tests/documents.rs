@@ -35,7 +35,7 @@ async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
                             "baseStateTag": "0:empty",
                             "parentVersionId": null,
                             "path": "first.md",
-                            "content": { "type": "Snapshot", "value": "" }
+                            "content": ""
                         })),
                     )
                     .await
@@ -105,7 +105,7 @@ async fn document_attribution_survives_retries_and_restart() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
-        "content": { "type": "Snapshot", "value": "aGVsbG8=" }
+        "content": "aGVsbG8="
     });
 
     let (status, body) =
@@ -148,7 +148,7 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
-        "content": { "type": "Snapshot", "value": "" }
+        "content": ""
     });
     let (bad_json_status, bad_json_body) = request(router, &path, "admin", Some(push)).await;
     assert_eq!(bad_json_status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -170,7 +170,7 @@ async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
         });
         if let Some(encoded) = value {
             body["path"] = json!("x.md");
-            body["content"] = json!({"type":"Snapshot","value":encoded});
+            body["content"] = json!(encoded);
         }
         let (status, reply) = request(router.clone(), &path, "admin", Some(body)).await;
         assert_eq!(status, StatusCode::OK);
@@ -206,19 +206,38 @@ async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
 }
 
 #[tokio::test]
-async fn diff_uploads_are_rejected_before_creating_a_document() {
+async fn uploads_require_an_explicit_parent_and_plain_base64_content() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
-    let body = json!({
+    let mut body = json!({
         "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
-        "parentVersionId": null, "path": "note.md",
-        "content": {"type": "Diff", "value": ["text"]}
+        "path": "note.md", "content": ""
     });
     assert_eq!(
-        request(router, &path, "admin", Some(body)).await.0,
+        request(router.clone(), &path, "admin", Some(body.clone()))
+            .await
+            .0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    body["parentVersionId"] = Value::Null;
+    for content in [
+        json!({"type": "Snapshot", "value": ""}),
+        json!({"type": "Diff", "value": ["text"]}),
+    ] {
+        body["content"] = content;
+        assert_eq!(
+            request(router.clone(), &path, "admin", Some(body.clone()))
+                .await
+                .0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    body["content"] = json!("");
+    let (status, reply) = request(router, &path, "admin", Some(body)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["document"]["version"], 1);
+    assert_eq!(reply["document"]["contentSize"], 0);
 }
 
 #[tokio::test]
@@ -259,7 +278,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
                 "baseStateTag": base_tag,
                 "parentVersionId": parent,
                 "path": "note.md",
-                "content": { "type": "Snapshot", "value": encoded }
+                "content": encoded
             })),
         )
         .await;
@@ -353,7 +372,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
                 "baseStateTag": "0:empty",
                 "parentVersionId": 1,
                 "path": "a.md",
-                "content": { "type": "Snapshot", "value": "" }
+                "content": ""
             })),
             StatusCode::OK, // Conflict without creating DB
         ),
@@ -364,7 +383,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "../bad",
-                "content": { "type": "Snapshot", "value": "" }
+                "content": ""
             })),
             StatusCode::BAD_REQUEST,
         ),
@@ -390,10 +409,16 @@ async fn missing_path_is_rejected_and_explicit_null_deletes() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
-    let (_, created) = request(router.clone(), &path, "admin", Some(json!({
-        "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
-        "parentVersionId": null, "path": "note.md", "content": {"type":"Snapshot","value":"YQ=="}
-    }))).await;
+    let (_, created) = request(
+        router.clone(),
+        &path,
+        "admin",
+        Some(json!({
+            "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+            "parentVersionId": null, "path": "note.md", "content": "YQ=="
+        })),
+    )
+    .await;
     let mut delete = json!({
         "requestId": uuid::Uuid::new_v4(), "baseStateTag": created["stateTag"],
         "parentVersionId": created["document"]["version"]
@@ -493,7 +518,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
     let write = |base: &Value, parent: Option<i64>, text: &str| {
         json!({
             "requestId": uuid::Uuid::new_v4(), "baseStateTag": base, "parentVersionId": parent,
-            "path": "note.md", "content": {"type":"Snapshot","value":text}
+            "path": "note.md", "content": text
         })
     };
     let (_, first) = request(
@@ -533,7 +558,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
     check_restored_downloads(&restored, &path, common, &old, &live, &third).await;
 
     for mut stale in [
-        json!({"path":"note.md","content":{"type":"Snapshot","value":"ZA=="}}),
+        json!({"path":"note.md","content":"ZA=="}),
         json!({"path":"rename.md"}),
         json!({"path":null}),
     ] {
@@ -611,13 +636,17 @@ async fn portable_collisions_match_client_in_both_insertion_orders() {
             for (position, path) in paths.into_iter().enumerate() {
                 let (status, reply) = request(
                     router.clone(),
-                    &format!("/vaults/pair-{index}-{order}/documents/{}", uuid::Uuid::new_v4()),
+                    &format!(
+                        "/vaults/pair-{index}-{order}/documents/{}",
+                        uuid::Uuid::new_v4()
+                    ),
                     "admin",
                     Some(json!({
                         "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
-                        "parentVersionId": null, "path": path, "content": {"type":"Snapshot","value":""}
+                        "parentVersionId": null, "path": path, "content": ""
                     })),
-                ).await;
+                )
+                .await;
                 assert_eq!(status, StatusCode::OK, "{path:?}: {reply}");
                 let expected = if position == 1 && *conflict {
                     "Conflict"

@@ -1,3 +1,4 @@
+import { bytesToBase64 } from "byte-base64";
 import { systemClock, type SyncClock } from "./clock";
 import { SUPPORTED_API_VERSION } from "../consts";
 import type {
@@ -113,9 +114,14 @@ export class SyncService {
 
     public async putDocument(
         id: DocumentId,
-        request: PutDocument
+        request: Omit<PutDocument, "content">,
+        content?: Uint8Array
     ): Promise<DocumentUpdateResponse> {
-        return this.request(`/documents/${id}`, { body: request });
+        const body =
+            content === undefined
+                ? request
+                : { ...request, content: bytesToBase64(content) };
+        return this.request(`/documents/${id}`, { body });
     }
 
     public async getDocumentHistory(

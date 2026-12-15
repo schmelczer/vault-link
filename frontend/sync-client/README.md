@@ -1,4 +1,4 @@
-# Sync client (API v5)
+# Sync client (API v6)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
@@ -9,9 +9,9 @@ state, and atomic `PUT /documents/{id}` commits local changes. Unique-hash move
 inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
 
-Every create and edit uploads the complete file as a base64 snapshot. A
-rename alone sends only the new path and version metadata. Clients still
-merge concurrent text edits locally. The `diffCacheSizeMB` setting is gone.
+Every create and edit sends the complete file in `content` as a base64
+string. An empty string represents an empty file. Renames and deletions
+omit `content`. Clients merge concurrent text edits locally.
 Hosts need Web Crypto with `crypto.randomUUID()` and either a global
 `WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 

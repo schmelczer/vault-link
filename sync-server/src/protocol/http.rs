@@ -12,21 +12,14 @@ use crate::vault::{
 pub struct PutDocument {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub parent_version_id: Option<VaultUpdateId>,
     pub base_state_tag: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub path: Option<String>,
-    #[serde(default)]
+    // The full file encoded as base64. Omit for a rename or deletion.
     #[cfg_attr(test, ts(optional))]
-    pub content: Option<PushContent>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(tag = "type", content = "value")]
-#[serde(deny_unknown_fields)]
-pub enum PushContent {
-    Snapshot(String),
+    pub content: Option<String>,
 }
 
 /// Response to a unified document create / edit / rename / delete request.

@@ -13,7 +13,7 @@ scripts/dev.sh
 
 Open `https://localhost:5173` on the dev computer. On another device on the same Wi-Fi, open the HTTPS **On Your Network** address printed by webpack. Restart the dev server if the computer's LAN address changes so the new address is included in the certificate.
 
-In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-e2e.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink API v5 server.
+In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-e2e.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink API v6 server.
 
 Connecting includes existing local files in that vault. Pause sync in settings to continue working locally. VaultLink keeps one vault identity and one active editing tab per browser storage partition.
 

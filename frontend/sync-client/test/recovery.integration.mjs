@@ -129,12 +129,7 @@ async function vault(t, files = {}, settings = {}) {
                 documents.find((d) => d.documentId === id)?.version ?? null,
             ...(text === undefined
                 ? {}
-                : {
-                      content: {
-                          type: "Snapshot",
-                          value: Buffer.from(text).toString("base64")
-                      }
-                  })
+                : { content: Buffer.from(text).toString("base64") })
         });
         assert.equal(reply.type, path === null ? "Deleted" : "Accepted");
     };

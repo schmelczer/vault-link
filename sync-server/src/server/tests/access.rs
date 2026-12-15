@@ -63,7 +63,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
-        "content": { "type": "Snapshot", "value": "aGVsbG8=" }
+        "content": "aGVsbG8="
     });
     let (status, accepted) = request(router, &composed, "composed", Some(push)).await;
     assert_eq!(status, StatusCode::OK);
@@ -215,7 +215,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
-        "content": { "type": "Snapshot", "value": "" }
+        "content": ""
     });
     let response = router
         .oneshot(
@@ -339,7 +339,7 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
-        "content": { "type": "Snapshot", "value": "" }
+        "content": ""
     });
     let missing_device = router
         .oneshot(
@@ -374,7 +374,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
             "baseStateTag": "0:empty",
             "parentVersionId": -1,
             "path": "a.md",
-            "content": { "type": "Snapshot", "value": "" }
+            "content": ""
         })),
     )
     .await;
@@ -411,7 +411,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
                     "baseStateTag": "0:empty",
                     "parentVersionId": null,
                     "path": "a.md",
-                    "content": { "type": "Snapshot", "value": "" }
+                    "content": ""
                 })
                 .to_string(),
             ))

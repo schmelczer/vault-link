@@ -42,7 +42,7 @@ async fn websocket_control_frames_and_initial_watermark() {
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": name,
-                "content": { "type": "Snapshot", "value": "" }
+                "content": ""
             })),
         )
         .await;
@@ -94,7 +94,7 @@ async fn websocket_control_frames_and_initial_watermark() {
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "three.md",
-                "content": { "type": "Snapshot", "value": "" }
+                "content": ""
             })),
         )
         .await;

@@ -24,8 +24,8 @@ after success.
 `src/storage/queries.rs` and `src/storage/mutations.rs`. SQLx initializes new
 vaults from `src/storage/migrations/` and verifies the checksum on reopen.
 `src/vault/document.rs` defines shared document metadata and snapshots.
-`src/vault/document_update/fingerprint.rs` defines the encoding used to
-recognize retries against stored receipts. The identifier and portable-path
+`src/vault/document_update.rs` hashes the document ID, parent version, path
+and content to recognize retries. The identifier and portable-path
 rules live in `src/vault/ids.rs` and `src/vault/portable_path.rs`.
 
 HTTP payloads and WebSocket messages live in `src/protocol/`.
@@ -74,12 +74,13 @@ With the default SQLite pool, the kernel OOM-killed the server in both trials
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v5
+## API v6
 
-Upgrade clients and the server together. API v5 accepts full snapshots for
-creates and edits and rejects diff uploads. Existing databases and snapshot
-receipts need no migration. Every content download requires a checkpoint,
-including previews, restores, and merge bases.
+Finish pending writes before upgrading clients and the server together.
+API v6 uses a base64 string for file content and a new request fingerprint.
+Receipts from earlier versions cannot be replayed. The database schema
+and stored file history are unchanged. Every content download requires a
+checkpoint, including previews, restores, and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
@@ -126,16 +127,17 @@ and delete in one atomic transaction:
   "parentVersionId": null,
   "baseStateTag": "0:empty",
   "path": "notes/hello.md",
-  "content": { "type": "Snapshot", "value": "aGVsbG8=" }
+  "content": "aGVsbG8="
 }
 ```
 
-- **Create**: `parentVersionId: null`, `path: "..."`, `content: Snapshot`.
-- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: Snapshot`.
+- **Create**: `parentVersionId: null`, `path: "..."`, `content: "<base64>"`.
+- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: "<base64>"`.
 - **Rename-only**: `parentVersionId: v`, `path: "..."`, omit `content` (bumps `version` while keeping `contentVersion` unchanged so peers do not re-download bytes).
 - **Delete**: `parentVersionId: v`, `path: null`, omit `content`.
 
-Every PUT requires an explicit `path` field. An omitted field returns HTTP 422.
+For an empty file, send `"content": ""`. Every PUT requires both `path` and
+`parentVersionId`, even when their values are null. Omitting either returns HTTP 422.
 Send the `stateTag` from the snapshot or acknowledgement used to prepare the operation
 as `baseStateTag`. The server checks that this checkpoint belongs to its history
 and covers the parent version. Unrelated commits after the checkpoint can proceed
@@ -274,8 +276,8 @@ must arrive within `server.websocket_handshake_timeout` of the upgrade. The
 server sends keepalive pings every `server.websocket_ping_interval` (a positive
 duration) and closes the socket if it receives nothing by the next ping.
 
-Before upgrading, move any `database.cursor_timeout` setting to
-`server.cursor_timeout`. The server rejects the old key.
+`server.cursor_timeout` sets how long a device's cursors remain visible
+without an update. It defaults to one minute.
 
 Omitted `allowed_vaults` grants access to all vaults. Set
 `server.cors_allowed_origins: []` to disable cross-origin browser access; CORS

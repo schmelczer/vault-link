@@ -1,5 +1,4 @@
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import { bytesToBase64 } from "byte-base64";
 import { reconcile } from "reconcile-text";
 import type {
     ClientStore,
@@ -11,7 +10,6 @@ import type {
     VaultUpdateId
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
-import type { PushContent } from "../services/types/PushContent";
 import {
     tryDecodeText,
     isFileTypeMergeable,
@@ -92,10 +90,6 @@ export async function planContentWrite(
         mergeableText: false,
         preserveLocal: true
     };
-}
-
-export function createUploadPayload(content: Uint8Array): PushContent {
-    return { type: "Snapshot", value: bytesToBase64(content) };
 }
 
 export async function prepareDownload(

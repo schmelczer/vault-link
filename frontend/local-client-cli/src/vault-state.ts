@@ -65,14 +65,6 @@ export class VaultState implements MetadataPersistenceProvider {
     ): VaultState {
         verifyRoot();
         const verifyDirectory = pinPath(directory, true);
-        for (const name of ["sync-data.json", "data.json"]) {
-            const old = join(directory, name);
-            if (lstatSync(old, { throwIfNoEntry: false })) {
-                throw Error(
-                    `Unsupported checkpoint at ${old}. Preserve this vault and use a new folder.`
-                );
-            }
-        }
         const file = join(directory, "state.sqlite");
         try {
             closeSync(openSync(file, "wx", 0o600));

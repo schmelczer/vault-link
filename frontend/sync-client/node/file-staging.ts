@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-    LocalChangesDuringReconciliation,
-    PermanentSyncError
-} from "sync-client";
+import { LocalChangesDuringReconciliation } from "sync-client";
 import {
     entryAtSync,
     flush,
@@ -18,7 +15,7 @@ import {
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const stagingName =
-    /^\.vaultlink-(write|move|edit)-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.tmp$/iu;
+    /^\.vaultlink-(write|move)-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.tmp$/iu;
 
 export interface NativeFileProbes {
     checkpoint?: (label: string) => void;
@@ -44,12 +41,6 @@ export async function readDirectoryAfterRecovery(
         assert(operation !== undefined && id !== undefined);
         const kind = operation.toLowerCase();
         const staged = path.join(directory, name);
-        if (kind === "edit") {
-            throw new PermanentSyncError(
-                `Legacy edit found at ${staged}. Move it outside the vault and inspect its contents before resuming sync.`
-            );
-        }
-
         // Check moves before removing the write markers that prove publication.
         return [{ staged, kind, id, order: kind === "move" ? 0 : 1 }];
     });

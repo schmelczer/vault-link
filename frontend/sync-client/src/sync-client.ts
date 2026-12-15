@@ -18,7 +18,6 @@ import {
     type WebSocketConstructor
 } from "./services/websocket-manager";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
-import { createUploadPayload } from "./sync-operations/content";
 import type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 import {
     Syncer,
@@ -335,13 +334,16 @@ export class SyncClient {
 
         try {
             const bytes = await this.service.getDocumentVersionContent(version);
-            const result = await this.service.putDocument(documentId, {
-                requestId: crypto.randomUUID(),
-                baseStateTag,
-                parentVersionId: remote.version,
-                path: remote.path,
-                content: createUploadPayload(bytes)
-            });
+            const result = await this.service.putDocument(
+                documentId,
+                {
+                    requestId: crypto.randomUUID(),
+                    baseStateTag,
+                    parentVersionId: remote.version,
+                    path: remote.path
+                },
+                bytes
+            );
             if (result.type !== "Accepted") {
                 throw new Error(
                     "The file changed before this version could be restored. Review its latest history and try again."

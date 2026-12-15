@@ -33,7 +33,7 @@ async fn content_upload_admission_precedes_body_buffering() {
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "a.md",
-                "content": {"type": "Snapshot", "value": ""}
+                "content": ""
             })
             .to_string(),
         )
@@ -77,7 +77,7 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "hello.md",
-            "content": { "type": "Snapshot", "value": "aGVsbG8=" }
+            "content": "aGVsbG8="
         })),
     )
     .await;
@@ -198,7 +198,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
                     "baseStateTag": "0:empty",
                     "parentVersionId": null,
                     "path": "a.md",
-                    "content": { "type": "Snapshot", "value": "" }
+                    "content": ""
                 })
                 .to_string(),
             ))
@@ -233,7 +233,7 @@ async fn stalled_download_times_out_and_releases_slot() {
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "big.bin",
-            "content": { "type": "Snapshot", "value": encoded }
+            "content": encoded
         })),
     )
     .await;
@@ -313,7 +313,7 @@ async fn shutdown_bounds_stalled_http() {
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "stalled.bin",
-            "content": { "type": "Snapshot", "value": encoded }
+            "content": encoded
         })),
     )
     .await;

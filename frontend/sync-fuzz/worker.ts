@@ -181,22 +181,14 @@ const transport: typeof fetch = async (url, options = {}) => {
             ? JSON.parse(options.body)
             : undefined;
     const observed = (phase: string) => {
-        // Compare the logical operation across traces, including older recordings
-        // made before workers allocated deterministic request and document IDs.
-        const endpoint = label.replace(
-            /(documents\/)[0-9a-f-]{36}(?=\/|$)/,
-            "$1<id>"
-        );
-        if (options.method !== "PUT" || typeof options.body !== "string") {
-            return phase + " " + endpoint;
+        if (!put) {
+            return phase + " " + label;
         }
-        const { path, parentVersionId, content } = JSON.parse(
-            options.body
-        ) as PutDocument;
+        const { path, parentVersionId, content } = put;
         const digest = createHash("sha256")
             .update(JSON.stringify([path, parentVersionId, content]))
             .digest("hex");
-        return phase + " " + endpoint + " " + digest;
+        return phase + " " + label + " " + digest;
     };
     // Capture the connection at dispatch so reconnecting cannot revive an old request.
     const signal = AbortSignal.any(

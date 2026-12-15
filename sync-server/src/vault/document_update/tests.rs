@@ -150,7 +150,7 @@ fn push(
     document_id: DocumentId,
     parent_version_id: Option<VaultUpdateId>,
     path: Option<&str>,
-    content: Option<PushContent>,
+    content: Option<String>,
 ) -> Push {
     Push {
         document_id,
@@ -172,12 +172,7 @@ fn snapshot(
     path: &str,
     text: &str,
 ) -> Push {
-    push(
-        document_id,
-        parent,
-        Some(path),
-        Some(PushContent::Snapshot(STANDARD.encode(text))),
-    )
+    push(document_id, parent, Some(path), Some(STANDARD.encode(text)))
 }
 fn rename(document_id: DocumentId, parent: VaultUpdateId, path: &str) -> Push {
     push(document_id, Some(parent), Some(path), None)
@@ -229,7 +224,7 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "bin.dat",
-        "content": { "type": "Snapshot", "value": STANDARD.encode(content) },
+        "content": STANDARD.encode(content),
     }))
     .unwrap();
     let (base, _) = accepted(
@@ -246,7 +241,7 @@ async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_vers
         "baseStateTag": vault.snapshot().await.state_tag,
         "parentVersionId": base.version,
         "path": "bin.dat",
-        "content": { "type": "Snapshot", "value": "not base64!" },
+        "content": "not base64!",
     }))
     .unwrap();
     assert!(matches!(
@@ -334,7 +329,7 @@ async fn receipts_conflicts_and_decoding_do_not_wait_for_the_writer() {
             DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == base.version
         ));
         let mut invalid = snapshot(document, Some(base.version), "base.md", "");
-        invalid.body.content = Some(PushContent::Snapshot("invalid base64".to_owned()));
+        invalid.body.content = Some("invalid base64".to_owned());
         assert!(matches!(
             invalid.send_at_head(&vault).await,
             Err(e) if e.kind == ErrorKind::ClientError
@@ -631,12 +626,7 @@ async fn path_collisions_return_conflict_and_invalid_shapes_return_client_error(
     // Invalid operation shapes return ClientError.
     for bad in [
         push(doc_b, None, None, None),
-        push(
-            doc_a,
-            Some(a.version),
-            None,
-            Some(PushContent::Snapshot(String::new())),
-        ),
+        push(doc_a, Some(a.version), None, Some(String::new())),
         push(doc_b, None, Some("ok.md"), None),
         snapshot(doc_b, None, "../escape.md", "bad"),
     ] {

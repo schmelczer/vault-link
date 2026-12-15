@@ -96,13 +96,10 @@ describe("SyncClient sync loop", () => {
                     bytes(vaultUpdateId === 1 ? v1 : v2),
                 putDocument: async (id, req) => {
                     assert.equal(req.baseStateTag, "2:h");
-                    assert.ok(req.content);
+                    assert.ok(typeof req.content === "string");
                     uploaded.push({
                         parentVersionId: req.parentVersionId,
-                        content: Buffer.from(
-                            req.content.value,
-                            "base64"
-                        ).toString()
+                        content: Buffer.from(req.content, "base64").toString()
                     });
                     serverVersion = 3;
                     return {
@@ -467,10 +464,8 @@ describe("SyncClient sync loop", () => {
                 ) => {
                     assert.equal(parentVersionId, 2);
                     assert.equal(p, path);
-                    assert.equal(content?.type, "Snapshot");
-                    uploaded.push(
-                        Buffer.from(content.value, "base64").toString()
-                    );
+                    assert.ok(typeof content === "string");
+                    uploaded.push(Buffer.from(content, "base64").toString());
                     return {
                         type: "Accepted",
                         document: vaultDoc(id, path, 3, merged),
@@ -551,10 +546,8 @@ describe("SyncClient sync loop", () => {
             { "a.md": "old" },
             {
                 putDocument: async (id, { content, path }) => {
-                    assert.equal(content?.type, "Snapshot");
-                    uploads.push(
-                        Buffer.from(content.value, "base64").toString()
-                    );
+                    assert.ok(typeof content === "string");
+                    uploads.push(Buffer.from(content, "base64").toString());
                     return {
                         type: "Accepted",
                         document: vaultDoc(id, path ?? "a.md", 1, "new"),

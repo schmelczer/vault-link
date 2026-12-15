@@ -1,8 +1,7 @@
 import native, { writeFileSync } from "node:fs";
 import {
     createIgnoreMatcher,
-    LocalChangesDuringReconciliation,
-    PermanentSyncError
+    LocalChangesDuringReconciliation
 } from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
@@ -436,45 +435,34 @@ test("a scan reclaims abandoned writes and reports protected links", async (t) =
     assert.deepEqual((await fs.readdir(root)).sort(), ["note.md", "private"]);
 });
 
-test("a subtree scan stops at a legacy edit and leaves both copies untouched", async (t) => {
-    const base = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-recover-"));
-    t.after(async () => fs.rm(base, { recursive: true, force: true }));
-    const root = path.join(base, "vault");
+test("a subtree scan only recovers supported staging files", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-scan-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const folder = path.join(root, "notes");
-    const capture = path.join(
+    const privateDir = path.join(
         folder,
-        ".vaultlink-edit-11111111-2222-4333-8444-555555555555.tmp"
+        ".vaultlink-unknown-11111111-2222-4333-8444-555555555555.tmp"
     );
-    await fs.mkdir(capture, { recursive: true });
-    await fs.writeFile(path.join(capture, "one.md"), "captured");
+    await fs.mkdir(privateDir, { recursive: true });
+    await fs.writeFile(path.join(privateDir, "one.md"), "private");
     await fs.writeFile(path.join(folder, "one.md"), "new");
     await fs.writeFile(path.join(root, "outside.md"), "outside the scan");
 
     const disk = new NodeFileSystemOperations(root);
-    await assert.rejects(
-        disk.listFilesRecursively("notes"),
-        (error: unknown) => {
-            assert.ok(error instanceof PermanentSyncError);
-            assert.ok(error.message.includes(capture));
-            return true;
-        }
-    );
-    assert.equal(await fs.readFile(path.join(folder, "one.md"), "utf8"), "new");
-    assert.equal(
-        await fs.readFile(path.join(capture, "one.md"), "utf8"),
-        "captured"
-    );
-    await fs.rename(capture, path.join(base, "set-aside"));
     const sizes = new Map<string, number | undefined>();
     const files = await disk.listFilesRecursively(
         "notes",
-        undefined,
+        createIgnoreMatcher([]),
         (file, stat) => {
             sizes.set(file, stat?.size);
         }
     );
     assert.deepEqual(files, ["notes/one.md"]);
     assert.equal(sizes.get("notes/one.md"), "new".length);
+    assert.equal(
+        await fs.readFile(path.join(privateDir, "one.md"), "utf8"),
+        "private"
+    );
 });
 
 test("creates, guarded writes, moves and deletes work on a volume without hard links", async (t) => {

@@ -35,6 +35,35 @@ const emptySnapshot = {
     documents: []
 };
 
+test("uploads distinguish empty bytes from a rename without content", async () => {
+    const bodies: unknown[] = [];
+    const service = new SyncService(
+        "device",
+        getSettings,
+        async (_, options) => {
+            assert.equal(options?.method, "PUT");
+            assert.ok(typeof options.body === "string");
+            bodies.push(JSON.parse(options.body));
+            return Response.json({ type: "Conflict", headEventId: 1 });
+        }
+    );
+    const request = {
+        requestId: "id",
+        baseStateTag: "1:checkpoint",
+        parentVersionId: 1,
+        path: "new.bin"
+    };
+    service.resume();
+    await service.putDocument("doc", request, new Uint8Array());
+    await service.putDocument("doc", request, new Uint8Array([0, 255, 13, 10]));
+    await service.putDocument("doc", request);
+    assert.deepEqual(bodies, [
+        { ...request, content: "" },
+        { ...request, content: "AP8NCg==" },
+        request
+    ]);
+});
+
 test("paused sync sends no requests, while connection checks still work", async (): Promise<void> => {
     let requests = 0;
     const service = new SyncService("device", getSettings, async () => {

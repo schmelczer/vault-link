@@ -101,26 +101,9 @@ test("a replaced vault cannot be scanned or receive a checkpoint", async (t) => 
     }
 });
 
-test("legacy or linked checkpoints stop startup without consuming their contents", async (t) => {
+test("linked SQLite checkpoints stop startup", async (t) => {
     const { dir, open } = await fixture(t);
-    const old = join(dir, "sync-data.json");
-    const released = JSON.stringify({
-        documents: [
-            {
-                documentId: "one",
-                relativePath: "a.md",
-                parentVersionId: 3,
-                hash: "abc"
-            }
-        ],
-        lastSeenUpdateId: 3,
-        hasInitialSyncCompleted: true
-    });
-    await fs.writeFile(old, released);
-    assert.throws(open, /Unsupported checkpoint/);
-    assert.equal(await fs.readFile(old, "utf8"), released);
-    await fs.unlink(old);
-    await fs.symlink(old, join(dir, "state.sqlite"));
+    await fs.symlink(join(dir, "missing"), join(dir, "state.sqlite"));
     assert.throws(open, /Unsupported metadata/);
 });
 

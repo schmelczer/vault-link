@@ -96,7 +96,7 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
     for (const current of [store, await ClientStore.load(persistence)]) {
         for (const path of [
             ".vaultlink",
-            ".VAULTLINK/sync-data.json",
+            ".VAULTLINK/state.sqlite",
             ".obsidian/plugins/vault-link/data.json",
             ".custom/plugins/vault-link/data.json.backup",
             ".custom/plugins/development-build/data.json",

@@ -5,10 +5,7 @@ import {
     toHashedSnapshot,
     type HashedSnapshot
 } from "../../src/utils/content-utils";
-import {
-    createUploadPayload,
-    planContentWrite
-} from "../../src/sync-operations/content";
+import { planContentWrite } from "../../src/sync-operations/content";
 import { reconcile } from "reconcile-text";
 
 const extensions = ["md"];
@@ -221,18 +218,6 @@ describe("content reconciliation without file timestamps", () => {
                 );
                 assert.ok(!(result?.preserveLocal ?? false), label);
             }
-        }
-    });
-
-    it("encodes snapshots without interpreting the bytes", () => {
-        for (const raw of [
-            new Uint8Array(),
-            new Uint8Array([0, 255, 13, 10])
-        ]) {
-            assert.deepEqual(createUploadPayload(raw), {
-                type: "Snapshot",
-                value: Buffer.from(raw).toString("base64")
-            });
         }
     });
 });

@@ -6,9 +6,9 @@ export { getPathKey, normalizePath };
 
 export const INTERNAL_DIRECTORY = ".vault-link-sync";
 
-// Same-directory staging makes the final rename atomic even on nested mounts.
+// Reserve private staging names even when this adapter does not handle the operation.
 const writeTemporaryName =
-    /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
+    /^\.vaultlink-[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
 export const isWriteTemporaryPath = (path: string): boolean =>
     path.split("/").some((part) => writeTemporaryName.test(part));
 
