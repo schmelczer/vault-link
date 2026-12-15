@@ -459,6 +459,7 @@ async fn every_protected_route_authenticates_before_validating_inputs() {
     for (method, path) in [
         (Method::GET, "vault-snapshot?bad=1"),
         (Method::GET, "documents/invalid/history?limit=bad"),
+        (Method::GET, "documents/invalid/history/first?after=bad"),
         (Method::GET, "documents/invalid/versions/bad/content"),
         (Method::PUT, "documents/invalid"),
     ] {

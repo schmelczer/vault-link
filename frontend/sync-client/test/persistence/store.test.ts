@@ -35,6 +35,7 @@ describe("ClientStore", () => {
         draft.docs.edit = { path: "edit.md" };
         await store.commitSync(draft);
         const initial = store.state;
+        assert.equal(store.documentCount, 2);
         draft.inFlight = {
             edit: {
                 kind: "upload",
@@ -52,9 +53,11 @@ describe("ClientStore", () => {
         draft.docs.edit = {};
         draft.headEventId = 1;
         await store.commitSync(draft, new Set(["edit"]));
-        assert.equal(pending.inFlight?.edit?.requestId, "r");
+        assert.equal(pending.inFlight?.edit?.kind, "upload");
+        assert.equal(pending.inFlight.edit.requestId, "r");
         assert.equal(pending.docs.edit?.path, "edit.md");
         assert.equal(store.state.docs.edit, undefined);
+        assert.equal(store.documentCount, 1);
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.headEventId, 1);
     });
@@ -72,6 +75,7 @@ describe("ClientStore", () => {
             /Multiple documents/u
         );
         assert.equal(store.findDocumentId("x"), "first");
+        assert.equal(store.documentCount, 1);
         assert.equal(persistence.snapshot().sync?.docs.second, undefined);
     });
 

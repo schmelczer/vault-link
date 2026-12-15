@@ -1,5 +1,4 @@
 import { systemClock, type SyncClock } from "./clock";
-import NodeWebSocket from "ws";
 import type { Logger } from "../tracing/logger";
 import type { SyncSettings } from "../persistence/store";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
@@ -28,8 +27,6 @@ export interface WebSocketConstructor {
     new (url: URL): ClientSocket;
 }
 
-type ManagedSocket = ClientSocket | NodeWebSocket;
-
 export class WebSocketManager {
     public readonly onWebSocketStatusChanged = new EventListeners<
         [isConnected: boolean]
@@ -47,22 +44,15 @@ export class WebSocketManager {
     private cancelReceiveTimeout: (() => void) | undefined;
     private cancelPing: (() => void) | undefined;
     private cancelReconnect: (() => void) | undefined;
-    private webSocket: ManagedSocket | undefined;
-    private readonly WebSocketImpl: WebSocketConstructor | typeof NodeWebSocket;
+    private webSocket: ClientSocket | undefined;
 
     public constructor(
         private readonly deviceId: string,
         private readonly logger: Logger,
         private readonly getSettings: () => SyncSettings,
-        webSocketImplementation?: WebSocketConstructor,
+        private readonly WebSocketImpl: WebSocketConstructor = globalThis.WebSocket,
         private readonly clock: SyncClock = systemClock
-    ) {
-        this.WebSocketImpl =
-            webSocketImplementation ??
-            (typeof globalThis.WebSocket !== "undefined"
-                ? globalThis.WebSocket
-                : NodeWebSocket);
-    }
+    ) {}
 
     public get isWebSocketConnected(): boolean {
         return (
@@ -110,11 +100,11 @@ export class WebSocketManager {
         }
     }
 
-    private send(socket: ManagedSocket, message: WebSocketClientMessage): void {
+    private send(socket: ClientSocket, message: WebSocketClientMessage): void {
         socket.send(JSON.stringify(message));
     }
 
-    private resetReceiveDeadline(socket: ManagedSocket): void {
+    private resetReceiveDeadline(socket: ClientSocket): void {
         this.cancelReceiveTimeout?.();
         this.cancelReceiveTimeout = this.clock.after(
             WEBSOCKET_RECEIVE_TIMEOUT_MS,
@@ -128,7 +118,7 @@ export class WebSocketManager {
         );
     }
 
-    private startPing(socket: ManagedSocket): void {
+    private startPing(socket: ClientSocket): void {
         this.cancelPing?.();
         this.cancelPing = this.clock.every(
             WEBSOCKET_PING_INTERVAL_MS,
@@ -179,7 +169,7 @@ export class WebSocketManager {
         }
     }
 
-    private reconnect(socket: ManagedSocket): void {
+    private reconnect(socket: ClientSocket): void {
         if (this.webSocket !== socket) {
             return;
         }
@@ -210,7 +200,7 @@ export class WebSocketManager {
 
         this.closeSocket();
 
-        let socket: ManagedSocket | undefined = undefined;
+        let socket: ClientSocket | undefined = undefined;
         try {
             const { remoteUri, vaultName } = this.getSettings();
             const wsUri = new URL(remoteUri);
@@ -288,7 +278,7 @@ export class WebSocketManager {
     }
 
     private handleMessage(
-        socket: ManagedSocket,
+        socket: ClientSocket,
         message: WebSocketServerMessage
     ): void {
         switch (message.type) {

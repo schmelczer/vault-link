@@ -133,6 +133,20 @@ export class SyncService {
         );
     }
 
+    public async firstContentAfter(
+        documentId: DocumentId,
+        after: VaultUpdateId,
+        baseStateTag: string
+    ): Promise<VaultUpdateId | null> {
+        const query = new URLSearchParams({
+            after: String(after),
+            baseStateTag
+        });
+        return this.request(
+            `/documents/${documentId}/history/first?${query.toString()}`
+        );
+    }
+
     public async getDocumentVersionContent(
         {
             documentId,
@@ -221,7 +235,9 @@ export class SyncService {
                     response.status !== 408 &&
                     response.status !== 429
                 ) {
-                    throw new PermanentSyncError(message);
+                    throw new PermanentSyncError(message, {
+                        status: response.status
+                    });
                 }
 
                 throw new Error(message);

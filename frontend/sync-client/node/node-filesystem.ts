@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { constants, readFileSync, unlinkSync, type BigIntStats } from "node:fs";
+import { constants, readFileSync, rmSync, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -24,6 +24,7 @@ import {
     entryAtSync,
     flush,
     hasCode,
+    ifMissing,
     isIndependentFile,
     pinPath,
     sameVersion,
@@ -50,27 +51,19 @@ export class NodeFileSystemOperations implements FileSystemOperations {
 
     public async read(relative: string): Promise<FileSnapshot | undefined> {
         const { absolute } = await this.resolve(relative);
-        const handle = await fs
+        await using handle = await fs
             .open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW)
-            .catch((error: unknown) => {
-                if (!hasCode(error, "ENOENT", "ENOTDIR")) {
-                    throw error;
-                }
-            });
+            .catch(ifMissing);
         if (!handle) {
             return undefined;
         }
 
-        try {
-            const entry = await handle.stat({ bigint: true });
-            if (!isIndependentFile(entry)) {
-                throw Error(`Unsupported file: ${relative}`);
-            }
-
-            return { content: await handle.readFile() };
-        } finally {
-            await handle.close();
+        const entry = await handle.stat({ bigint: true });
+        if (!isIndependentFile(entry)) {
+            throw Error(`Unsupported file: ${relative}`);
         }
+
+        return { content: await handle.readFile() };
     }
 
     public async listFilesRecursively(
@@ -80,17 +73,41 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     ): Promise<string[]> {
         await this.resolve(root);
         const files: string[] = [];
-        for await (const [relative, entry] of this.walkLeaves(root, skip)) {
-            if (isIndependentFile(entry)) {
-                files.push(relative);
-                observe?.(relative, describe(entry));
-            } else {
-                if (!observe) {
-                    throw unsupportedEntry(relative);
+        const directories = [root];
+        for (;;) {
+            const parent = directories.pop();
+            if (parent === undefined) {
+                break;
+            }
+
+            const directory = path.join(this.root, parent);
+            if ((await entryAt(directory))?.isDirectory() !== true) {
+                throw new LocalChangesDuringReconciliation(parent);
+            }
+
+            for (const name of await readDirectoryAfterRecovery(directory)) {
+                const relative = parent ? `${parent}/${name}` : name;
+                if (skip?.(relative) ?? false) {
+                    continue;
                 }
 
-                observe(relative);
-                this.probes.unsupported?.(relative);
+                validatedParts(relative);
+                const entry = await entryAt(path.join(directory, name));
+                if (!entry) {
+                    throw new LocalChangesDuringReconciliation(relative);
+                }
+
+                if (entry.isDirectory()) {
+                    directories.push(relative);
+                } else if (isIndependentFile(entry)) {
+                    files.push(relative);
+                    observe?.(relative, describe(entry));
+                } else if (observe) {
+                    observe(relative);
+                    this.probes.unsupported?.(relative);
+                } else {
+                    throw unsupportedEntry(relative);
+                }
             }
         }
 
@@ -142,9 +159,12 @@ export class NodeFileSystemOperations implements FileSystemOperations {
 
     public async write(
         relative: string,
-        snapshot: FileSnapshot
+        snapshot: FileSnapshot,
+        condition?: WriteCondition
     ): Promise<void> {
-        return this.writeSnapshot(relative, snapshot);
+        await this.createDirectory(parentOf(relative));
+        const file = await this.resolve(relative);
+        await replaceFile(file, snapshot.content, this.probes, condition);
     }
 
     public async writeIfUnchanged(
@@ -152,7 +172,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         expected: Uint8Array | undefined,
         snapshot: FileSnapshot
     ): Promise<void> {
-        return this.writeSnapshot(relative, snapshot, { expected });
+        return this.write(relative, snapshot, { expected });
     }
 
     public async atomicUpdateText(
@@ -171,98 +191,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         return result.text;
     }
 
-    public async deleteFile(relative: string): Promise<void> {
-        return this.unlinkRegularFile(relative);
-    }
-
-    public async deleteIfUnchanged(
-        relative: string,
-        expected: Uint8Array
-    ): Promise<void> {
-        return this.unlinkRegularFile(relative, expected);
-    }
-
-    public async rename(from: string, to: string): Promise<void> {
-        const ticket = randomUUID();
-        await this.createDirectory(parentOf(to));
-        const moved = await this.recoverableRename(from, to, ticket, false);
-        await this.finishRename(to, ticket);
-        if (!moved) {
-            throw new LocalChangesDuringReconciliation(to);
-        }
-    }
-
-    public async recoverableRename(
-        from: string,
-        to: string,
-        ticket: string,
-        recovering: boolean
-    ): Promise<boolean> {
-        const source = await this.resolve(from);
-        const destination = await this.resolve(to);
-        return moveFile(
-            source,
-            destination,
-            ticket,
-            recovering,
-            this.verifyRoot,
-            this.probes
-        );
-    }
-
-    public async finishRename(to: string, ticket: string): Promise<void> {
-        const { absolute: parent } = await this.resolve(parentOf(to));
-        finishMove(parent, ticket);
-    }
-
-    private async *walkLeaves(
-        root: string,
-        skip?: (path: string) => boolean
-    ): AsyncGenerator<[string, BigIntStats]> {
-        const directories = [root];
-        while (directories.length) {
-            const parent = directories.pop();
-            if (parent === undefined) {
-                break;
-            }
-
-            const directory = path.join(this.root, parent);
-            if (!((await entryAt(directory))?.isDirectory() ?? false)) {
-                throw new LocalChangesDuringReconciliation(parent);
-            }
-
-            for (const name of await readDirectoryAfterRecovery(directory)) {
-                const relative = parent ? `${parent}/${name}` : name;
-                if (skip?.(relative) ?? false) {
-                    continue;
-                }
-
-                validatedParts(relative);
-                const entry = await entryAt(path.join(directory, name));
-                if (!entry) {
-                    throw new LocalChangesDuringReconciliation(relative);
-                }
-
-                if (entry.isDirectory()) {
-                    directories.push(relative);
-                } else {
-                    yield [relative, entry];
-                }
-            }
-        }
-    }
-
-    private async writeSnapshot(
-        relative: string,
-        snapshot: FileSnapshot,
-        condition?: WriteCondition
-    ): Promise<void> {
-        await this.createDirectory(parentOf(relative));
-        const file = await this.resolve(relative);
-        await replaceFile(file, snapshot.content, this.probes, condition);
-    }
-
-    private async unlinkRegularFile(
+    public async deleteFile(
         relative: string,
         expected?: Uint8Array
     ): Promise<void> {
@@ -297,17 +226,48 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             throw new LocalChangesDuringReconciliation(relative);
         }
 
-        try {
-            unlinkSync(absolute);
-        } catch (error) {
-            if (hasCode(error, "ENOENT")) {
-                return;
-            }
-
-            throw error;
-        }
-
+        rmSync(absolute, { force: true });
         flush(path.dirname(absolute), true);
+    }
+
+    public async deleteIfUnchanged(
+        relative: string,
+        expected: Uint8Array
+    ): Promise<void> {
+        return this.deleteFile(relative, expected);
+    }
+
+    public async rename(from: string, to: string): Promise<void> {
+        const ticket = randomUUID();
+        await this.createDirectory(parentOf(to));
+        const moved = await this.recoverableRename(from, to, ticket, false);
+        await this.finishRename(to, ticket);
+        if (!moved) {
+            throw new LocalChangesDuringReconciliation(to);
+        }
+    }
+
+    public async recoverableRename(
+        from: string,
+        to: string,
+        ticket: string,
+        recovering: boolean
+    ): Promise<boolean> {
+        const source = await this.resolve(from);
+        const destination = await this.resolve(to);
+        return moveFile(
+            source,
+            destination,
+            ticket,
+            recovering,
+            this.verifyRoot,
+            this.probes
+        );
+    }
+
+    public async finishRename(to: string, ticket: string): Promise<void> {
+        const { absolute: parent } = await this.resolve(parentOf(to));
+        finishMove(parent, ticket);
     }
 
     private async resolve(relative: string): Promise<VaultPath> {

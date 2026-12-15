@@ -122,8 +122,7 @@ describe("manifest reconciliation", () => {
                 state,
                 state.remoteDocs,
                 { isIgnored, isOversized: () => false },
-                new Set(),
-                () => false
+                new Set()
             ),
             new Set()
         );
@@ -165,8 +164,7 @@ describe("manifest reconciliation", () => {
             state,
             remote,
             { isIgnored: () => false, isOversized: (size) => size > 5 },
-            ignored,
-            () => false
+            ignored
         );
         assert.equal(excluded.get("small"), "remote");
         assert.equal(excluded.get("large"), "oversized");

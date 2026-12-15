@@ -44,7 +44,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
     const hashes: Record<string, string> = {};
     function save(name: string, data: Buffer | Uint8Array | string) {
         hashes[name] = createHash("sha256").update(data).digest("hex");
-        if (archived?.[name]) {
+        if (archived) {
             assert.equal(
                 hashes[name],
                 archived[name],
@@ -55,71 +55,60 @@ export function snapshotRuntime(artifacts: string, source = project) {
         mkdirSync(dirname(target), { recursive: true });
         writeFileSync(target, data);
     }
-    const copy = (name: string, root = source) =>
-        save(name, readFileSync(join(root, name)));
-    const legacyAdapters = Boolean(archived?.[cli + "/src/node-filesystem.ts"]);
-    const adapterDir = legacyAdapters
-        ? cli + "/src"
-        : "frontend/sync-client/node";
-    const stagingSource = adapterDir + "/file-staging.ts";
+    const copy = (name: string) => save(name, readFileSync(join(source, name)));
+    const adapterDir = "frontend/sync-client/node";
     for (const name of [
         client,
         "frontend/sync-client/package.json",
         cli + "/package.json",
-        ...adapters.map((a) => adapterDir + "/" + a + ".ts"),
-        ...(legacyAdapters ? [] : [adapterDir + "/fs-utils.ts"]),
-        ...(!archived || archived[stagingSource] ? [stagingSource] : [])
+        ...[...adapters, "fs-utils", "file-staging"].map(
+            (a) => adapterDir + "/" + a + ".ts"
+        ),
+        "sync-server/Dockerfile"
     ]) {
         copy(name);
     }
 
     // Keep the oracle, scheduler, generator, fault probe and replay entry point
     // alongside the worker. A later checkout can replay the archived driver.
-    const archivedDriver = archived?.[driver + "/run.ts"];
-    const driverRoot = archivedDriver
-        ? join(source, driver)
-        : dirname(fileURLToPath(import.meta.url));
+    const driverRoot = join(source, archived ? driver : "frontend/sync-fuzz");
     for (const folder of ["", "/corpus", "/witnesses"]) {
         for (const entry of readdirSync(join(driverRoot, folder))) {
             if (!/\.(?:ts|c|json)$/.test(entry) || entry.endsWith(".test.ts")) {
                 continue;
             }
             const name = driver + folder + "/" + entry;
-            if (archived?.[name]) {
-                copy(name);
-            } else {
-                save(name, readFileSync(join(driverRoot, folder, entry)));
-            }
+            save(name, readFileSync(join(driverRoot, folder, entry)));
         }
     }
-    copy("sync-server/Dockerfile", archivedDriver ? source : project);
 
-    if (archived?.[reconciler]) {
-        copy(reconciler);
-    } else if (!archivedDriver) {
-        const resolve = createRequire(
-            join(project, "frontend/sync-client/package.json")
-        ).resolve;
-        save(reconciler, readFileSync(resolve("reconcile-text")));
-    }
-
-    // Bundle the JS-only oracle dependency and compile the two CLI adapters
-    // once. Fresh replays need Node and Docker, including on another checkout.
-    const compiled = [
-        matcher,
-        ...adapters.map((a) => adapterDir + "/" + a + ".cjs")
-    ];
-    if (archived?.[matcher]) {
-        for (const name of compiled) {
+    // Replays need only Node and Docker. Always use the original dependencies.
+    const matcherPackage =
+        "frontend/sync-client/node_modules/minimatch/package.json";
+    const clientModule = "frontend/node_modules/sync-client/index.js";
+    if (archived) {
+        for (const name of [
+            reconciler,
+            matcherPackage,
+            clientModule,
+            matcher,
+            ...adapters.map((a) => adapterDir + "/" + a + ".cjs")
+        ]) {
             copy(name);
         }
     } else {
-        const requireCli = createRequire(join(project, cli, "package.json"));
+        const requireCli = createRequire(join(source, cli, "package.json"));
         const esbuild = requireCli(
             "esbuild"
         ) as typeof import("../../frontend/node_modules/esbuild/lib/main");
         const requireClient = createRequire(
-            join(project, "frontend/sync-client/package.json")
+            join(source, "frontend/sync-client/package.json")
+        );
+        save(reconciler, readFileSync(requireClient.resolve("reconcile-text")));
+        save(matcherPackage, JSON.stringify({ main: "index.cjs" }));
+        save(
+            clientModule,
+            'module.exports = require("../../sync-client/dist/sync-client.node.js");\n'
         );
         function bundle(entry: string, target: string) {
             const built = esbuild.buildSync({
@@ -141,42 +130,10 @@ export function snapshotRuntime(artifacts: string, source = project) {
             );
         }
     }
-    // Older archived workers request a TS loader and then require the original
-    // adapter paths. Bind those two paths to their archived compiled modules.
-    const legacyLoader = cli + "/legacy-adapters.cjs";
-    if (archived?.[legacyLoader]) {
-        copy(legacyLoader);
-    } else if (archived && !archivedDriver) {
-        save(
-            legacyLoader,
-            adapters
-                .map((name) => {
-                    const base = "./src/" + name;
-                    return `require("${base}.cjs");
-require.cache[require.resolve("${base}.ts")] = require.cache[require.resolve("${base}.cjs")];`;
-                })
-                .join("\n")
-        );
-    }
-    save(
-        "frontend/sync-client/node_modules/minimatch/package.json",
-        JSON.stringify({ main: "index.cjs" })
-    );
-    if (legacyAdapters) {
-        save(
-            cli + "/node_modules/sync-client/index.js",
-            'module.exports = require("../../../sync-client/dist/sync-client.node.js");\n'
-        );
-    } else {
-        save(
-            "frontend/node_modules/sync-client/index.js",
-            'module.exports = require("../../sync-client/dist/sync-client.node.js");\n'
-        );
-    }
-    for (const name of Object.keys(archived ?? {})) {
+    for (const [name, hash] of Object.entries(archived ?? {})) {
         assert.equal(
             hashes[name],
-            archived![name],
+            hash,
             "missing or changed archived file: " + name
         );
     }

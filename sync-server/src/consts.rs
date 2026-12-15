@@ -21,6 +21,6 @@ pub const CURSOR_RATE_LIMIT_INTERVAL: Duration = Duration::from_millis(33);
 
 pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub const SUPPORTED_API_VERSION: u32 = 4;
+pub const SUPPORTED_API_VERSION: u32 = 5;
 
 pub const DEVICE_ID_HEADER_NAME: HeaderName = HeaderName::from_static("device-id");

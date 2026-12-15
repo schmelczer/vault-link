@@ -121,20 +121,12 @@ export class SyncHistory {
             }
 
             const details: SyncDetails | undefined =
-                from !== undefined && to !== undefined
-                    ? from === to
-                        ? { type: SyncType.UPDATE, relativePath: to }
-                        : {
-                              type: SyncType.MOVE,
-                              relativePath: to,
-                              movedFrom: from
-                          }
-                    : to !== undefined
-                      ? { type: SyncType.CREATE, relativePath: to }
-                      : from !== undefined
-                        ? { type: SyncType.DELETE, relativePath: from }
-                        : undefined;
-            if (details !== undefined) {
+                to !== undefined
+                    ? describeWrite(from, to)
+                    : from !== undefined
+                      ? { type: SyncType.DELETE, relativePath: from }
+                      : undefined;
+            if (details) {
                 this.addHistoryEntry({
                     status: SyncStatus.SUCCESS,
                     message,
@@ -143,4 +135,17 @@ export class SyncHistory {
             }
         }
     }
+}
+
+export function describeWrite(
+    from: RelativePath | undefined,
+    relativePath: RelativePath
+): SyncDetails {
+    if (from === undefined) {
+        return { type: SyncType.CREATE, relativePath };
+    }
+
+    return from === relativePath
+        ? { type: SyncType.UPDATE, relativePath }
+        : { type: SyncType.MOVE, relativePath, movedFrom: from };
 }

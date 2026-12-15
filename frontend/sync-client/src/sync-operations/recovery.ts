@@ -1,16 +1,15 @@
 import type {
+    ContentBase,
     DocumentId,
     RemoteDocMeta,
     SyncState
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
-import type { VaultSnapshot } from "../services/types/VaultSnapshot";
-import { PermanentSyncError } from "../errors/errors";
 import { hash } from "../utils/content-utils";
 
 type HistoryReader = Pick<
     SyncService,
-    "getDocumentHistory" | "getDocumentVersionContent"
+    "firstContentAfter" | "getDocumentVersionContent"
 >;
 
 // Establish which base the local bytes actually descend from *before* deciding
@@ -18,7 +17,7 @@ type HistoryReader = Pick<
 export async function recoverUploads(
     state: SyncState,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    snapshot: VaultSnapshot,
+    stateTag: string,
     service: HistoryReader,
     excluded: ReadonlyMap<DocumentId, unknown>
 ): Promise<void> {
@@ -34,104 +33,67 @@ export async function recoverUploads(
         }
 
         const doc = state.docs[id];
-        if (doc && receipt.path !== null) {
-            if (receipt.hash === undefined) {
-                // Includes a temporary server rename. The desired path is
-                // still on disk, and the temporary path is now the CAS base.
-                if (remote?.path === receipt.path) {
-                    doc.basePath = remote.path;
-                    if (doc.baseContent?.version === remote.contentVersion) {
-                        doc.baseVersion = remote.version;
-                    }
-                }
-            } else {
-                const version = await firstContentAfter(
-                    service,
-                    id,
-                    parent,
-                    remote?.contentVersion,
-                    snapshot.headEventId
-                );
-                if (
-                    version === undefined &&
-                    !remote &&
-                    receipt.parentVersion === null
-                ) {
-                    // The create never reached the server. Keep its request ID.
-                    continue;
-                }
+        if (doc && receipt.path !== null && receipt.hash !== undefined) {
+            const candidate = await firstWrite(
+                service,
+                id,
+                parent,
+                remote,
+                stateTag
+            );
+            const missingCreate = !remote && receipt.parentVersion === null;
+            if (!candidate && missingCreate) {
+                // The create never reached the server. Keep its request ID.
+                continue;
+            }
 
-                if (version !== undefined) {
-                    const bytes = await service.getDocumentVersionContent({
-                        documentId: id,
-                        vaultUpdateId: version,
-                        stateTag: snapshot.stateTag
-                    });
-                    const digest = await hash(bytes);
-                    if (digest === receipt.hash) {
-                        doc.basePath = receipt.path;
-                        doc.baseVersion = version;
-                        doc.baseContent = { version, hash: digest };
-                    } else if (!remote && receipt.parentVersion === null) {
-                        // History proves this UUID is tombstoned. Keep the
-                        // unmatched local bytes under a fresh ID.
-                        doc.basePath = receipt.path;
-                    }
-                }
+            if (candidate?.hash === receipt.hash) {
+                doc.basePath = receipt.path;
+                doc.baseVersion = candidate.version;
+                doc.baseContent = candidate;
+            } else if (missingCreate) {
+                // Another create used this now-deleted ID. Preserve our bytes
+                // under a fresh ID when handling remote deletions.
+                doc.basePath = receipt.path;
+            }
+        } else if (doc && remote && remote.path === receipt.path) {
+            // Includes temporary renames used to break cycles.
+            doc.basePath = remote.path;
+            if (doc.baseContent?.version === remote.contentVersion) {
+                doc.baseVersion = remote.version;
             }
         }
 
         delete state.inFlight?.[id];
-        state.pendingStateTag = snapshot.stateTag;
+        state.pendingStateTag = stateTag;
     }
 }
 
-// CAS means only the first content event after the parent could be ours.
-// History is newest first and survives deletion. Bound it to this snapshot.
-async function firstContentAfter(
+async function firstWrite(
     service: HistoryReader,
-    id: DocumentId,
+    documentId: DocumentId,
     parent: number,
-    latest: number | undefined,
-    head: number
-): Promise<number | undefined> {
-    if (latest !== undefined && latest <= parent) {
+    remote: RemoteDocMeta | undefined,
+    stateTag: string
+): Promise<ContentBase | undefined> {
+    // A rename leaves the content version unchanged. An adjacent content
+    // version is necessarily the first change after the parent.
+    if (remote && remote.contentVersion <= parent) {
         return undefined;
     }
 
-    let candidate = latest;
-    let before = latest ?? head + 1;
-    const pageSize = 64;
-    while (before > parent + 1) {
-        const page = await service
-            .getDocumentHistory(id, pageSize, before)
-            .catch((error: unknown) => {
-                if (
-                    error instanceof PermanentSyncError &&
-                    error.message.startsWith("HTTP 404:") &&
-                    latest === undefined
-                ) {
-                    return [];
-                }
-
-                throw error;
-            });
-        for (const { vaultUpdateId } of page) {
-            if (vaultUpdateId <= parent) {
-                return candidate;
-            }
-
-            if (vaultUpdateId >= before) {
-                throw new Error("Document history is out of order");
-            }
-
-            candidate = before = vaultUpdateId;
-        }
-
-        if (page.length < pageSize) {
-            break;
-        }
+    const version =
+        remote?.contentVersion === parent + 1
+            ? remote.contentVersion
+            : await service.firstContentAfter(documentId, parent, stateTag);
+    if (version === null) {
+        return undefined;
     }
 
-    return candidate;
+    const bytes = await service.getDocumentVersionContent({
+        documentId,
+        vaultUpdateId: version,
+        stateTag
+    });
+    return { version, hash: await hash(bytes) };
 }

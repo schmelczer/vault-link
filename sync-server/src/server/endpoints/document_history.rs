@@ -67,3 +67,37 @@ pub async fn document_history(
 
     Ok(Json(versions))
 }
+
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Query), rejection(SyncServerError))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FirstContentQuery {
+    after: VaultUpdateId,
+    base_state_tag: String,
+}
+
+/// Only the first content change after a pending upload's parent can be its
+/// lost acknowledgement. Keep the lookup bounded to the client's snapshot.
+pub async fn first_content_after(
+    ctx: VaultContext,
+    DocumentParam { document_id }: DocumentParam,
+    query: FirstContentQuery,
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Option<VaultUpdateId>>, SyncServerError> {
+    if query.after < 0 {
+        return Err(ErrorKind::ClientError.error(anyhow!("after must be nonnegative")));
+    }
+    let mut tx = state
+        .database
+        .create_readonly_transaction(&ctx.vault_id)
+        .await?;
+    let mut read = tx.queries();
+    let head = read
+        .resolve_state_tag(&query.base_state_tag, 0)
+        .await?
+        .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
+    Ok(Json(
+        read.first_content_after(&document_id, query.after, head)
+            .await?,
+    ))
+}

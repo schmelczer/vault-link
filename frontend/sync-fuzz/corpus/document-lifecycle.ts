@@ -11,7 +11,7 @@ export default {
         ["move", "A", "note.md", "notes/moved.md"],
         ["notify", "A", "notes/moved.md", "note.md"],
         ["delta", 1],
-        // The CAS parent is now the rename; the diff base is still version 1.
+        // The CAS parent is now the rename; the content version is still 1.
         ["edit", "B", "notes/moved.md", "🌍", "again"],
         ["notify", "B", "notes/moved.md"],
         ["delta", 1],

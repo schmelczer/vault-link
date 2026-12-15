@@ -39,28 +39,15 @@ struct ConfigFile {
     users: Vec<UserConfig>,
 }
 
-fn read_cursor_timeout<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Duration>, D::Error> {
-    config_duration::deserialize(deserializer).map(Some)
-}
-
 impl TryFrom<ConfigFile> for Config {
     type Error = anyhow::Error;
 
     fn try_from(file: ConfigFile) -> Result<Self> {
         let ConfigFile {
-            mut database,
-            mut server,
+            database,
+            server,
             users,
         } = file;
-        if let Some(legacy) = database.legacy_cursor_timeout.take() {
-            ensure!(
-                server.cursor_timeout.is_none(),
-                "Set cursor_timeout in only one section"
-            );
-            server.cursor_timeout = Some(legacy);
-        }
 
         ensure!(
             database.max_connections_per_vault > 0,
@@ -79,7 +66,7 @@ impl TryFrom<ConfigFile> for Config {
             "server.max_concurrent_uploads is out of range"
         );
         for (key, duration) in [
-            ("server.cursor_timeout", server.cursor_timeout()),
+            ("server.cursor_timeout", server.cursor_timeout),
             ("server.response_timeout", server.response_timeout),
             (
                 "server.websocket_send_timeout",
@@ -128,12 +115,6 @@ impl Default for Config {
 pub struct DatabaseConfig {
     pub databases_directory_path: PathBuf,
     pub max_connections_per_vault: u32,
-    #[serde(
-        rename = "cursor_timeout",
-        deserialize_with = "read_cursor_timeout",
-        skip_serializing
-    )]
-    pub(crate) legacy_cursor_timeout: Option<Duration>,
 }
 
 impl Default for DatabaseConfig {
@@ -141,7 +122,6 @@ impl Default for DatabaseConfig {
         Self {
             databases_directory_path: PathBuf::from("databases"),
             max_connections_per_vault: 12,
-            legacy_cursor_timeout: None,
         }
     }
 }
@@ -154,11 +134,8 @@ pub struct ServerConfig {
     pub max_body_size_mb: usize,
     pub max_concurrent_uploads: usize,
     pub max_clients_per_vault: usize,
-    #[serde(
-        deserialize_with = "read_cursor_timeout",
-        serialize_with = "write_cursor_timeout"
-    )]
-    cursor_timeout: Option<Duration>,
+    #[serde(with = "config_duration")]
+    pub cursor_timeout: Duration,
     #[serde(with = "config_duration")]
     pub response_timeout: Duration,
     #[serde(with = "config_duration")]
@@ -185,7 +162,7 @@ impl Default for ServerConfig {
             max_body_size_mb: 512,
             max_concurrent_uploads: 4,
             max_clients_per_vault: 256,
-            cursor_timeout: None,
+            cursor_timeout: Duration::from_mins(1),
             response_timeout: Duration::from_mins(30),
             websocket_send_timeout: Duration::from_secs(10),
             websocket_handshake_timeout: Duration::from_secs(5),
@@ -200,16 +177,6 @@ impl Default for ServerConfig {
     }
 }
 
-const DEFAULT_CURSOR_TIMEOUT: Duration = Duration::from_mins(1);
-
-#[expect(clippy::ref_option, reason = "Serde passes the field by reference")]
-fn write_cursor_timeout<S: serde::Serializer>(
-    value: &Option<Duration>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    config_duration::serialize(&value.unwrap_or(DEFAULT_CURSOR_TIMEOUT), serializer)
-}
-
 impl ServerConfig {
     pub fn bind_host(&self) -> &str {
         self.host
@@ -217,10 +184,6 @@ impl ServerConfig {
             .and_then(|s| s.strip_suffix(']'))
             .filter(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
             .unwrap_or(&self.host)
-    }
-
-    pub fn cursor_timeout(&self) -> Duration {
-        self.cursor_timeout.unwrap_or(DEFAULT_CURSOR_TIMEOUT)
     }
 
     pub fn max_body_bytes(&self) -> usize {
@@ -405,7 +368,7 @@ mod tests {
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 12);
-            assert_eq!(config.server.cursor_timeout(), Duration::from_mins(1));
+            assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(
                 config.server.websocket_send_timeout,
@@ -449,7 +412,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.database.max_connections_per_vault, 3);
-        assert_eq!(config.server.cursor_timeout(), Duration::from_mins(2));
+        assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(
             config.server.websocket_send_timeout,
@@ -466,29 +429,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_cursor_timeout_loads_and_serializes_in_the_server_section() {
-        let config = Config::parse("database: { cursor_timeout: 13s }\nusers: []").unwrap();
-        assert_eq!(config.server.cursor_timeout(), Duration::from_secs(13));
-        let yaml = yaml_serde::to_value(&config).unwrap();
-        assert!(yaml["database"].get("cursor_timeout").is_none());
-        assert_eq!(yaml["server"]["cursor_timeout"].as_str(), Some("13s"));
-        assert!(
-            Config::parse(
-                "database: { cursor_timeout: 1m }\nserver: { cursor_timeout: 5s }\nusers: []"
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn rejects_unusable_connection_limits_and_intervals() {
         for settings in [
             "database: { max_connections_per_vault: 0 }",
             "database: { unknown: 1 }",
-            "database: { cursor_timeout: null }",
+            "database: { cursor_timeout: 1m }",
             "server: { cursor_timeout: 0s }",
-            "database: { cursor_timeout: 0s }",
-            "database: { cursor_timeout: 18446744073709551615s }",
+            "server: { cursor_timeout: 18446744073709551615s }",
             "server: { max_body_size_mb: 0 }",
             "server: { max_clients_per_vault: 0 }",
             "server: { max_concurrent_uploads: 0 }",

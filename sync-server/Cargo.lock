@@ -1309,16 +1309,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
-name = "reconcile-text"
-version = "0.15.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cf4a4cecc12202226face707e68fb8031d992310f873951ec0eef89c1d3f060"
-dependencies = [
- "serde",
- "thiserror",
-]
-
-[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1781,7 +1771,6 @@ dependencies = [
  "jiff",
  "mime_guess",
  "rand 0.10.4",
- "reconcile-text",
  "serde",
  "serde_json",
  "sha2",

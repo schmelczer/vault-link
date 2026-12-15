@@ -1,4 +1,3 @@
-import { v4 as uuid } from "uuid";
 import equal from "fast-deep-equal";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import {
@@ -7,6 +6,7 @@ import {
 } from "../file-operations/file-apply";
 import {
     createEmptySyncState,
+    forkLocalDocument,
     type ClientStore,
     type DocumentId,
     type RelativePath,
@@ -22,10 +22,9 @@ import { recoverUploads } from "./recovery";
 import { scanLocal } from "./local-scan";
 import {
     documentExclusions,
-    localFileManifestEntries,
+    documentPaths,
     reconcileManifest,
-    remoteDocMeta,
-    remoteDocPaths
+    remoteDocMeta
 } from "./manifest";
 import { requireStateTag, uploadChanges } from "./upload";
 import { validatePortablePaths } from "../utils/portable-path";
@@ -68,7 +67,7 @@ export async function runSyncPass(
             remoteDocs[doc.documentId] = remoteDocMeta(doc);
         }
 
-        validatePortablePaths(Object.values(remoteDocPaths(remoteDocs)));
+        validatePortablePaths(Object.values(remoteDocs).map((doc) => doc.path));
 
         const isHistoryReset =
             snapshot.historyReset === true ||
@@ -91,7 +90,7 @@ export async function runSyncPass(
         store,
         baseState,
         dirtyPaths,
-        initial ? remoteDocPaths(remoteDocs) : undefined
+        initial ? documentPaths(remoteDocs) : undefined
     );
     onScanned(scan.ignoredFiles);
 
@@ -110,15 +109,14 @@ export async function runSyncPass(
         scan.state,
         remoteDocs,
         store,
-        scan.ignoredFiles,
-        scan.isBlocked
+        scan.ignoredFiles
     );
 
     if (snapshot) {
         await recoverUploads(
             scan.state,
             remoteDocs,
-            snapshot,
+            snapshot.stateTag,
             service,
             excluded
         );
@@ -136,18 +134,11 @@ export async function runSyncPass(
                 doc.path !== doc.basePath) &&
             !excluded.has(id)
         ) {
-            scan.state.docs[uuid()] = {
-                path: doc.path,
-                observedHash: doc.observedHash
-            };
-            Reflect.deleteProperty(scan.state.docs, id);
-            if (scan.state.inFlight) {
-                Reflect.deleteProperty(scan.state.inFlight, id);
-            }
+            forkLocalDocument(scan.state, id, doc.path, doc.observedHash);
         }
     }
 
-    const beforeEntries = localFileManifestEntries(scan.state);
+    const beforeEntries = documentPaths(scan.state.docs);
     const next = reconcileManifest(
         scan.state,
         remoteDocs,
@@ -208,7 +199,7 @@ export async function runSyncPass(
 
     history.recordManifestApplication(
         beforeEntries,
-        localFileManifestEntries(store.state),
+        documentPaths(store.state.docs),
         written,
         "Remote change applied"
     );

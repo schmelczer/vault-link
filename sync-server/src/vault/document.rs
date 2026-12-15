@@ -43,25 +43,6 @@ pub struct VaultDocument {
     pub content_size: usize,
 }
 
-impl VaultDocument {
-    pub fn from_version(
-        path: String,
-        version: VaultUpdateId,
-        doc: DocumentVersionWithoutContent,
-    ) -> Self {
-        Self {
-            document_id: doc.document_id,
-            path,
-            version,
-            content_version: doc.vault_update_id,
-            updated_date: doc.updated_date,
-            user_id: doc.user_id,
-            device_id: doc.device_id,
-            content_size: doc.content_size,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]

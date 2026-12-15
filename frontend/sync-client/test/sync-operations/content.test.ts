@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+    hash,
     toHashedSnapshot,
     type HashedSnapshot
 } from "../../src/utils/content-utils";
@@ -8,7 +9,7 @@ import {
     createUploadPayload,
     planContentWrite
 } from "../../src/sync-operations/content";
-import { reconcile, undiff } from "reconcile-text";
+import { reconcile } from "reconcile-text";
 
 const extensions = ["md"];
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
@@ -25,6 +26,14 @@ describe("content reconciliation without file timestamps", () => {
         assert.equal("cursors" in snapshot, false);
         original.content.fill(1);
         assert.deepEqual(snapshot.content, new Uint8Array([0, 255, 13, 10]));
+    });
+
+    it("hashes only the selected bytes of a shared backing buffer", async () => {
+        const bytes = new Uint8Array([1, 2, 3, 4]);
+        assert.equal(
+            await hash(bytes.subarray(1, 3)),
+            await hash(new Uint8Array([2, 3]))
+        );
     });
 
     it("keeps local binary edits when the server content is unchanged", async () => {
@@ -88,6 +97,38 @@ describe("content reconciliation without file timestamps", () => {
         assert.equal(merged?.preserveLocal, true);
         assert.deepEqual(merged.expected?.content, local.content);
         assert.deepEqual(merged.replacement.content, remote.content);
+    });
+
+    it("loads the base only for concurrent text edits and preserves a binary ancestor", async () => {
+        const local = await createSnapshot("local");
+        const remote = await createSnapshot("remote");
+        let loads = 0;
+        const readBase = async (): Promise<HashedSnapshot> => {
+            loads++;
+            return createSnapshot("\0binary");
+        };
+
+        await planContentWrite("a.md", readBase, undefined, remote, extensions);
+        await planContentWrite("a.md", readBase, remote, remote, extensions);
+        await planContentWrite("a.bin", readBase, local, remote, extensions);
+        await planContentWrite(
+            "a.md",
+            readBase,
+            await createSnapshot("\0"),
+            remote,
+            extensions
+        );
+        assert.equal(loads, 0);
+        const result = await planContentWrite(
+            "a.md",
+            readBase,
+            local,
+            remote,
+            extensions
+        );
+        assert.equal(loads, 1);
+        assert.equal(result?.preserveLocal, true);
+        assert.equal(result.mergeableText, false);
     });
 
     it("still merges independent text edits from both sides", async () => {
@@ -183,22 +224,15 @@ describe("content reconciliation without file timestamps", () => {
         }
     });
 
-    it("encodes a diff against the supplied base and uses a snapshot when the base is absent", () => {
-        const baseText = "alpha\nmiddle\nomega\n";
-        const nextText = "alpha\nchanged\nomega\n";
-        const encoder = new TextEncoder();
-        const payload = createUploadPayload(
-            encoder.encode(nextText),
-            encoder.encode(baseText)
-        );
-        assert.equal(payload.type, "Diff");
-        assert.equal(undiff(baseText, payload.value), nextText);
-
-        const snapshot = createUploadPayload(encoder.encode(nextText));
-        assert.equal(snapshot.type, "Snapshot");
-        assert.equal(
-            Buffer.from(snapshot.value, "base64").toString(),
-            nextText
-        );
+    it("encodes snapshots without interpreting the bytes", () => {
+        for (const raw of [
+            new Uint8Array(),
+            new Uint8Array([0, 255, 13, 10])
+        ]) {
+            assert.deepEqual(createUploadPayload(raw), {
+                type: "Snapshot",
+                value: Buffer.from(raw).toString("base64")
+            });
+        }
     });
 });

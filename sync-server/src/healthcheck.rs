@@ -75,8 +75,10 @@ mod tests {
             ("127.0.0.1", "127.0.0.1:3000"),
             ("localhost", "localhost:3000"),
         ] {
-            let mut server = ServerConfig::default();
-            server.host = host.to_owned();
+            let server = ServerConfig {
+                host: host.to_owned(),
+                ..ServerConfig::default()
+            };
             assert_eq!(server.bind_host(), host.trim_matches(['[', ']']));
             assert_eq!(
                 probe_address(server.bind_host(), 3000),

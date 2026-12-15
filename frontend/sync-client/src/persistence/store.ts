@@ -1,5 +1,5 @@
 import { Minimatch } from "minimatch";
-import type { PushContent } from "../services/types/PushContent";
+import type { VaultDocument } from "../services/types/VaultDocument";
 import type { Logger } from "../tracing/logger";
 import {
     getPathKey,
@@ -20,8 +20,6 @@ export interface SyncSettings {
     maxFileSizeMB: number;
     ignorePatterns: string[];
     webSocketRetryIntervalMs: number;
-    // Maximum size of a remote diff base fetched for an upload.
-    diffCacheSizeMB: number;
     requestTimeoutMs: number;
     networkRetryIntervalMs: number;
     syncIntervalMs?: number | undefined;
@@ -37,19 +35,15 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     maxFileSizeMB: 10,
     ignorePatterns: [],
     webSocketRetryIntervalMs: 3500,
-    diffCacheSizeMB: 4,
     requestTimeoutMs: 30_000,
     networkRetryIntervalMs: 1000,
     syncIntervalMs: undefined
 };
 
-export interface RemoteDocMeta {
-    path: RelativePath;
-    version: VaultUpdateId;
-    contentVersion: VaultUpdateId;
-    contentSize: number;
-    userId: string;
-}
+export type RemoteDocMeta = Pick<
+    VaultDocument,
+    "path" | "version" | "contentVersion" | "contentSize" | "userId"
+>;
 
 export interface ContentBase {
     version: VaultUpdateId;
@@ -66,7 +60,7 @@ export interface DocState {
     // Local namespace path (present for materialized files and unmaterialized remote docs; absent if locally deleted).
     path?: RelativePath;
 
-    // Last observed SHA-256 hash on disk; undefined means unmaterialized; "" means awaiting hash.
+    // Last observed SHA-256 hash on disk; undefined means unmaterialized.
     observedHash?: string;
 
     // Adapter-provided stat fingerprint captured before reading `observedHash`,
@@ -83,23 +77,24 @@ export interface DocState {
 
 export type PendingOperation = InFlightDoc | LocalOperation;
 
-export type LocalOperation = { requestId: string; path: RelativePath } & (
+export type LocalOperation =
     | {
           kind: "write";
-          expectedHash?: string;
+          path: RelativePath;
           resultHash: string;
           base: ContentBase;
           baseVersion: VaultUpdateId;
           basePath?: RelativePath;
       }
-    | { kind: "delete"; expectedHash: string }
+    | { kind: "delete" }
     | {
           kind: "move";
+          requestId: string;
           from: RelativePath;
+          path: RelativePath;
           expectedHash: string;
           recoverable: boolean;
-      }
-);
+      };
 
 export interface InFlightDoc {
     kind: "upload";
@@ -108,7 +103,6 @@ export interface InFlightDoc {
     parentVersion: VaultUpdateId | null;
     path: RelativePath | null;
     hash?: string;
-    payloadType?: PushContent["type"];
 }
 
 export interface SyncState {
@@ -228,6 +222,18 @@ export function createEmptySyncState(vaultKey: string): SyncState {
     };
 }
 
+// Preserve unsent bytes independently of a deleted or conflicting remote ID.
+export function forkLocalDocument(
+    state: SyncState,
+    id: DocumentId,
+    path: RelativePath,
+    observedHash: string
+): void {
+    state.docs[crypto.randomUUID()] = { path, observedHash };
+    Reflect.deleteProperty(state.docs, id);
+    delete state.inFlight?.[id];
+}
+
 export function hasPendingOperations(
     inFlight: Readonly<Record<DocumentId, PendingOperation>> | undefined
 ): boolean {
@@ -282,19 +288,10 @@ export class ClientStore {
             `Loaded settings: ${JSON.stringify(redactSettings(this.currentSettings), null, 2)}`
         );
 
-        const vaultKey = getVaultKey(this.currentSettings);
-        const initial =
-            stored.sync === undefined
-                ? createEmptySyncState(vaultKey)
-                : structuredClone(stored.sync);
-
-        if (initial.vaultKey !== vaultKey && !isSyncStateEmpty(initial)) {
-            throw new Error(
-                "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
-            );
-        }
-
-        this.syncState = { ...initial, vaultKey };
+        this.syncState = bindVault(
+            this.currentSettings,
+            structuredClone(stored.sync)
+        );
         this.owners = this.indexChanges(this.syncState);
     }
 
@@ -310,14 +307,7 @@ export class ClientStore {
     }
 
     public get documentCount(): number {
-        let count = 0;
-        for (const doc of Object.values(this.syncState.docs)) {
-            if (doc.path !== undefined) {
-                count++;
-            }
-        }
-
-        return count;
+        return this.owners.size;
     }
 
     public static async load(
@@ -375,18 +365,7 @@ export class ClientStore {
                         this.currentSettings.ignorePatterns)
                 ]
             };
-            const vaultKey = getVaultKey(nextSettings);
-
-            let nextSync = this.syncState;
-            if (vaultKey !== this.syncState.vaultKey) {
-                if (!isSyncStateEmpty(this.syncState)) {
-                    throw new Error(
-                        "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
-                    );
-                }
-
-                nextSync = { ...this.cloneSync(), vaultKey };
-            }
+            const nextSync = bindVault(nextSettings, this.syncState);
 
             await this.persistence.save({
                 settings: nextSettings,
@@ -413,10 +392,7 @@ export class ClientStore {
             ? this.snapshotChanges(next, changedIds)
             : structuredClone(next);
         await this.lock.withLock(async () => {
-            if (
-                snapshot.inFlight !== undefined &&
-                Object.keys(snapshot.inFlight).length === 0
-            ) {
+            if (!hasPendingOperations(snapshot.inFlight)) {
                 delete snapshot.inFlight;
             }
 
@@ -495,4 +471,26 @@ export class ClientStore {
             })
         };
     }
+}
+
+function bindVault(
+    settings: SyncSettings,
+    state: SyncState | undefined
+): SyncState {
+    const vaultKey = getVaultKey(settings);
+    if (state === undefined) {
+        return createEmptySyncState(vaultKey);
+    }
+
+    if (state.vaultKey === vaultKey) {
+        return state;
+    }
+
+    if (!isSyncStateEmpty(state)) {
+        throw new Error(
+            "Incompatible vault identity. Preserve it for recovery and initialize a separate state store."
+        );
+    }
+
+    return { ...state, vaultKey };
 }

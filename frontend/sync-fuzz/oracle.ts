@@ -349,7 +349,7 @@ export function checkRecoveryMetadata(
             label
         );
         assert.equal(doc.observedHash, hash, label);
-        assert.equal(doc.pendingMerge, undefined, label);
+        assert.equal(doc.discardedBranchHash, undefined, label);
     }
     for (const [id, doc] of Object.entries(sync.docs)) {
         if (Object.hasOwn(sync.remoteDocs, id)) {
@@ -427,7 +427,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
     // A killed client can leave a committed request without a captured reply.
     // Within an uninterrupted sequence of receipts, the exact CAS parent and
     // final live document are known. Across a gap the public content history
-    // still supplies the immutable diff base, even when the parent was a rename.
+    // still identifies the bytes that must survive a rename.
     const writes = [...ledger.acks.values()].sort(
         (a, b) => eventId(a) - eventId(b)
     );
@@ -485,15 +485,14 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         assert.equal(data.length, doc.contentSize);
         if (request.content) {
             assert.equal(doc.contentVersion, version, "content write version");
-        }
-        if (request.content?.type === "Snapshot") {
+            assert.equal(request.content.type, "Snapshot");
             assert.deepEqual(
                 data,
                 bytes({ base64: request.content.value }),
                 "immutable acknowledged bytes"
             );
         } else {
-            assert(parent !== null, "diff or rename without a parent");
+            assert(parent !== null, "rename without a parent");
             let base = prior?.contentVersion;
             if (prior?.version !== parent) {
                 const history: DocumentVersionWithoutContent[] = await (
@@ -510,22 +509,11 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
                 base = row.vaultUpdateId;
             }
             assert(base !== undefined);
-            if (request.content) {
-                assert.deepEqual(
-                    data,
-                    applyDiff(
-                        await content(documentId, base),
-                        request.content.value
-                    ),
-                    "immutable acknowledged bytes"
-                );
-            } else {
-                assert.equal(
-                    doc.contentVersion,
-                    base,
-                    "rename changed content version"
-                );
-            }
+            assert.equal(
+                doc.contentVersion,
+                base,
+                "rename changed content version"
+            );
         }
         latest.set(documentId, doc);
     }
@@ -595,28 +583,4 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         )
     );
     return { tree, head, snapshot, remoteDocs };
-}
-
-// Wire diff counts are Unicode scalar values. An omitted suffix is discarded.
-export function applyDiff(parent: Buffer, operations: (string | number)[]) {
-    const original = Array.from(
-        new TextDecoder("utf8", { fatal: true, ignoreBOM: true }).decode(parent)
-    );
-    const pieces = [];
-    let offset = 0;
-    for (const op of operations) {
-        if (typeof op === "string") {
-            pieces.push(op);
-        } else {
-            assert(
-                Number.isSafeInteger(op) &&
-                    offset + Math.abs(op) <= original.length
-            );
-            if (op > 0) {
-                pieces.push(original.slice(offset, offset + op).join(""));
-            }
-            offset += Math.abs(op);
-        }
-    }
-    return Buffer.from(pieces.join(""));
 }

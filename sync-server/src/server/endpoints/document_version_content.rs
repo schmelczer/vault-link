@@ -58,10 +58,11 @@ pub async fn fetch_document_version_content(
 
     // Validate and read in one SQLite snapshot. An older common ancestor
     // cannot identify a version created after it on either branch.
-    if !tx
+    if tx
         .queries()
-        .contains_state_tag(&query.base_state_tag, vault_update_id)
+        .resolve_state_tag(&query.base_state_tag, vault_update_id)
         .await?
+        .is_none()
     {
         return Err(ErrorKind::HistoryReset.error(anyhow!(
             "Checkpoint does not cover this version. Refresh the vault snapshot."

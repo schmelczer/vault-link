@@ -74,10 +74,12 @@ With the default SQLite pool, the kernel OOM-killed the server in both trials
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v4
+## API v5
 
-Use clients and a server from the same revision. API v4 requires a checkpoint on
-every content download, including previews, restores, and merge bases.
+Upgrade clients and the server together. API v5 accepts full snapshots for
+creates and edits and rejects diff uploads. Existing databases and snapshot
+receipts need no migration. Every content download requires a checkpoint,
+including previews, restores, and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
@@ -90,6 +92,7 @@ authenticates its first message.
 | `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
 | `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
 | `GET /documents/:document_id/history`                                       | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
+| `GET /documents/:document_id/history/first?after=N&baseStateTag=TAG`        | Find the first content version after N through the given checkpoint for upload recovery.   |
 | `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                       |
 | `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                                 |
 
@@ -105,6 +108,12 @@ accepts any checkpoint in the current history at or after the requested
 version. A missing tag returns HTTP 400. A stale or earlier tag returns
 HTTP 409 (`HistoryReset`). Refresh the snapshot or history before retrying,
 since a restore can assign the same numeric version to different bytes.
+
+For a lost upload response, `history/first` returns the earliest content
+version ID greater than `after` and at most the checkpoint's event ID.
+It returns JSON `null` if none exists, including for a new document ID.
+The query includes deleted documents and rejects stale checkpoints with
+HTTP 409. Use the same checkpoint to download the candidate bytes.
 
 ### Unified document updates
 
@@ -122,7 +131,7 @@ and delete in one atomic transaction:
 ```
 
 - **Create**: `parentVersionId: null`, `path: "..."`, `content: Snapshot`.
-- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: Snapshot | Diff` (a `Diff` applies against the document's `contentVersion`).
+- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: Snapshot`.
 - **Rename-only**: `parentVersionId: v`, `path: "..."`, omit `content` (bumps `version` while keeping `contentVersion` unchanged so peers do not re-download bytes).
 - **Delete**: `parentVersionId: v`, `path: null`, omit `content`.
 
@@ -202,10 +211,12 @@ online backup API for a single vault).
 ## Upload limits
 
 `server.max_body_size_mb` (default `512`) bounds both the encoded HTTP request body
-and the reconstructed document size. SQLite's 1,000,000,000-byte row limit also
+and the decoded snapshot size. Base64 adds about a third to the file size,
+so a 512 MiB limit permits files just under 384 MiB after accounting for the
+JSON envelope. SQLite's 1,000,000,000-byte row limit also
 bounds the document, including attribution and record overhead.
 Across all vaults, `server.max_concurrent_uploads` (default `4`) limits the number
-of document PUTs that may buffer a body, reconstruct content, or wait to write it.
+of document PUTs that may buffer a body, decode content, or wait to write it.
 The same setting sizes a separate pool of permits for in-memory content downloads.
 Adjust it to the memory available for the largest documents your server accepts.
 
@@ -263,8 +274,8 @@ must arrive within `server.websocket_handshake_timeout` of the upgrade. The
 server sends keepalive pings every `server.websocket_ping_interval` (a positive
 duration) and closes the socket if it receives nothing by the next ping.
 
-Older configuration files can still set `database.cursor_timeout`. New files use
-`server.cursor_timeout`. Specify this setting in one section.
+Before upgrading, move any `database.cursor_timeout` setting to
+`server.cursor_timeout`. The server rejects the old key.
 
 Omitted `allowed_vaults` grants access to all vaults. Set
 `server.cors_allowed_origins: []` to disable cross-origin browser access; CORS

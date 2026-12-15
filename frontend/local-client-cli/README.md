@@ -48,7 +48,7 @@ The client excludes Git, Obsidian and VaultLink metadata directories at every de
 
 The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. A vault from an older JSON-based CLI requires a new local folder. Preserve the old folder, particularly any unsynced edits, before starting fresh.
 
-Use a filesystem that supports SQLite locks. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned staging files and restores interrupted edits. When a new file already occupies the original path, the captured file is restored under a `recovered-…` sibling name.
+Use a filesystem that supports SQLite locks. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned write files. If it finds a legacy `.vaultlink-edit-<uuid>.tmp` entry, sync stops and reports its path. Move that entry outside the vault and inspect it for unsynced edits before restarting the client.
 
 Moves stage a complete copy before removing the source and create the destination exclusively. Recovery uses the identity of the file the client created to recognize a completed move. If another file occupies the destination, recovery preserves the staged bytes under a `recovered-…` sibling name. Writes through an old open file descriptor continue to affect the old inode.
 

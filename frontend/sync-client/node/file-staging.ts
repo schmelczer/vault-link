@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { LocalChangesDuringReconciliation } from "sync-client";
+import {
+    LocalChangesDuringReconciliation,
+    PermanentSyncError
+} from "sync-client";
 import {
     entryAtSync,
     flush,
@@ -37,9 +40,16 @@ export async function readDirectoryAfterRecovery(
             return [];
         }
 
-        const [, kind, id] = match;
-        assert(id !== undefined);
+        const [, operation, id] = match;
+        assert(operation !== undefined && id !== undefined);
+        const kind = operation.toLowerCase();
         const staged = path.join(directory, name);
+        if (kind === "edit") {
+            throw new PermanentSyncError(
+                `Legacy edit found at ${staged}. Move it outside the vault and inspect its contents before resuming sync.`
+            );
+        }
+
         // Check moves before removing the write markers that prove publication.
         return [{ staged, kind, id, order: kind === "move" ? 0 : 1 }];
     });
@@ -50,29 +60,12 @@ export async function readDirectoryAfterRecovery(
     pending.sort((a, b) => a.order - b.order);
     for (const { staged, kind, id } of pending) {
         const entry = entryAtSync(staged);
-        if (kind === "edit" && (entry?.isDirectory() ?? false)) {
-            for (const child of fs.readdirSync(staged)) {
-                await restoreFile(
-                    path.join(staged, child),
-                    path.join(directory, child),
-                    id
-                );
-            }
-
-            fs.rmdirSync(staged);
-            continue;
-        }
-
         assert(
             entry && isIndependentFile(entry),
             `Unexpected staging entry: ${staged}`
         );
         if (kind === "move" && publishedName(directory, id) === undefined) {
-            await restoreFile(
-                staged,
-                path.join(directory, "recovered-" + id),
-                id
-            );
+            await restoreMove(staged, id);
             continue;
         }
 
@@ -196,7 +189,7 @@ export async function moveFile(
         return true;
     }
 
-    await restoreFile(receipt, recoveredName(target.absolute, ticket), ticket);
+    await restoreMove(receipt, ticket, target.absolute);
     return false;
 }
 
@@ -223,7 +216,7 @@ async function copyIfVacant(
         fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
     );
     const source = await input.stat({ bigint: true });
-    assert(source.isFile(), `Unsupported staging entry: ${saved}`);
+    assert(isIndependentFile(source), `Unsupported staging entry: ${saved}`);
     await using output = await fs.promises
         .open(target, "wx", 0o600)
         .catch((error: unknown) => {
@@ -253,46 +246,44 @@ async function copyIfVacant(
     }
 }
 
-async function restoreFile(
-    saved: string,
-    target: string,
-    id: string
+async function restoreMove(
+    receipt: string,
+    ticket: string,
+    destination = ""
 ): Promise<void> {
-    const entry = entryAtSync(saved);
-    if (entry?.isFile() !== true) {
-        throw Error(`Inspect unsupported entry retained at ${saved}`);
-    }
-
-    const parent = path.dirname(target);
-    const sibling = recoveredName(target, id);
-    for (const name of new Set([target, sibling])) {
-        const existing = entryAtSync(name);
-        const copy = existing ?? (await copyIfVacant(saved, name));
-        if (!copy) {
-            continue;
-        }
-
-        if (
-            existing &&
-            !sameFile(entry, existing) &&
-            !sameContents(saved, name, existing)
-        ) {
-            continue;
-        }
-
-        flush(parent, true);
-        if (!sameVersion(copy, entryAtSync(name))) {
-            continue;
-        }
-
-        fs.unlinkSync(saved);
-        flush(path.dirname(saved), true);
-        return;
-    }
-
-    throw Error(
-        `Recovery conflict: ${sibling} is occupied. Move it aside to recover ${saved}.`
+    const parent = path.dirname(receipt);
+    const extension = path.extname(destination).slice(0, 32);
+    const target = path.join(parent, `recovered-${ticket}${extension}`);
+    const saved = entryAtSync(receipt);
+    assert(
+        saved && isIndependentFile(saved),
+        `Invalid move receipt: ${receipt}`
     );
+
+    // A previous attempt may have copied the bytes but not removed the receipt.
+    let copy = entryAtSync(target);
+    if (!copy) {
+        copy = await copyIfVacant(receipt, target);
+    } else if (
+        !isIndependentFile(copy) ||
+        !fs.readFileSync(receipt).equals(fs.readFileSync(target))
+    ) {
+        throw Error(
+            `Recovery conflict: ${target} is occupied. Move it aside to recover ${receipt}.`
+        );
+    }
+
+    flush(parent, true);
+    if (
+        !copy ||
+        !sameVersion(copy, entryAtSync(target)) ||
+        !sameVersion(saved, entryAtSync(receipt))
+    ) {
+        throw new LocalChangesDuringReconciliation(target);
+    }
+
+    fs.unlinkSync(receipt);
+    flush(parent, true);
 }
 
 function identity(entry: fs.BigIntStats): string {
@@ -353,22 +344,4 @@ async function stageMove(
     } finally {
         fs.rmSync(partial, { force: true });
     }
-}
-
-function recoveredName(target: string, ticket: string): string {
-    return path.join(
-        path.dirname(target),
-        `recovered-${ticket}${path.extname(target).slice(0, 32)}`
-    );
-}
-
-function sameContents(
-    saved: string,
-    name: string,
-    existing: fs.BigIntStats
-): boolean {
-    return (
-        isIndependentFile(existing) &&
-        fs.readFileSync(saved).equals(fs.readFileSync(name))
-    );
 }

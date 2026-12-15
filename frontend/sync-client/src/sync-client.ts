@@ -1,5 +1,4 @@
 import { systemClock, type SyncClock } from "./services/clock";
-import { v4 as uuid } from "uuid";
 import {
     ClientStore,
     isSyncStateEmpty,
@@ -337,7 +336,7 @@ export class SyncClient {
         try {
             const bytes = await this.service.getDocumentVersionContent(version);
             const result = await this.service.putDocument(documentId, {
-                requestId: uuid(),
+                requestId: crypto.randomUUID(),
                 baseStateTag,
                 parentVersionId: remote.version,
                 path: remote.path,

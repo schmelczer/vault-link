@@ -10,7 +10,6 @@ import { createEmptySyncState } from "../../src/persistence/store";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
-import { undiff } from "reconcile-text";
 
 describe("SyncClient sync loop", () => {
     it("lets a status listener wait for requests coalesced during a pass", async (context) => {
@@ -100,13 +99,10 @@ describe("SyncClient sync loop", () => {
                     assert.ok(req.content);
                     uploaded.push({
                         parentVersionId: req.parentVersionId,
-                        content:
-                            req.content.type === "Diff"
-                                ? undiff(v2, req.content.value)
-                                : Buffer.from(
-                                      req.content.value,
-                                      "base64"
-                                  ).toString()
+                        content: Buffer.from(
+                            req.content.value,
+                            "base64"
+                        ).toString()
                     });
                     serverVersion = 3;
                     return {
@@ -142,8 +138,7 @@ describe("SyncClient sync loop", () => {
                         requestId: "req-v2",
                         parentVersion: 1,
                         path: "a.md",
-                        hash: h2,
-                        payloadType: "Diff"
+                        hash: h2
                     }
                 };
             }
@@ -194,6 +189,8 @@ describe("SyncClient sync loop", () => {
         const f = await fixture(
             { "a.md": "v1", "b.md": "untouched" },
             {
+                getDocumentVersionContent: async () =>
+                    assert.fail("Uploading an edit must not download its base"),
                 getVaultSnapshot: async (ifNoneMatch) => {
                     if (ifNoneMatch !== null) {
                         notModifiedResponses++;
@@ -470,8 +467,10 @@ describe("SyncClient sync loop", () => {
                 ) => {
                     assert.equal(parentVersionId, 2);
                     assert.equal(p, path);
-                    assert.equal(content?.type, "Diff");
-                    uploaded.push(undiff(remote, content.value));
+                    assert.equal(content?.type, "Snapshot");
+                    uploaded.push(
+                        Buffer.from(content.value, "base64").toString()
+                    );
                     return {
                         type: "Accepted",
                         document: vaultDoc(id, path, 3, merged),
@@ -997,7 +996,9 @@ describe("SyncClient sync loop", () => {
 
         // First two document attempts fail; requestId is persisted and reused.
         await assert.rejects(f.client.start(), /offline/);
-        assert.ok(f.persistence.snapshot().sync?.inFlight?.a?.requestId ?? "");
+        const pending = f.persistence.snapshot().sync?.inFlight?.a;
+        assert.equal(pending?.kind, "upload");
+        assert.ok(pending.requestId);
 
         f.client.requestSync();
         await assert.rejects(f.client.waitUntilFinished(), /offline/);

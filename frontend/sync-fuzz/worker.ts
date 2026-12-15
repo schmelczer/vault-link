@@ -29,7 +29,7 @@ const req = createRequire(
 const identitySeed = process.env.SYNC_FUZZ_ID_SEED;
 if (identitySeed) {
     let ordinal = 0;
-    req("node:crypto").randomUUID = () => {
+    const nextId = () => {
         const id = createHash("sha256")
             .update(identitySeed + "/" + ordinal++)
             .digest()
@@ -45,6 +45,8 @@ if (identitySeed) {
             hex.slice(20)
         ].join("-");
     };
+    req("node:crypto").randomUUID = nextId;
+    Object.assign(globalThis.crypto, { randomUUID: nextId });
 }
 const compiled = existsSync(
     new URL(
@@ -53,7 +55,7 @@ const compiled = existsSync(
     )
 );
 if (!compiled) {
-    req(process.env.SYNC_FUZZ_TSX ?? "tsx/cjs");
+    req("tsx/cjs");
 }
 const adapterExtension = compiled ? ".cjs" : ".ts";
 const { SyncClient }: typeof import("sync-client") = req("sync-client");

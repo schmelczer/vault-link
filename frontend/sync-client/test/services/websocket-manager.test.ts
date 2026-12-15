@@ -118,10 +118,7 @@ it("preserves the configured URL prefix and encodes the vault", (context) => {
 it(
     "refused WebSocket connections and replacing a connecting socket do not emit unhandled errors",
     { timeout: 5_000 },
-    async (context) => {
-        const runtime: { WebSocket?: typeof WebSocket | undefined } =
-            globalThis;
-        context.mock.property(runtime, "WebSocket", undefined);
+    async () => {
         const server = createServer();
         await new Promise<void>((resolve) =>
             server.listen(0, "127.0.0.1", resolve)

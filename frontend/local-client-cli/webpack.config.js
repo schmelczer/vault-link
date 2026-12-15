@@ -6,7 +6,6 @@ module.exports = {
         cli: "./src/cli.ts"
     },
     target: "node",
-    externals: { bufferutil: "bufferutil", "utf-8-validate": "utf-8-validate" },
     mode: "production",
     optimization: {
         minimize: false

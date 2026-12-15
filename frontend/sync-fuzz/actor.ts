@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import { fork, type ChildProcess } from "node:child_process";
-import { createRequire } from "node:module";
-import { existsSync } from "node:fs";
 import { once } from "node:events";
-import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
 import type {
     WorkerCommand,
@@ -44,29 +41,8 @@ export class Actor {
         syncTimeout = () => stallTimeoutMs
     ) {
         this.syncTimeout = syncTimeout;
-        const requireCli = createRequire(
-            new URL(
-                "../../frontend/local-client-cli/package.json",
-                import.meta.url
-            )
-        );
-        const legacyLoader = new URL(
-            "../../frontend/local-client-cli/legacy-adapters.cjs",
-            worker
-        );
         this.child = fork(worker, [], {
-            env: {
-                ...process.env,
-                SYNC_FUZZ_ID_SEED: identitySeed,
-                ...(existsSync(legacyLoader)
-                    ? { SYNC_FUZZ_TSX: fileURLToPath(legacyLoader) }
-                    : !existsSync(
-                          new URL(
-                              "../../frontend/sync-client/node/node-filesystem.cjs",
-                              worker
-                          )
-                      ) && { SYNC_FUZZ_TSX: requireCli.resolve("tsx/cjs") })
-            },
+            env: { ...process.env, SYNC_FUZZ_ID_SEED: identitySeed },
             stdio: ["ignore", "inherit", "inherit", "ipc", "pipe"]
         });
         this.exit = once(this.child, "exit");

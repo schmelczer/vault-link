@@ -1,4 +1,3 @@
-import { v4 as uuid } from "uuid";
 import {
     FileKind,
     type FileStat,
@@ -30,11 +29,10 @@ export async function scanLocal(
     baseState: Readonly<SyncState>,
     dirtyPaths?: ReadonlySet<RelativePath>,
     initialEntries?: FileManifestEntries,
-    createId: () => DocumentId = uuid
+    createId: () => DocumentId = () => crypto.randomUUID()
 ): Promise<{
     state: SyncState;
     ignoredFiles: Set<RelativePath>;
-    isBlocked: (path: string) => boolean;
 }> {
     const next: SyncState = structuredClone(baseState);
     const observedStats = new Map<string, FileStat>();
@@ -67,7 +65,6 @@ export async function scanLocal(
         if (
             doc.path !== undefined &&
             doc.observedHash !== undefined &&
-            doc.observedHash !== "" &&
             next.inFlight?.[id]?.kind !== "write"
         ) {
             knownByPath.set(doc.path, {
@@ -242,7 +239,7 @@ export async function scanLocal(
         }
     }
 
-    return { state: next, ignoredFiles, isBlocked };
+    return { state: next, ignoredFiles };
 }
 
 // Infer a move only when both its missing identity and new hash match uniquely.

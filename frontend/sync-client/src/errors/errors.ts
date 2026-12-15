@@ -26,7 +26,17 @@ export class ConflictingPathError extends Error {
     }
 }
 
-export class PermanentSyncError extends Error {}
+export class PermanentSyncError extends Error {
+    public readonly status: number | undefined;
+
+    public constructor(
+        message?: string,
+        options?: ErrorOptions & { status?: number }
+    ) {
+        super(message, options);
+        this.status = options?.status;
+    }
+}
 
 /**
  * Retry reconciliation against fresh local state. Raised when a local file

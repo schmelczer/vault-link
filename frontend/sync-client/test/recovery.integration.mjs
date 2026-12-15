@@ -164,6 +164,7 @@ async function vault(t, files = {}, settings = {}) {
             await create();
             await v.client.start();
         },
+        historyRequests: [],
         failReadOf: undefined,
         dropNextReply: false
     };
@@ -173,6 +174,8 @@ async function vault(t, files = {}, settings = {}) {
             persistence,
             webSocket: PassiveSocket,
             fetch: async (url, options) => {
+                if (url.includes("/history"))
+                    v.historyRequests.push(new URL(url));
                 if (
                     v.failReadOf &&
                     url.includes("/documents/" + v.failReadOf + "/versions/")
@@ -430,7 +433,7 @@ test("a create that collides with a deleted UUID retries with a new ID", async (
     assert.deepEqual(v.writes, ["x.md", "x.md"]);
 });
 
-test("recovery checks the original upload across multiple history pages", async (t) => {
+test("recovery needs one checkpointed lookup per attempt regardless of history length", async (t) => {
     const v = await vault(t, { "x.md": "Due Monday" });
     await v.client.start();
     const id = await v.id("x.md");
@@ -441,10 +444,17 @@ test("recovery checks the original upload across multiple history pages", async 
         await v.put(id, "x.md", "Revision " + i);
     }
     await v.put(id, "x.md", "Due Tuesday");
+    const { stateTag } = await v.snapshot();
     v.failReadOf = id;
     await assert.rejects(v.restart(), /Injected read failure/);
     v.failReadOf = undefined;
     await v.restart();
     assert.equal(v.read("x.md"), "Due Tuesday");
     assert.equal(v.writes.length, 2);
+    assert.equal(v.historyRequests.length, 2);
+    for (const request of v.historyRequests) {
+        assert.ok(request.pathname.endsWith(`/documents/${id}/history/first`));
+        assert.equal(request.searchParams.get("after"), "1");
+        assert.equal(request.searchParams.get("baseStateTag"), stateTag);
+    }
 });

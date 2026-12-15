@@ -138,30 +138,27 @@ impl AuthenticatedConnection {
         user_name: UserId,
         documents_with_cursors: Vec<DocumentWithCursors>,
     ) {
-        // A reconnect can overlap an old connection's buffered messages and
-        // cleanup. Only the most recently authenticated session owns presence.
-        let mut state = self.admission.hub.lock_state();
-        let next = ClientCursors {
+        self.set_cursors(Some(ClientCursors {
             user_name,
             device_id: self.device_id.clone(),
             documents_with_cursors,
-        };
-        if let Some(presence) = state.devices.get_mut(&self.device_id)
-            && presence.session == self.session
-            && presence.cursors.as_deref() != Some(&next)
-        {
-            presence.cursors = Some(Arc::new(next));
-            self.admission.hub.cursors.send_replace(state.snapshot());
-        }
+        }));
     }
 
     pub fn expire_cursors(&self) {
-        let mut state = self.admission.hub.lock_state();
+        self.set_cursors(None);
+    }
+
+    fn set_cursors(&self, next: Option<ClientCursors>) {
+        // Only the most recently authenticated session owns presence.
+        let hub = &self.admission.hub;
+        let mut state = hub.lock_state();
         if let Some(presence) = state.devices.get_mut(&self.device_id)
             && presence.session == self.session
-            && presence.cursors.take().is_some()
+            && presence.cursors.as_deref() != next.as_ref()
         {
-            self.admission.hub.cursors.send_replace(state.snapshot());
+            presence.cursors = next.map(Arc::new);
+            hub.cursors.send_replace(state.snapshot());
         }
     }
 }

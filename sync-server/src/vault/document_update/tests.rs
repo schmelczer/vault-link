@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use reconcile_text::{EditedText, NumberOrText};
 
 use super::*;
 use crate::{
@@ -198,36 +197,26 @@ fn accepted(response: DocumentUpdateResponse) -> (VaultDocument, String) {
 }
 
 #[tokio::test]
-async fn large_diffs_can_commit_after_a_byte_limit_rejection() {
+async fn oversized_snapshot_does_not_consume_a_version_or_request_id() {
     let mut vault = TestVault::new().await;
-    vault.max_body_bytes = 1024 * 1024;
-    let document = uuid::Uuid::new_v4();
+    vault.max_body_bytes = 4;
+    let document = DocumentId::new_v4();
     let (base, _) = accepted(
         vault
             .send_at_head(snapshot(document, None, "a.md", "x"))
             .await,
     );
-    let mut edit = snapshot(document, Some(base.version), "a.md", "");
+    let edit = snapshot(document, Some(base.version), "a.md", "12345");
     let request_id = edit.body.request_id;
-    edit.body.content = Some(PushContent::Diff(vec![
-        NumberOrText::Number(1),
-        NumberOrText::Text("x".repeat(1024 * 1024)),
-    ]));
     assert!(matches!(
         edit.send_at_head(&vault).await,
         Err(e) if e.kind == ErrorKind::ClientError
     ));
-    let mut edit = snapshot(document, Some(base.version), "a.md", "");
-    edit.body.request_id = request_id;
-    let value = vec!["x"; 10_001];
-    edit.body.content =
-        Some(serde_json::from_value(serde_json::json!({"type": "Diff", "value": value})).unwrap());
-    let (head, _) = accepted(vault.send_at_head(edit).await);
+    let mut retry = snapshot(document, Some(base.version), "a.md", "1234");
+    retry.body.request_id = request_id;
+    let (head, _) = accepted(vault.send_at_head(retry).await);
     assert_eq!(head.version, base.version + 1);
-    assert_eq!(
-        vault.latest_content(document).await,
-        b"x".repeat(value.len())
-    );
+    assert_eq!(vault.latest_content(document).await, b"1234");
 }
 
 #[tokio::test]
@@ -299,7 +288,8 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
         else {
             panic!("fresh document should be ready to create");
         };
-        let prepared = checked.prepare(tx, 64).await.unwrap();
+        let prepared = checked.prepare(64).await.unwrap();
+        drop(tx);
         let mut pending = Box::pin(vault.writer().commit(vault.vault.clone(), prepared));
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
@@ -574,7 +564,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
 }
 
 #[tokio::test]
-async fn transport_diffs_reconstruct_exact_snapshots_after_rename_and_reject_invalid_bases() {
+async fn snapshot_after_rename_uses_the_rename_version_as_parent() {
     let vault = TestVault::new().await;
     let document = uuid::Uuid::new_v4();
     let original = "Hello world 🌍";
@@ -591,31 +581,10 @@ async fn transport_diffs_reconstruct_exact_snapshots_after_rename_and_reject_inv
     );
     assert_eq!(renamed.content_version, base.content_version);
 
-    // Diff against renamed document uses current.content_version for parent bytes.
-    let mut update = snapshot(document, Some(renamed.version), "b.md", "");
-    update.body.content = Some(PushContent::Diff(
-        EditedText::from_strings(original, &desired.into())
-            .to_diff()
-            .unwrap(),
-    ));
+    let update = snapshot(document, Some(renamed.version), "b.md", desired);
     let (updated, _) = accepted(vault.send_at_head(update).await);
     assert_eq!(vault.latest_content(document).await, desired.as_bytes());
     assert_eq!(updated.content_version, updated.version);
-
-    for invalid_length in [i64::MIN, i64::MAX] {
-        let mut malformed = snapshot(document, Some(updated.version), "b.md", "");
-        malformed.body.content = Some(PushContent::Diff(vec![NumberOrText::Number(
-            invalid_length,
-        )]));
-        assert!(matches!(
-            malformed.send_at_head(&vault).await,
-            Err(e) if e.kind == ErrorKind::ClientError
-        ));
-    }
-    assert_eq!(
-        vault.current_doc(document).await.unwrap().version,
-        updated.version
-    );
 
     let (another, _) = accepted(
         vault
@@ -627,28 +596,12 @@ async fn transport_diffs_reconstruct_exact_snapshots_after_rename_and_reject_inv
             ))
             .await,
     );
-    let mut foreign_base = snapshot(document, Some(another.version), "b.md", "");
-    foreign_base.body.content = Some(PushContent::Diff(vec![]));
+    let foreign_base = snapshot(document, Some(another.version), "b.md", "wrong parent");
     assert!(matches!(
         vault.send_at_head(foreign_base).await,
         DocumentUpdateResponse::Conflict { head_event_id }
             if head_event_id == another.version
     ));
-
-    let binary_document = uuid::Uuid::new_v4();
-    let mut binary = snapshot(binary_document, None, "b.bin", "");
-    binary.body.content = Some(PushContent::Snapshot(STANDARD.encode([0xff])));
-    let (binary_base, _) = accepted(vault.send_at_head(binary).await);
-    let mut invalid_text = snapshot(binary_document, Some(binary_base.version), "b.bin", "");
-    invalid_text.body.content = Some(PushContent::Diff(vec![]));
-    assert!(matches!(
-        invalid_text.send_at_head(&vault).await,
-        Err(e) if e.kind == ErrorKind::ClientError
-    ));
-    assert_eq!(
-        vault.current_doc(binary_document).await.unwrap().version,
-        binary_base.version
-    );
 }
 
 #[tokio::test]
@@ -685,7 +638,6 @@ async fn path_collisions_return_conflict_and_invalid_shapes_return_client_error(
             Some(PushContent::Snapshot(String::new())),
         ),
         push(doc_b, None, Some("ok.md"), None),
-        push(doc_b, None, Some("ok.md"), Some(PushContent::Diff(vec![]))),
         snapshot(doc_b, None, "../escape.md", "bad"),
     ] {
         assert!(matches!(
@@ -714,7 +666,8 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     else {
         panic!("fresh document should be ready to create");
     };
-    let prepared = checked.prepare(tx, 64).await.unwrap();
+    let prepared = checked.prepare(64).await.unwrap();
+    drop(tx);
     let (base, _) = accepted(vault.send_at_head(create).await);
     assert!(matches!(
         vault

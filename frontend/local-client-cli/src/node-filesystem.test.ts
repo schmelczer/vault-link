@@ -1,7 +1,8 @@
 import native, { writeFileSync } from "node:fs";
 import {
     createIgnoreMatcher,
-    LocalChangesDuringReconciliation
+    LocalChangesDuringReconciliation,
+    PermanentSyncError
 } from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
@@ -393,13 +394,27 @@ test("a scan retains the last copy from an orphaned cross-volume move", async (t
     );
 });
 
-test("scan restores interrupted edits, reclaims abandoned staging and reports protected links", async (t) => {
+test("a recovery conflict preserves the move receipt and the occupied sibling", async (t) => {
+    const root = await fs.mkdtemp(
+        path.join(os.tmpdir(), "vaultlink-conflict-")
+    );
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const id = "11111111-2222-4333-8444-555555555555";
+    const receipt = path.join(root, `.vaultlink-move-${id}.tmp`);
+    const sibling = path.join(root, `recovered-${id}`);
+    await fs.writeFile(receipt, "original");
+    await fs.writeFile(sibling, "unrelated");
+    const disk = new NodeFileSystemOperations(root);
+    await assert.rejects(disk.listFilesRecursively(), /Recovery conflict/);
+    assert.equal(await fs.readFile(receipt, "utf8"), "original");
+    assert.equal(await fs.readFile(sibling, "utf8"), "unrelated");
+});
+
+test("a scan reclaims abandoned writes and reports protected links", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-reclaim-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const ticket = "11111111-2222-4333-8444-555555555555";
-    const edit = path.join(root, `.vaultlink-edit-${ticket}.tmp`);
-    await fs.mkdir(edit);
-    await fs.writeFile(path.join(edit, "note.md"), "local bytes");
+    await fs.writeFile(path.join(root, "note.md"), "local bytes");
     await fs.writeFile(
         path.join(root, `.vaultlink-write-${ticket}.tmp`),
         "partial"
@@ -421,9 +436,10 @@ test("scan restores interrupted edits, reclaims abandoned staging and reports pr
     assert.deepEqual((await fs.readdir(root)).sort(), ["note.md", "private"]);
 });
 
-test("a subtree scan reports both files when an interrupted edit's path is occupied", async (t) => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-recover-"));
-    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+test("a subtree scan stops at a legacy edit and leaves both copies untouched", async (t) => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-recover-"));
+    t.after(async () => fs.rm(base, { recursive: true, force: true }));
+    const root = path.join(base, "vault");
     const folder = path.join(root, "notes");
     const capture = path.join(
         folder,
@@ -435,6 +451,20 @@ test("a subtree scan reports both files when an interrupted edit's path is occup
     await fs.writeFile(path.join(root, "outside.md"), "outside the scan");
 
     const disk = new NodeFileSystemOperations(root);
+    await assert.rejects(
+        disk.listFilesRecursively("notes"),
+        (error: unknown) => {
+            assert.ok(error instanceof PermanentSyncError);
+            assert.ok(error.message.includes(capture));
+            return true;
+        }
+    );
+    assert.equal(await fs.readFile(path.join(folder, "one.md"), "utf8"), "new");
+    assert.equal(
+        await fs.readFile(path.join(capture, "one.md"), "utf8"),
+        "captured"
+    );
+    await fs.rename(capture, path.join(base, "set-aside"));
     const sizes = new Map<string, number | undefined>();
     const files = await disk.listFilesRecursively(
         "notes",
@@ -443,18 +473,8 @@ test("a subtree scan reports both files when an interrupted edit's path is occup
             sizes.set(file, stat?.size);
         }
     );
-    assert.equal(files.length, 2);
-    const [original, recovered] = files;
-    assert.equal(original, "notes/one.md");
-    assert.match(recovered, /^notes\/recovered-[\da-f-]+\.md$/u);
-    assert.equal(sizes.get(original), "new".length);
-    assert.equal(sizes.get(recovered), "captured".length);
-    assert.equal(await fs.readFile(path.join(root, original), "utf8"), "new");
-    assert.equal(
-        await fs.readFile(path.join(root, recovered), "utf8"),
-        "captured"
-    );
-    assert.deepEqual(await disk.listFilesRecursively("notes"), files);
+    assert.deepEqual(files, ["notes/one.md"]);
+    assert.equal(sizes.get("notes/one.md"), "new".length);
 });
 
 test("creates, guarded writes, moves and deletes work on a volume without hard links", async (t) => {

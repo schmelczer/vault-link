@@ -156,6 +156,72 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
 }
 
 #[tokio::test]
+async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let mut tag = json!("0:empty");
+    let mut parent = Value::Null;
+    let mut tags = vec![tag.clone()];
+    for value in [Some("YQ=="), Some("Yg=="), Some("Yw=="), None] {
+        let mut body = json!({
+            "requestId": uuid::Uuid::new_v4(), "baseStateTag": tag,
+            "parentVersionId": parent, "path": null
+        });
+        if let Some(encoded) = value {
+            body["path"] = json!("x.md");
+            body["content"] = json!({"type":"Snapshot","value":encoded});
+        }
+        let (status, reply) = request(router.clone(), &path, "admin", Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        tag = reply["stateTag"].clone();
+        tags.push(tag.clone());
+        parent = reply["document"]["version"].clone();
+    }
+    for (after, through, expected) in [
+        (0, 0, json!(null)),
+        (0, 4, json!(1)),
+        (1, 1, json!(null)),
+        (1, 4, json!(2)),
+        (2, 3, json!(3)),
+        (3, 4, json!(null)),
+    ] {
+        let tag = tags[through].as_str().unwrap();
+        let uri = format!("{path}/history/first?after={after}&baseStateTag={tag}");
+        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply, expected);
+    }
+    for (query, expected) in [
+        ("after=-1&baseStateTag=0:empty", StatusCode::BAD_REQUEST),
+        ("after=0", StatusCode::BAD_REQUEST),
+        ("after=0&baseStateTag=3:restored", StatusCode::CONFLICT),
+    ] {
+        let uri = format!("{path}/history/first?{query}");
+        assert_eq!(
+            request(router.clone(), &uri, "admin", None).await.0,
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn diff_uploads_are_rejected_before_creating_a_document() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let body = json!({
+        "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+        "parentVersionId": null, "path": "note.md",
+        "content": {"type": "Diff", "value": ["text"]}
+    });
+    assert_eq!(
+        request(router, &path, "admin", Some(body)).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+}
+
+#[tokio::test]
 async fn document_history_paginates_versions_and_validates_queries() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
@@ -468,7 +534,6 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
 
     for mut stale in [
         json!({"path":"note.md","content":{"type":"Snapshot","value":"ZA=="}}),
-        json!({"path":"note.md","content":{"type":"Diff","value":[1,"d"]}}),
         json!({"path":"rename.md"}),
         json!({"path":null}),
     ] {

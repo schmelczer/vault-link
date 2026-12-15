@@ -1,8 +1,6 @@
-import { v4 as uuid } from "uuid";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import type {
     ClientStore,
-    DocState,
     DocumentId,
     InFlightDoc,
     RelativePath,
@@ -11,31 +9,25 @@ import type {
     VaultUpdateId
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
-import type { PushContent } from "../services/types/PushContent";
 import type { DocumentUpdateResponse } from "../services/types/DocumentUpdateResponse";
-import type { VaultDocument } from "../services/types/VaultDocument";
 import {
     LocalChangesDuringReconciliation,
     PermanentSyncError
 } from "../errors/errors";
 import {
+    describeWrite,
     SyncStatus,
     SyncType,
     type SyncHistory
 } from "../tracing/sync-history";
-import {
-    isBinary,
-    isFileTypeMergeable,
-    toHashedSnapshot
-} from "../utils/content-utils";
+import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 import { allocatePortablePath } from "../utils/portable-path";
 import { planMoves } from "./moves";
-import { createUploadPayload, fetchMergeBase } from "./content";
+import { createUploadPayload } from "./content";
 import { type Exclusion, remoteDocMeta } from "./manifest";
 
 interface PendingDocUpload {
     id: DocumentId;
-    doc: DocState;
     to: RelativePath;
     needsContent: boolean;
 }
@@ -47,16 +39,17 @@ interface PendingDocUpload {
  */
 export async function uploadChanges(
     store: ClientStore,
-    service: Pick<
-        SyncService,
-        "getConfig" | "getDocumentVersionContent" | "putDocument"
-    >,
+    service: Pick<SyncService, "putDocument">,
     fs: Pick<FileSystemOperations, "read">,
     history: SyncHistory,
     excluded: ReadonlyMap<DocumentId, Exclusion>,
     isStopped: () => boolean
 ): Promise<boolean> {
-    const maxDiffBaseSize = store.settings.diffCacheSizeMB * 1024 * 1024;
+    const { deletes, pending } = planUploads(store.state, excluded);
+    if (!deletes.length && !pending.length && !store.state.inFlight) {
+        return false;
+    }
+
     const next = store.cloneSync();
     const changed = new Set<DocumentId>();
     async function commitProgress(): Promise<void> {
@@ -100,21 +93,21 @@ export async function uploadChanges(
     async function sendWithReceipt(
         id: DocumentId,
         label: RelativePath,
-        spec: Omit<InFlightDoc, "kind" | "requestId" | "baseStateTag">,
-        content?: PushContent
+        spec: Pick<InFlightDoc, "parentVersion" | "path">,
+        snapshot?: HashedSnapshot
     ): Promise<DocumentUpdateResponse> {
         const saved = next.inFlight?.[id];
         const receipt: InFlightDoc =
             saved?.kind === "upload" &&
             saved.parentVersion === spec.parentVersion &&
             saved.path === spec.path &&
-            saved.hash === spec.hash &&
-            saved.payloadType === spec.payloadType
+            saved.hash === snapshot?.hash
                 ? saved
                 : {
                       ...spec,
+                      ...(snapshot && { hash: snapshot.hash }),
                       kind: "upload",
-                      requestId: uuid(),
+                      requestId: crypto.randomUUID(),
                       baseStateTag: requireStateTag(next)
                   };
         if (receipt !== saved) {
@@ -130,7 +123,9 @@ export async function uploadChanges(
                 baseStateTag: receipt.baseStateTag,
                 parentVersionId: spec.parentVersion,
                 path: spec.path,
-                ...(content === undefined ? {} : { content })
+                ...(snapshot && {
+                    content: createUploadPayload(snapshot.content)
+                })
             })
         );
         changed.add(id);
@@ -146,38 +141,6 @@ export async function uploadChanges(
         }
 
         return reply;
-    }
-
-    // Classify all local document mutations against the latest remote state.
-    const deletes: [DocumentId, RemoteDocMeta][] = [];
-    const pending: PendingDocUpload[] = [];
-
-    for (const id of new Set([
-        ...Object.keys(next.docs),
-        ...Object.keys(next.remoteDocs)
-    ])) {
-        if (excluded.has(id)) {
-            continue;
-        }
-
-        const doc = next.docs[id];
-        const remote = next.remoteDocs[id];
-        if (doc?.path === undefined) {
-            if (remote !== undefined) {
-                deletes.push([id, remote]);
-            }
-
-            continue;
-        }
-
-        const needsContent =
-            doc.observedHash !== undefined &&
-            (remote === undefined ||
-                doc.observedHash !== doc.baseContent?.hash);
-        const needsRename = remote !== undefined && doc.path !== remote.path;
-        if (needsContent || needsRename) {
-            pending.push({ id, doc, to: doc.path, needsContent });
-        }
     }
 
     // 1. Upload deletes first so freed paths are available for creates/renames.
@@ -229,7 +192,12 @@ export async function uploadChanges(
             return false;
         }
 
-        const { id, doc } = ready;
+        const { id } = ready;
+        const doc = next.docs[id];
+        if (!doc) {
+            throw new Error(`Missing document in upload plan: ${id}`);
+        }
+
         const targetPath = park
             ? allocatePortablePath(ready.to, id, [
                   ...Object.values(next.remoteDocs).map((item) => item.path),
@@ -239,72 +207,19 @@ export async function uploadChanges(
         const remote = next.remoteDocs[id];
         const parentVersionId =
             remote === undefined ? null : (doc.baseVersion ?? remote.version);
-        let contentHash: string | undefined = undefined;
-        let payload: PushContent | undefined = undefined;
-
-        if (!park && ready.needsContent) {
-            const raw = await fs.read(targetPath);
-            if (!raw) {
-                throw new LocalChangesDuringReconciliation(targetPath);
-            }
-
-            const snapshot = await toHashedSnapshot(raw);
-            if (snapshot.hash !== doc.observedHash) {
-                throw new LocalChangesDuringReconciliation(targetPath);
-            }
-
-            if (store.isOversized(snapshot.content.length)) {
-                continue;
-            }
-
-            contentHash = snapshot.hash;
-            const receipt = next.inFlight?.[id];
-            const retryingSnapshot =
-                receipt?.kind === "upload" &&
-                receipt.payloadType === "Snapshot" &&
-                receipt.parentVersion === parentVersionId &&
-                receipt.path === targetPath &&
-                receipt.hash === contentHash;
-            let base: Uint8Array | undefined = undefined;
-            if (
-                !retryingSnapshot &&
-                remote !== undefined &&
-                remote.contentSize <= maxDiffBaseSize &&
-                doc.baseContent !== undefined &&
-                doc.baseContent.version === remote.contentVersion &&
-                !isBinary(snapshot.content) &&
-                isFileTypeMergeable(
-                    targetPath,
-                    (await service.getConfig()).mergeableFileExtensions
-                )
-            ) {
-                const fetched = await fetchMergeBase(
-                    service,
-                    id,
-                    doc.baseContent.version,
-                    requireStateTag(next)
-                );
-                if (
-                    fetched?.hash === doc.baseContent.hash &&
-                    fetched.content.length <= maxDiffBaseSize
-                ) {
-                    base = fetched.content;
-                }
-            }
-
-            payload = createUploadPayload(snapshot.content, base);
+        const snapshot =
+            !park && ready.needsContent
+                ? await readUpload(fs, targetPath, doc.observedHash)
+                : undefined;
+        if (snapshot && store.isOversized(snapshot.content.length)) {
+            continue;
         }
 
         const reply = await sendWithReceipt(
             id,
             targetPath,
-            {
-                parentVersion: parentVersionId,
-                path: targetPath,
-                ...(contentHash !== undefined && { hash: contentHash }),
-                ...(payload && { payloadType: payload.type })
-            },
-            payload
+            { parentVersion: parentVersionId, path: targetPath },
+            snapshot
         );
         if (reply.type === "Conflict") {
             return true;
@@ -316,61 +231,45 @@ export async function uploadChanges(
             );
         }
 
-        if (reply.document.version <= (next.headEventId ?? 0)) {
-            // A replay describes the historical commit, not current membership.
-            // Never install it over a newer snapshot, even if the next GET would be 304.
-            next.pendingStateTag = requireStateTag(next);
-            doc.basePath = reply.document.path;
-            doc.baseVersion = reply.document.version;
-            if (contentHash !== undefined) {
-                doc.baseContent = {
-                    version: reply.document.contentVersion,
-                    hash: contentHash
-                };
-            }
+        const { document } = reply;
+        doc.basePath = document.path;
+        doc.baseVersion = document.version;
+        if (snapshot) {
+            doc.baseContent = {
+                version: document.contentVersion,
+                hash: snapshot.hash
+            };
+        }
 
+        if (document.version <= (next.headEventId ?? 0)) {
+            // Record a replay as the local base, but keep the newer snapshot.
+            next.pendingStateTag = requireStateTag(next);
             await commitProgress();
             return true;
         }
 
-        const previousPath = remote?.path;
-        applyAcceptedDocument(next, id, reply.document, contentHash);
+        next.remoteDocs[id] = remoteDocMeta(document);
 
         if (!park) {
             history.addHistoryEntry({
                 status: SyncStatus.SUCCESS,
                 message: "Document committed",
-                details:
-                    previousPath === undefined
-                        ? { type: SyncType.CREATE, relativePath: targetPath }
-                        : previousPath !== targetPath
-                          ? {
-                                type: SyncType.MOVE,
-                                relativePath: targetPath,
-                                movedFrom: previousPath
-                            }
-                          : { type: SyncType.UPDATE, relativePath: targetPath },
-                author: reply.document.userId,
-                timestamp: new Date(reply.document.updatedDate)
+                details: describeWrite(remote?.path, targetPath),
+                author: document.userId,
+                timestamp: new Date(document.updatedDate)
             });
         }
 
-        if (!advanceHead(reply.document.version, reply.stateTag)) {
+        if (!advanceHead(document.version, reply.stateTag)) {
             await commitProgress();
             return true;
         }
     }
 
-    if (next.inFlight !== undefined && Object.keys(next.inFlight).length > 0) {
-        for (const id of Object.keys(next.inFlight)) {
-            if (!excluded.has(id)) {
-                Reflect.deleteProperty(next.inFlight, id);
-                changed.add(id);
-            }
-        }
-
-        if (!Object.keys(next.inFlight).length) {
-            delete next.inFlight;
+    for (const id of Object.keys(next.inFlight ?? {})) {
+        if (!excluded.has(id)) {
+            delete next.inFlight?.[id];
+            changed.add(id);
         }
     }
 
@@ -387,23 +286,60 @@ export function requireStateTag(state: SyncState): string {
     return state.stateTag;
 }
 
-function applyAcceptedDocument(
-    state: SyncState,
-    id: DocumentId,
-    document: VaultDocument,
-    contentHash?: string
-): void {
-    state.remoteDocs[id] = remoteDocMeta(document);
-    const doc = (state.docs[id] ??= {});
-    doc.basePath = document.path;
-    doc.baseVersion = document.version;
-    if (contentHash !== undefined) {
-        doc.baseContent = {
-            version: document.contentVersion,
-            hash: contentHash
-        };
-        doc.observedHash = contentHash;
+function planUploads(
+    state: Readonly<SyncState>,
+    excluded: ReadonlyMap<DocumentId, Exclusion>
+): { deletes: [DocumentId, RemoteDocMeta][]; pending: PendingDocUpload[] } {
+    const deletes: [DocumentId, RemoteDocMeta][] = [];
+    const pending: PendingDocUpload[] = [];
+
+    for (const id of new Set([
+        ...Object.keys(state.docs),
+        ...Object.keys(state.remoteDocs)
+    ])) {
+        if (excluded.has(id)) {
+            continue;
+        }
+
+        const doc = state.docs[id];
+        const remote = state.remoteDocs[id];
+        if (doc?.path === undefined) {
+            if (remote !== undefined) {
+                deletes.push([id, remote]);
+            }
+
+            continue;
+        }
+
+        const needsContent =
+            doc.observedHash !== undefined &&
+            (remote === undefined ||
+                doc.observedHash !== doc.baseContent?.hash);
+        const needsRename = remote !== undefined && doc.path !== remote.path;
+        if (needsContent || needsRename) {
+            pending.push({ id, to: doc.path, needsContent });
+        }
     }
+
+    return { deletes, pending };
+}
+
+async function readUpload(
+    fs: Pick<FileSystemOperations, "read">,
+    path: RelativePath,
+    expectedHash: string | undefined
+): Promise<HashedSnapshot> {
+    const raw = await fs.read(path);
+    if (!raw) {
+        throw new LocalChangesDuringReconciliation(path);
+    }
+
+    const snapshot = await toHashedSnapshot(raw);
+    if (snapshot.hash !== expectedHash) {
+        throw new LocalChangesDuringReconciliation(path);
+    }
+
+    return snapshot;
 }
 
 async function sendWithErrorHistory<T>(

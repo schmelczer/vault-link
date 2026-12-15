@@ -220,6 +220,13 @@ test("content reads use the original checkpoint and retry after history reset", 
     );
 });
 
+test("permanent errors retain their cause without an HTTP response", () => {
+    const cause = new Error("disk");
+    const error = new PermanentSyncError("save failed", { cause });
+    assert.equal(error.cause, cause);
+    assert.equal(error.status, undefined);
+});
+
 test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or retryable Error", async () => {
     let status = 401;
     const service = new SyncService(
@@ -274,6 +281,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
         [401, "unauthorized", AuthenticationError],
         [403, "forbidden", AuthenticationError],
         [400, "invalid", PermanentSyncError],
+        [404, "missing", PermanentSyncError],
         [408, "timeout", Error],
         [429, "rate limited", Error],
         [503, "unavailable", Error]
@@ -357,6 +365,10 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             } else if (errorClass) {
                 assert.ok(completed instanceof Error, label);
                 assert.equal(completed.constructor, errorClass, label);
+                if (completed instanceof PermanentSyncError) {
+                    assert.equal(completed.status, status, label);
+                }
+
                 if (status !== 200) {
                     assert.equal(
                         completed.message,

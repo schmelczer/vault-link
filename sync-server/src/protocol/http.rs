@@ -1,4 +1,3 @@
-use reconcile_text::NumberOrText;
 use serde::{Deserialize, Serialize};
 
 use crate::vault::{
@@ -28,7 +27,6 @@ pub struct PutDocument {
 #[serde(deny_unknown_fields)]
 pub enum PushContent {
     Snapshot(String),
-    Diff(#[cfg_attr(test, ts(type = "Array<number | string>"))] Vec<NumberOrText>),
 }
 
 /// Response to a unified document create / edit / rename / delete request.

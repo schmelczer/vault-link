@@ -44,9 +44,9 @@ pub async fn vault_snapshot(
     }
 
     let history_reset = match query.base_state_tag {
-        Some(base) => {
-            Some(base != head.state_tag && !tx.queries().contains_state_tag(&base, 0).await?)
-        }
+        Some(base) => Some(
+            base != head.state_tag && tx.queries().resolve_state_tag(&base, 0).await?.is_none(),
+        ),
         None => None,
     };
     let snapshot = tx

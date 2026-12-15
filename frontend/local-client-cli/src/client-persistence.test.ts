@@ -134,6 +134,14 @@ test("JSON host persistence validates the file and preserves the last complete s
         sync: { vaultKey: "v", docs: {}, remoteDocs: {} }
     };
     await store.save(data);
+    const invalid = {
+        ...data,
+        toJSON(): never {
+            throw Error("failed to serialize");
+        }
+    };
+    await assert.rejects(store.save(invalid), /failed to serialize/);
+    assert.deepEqual(await fs.readdir(dir), ["plugin.json"]);
     assert.deepEqual(await store.load(), data);
     await fs.writeFile(file, "{");
     await assert.rejects(store.load(), /plugin.json/);
@@ -184,10 +192,9 @@ test("a failed receipt transaction rolls back its document and can be retried", 
     }
     const final = open();
     try {
-        assert.equal(
-            (await final.load()).sync?.inFlight?.note.requestId,
-            "same-request"
-        );
+        const receipt = (await final.load()).sync?.inFlight?.note;
+        assert.equal(receipt?.kind, "upload");
+        assert.equal(receipt.requestId, "same-request");
     } finally {
         final.close();
     }

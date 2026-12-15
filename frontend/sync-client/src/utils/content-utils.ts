@@ -19,16 +19,15 @@ export function decodeText(content: Uint8Array): string {
     return decoder.decode(content);
 }
 
-export function isBinary(content: Uint8Array): boolean {
+export function tryDecodeText(content: Uint8Array): string | undefined {
     if (content.includes(0)) {
-        return true;
+        return undefined;
     }
 
     try {
-        decodeText(content);
-        return false;
+        return decodeText(content);
     } catch {
-        return true;
+        return undefined;
     }
 }
 
@@ -50,7 +49,13 @@ export function isFileTypeMergeable(
 export async function hash(content: Uint8Array): Promise<string> {
     const digest = await globalThis.crypto.subtle.digest(
         "SHA-256",
-        new Uint8Array(content)
+        content.buffer instanceof ArrayBuffer
+            ? new Uint8Array(
+                  content.buffer,
+                  content.byteOffset,
+                  content.byteLength
+              )
+            : new Uint8Array(content)
     );
     return Array.from(new Uint8Array(digest), (byte) =>
         byte.toString(16).padStart(2, "0")

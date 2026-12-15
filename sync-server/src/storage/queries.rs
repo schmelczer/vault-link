@@ -71,34 +71,37 @@ impl VaultRead<'_> {
         })
     }
 
-    pub async fn contains_state_tag(
+    /// Resolve the checkpoint on this branch, provided it covers the required event.
+    pub async fn resolve_state_tag(
         &mut self,
         tag: &str,
         min_event_id: VaultUpdateId,
-    ) -> Result<bool> {
+    ) -> Result<Option<VaultUpdateId>> {
         if tag == EMPTY_STATE_TAG {
-            return Ok(min_event_id == 0);
+            return Ok((min_event_id == 0).then_some(0));
         }
         let Some((id, token)) = tag.split_once(':') else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(id) = id
             .parse::<VaultUpdateId>()
             .ok()
             .filter(|&id| id > 0 && id >= min_event_id)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let Some(tx) = self.0.as_deref_mut() else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE event_id = ? AND event_token = ?)",
+        Ok(
+            sqlx::query_scalar(
+                "SELECT event_id FROM events WHERE event_id = ? AND event_token = ?",
+            )
+            .bind(id)
+            .bind(token)
+            .fetch_optional(tx)
+            .await?,
         )
-        .bind(id)
-        .bind(token)
-        .fetch_one(tx)
-        .await?)
     }
 
     pub async fn get_latest_event_id(&mut self) -> Result<VaultUpdateId> {
@@ -113,19 +116,24 @@ impl VaultRead<'_> {
         )
     }
 
-    pub async fn get_document_metadata_by_version(
+    // A content event creates both versions. Its original path comes from
+    // the fingerprint-verified request, independent of later moves or deletes.
+    pub async fn replay_content_write(
         &mut self,
         version: VaultUpdateId,
-    ) -> Result<Option<DocumentVersionWithoutContent>> {
+        path: &str,
+    ) -> Result<Option<VaultDocument>> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
-        Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
-            "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
-                    length(content) AS content_size, event_id || ':' || event_token AS state_tag
-             FROM documents JOIN events ON event_id = vault_update_id WHERE vault_update_id = ?",
+        Ok(sqlx::query_as::<_, VaultDocument>(
+            "SELECT document_id, ? AS path, vault_update_id AS version,
+                    vault_update_id AS content_version, updated_date, user_id, device_id,
+                    length(content) AS content_size
+             FROM documents WHERE vault_update_id = ?",
         )
+        .bind(path)
         .bind(version)
         .fetch_optional(tx)
         .await?)
@@ -154,6 +162,26 @@ impl VaultRead<'_> {
         )
         .bind(id.hyphenated())
         .fetch_optional(tx)
+        .await?)
+    }
+
+    pub async fn first_content_after(
+        &mut self,
+        id: &DocumentId,
+        after: VaultUpdateId,
+        through: VaultUpdateId,
+    ) -> Result<Option<VaultUpdateId>> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(None);
+        };
+        Ok(sqlx::query_scalar(
+            "SELECT MIN(vault_update_id) FROM documents
+             WHERE document_id = ? AND vault_update_id > ? AND vault_update_id <= ?",
+        )
+        .bind(id.hyphenated())
+        .bind(after)
+        .bind(through)
+        .fetch_one(tx)
         .await?)
     }
 

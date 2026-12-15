@@ -7,7 +7,6 @@ import type { StoredClient } from "sync-client";
 import { Expectations } from "./expectations.ts";
 import { test } from "node:test";
 import {
-    applyDiff,
     checkRecoveryMetadata,
     checkIdentities,
     recordPutReply,
@@ -39,13 +38,6 @@ test("converging on missing, duplicated, or misplaced bytes fails the independen
     assert.throws(() => expected.compare(new Tree(), "empty"), /directories/);
     assert.equal(replaceOnce(bytes("a#b"), "#", "$&").toString(), "a$&b");
     assert.throws(() => replaceOnce(bytes("xaa"), "a", "x"));
-});
-test("wire diffs count Unicode scalars, omit the suffix and reject nonexistent parents' ranges", () => {
-    assert.equal(
-        applyDiff(bytes("🌍一😀A"), [1, -1, "⛄", 1]).toString(),
-        "🌍⛄😀"
-    );
-    assert.throws(() => applyDiff(bytes("😀"), [2]));
 });
 test("malformed programs fail before acquiring a sandbox", () => {
     for (const path of ["../oops", "/absolute", "a//b", "a\\b"]) {
@@ -117,7 +109,7 @@ const mutations: AcceptedWrite[] = [
             requestId: "edit",
             path: edited.path,
             parentVersionId: 2,
-            content: { type: "Diff", value: [1, "b"] }
+            content: { type: "Snapshot", value: "YWI=" }
         },
         ack: { type: "Accepted", document: edited, stateTag: "three" }
     },
@@ -160,7 +152,7 @@ function makeServer(snapshot: VaultSnapshot, firstBytes = "a") {
         }
     };
 }
-test("a diff after a rename uses immutable content, including when the rename reply was lost", async () => {
+test("a snapshot after a rename preserves immutable content even when the rename reply was lost", async () => {
     const snapshot = { headEventId: 3, stateTag: "three", documents: [edited] };
     for (const writes of [
         mutations.slice(0, 3),
@@ -352,7 +344,8 @@ test("settled recovery metadata is anchored to each live identity, path, version
         path: first.path,
         version: 2,
         contentVersion: 1,
-        contentSize: 1
+        contentSize: 1,
+        userId: first.userId
     };
     const hash = createHash("sha256").update("a").digest("hex");
     const doc = {
@@ -373,7 +366,7 @@ test("settled recovery metadata is anchored to each live identity, path, version
         { baseContent: { version: 2, hash } },
         { baseContent: { version: 1, hash: "wrong" } },
         { observedHash: "bad" },
-        { pendingMerge: { base: { version: 1, hash }, resultHash: hash } }
+        { discardedBranchHash: hash }
     ]) {
         assert.throws(
             () => check({ ...sync, docs: { d: { ...doc, ...field } } }),

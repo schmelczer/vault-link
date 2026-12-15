@@ -6,7 +6,7 @@ mod mutation;
 mod tests;
 
 use anyhow::anyhow;
-use content::EncodedContent;
+use content::decode_snapshot;
 use fingerprint::request_fingerprint;
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::debug;
@@ -16,7 +16,7 @@ use crate::{
     presence::VaultHubs,
     protocol::http::{DocumentUpdateResponse, PushContent, PutDocument},
     shutdown::ShutdownCoordinator,
-    storage::{Database, ReadTransaction, document_byte_limit},
+    storage::{Database, document_byte_limit},
     vault::{
         document::VaultDocument,
         ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId},
@@ -49,18 +49,17 @@ impl Destination {
 }
 
 #[derive(Debug)]
-enum Action<Snapshot, Edit, Parent> {
-    Create(Destination, Snapshot),
-    Edit(Destination, Parent, Edit),
+enum Action<Content, Parent> {
+    Write(Destination, Option<Parent>, Content),
     Rename(Destination, Parent),
     Delete(Parent),
 }
 
-// The wire format permits combinations (like a parentless diff) that don't
-// make sense internally. Parse once, then only carry a valid action.
+// Validation resolves parent IDs against the current transaction. Decoding
+// changes only the content, then the writer rechecks the original IDs.
 #[derive(Debug)]
-pub struct Upload<Snapshot = String, Edit = PushContent, Parent = VaultUpdateId> {
-    action: Action<Snapshot, Edit, Parent>,
+pub struct Upload<Content = String, Parent = VaultUpdateId> {
+    action: Action<Content, Parent>,
     request: Request,
     permit: OwnedSemaphorePermit,
 }
@@ -75,11 +74,11 @@ struct Request {
     device_id: DeviceId,
 }
 
-type Prepared = Upload<Vec<u8>, Vec<u8>>;
+type Prepared = Upload<Vec<u8>>;
 
-enum Precondition<S, E> {
+enum Precondition<C> {
     Reply(DocumentUpdateResponse),
-    Ready(Upload<S, E, VaultDocument>),
+    Ready(Upload<C, VaultDocument>),
 }
 
 impl Upload {
@@ -107,12 +106,8 @@ impl Upload {
             (None, None, _) => Err("Delete requires parentVersionId"),
             (_, None, Some(_)) => Err("Cannot provide content when deleting a document"),
             (None, Some(_), None) => Err("Creating a document requires content"),
-            (None, Some(_), Some(PushContent::Diff(_))) => Err("Diff requires a parent"),
-            (None, Some(path), Some(PushContent::Snapshot(snapshot))) => {
-                Ok(Action::Create(Destination::parse(path)?, snapshot))
-            }
-            (Some(parent), Some(path), Some(content)) => {
-                Ok(Action::Edit(Destination::parse(path)?, parent, content))
+            (parent, Some(path), Some(PushContent::Snapshot(snapshot))) => {
+                Ok(Action::Write(Destination::parse(path)?, parent, snapshot))
             }
             (Some(parent), Some(path), None) => {
                 Ok(Action::Rename(Destination::parse(path)?, parent))
@@ -135,73 +130,37 @@ impl Upload {
     }
 }
 
-impl Upload<String, PushContent, VaultDocument> {
-    async fn prepare(
-        self,
-        mut tx: ReadTransaction,
-        max_body_bytes: usize,
-    ) -> Result<Prepared, SyncServerError> {
+impl Upload<String, VaultDocument> {
+    async fn prepare(self, max_body_bytes: usize) -> Result<Prepared, SyncServerError> {
         let Self {
             request,
             action,
             permit,
         } = self;
-        let (destination, parent, input) = match action {
-            Action::Rename(destination, parent) => {
-                return Ok(Upload {
-                    action: Action::Rename(destination, parent.version),
-                    request,
-                    permit,
-                });
-            }
-            Action::Delete(parent) => {
-                return Ok(Upload {
-                    action: Action::Delete(parent.version),
-                    request,
-                    permit,
-                });
-            }
-            Action::Create(destination, snapshot) => {
-                (destination, None, EncodedContent::Snapshot(snapshot))
-            }
-            Action::Edit(destination, parent, content) => {
-                let input = match content {
-                    PushContent::Snapshot(encoded) => EncodedContent::Snapshot(encoded),
-                    PushContent::Diff(diff) => {
-                        let bytes = tx
-                            .queries()
-                            .get_document_content(&request.document_id, parent.content_version)
-                            .await?
-                            .ok_or_else(|| anyhow!("Validated parent version is missing"))?;
-                        EncodedContent::Diff {
-                            diff,
-                            parent: bytes,
-                        }
-                    }
-                };
-                (destination, Some(parent.version), input)
+        let (action, permit) = match action {
+            Action::Rename(dest, parent) => (Action::Rename(dest, parent.version), permit),
+            Action::Delete(parent) => (Action::Delete(parent.version), permit),
+            Action::Write(dest, parent, encoded) => {
+                let parent = parent.map(|doc| doc.version);
+                let limit = document_byte_limit(
+                    max_body_bytes,
+                    request.user_id.as_ref(),
+                    &request.device_id,
+                )
+                .map_err(|error| ErrorKind::ClientError.error(error))?;
+                // Keep admission with the buffer even if the caller disconnects.
+                let (content, permit) =
+                    tokio::task::spawn_blocking(move || (decode_snapshot(encoded, limit), permit))
+                        .await?;
+                let bytes = content.map_err(|error| ErrorKind::ClientError.error(error))?;
+                (Action::Write(dest, parent, bytes), permit)
             }
         };
-        drop(tx);
-        let limit =
-            document_byte_limit(max_body_bytes, request.user_id.as_ref(), &request.device_id)
-                .map_err(|error| ErrorKind::ClientError.error(error))?;
-        // The worker owns the permit through cancellation and returns it with the bytes.
-        tokio::task::spawn_blocking(move || {
-            let content = input
-                .decode(limit)
-                .map_err(|error| ErrorKind::ClientError.error(error))?;
-            let action = match parent {
-                None => Action::Create(destination, content),
-                Some(parent) => Action::Edit(destination, parent, content),
-            };
-            Ok(Upload {
-                action,
-                request,
-                permit,
-            })
+        Ok(Upload {
+            action,
+            request,
+            permit,
         })
-        .await?
     }
 }
 
@@ -216,7 +175,8 @@ impl DocumentWriter<'_> {
             Precondition::Reply(reply) => return Ok(reply),
             Precondition::Ready(checked) => checked,
         };
-        let prepared = checked.prepare(tx, self.max_body_bytes).await?;
+        drop(tx);
+        let prepared = checked.prepare(self.max_body_bytes).await?;
         debug!(
             "Prepared document update {} for commit",
             prepared.request.request_id

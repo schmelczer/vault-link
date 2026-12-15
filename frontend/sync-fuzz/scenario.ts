@@ -143,7 +143,6 @@ const localSettings = new Set([
     "syncIntervalMs",
     "ignorePatterns",
     "maxFileSizeMB",
-    "diffCacheSizeMB",
     "credential",
     "vaultName"
 ]);
@@ -594,7 +593,6 @@ export async function replay(
                         !Object.keys(sync.inFlight ?? {}).length,
                         name + ": unacknowledged work"
                     );
-                    assert(!sync.pendingMove, name + ": unfinished file move");
                     checkRecoveryMetadata(
                         sync,
                         view.tree,
@@ -991,7 +989,9 @@ export async function replay(
                 );
                 assert(
                     Object.values(stored.sync?.inFlight ?? {}).some(
-                        (row) => row.requestId === gate.requestId
+                        (row) =>
+                            row.kind === "upload" &&
+                            row.requestId === gate.requestId
                     ),
                     "request was not durable before delivery: " + gate.requestId
                 );

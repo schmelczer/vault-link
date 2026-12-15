@@ -448,7 +448,7 @@ impl SocketSession<'_> {
             .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
         self.connection
             .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
-        self.cursor_deadline = Some(Instant::now() + self.config.cursor_timeout());
+        self.cursor_deadline = Some(Instant::now() + self.config.cursor_timeout);
         Ok(())
     }
 }

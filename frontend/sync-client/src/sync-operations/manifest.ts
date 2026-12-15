@@ -20,22 +20,11 @@ export function remoteDocMeta({
     return { path, version, contentVersion, contentSize, userId };
 }
 
-export function remoteDocPaths(
-    remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>
+export function documentPaths(
+    docs: Readonly<Record<DocumentId, { path?: RelativePath }>>
 ): FileManifestEntries {
     const entries: FileManifestEntries = {};
-    for (const [id, doc] of Object.entries(remoteDocs)) {
-        entries[id] = doc.path;
-    }
-
-    return entries;
-}
-
-export function localFileManifestEntries(
-    state: Readonly<SyncState>
-): FileManifestEntries {
-    const entries: FileManifestEntries = {};
-    for (const [id, doc] of Object.entries(state.docs)) {
+    for (const [id, doc] of Object.entries(docs)) {
         if (doc.path !== undefined) {
             entries[id] = doc.path;
         }
@@ -52,13 +41,11 @@ export function documentExclusions(
     state: Readonly<SyncState>,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     policy: Pick<ClientStore, "isIgnored" | "isOversized">,
-    ignoredFiles: ReadonlySet<RelativePath>,
-    isBlocked: (path: string) => boolean
+    ignoredFiles: ReadonlySet<RelativePath>
 ): Map<DocumentId, Exclusion> {
     const excluded = new Map<DocumentId, Exclusion>();
     const protectedPaths = new PathIndex(ignoredFiles);
     const unavailable = (path: RelativePath): boolean =>
-        isBlocked(path) ||
         protectedPaths.conflict(path.split("/")) !== undefined;
     const ignored = (path: RelativePath): boolean =>
         policy.isIgnored(path) || unavailable(path);
@@ -133,7 +120,7 @@ export function isDocumentUpToDate(
 
 export function resolvePaths(
     proposed: FileManifestEntries,
-    remote: FileManifestEntries,
+    remote: Readonly<Record<DocumentId, RemoteDocMeta>>,
     protectedIds: readonly DocumentId[] = [],
     reservedPaths: readonly RelativePath[] = []
 ): FileManifestEntries {
@@ -151,8 +138,8 @@ export function resolvePaths(
     const entries = Object.entries(proposed).sort(
         ([aId, aPath], [bId, bPath]) => {
             // Preserve remote paths first, then break ties by document ID.
-            const aMatchesRemote = remote[aId] === aPath;
-            const bMatchesRemote = remote[bId] === bPath;
+            const aMatchesRemote = remote[aId]?.path === aPath;
+            const bMatchesRemote = remote[bId]?.path === bPath;
             if (aMatchesRemote !== bMatchesRemote) {
                 return aMatchesRemote ? -1 : 1;
             }
@@ -192,8 +179,7 @@ export function reconcileManifest(
     excluded: ReadonlyMap<DocumentId, Exclusion>,
     ignoredFiles: ReadonlySet<RelativePath>
 ): SyncState {
-    const next: SyncState = structuredClone(state);
-    const remoteEntries = remoteDocPaths(remoteDocs);
+    const next: SyncState = structuredClone({ ...state, remoteDocs });
     const allIds = new Set([
         ...Object.keys(next.docs),
         ...Object.keys(remoteDocs)
@@ -246,7 +232,7 @@ export function reconcileManifest(
         }
     }
 
-    const resolved = resolvePaths(proposed, remoteEntries, protectedIds, [
+    const resolved = resolvePaths(proposed, remoteDocs, protectedIds, [
         ...ignoredFiles,
         ...excludedServerPaths
     ]);
@@ -268,6 +254,5 @@ export function reconcileManifest(
         }
     }
 
-    next.remoteDocs = structuredClone(remoteDocs);
     return next;
 }

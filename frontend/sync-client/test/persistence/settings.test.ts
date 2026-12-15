@@ -46,7 +46,7 @@ it("applies saved file eligibility rules, including hidden files", async () => {
 
 it("publishes saved settings and allows listeners to update them again", async () => {
     const persistence = new MemoryPersistence({
-        settings: { diffCacheSizeMB: 7 }
+        settings: { maxFileSizeMB: 7 }
     });
     const client = await SyncClient.create({
         fs: new MemoryDisk(),
@@ -55,11 +55,11 @@ it("publishes saved settings and allows listeners to update them again", async (
     const original = ["private/**"];
     const notifications: number[] = [];
     client.onSettingsChanged.add(async (next, old) => {
-        notifications.push(next.diffCacheSizeMB);
+        notifications.push(next.maxFileSizeMB);
         old.ignorePatterns.push("listener mutation");
         next.ignorePatterns.push("listener mutation");
-        if (old.diffCacheSizeMB === 7) {
-            await client.setSetting("diffCacheSizeMB", 10);
+        if (old.maxFileSizeMB === 7) {
+            await client.setSetting("maxFileSizeMB", 10);
         }
     });
 
@@ -69,22 +69,19 @@ it("publishes saved settings and allows listeners to update them again", async (
         }
     };
 
-    await assert.rejects(
-        client.setSetting("diffCacheSizeMB", 8),
-        /save failed/u
-    );
-    assert.equal(client.settings.diffCacheSizeMB, 7);
+    await assert.rejects(client.setSetting("maxFileSizeMB", 8), /save failed/u);
+    assert.equal(client.settings.maxFileSizeMB, 7);
     assert.deepEqual(notifications, []);
 
     persistence.boundary = (): void => undefined;
     const saved = client.setSettings({
-        diffCacheSizeMB: 9,
+        maxFileSizeMB: 9,
         ignorePatterns: original
     });
     original.push("caller mutation");
     await saved;
     assert.deepEqual(notifications, [9, 10]);
-    assert.equal(client.settings.diffCacheSizeMB, 10);
+    assert.equal(client.settings.maxFileSizeMB, 10);
     assert.deepEqual(client.settings.ignorePatterns, ["private/**"]);
     assert.deepEqual(persistence.snapshot().settings, client.settings);
     await client.destroy();

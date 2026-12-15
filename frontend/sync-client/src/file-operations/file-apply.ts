@@ -1,13 +1,13 @@
 import equal from "fast-deep-equal";
-import { v4 as uuid } from "uuid";
 import { posix } from "path";
 import { reconcile } from "reconcile-text";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
-import type {
-    ClientStore,
-    DocumentId,
-    RelativePath,
-    SyncState
+import {
+    forkLocalDocument,
+    type ClientStore,
+    type DocumentId,
+    type RelativePath,
+    type SyncState
 } from "../persistence/store";
 import { decodeText, hash } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
@@ -87,9 +87,7 @@ export async function applyFilePlan(
             // Give unsent binary work a durable identity of its own before
             // ordinary path reconciliation allocates its conflict sibling.
             const fork = store.cloneSync();
-            fork.docs[uuid()] = { path, observedHash: write.expected.hash };
-            Reflect.deleteProperty(fork.docs, id);
-            delete fork.inFlight?.[id];
+            forkLocalDocument(fork, id, path, write.expected.hash);
             await store.commitSync(fork);
             throw new LocalChangesDuringReconciliation(path);
         }
@@ -100,9 +98,7 @@ export async function applyFilePlan(
                 : await resolveDestination(fs, result, id, path);
             await journal.begin(id, {
                 kind: "write",
-                requestId: uuid(),
                 path: destination,
-                ...(write.expected && { expectedHash: write.expected.hash }),
                 ...(!existing &&
                     doc.basePath !== undefined && { basePath: doc.basePath }),
                 resultHash: observedHash,
@@ -224,12 +220,7 @@ export async function applyFilePlan(
                 continue;
             }
 
-            await journal.begin(id, {
-                kind: "delete",
-                requestId: uuid(),
-                path: from,
-                expectedHash: currentDoc.observedHash
-            });
+            await journal.begin(id, { kind: "delete" });
             const live = await fs.read(from);
             if (
                 !live ||
@@ -264,7 +255,7 @@ export async function applyFilePlan(
                       true
                   )
                 : await resolveDestination(fs, result, move.id, move.to);
-            const ticket = uuid();
+            const ticket = crypto.randomUUID();
             const recoverable =
                 !fs.renameIfUnchanged && fs.recoverableRename !== undefined;
             const doc = store.state.docs[move.id];

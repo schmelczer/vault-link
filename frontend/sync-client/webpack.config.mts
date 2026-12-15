@@ -64,8 +64,7 @@ export default [
         },
         resolve: {
             fallback: {
-                path: fileURLToPath(import.meta.resolve("path-browserify")),
-                ws: false // Exclude `ws` from the browser bundle
+                path: fileURLToPath(import.meta.resolve("path-browserify"))
             }
         }
     }),
@@ -75,10 +74,6 @@ export default [
             path: path.resolve(import.meta.dirname, "dist"),
             filename: "sync-client.node.js",
             library: { type: "commonjs2" }
-        },
-        externals: {
-            bufferutil: "bufferutil",
-            "utf-8-validate": "utf-8-validate" // required for ws: https://github.com/websockets/ws/issues/2245#issuecomment-2250318733
         }
     })
 ];

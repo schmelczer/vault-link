@@ -1,4 +1,4 @@
-# Sync client (API v4)
+# Sync client (API v5)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
@@ -8,6 +8,12 @@ document UUIDs, paths, and content. Disk scans establish local files (using pers
 state, and atomic `PUT /documents/{id}` commits local changes. Unique-hash move
 inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
+
+Every create and edit uploads the complete file as a base64 snapshot. A
+rename alone sends only the new path and version metadata. Clients still
+merge concurrent text edits locally. The `diffCacheSizeMB` setting is gone.
+Hosts need Web Crypto with `crypto.randomUUID()` and either a global
+`WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 
 Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
 or `restoreDocumentVersion`. Its `stateTag` identifies the original history
@@ -21,7 +27,7 @@ even if a backup restore reuses the version number.
 | Sync loop        | [`syncer.ts`](src/sync-operations/syncer.ts), [`sync-pass.ts`](src/sync-operations/sync-pass.ts)               | Coalesces requests, tracks dirty paths and sync status, schedules retries and polling, and runs each reconciliation pass.                                                   |
 | State & policy   | [`store.ts`](src/persistence/store.ts)                                                                         | Single serialized owner of settings, ignore/size rules, and `SyncState` (`DocState` with persisted `fingerprint`, `remoteDocs`, `stateTag`, and `inFlight` receipts).       |
 | Network          | [`sync-service.ts`](src/services/sync-service.ts), [`websocket-manager.ts`](src/services/websocket-manager.ts) | HTTP API client with cached/validated server config and `ETag` / `If-None-Match` conditional snapshots; reconnecting WebSocket transport with ping/receive-deadline checks. |
-| Decisions        | [`manifest.ts`](src/sync-operations/manifest.ts), [`content.ts`](src/sync-operations/content.ts)               | Pure 3-way path reconciliation (conflict names, exclusions), up-to-date checks, and content merge/diff decisions (`PushContent::Diff`).                                     |
+| Decisions        | [`manifest.ts`](src/sync-operations/manifest.ts), [`content.ts`](src/sync-operations/content.ts)               | Three-way path reconciliation (conflict names, exclusions), up-to-date checks, and local three-way text merges.                                                             |
 | Local scan       | [`local-scan.ts`](src/sync-operations/local-scan.ts)                                                           | Scans local files, infers moves and verifies pending writes against the bytes on disk.                                                                                      |
 | Uploads          | [`upload.ts`](src/sync-operations/upload.ts)                                                                   | Read-only-on-disk atomic `PUT /documents/{id}` (delete-first, cycle-breaking topological order) with `requestId` reuse on retries.                                          |
 | File application | [`file-apply.ts`](src/file-operations/file-apply.ts)                                                           | Applies in-place updates, deletes, cycle-safe renames and new files through the [file journal](src/file-operations/file-journal.ts).                                        |
@@ -32,8 +38,9 @@ even if a backup restore reuses the version number.
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The file journal records each completed change before the next operation.
 After a restart, the scanner verifies pending writes by hash. [Upload recovery](src/sync-operations/recovery.ts)
-checks server history for a missing acknowledgement before deciding whether
-to merge, delete or assign a new document ID. A failed download after a
+checks the first content version after the upload's parent, bounded by the
+current snapshot. It compares the recorded upload hash with those bytes
+before deciding whether to merge, delete or assign a new document ID. A failed download after a
 server restore retains the old branch's content hash until reconciliation.
 
 The same [move planner](src/sync-operations/moves.ts) orders local and remote

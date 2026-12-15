@@ -113,7 +113,6 @@ module.exports = (env, argv) => ({
                 __dirname,
                 "../sync-client/src/index.ts"
             ),
-            ws$: false,
             "@codemirror/state$": path.join(
                 path.dirname(require.resolve("@codemirror/state")),
                 "index.js"

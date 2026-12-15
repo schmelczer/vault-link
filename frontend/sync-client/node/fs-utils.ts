@@ -18,15 +18,15 @@ export function entryAtSync(name: string): BigIntStats | undefined {
 }
 
 export async function entryAt(name: string): Promise<BigIntStats | undefined> {
-    try {
-        return await lstat(name, { bigint: true });
-    } catch (error) {
-        if (!hasCode(error, "ENOENT", "ENOTDIR")) {
-            throw error;
-        }
+    return lstat(name, { bigint: true }).catch(ifMissing);
+}
 
-        return undefined;
+export function ifMissing(error: unknown): undefined {
+    if (!hasCode(error, "ENOENT", "ENOTDIR")) {
+        throw error;
     }
+
+    return undefined;
 }
 
 export function isIndependentFile(entry: BigIntStats): boolean {
@@ -76,10 +76,13 @@ export function flush(name: string, directory = false): void {
 }
 
 /** Pin the device and inode before opening a long-lived vault or its metadata. */
-export function pinPath(name: string, directory: boolean): () => void {
+export function pinPath(
+    name: string,
+    directory: boolean,
+    original = entryAtSync(name)
+): () => void {
     const checkType = (entry: BigIntStats): boolean =>
         directory ? entry.isDirectory() : isIndependentFile(entry);
-    const original = entryAtSync(name);
     if (!original || !checkType(original)) {
         throw Error(
             `Unsupported ${directory ? "directory" : "metadata file"}: ${name}`

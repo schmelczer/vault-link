@@ -414,6 +414,10 @@ export async function createClientFixture(
             });
         }
 
+        if (suffix.endsWith("/history/first")) {
+            return Response.json(null);
+        }
+
         if (suffix.endsWith("/history")) {
             return new Response("No recorded history", { status: 404 });
         }

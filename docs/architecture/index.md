@@ -27,7 +27,7 @@ Every device edits its own files. The Obsidian plugin and the CLI share a sync c
     </div>
 </figure>
 
-A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. The client saves its last snapshot and any pending request IDs so it can resume after a restart.
+A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. For a new file or an edit, the client sends the full file as a base64 snapshot. A rename alone sends no file bytes. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
 
 Vault API routes sit under `/vaults/{vault}`. The client checks API compatibility and access with `GET /config`. It sends a bearer token on data requests and authenticates its WebSocket with a token and device ID. Use HTTPS across a network. The server can read the vault contents.
 
