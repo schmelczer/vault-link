@@ -95,11 +95,16 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 documents: [...docs.values()]
             });
         } else if (req.method === "PUT") {
-            let text = "";
-            for await (const chunk of req) {
-                text += chunk;
-            }
-            const body: unknown = JSON.parse(text);
+            req.resume();
+            const metadata = req.headers["vaultlink-metadata"];
+            assert.equal(
+                req.headers["content-type"],
+                "application/octet-stream"
+            );
+            assert.ok(typeof metadata === "string");
+            const body: unknown = JSON.parse(
+                Buffer.from(metadata, "base64").toString("utf8")
+            );
             assert.ok(
                 body !== null &&
                     typeof body === "object" &&

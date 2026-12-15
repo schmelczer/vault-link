@@ -1,3 +1,4 @@
+import { inspectFile, type LocalFile } from "../file-operations/streams";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import type {
     ClientStore,
@@ -20,7 +21,6 @@ import {
     SyncType,
     type SyncHistory
 } from "../tracing/sync-history";
-import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 import { allocatePortablePath } from "../utils/portable-path";
 import { planMoves } from "./moves";
 import { type Exclusion, remoteDocMeta } from "./manifest";
@@ -39,7 +39,7 @@ interface PendingDocUpload {
 export async function uploadChanges(
     store: ClientStore,
     service: Pick<SyncService, "putDocument">,
-    fs: Pick<FileSystemOperations, "read">,
+    fs: Pick<FileSystemOperations, "read" | "streams">,
     history: SyncHistory,
     excluded: ReadonlyMap<DocumentId, Exclusion>,
     isStopped: () => boolean
@@ -93,7 +93,7 @@ export async function uploadChanges(
         id: DocumentId,
         label: RelativePath,
         spec: Pick<InFlightDoc, "parentVersion" | "path">,
-        snapshot?: HashedSnapshot
+        snapshot?: LocalFile
     ): Promise<DocumentUpdateResponse> {
         const saved = next.inFlight?.[id];
         const receipt: InFlightDoc =
@@ -125,7 +125,7 @@ export async function uploadChanges(
                     parentVersionId: spec.parentVersion,
                     path: spec.path
                 },
-                snapshot?.content
+                snapshot?.content ?? snapshot
             )
         );
         changed.add(id);
@@ -211,7 +211,7 @@ export async function uploadChanges(
             !park && ready.needsContent
                 ? await readUpload(fs, targetPath, doc.observedHash)
                 : undefined;
-        if (snapshot && store.isOversized(snapshot.content.length)) {
+        if (snapshot && store.isOversized(snapshot.size)) {
             continue;
         }
 
@@ -325,17 +325,12 @@ function planUploads(
 }
 
 async function readUpload(
-    fs: Pick<FileSystemOperations, "read">,
+    fs: Pick<FileSystemOperations, "read" | "streams">,
     path: RelativePath,
     expectedHash: string | undefined
-): Promise<HashedSnapshot> {
-    const raw = await fs.read(path);
-    if (!raw) {
-        throw new LocalChangesDuringReconciliation(path);
-    }
-
-    const snapshot = await toHashedSnapshot(raw);
-    if (snapshot.hash !== expectedHash) {
+): Promise<LocalFile> {
+    const snapshot = await inspectFile(fs, path);
+    if (!snapshot || snapshot.hash !== expectedHash) {
         throw new LocalChangesDuringReconciliation(path);
     }
 

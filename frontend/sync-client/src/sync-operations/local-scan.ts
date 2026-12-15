@@ -10,7 +10,8 @@ import type {
     RelativePath,
     SyncState
 } from "../persistence/store";
-import { EMPTY_HASH, hash } from "../utils/content-utils";
+import { inspectFile } from "../file-operations/streams";
+import { EMPTY_HASH } from "../utils/content-utils";
 import { getPathKey, isInternalPath } from "../utils/portable-path";
 import type { FileManifestEntries } from "./manifest";
 
@@ -24,7 +25,10 @@ interface FileObservation {
  * values to skip reading/hashing unchanged files across scans and restarts.
  */
 export async function scanLocal(
-    fs: Pick<FileSystemOperations, "listFilesRecursively" | "stat" | "read">,
+    fs: Pick<
+        FileSystemOperations,
+        "listFilesRecursively" | "stat" | "read" | "streams"
+    >,
     policy: Pick<ClientStore, "isIgnored" | "isOversized">,
     baseState: Readonly<SyncState>,
     dirtyPaths?: ReadonlySet<RelativePath>,
@@ -141,18 +145,18 @@ export async function scanLocal(
             continue;
         }
 
-        const snapshot = await fs.read(path);
+        const snapshot = await inspectFile(fs, path);
         if (snapshot === undefined) {
             throw new Error(`File changed during scan: ${path}`);
         }
 
-        if (policy.isOversized(snapshot.content.length)) {
+        if (policy.isOversized(snapshot.size)) {
             ignoredFiles.add(path);
             continue;
         }
 
         files.set(path, {
-            hash: await hash(snapshot.content),
+            hash: snapshot.hash,
             fingerprint: info.fingerprint
         });
     }

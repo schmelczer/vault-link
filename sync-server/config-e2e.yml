@@ -1,6 +1,5 @@
 database:
   databases_directory_path: databases
-  max_connections_per_vault: 12
 server:
   cursor_timeout: 1m
   host: 0.0.0.0

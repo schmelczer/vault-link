@@ -1,9 +1,135 @@
 import { normalizePath } from "sync-client";
-import { parser, GFM } from "@lezer/markdown";
-import { decodeNote, folderOf, isMarkdown, mimeFor, titleOf } from "./files";
+import {
+    parser,
+    GFM,
+    type InlineContext,
+    type MarkdownConfig
+} from "@lezer/markdown";
+import {
+    basename,
+    decodeNote,
+    folderOf,
+    inFolder,
+    isMarkdown,
+    mimeFor,
+    titleOf,
+    withoutExtension
+} from "./files";
 import type { Entry } from "./storage";
 
-const markdown = parser.configure(GFM);
+// Use the same inline parser in the editor and the on-disk link index. Code,
+// escaped brackets and ordinary Markdown links keep their normal meaning.
+export const wikiSyntax: MarkdownConfig = {
+    defineNodes: ["WikiLink", "WikiEmbed"],
+    parseInline: [
+        {
+            name: "WikiLink",
+            before: "Link",
+            parse(cx: InlineContext, next: number, pos: number): number {
+                const embed = next === 33;
+                const start = embed ? pos + 1 : pos;
+                if (
+                    (next !== 91 && !embed) ||
+                    cx.char(start + 1) !== 91 ||
+                    cx.hasOpenLink
+                ) {
+                    return -1;
+                }
+                const match =
+                    /^\[\[([^[\]\n|#]+)(?:#[^[\]\n|]*)?(?:\|[^[\]\n]*)?\]\]/u.exec(
+                        cx.slice(start, cx.end)
+                    );
+                return match !== null && match[1].trim().length > 0
+                    ? cx.addElement(
+                          cx.elt(
+                              embed ? "WikiEmbed" : "WikiLink",
+                              pos,
+                              start + match[0].length
+                          )
+                      )
+                    : -1;
+            }
+        }
+    ]
+};
+const markdown = parser.configure([GFM, wikiSyntax]);
+
+export function wikiParts(raw: string): { href: string; label: string } {
+    const [title, alias = ""] = raw
+        .slice(raw.startsWith("!") ? 3 : 2, -2)
+        .split("|", 2);
+    return {
+        href: title.split("#", 1)[0].trim(),
+        label: alias.trim() || title.trim()
+    };
+}
+
+const wikiName = (path: string): string =>
+    isMarkdown(path) ? withoutExtension(path) : path;
+const wikiKey = (path: string): string =>
+    "wiki:" + basename(wikiName(path)).toLowerCase();
+
+export class WikiIndex {
+    private readonly paths = new Map<string, string>();
+    private readonly names = new Map<string, string | undefined>();
+
+    public constructor(paths: Iterable<string>) {
+        for (const path of paths) {
+            const key = path.toLowerCase();
+            this.paths.set(key, path);
+            const leaf = basename(key);
+            this.names.set(leaf, this.names.has(leaf) ? undefined : path);
+        }
+    }
+
+    public suggestions(
+        note: string,
+        imagesOnly: boolean
+    ): { label: string; detail: string; href: string }[] {
+        const items = [];
+        for (const path of this.paths.values()) {
+            if (
+                path === note ||
+                /[[\]#|]/u.test(path) ||
+                (imagesOnly && !mimeFor(path).startsWith("image/"))
+            ) {
+                continue;
+            }
+            const name = wikiName(path);
+            const label = basename(name);
+            const href =
+                this.resolve(note, label) === path
+                    ? label
+                    : this.resolve(note, name) === path
+                      ? name
+                      : "/" + path;
+            items.push({ label, detail: folderOf(path) || "Files", href });
+        }
+        return items;
+    }
+
+    public resolve(note: string, href: string): string | undefined {
+        const name = normalizePath(href).toLowerCase();
+        const candidates = [name, name + ".md", name + ".markdown"];
+        for (const candidate of candidates) {
+            if (!candidate.includes("/")) {
+                const local = this.paths.get(
+                    inFolder(folderOf(note).toLowerCase(), candidate)
+                );
+                if (local !== undefined) {
+                    return local;
+                }
+            }
+            const found =
+                this.paths.get(candidate.replace(/^\//u, "")) ??
+                this.names.get(candidate);
+            if (found !== undefined) {
+                return found;
+            }
+        }
+        return undefined;
+    }
+}
 
 function relativeHref(note: string, target: string): string {
     const base = folderOf(note).split("/").filter(Boolean);
@@ -23,7 +149,7 @@ export function attachmentLink(note: string, target: string): string {
     return prefix + "[" + label + "](<" + relativeHref(note, target) + ">)";
 }
 
-function resolveHref(note: string, href: string): string | undefined {
+export function resolveHref(note: string, href: string): string | undefined {
     const parts = folderOf(note).split("/").filter(Boolean);
     try {
         for (const part of href.split("/")) {
@@ -51,12 +177,14 @@ interface LinkDestination {
     href: string;
     suffix: string;
     definition?: string;
+    wiki?: boolean;
 }
 function destinations(
     text: string,
     note: string,
     tree = markdown.parse(text),
-    referencedOnly = false
+    referencedOnly = false,
+    wiki?: WikiIndex
 ): LinkDestination[] {
     const links: LinkDestination[] = [];
     const references = new Set<string>();
@@ -65,6 +193,23 @@ function destinations(
         text.slice(from, to).trim().replace(/\s+/gu, " ").toUpperCase();
     tree.iterate({
         enter(node) {
+            if (node.name === "FencedCode" || node.name === "CodeBlock") {
+                return false;
+            }
+            if (node.name === "WikiLink" || node.name === "WikiEmbed") {
+                const raw = text.slice(node.from, node.to);
+                const { href } = wikiParts(raw);
+                const from = node.from + raw.indexOf(href, 2);
+                links.push({
+                    from,
+                    to: from + href.length,
+                    href,
+                    suffix: "",
+                    wiki: true,
+                    target: wiki?.resolve(note, href) ?? ""
+                });
+                return;
+            }
             if (
                 referencedOnly &&
                 (node.name === "Link" || node.name === "Image")
@@ -132,10 +277,13 @@ function destinations(
 export function linkedPaths(
     text: string,
     note: string,
-    tree?: ReturnType<typeof markdown.parse>
+    tree?: ReturnType<typeof markdown.parse>,
+    wiki?: WikiIndex
 ): Set<string> {
     return new Set(
-        destinations(text, note, tree, true).map((link) => link.target)
+        destinations(text, note, tree, true, wiki)
+            .map((link) => link.target)
+            .filter(Boolean)
     );
 }
 
@@ -143,13 +291,36 @@ export function linksAfterMove(
     text: string,
     note: string,
     moves: ReadonlyMap<string, string>,
-    links = destinations(text, note)
+    links = destinations(text, note),
+    nextWiki?: WikiIndex
 ): string {
     const nextNote = moves.get(note) ?? note;
     let end = 0;
     const chunks: string[] = [];
     for (const link of links) {
         const target = moves.get(link.target) ?? link.target;
+        if (link.wiki === true) {
+            if (
+                !target ||
+                !nextWiki ||
+                nextWiki.resolve(nextNote, link.href) === target
+            ) {
+                continue;
+            }
+            let name = isMarkdown(link.href) ? target : wikiName(target);
+            if (
+                !link.href.includes("/") &&
+                nextWiki.resolve(nextNote, basename(name)) === target
+            ) {
+                name = basename(name);
+            }
+            if (nextWiki.resolve(nextNote, name) !== target) {
+                name = "/" + target;
+            }
+            chunks.push(text.slice(end, link.from), name);
+            end = link.to;
+            continue;
+        }
         if (target === link.target && folderOf(note) === folderOf(nextNote)) {
             continue;
         }
@@ -191,11 +362,18 @@ export class LinkIndex {
             if (folderOf(from) !== folderOf(to)) {
                 candidates.add(from);
             }
-            for (const source of this.sources.get(from) ?? []) {
-                candidates.add(source);
+            // A basename can become ambiguous even when some other file moves.
+            for (const key of [from, wikiKey(from), wikiKey(to)]) {
+                for (const source of this.sources.get(key) ?? []) {
+                    candidates.add(source);
+                }
             }
         }
 
+        const wiki = new WikiIndex(entries.keys());
+        const nextWiki = new WikiIndex(
+            Array.from(entries.keys(), (path) => moves.get(path) ?? path)
+        );
         const updates = [];
         for (const [path, note] of entries) {
             if (
@@ -207,9 +385,16 @@ export class LinkIndex {
             const text = decodeNote(
                 new Uint8Array(await (await read(note)).arrayBuffer())
             );
-            const links = text === undefined ? [] : destinations(text, path);
+            const links =
+                text === undefined
+                    ? []
+                    : destinations(text, path, undefined, false, wiki);
             if (!this.targets.has(path)) {
-                const targets = new Set(links.map((link) => link.target));
+                const targets = new Set(
+                    links.map((link) =>
+                        link.wiki === true ? wikiKey(link.href) : link.target
+                    )
+                );
                 this.targets.set(path, targets);
                 for (const target of targets) {
                     const sources =
@@ -221,7 +406,7 @@ export class LinkIndex {
             if (text === undefined) {
                 continue;
             }
-            const next = linksAfterMove(text, path, moves, links);
+            const next = linksAfterMove(text, path, moves, links, nextWiki);
             if (next !== text) {
                 const blob = new Blob([next]);
                 updates.push({

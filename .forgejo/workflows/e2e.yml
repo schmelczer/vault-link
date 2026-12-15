@@ -37,6 +37,14 @@ jobs:
         working-directory: frontend
         run: npm ci --workspace sync-client --workspace local-client-cli
 
+      - name: Check combined server and CLI memory
+        run: |
+          (cd frontend && npm run build -w sync-client -w local-client-cli)
+          image=$(docker build -q -f sync-server/Dockerfile .)
+          echo "SYNC_FUZZ_IMAGE=$image" >> "$GITHUB_ENV"
+          scripts/load-test.py --cgroup "$image" --conflicts --timeout 600 \
+            1x0 1x4096 1x16777216 1x268435457 1x1073741824
+
       - name: Expand scheduled fuzz campaigns
         if: github.event_name == 'schedule'
         run: |

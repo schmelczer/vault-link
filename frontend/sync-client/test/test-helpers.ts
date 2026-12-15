@@ -265,7 +265,7 @@ export interface FakeServerHandlers {
     }) => Promise<Uint8Array | Response>;
     putDocument?: (
         id: string,
-        request: PutDocument
+        request: PutDocument & { content?: Uint8Array }
     ) => Promise<DocumentUpdateResponse>;
 }
 
@@ -440,9 +440,17 @@ export async function createClientFixture(
         const putMatch = /^\/documents\/([^/]+)$/u.exec(suffix);
         if (putMatch) {
             const documentId = putMatch[1] ?? "";
-            assert.ok(typeof init?.body === "string");
+            assert.ok(init?.body instanceof Uint8Array);
+            const metadata = headers.get("VaultLink-Metadata");
+            assert.ok(metadata !== null);
             // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The fixture handles requests serialized by SyncService.
-            const body = JSON.parse(init.body) as PutDocument;
+            const request = JSON.parse(
+                Buffer.from(metadata, "base64").toString("utf8")
+            ) as PutDocument;
+            const body = {
+                ...request,
+                ...(headers.has("VaultLink-SHA256") && { content: init.body })
+            };
             if (handlers.putDocument) {
                 const reply = await handlers.putDocument(documentId, body);
                 if (reply.type === "Accepted") {

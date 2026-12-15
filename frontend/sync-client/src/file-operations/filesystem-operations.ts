@@ -1,3 +1,4 @@
+import type { FileStreams } from "./streams";
 import type { TextWithCursors } from "reconcile-text";
 import type { RelativePath } from "../persistence/store";
 import type { FileSnapshot } from "../utils/content-utils";
@@ -21,6 +22,7 @@ export interface FileStat {
  * Only independent regular files are supported; reject hardlinks/special files.
  */
 export interface FileSystemOperations {
+    readonly streams?: FileStreams;
     listFilesRecursively: (
         root?: RelativePath,
         skip?: (path: RelativePath) => boolean,

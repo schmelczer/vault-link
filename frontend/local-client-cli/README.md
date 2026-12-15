@@ -35,7 +35,7 @@ Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI sett
 | `-r, --remote-uri`              | `VAULTLINK_REMOTE_URI`                  | HTTP(S) base URL, optionally with a path prefix                                                   |
 | `-t, --token`                   | `VAULTLINK_TOKEN`                       | Server access token                                                                               |
 | `-v, --vault-name`              | `VAULTLINK_VAULT_NAME`                  | Trimmed, case-insensitive server vault name                                                       |
-| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size, default 10 MB                                                                  |
+| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size, default 10 MiB                                                                 |
 | `--ignore-pattern`              | `VAULTLINK_IGNORE_PATTERNS`             | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
 | `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms                                                                  |
 | `--log-level`                   | `VAULTLINK_LOG_LEVEL`                   | DEBUG, INFO, WARNING, ERROR. Default INFO                                                         |
@@ -45,6 +45,8 @@ Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI sett
 The client excludes Git, Obsidian and VaultLink metadata directories at every depth, including case variants. Symlinks, hard links and special files are protected during reconciliation.
 
 ## Storage and recovery
+
+The CLI streams file contents and computes hashes incrementally by default. Concurrent text edits become separate files if any merge input exceeds 16 KiB. Allow room for staged downloads and the destination copy. See [running the server and CLI in 128 MB](../../docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb).
 
 The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. If the SQLite checkpoint is missing, the CLI starts a fresh sync with the files on disk. It leaves unrelated metadata alone.
 

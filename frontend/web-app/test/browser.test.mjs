@@ -298,18 +298,23 @@ async function syncServer(t, additionalUsers = []) {
     }
     async function publish(id, path, text) {
         const state = await snapshot();
+        const metadata = {
+            requestId: crypto.randomUUID(),
+            baseStateTag: state.stateTag,
+            parentVersionId:
+                state.documents.find((doc) => doc.documentId === id)
+                    ?.version ?? null,
+            path
+        };
         const response = await fetch(url + "/vaults/default/documents/" + id, {
             method: "PUT",
-            headers,
-            body: JSON.stringify({
-                requestId: crypto.randomUUID(),
-                baseStateTag: state.stateTag,
-                parentVersionId:
-                    state.documents.find((doc) => doc.documentId === id)
-                        ?.version ?? null,
-                path,
-                content: Buffer.from(text).toString("base64")
-            })
+            headers: {
+                ...headers,
+                "Content-Type": "application/octet-stream",
+                "VaultLink-Metadata": Buffer.from(JSON.stringify(metadata)).toString("base64"),
+                "VaultLink-SHA256": Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(text))).toString("hex")
+            },
+            body: text
         });
         assert.equal((await response.json()).type, "Accepted");
     }
@@ -540,7 +545,7 @@ test("the note footer confirms both saves only after the server accepts the edit
 
     await context.setOffline(true);
     await typeNote(page, " offline edit", "Saved on this device · Offline");
-    await page.getByText(/Last synced edit by browser-test/u).waitFor();
+    await page.getByText(/Last edited by browser-test/u).waitFor();
     await historyButton.click();
     await page.getByText("Reconnect to the server to see file history.").waitFor();
     await close.click();
@@ -773,8 +778,8 @@ test("importing a folder preserves paths and opens its referenced attachment", a
         .click();
     await page.getByRole("heading", { name: "receipt" }).waitFor();
     assert.match(
-        await page.locator(".doc-meta").innerText(),
-        /Journal\/Media/u
+        await page.locator(".breadcrumbs").innerText(),
+        /Journal\s*Media/u
     );
     const title = page.getByRole("heading", {
         name: "receipt",
@@ -809,6 +814,16 @@ test("importing a folder preserves paths and opens its referenced attachment", a
 
 test("the file browser and link picker can reach files beyond the first page", async (t) => {
     const { page } = await workspace(t);
+    // The local database can finish between two Playwright polls.
+    await page.evaluate(() => {
+        window.importProgress = [];
+        const observer = new MutationObserver(() => {
+            const bar = document.querySelector("progress");
+            if (bar) window.importProgress.push([bar.value, bar.max]);
+            else if (window.importProgress.length) observer.disconnect();
+        });
+        observer.observe(document.body, { subtree: true, childList: true, attributes: true });
+    });
     const files = Array.from({ length: 105 }, (_, i) => ({
         name: "attachment-" + String(i).padStart(3, "0") + ".bin",
         mimeType: "application/octet-stream",
@@ -826,6 +841,10 @@ test("the file browser and link picker can reach files beyond the first page", a
         .filter({ hasText: "attachment-104" })
         .waitFor();
     assert.equal(await main.locator(".file-row").count(), 105);
+    assert.ok(await page.evaluate(() =>
+        window.importProgress.some(([done, total]) => done === 100 && total === 105)
+    ));
+    assert.equal(await page.getByRole("progressbar").count(), 0);
     const tree = page.getByRole("tree");
     assert.equal(await tree.getByRole("treeitem").count(), 100);
     await page.getByRole("button", { name: "Show more in tree" }).click();
@@ -901,21 +920,16 @@ test("folders organize notes and attachments together and sync moves and deletio
     });
     await main.locator(".file-row").filter({ hasText: "map" }).waitFor();
     await main.locator(".file-row").filter({ hasText: "Log" }).waitFor();
-    await main.getByRole("button", { name: "Move map", exact: true }).click();
-    await dialog.getByLabel("Destination folder").selectOption("");
-    await dialog
-        .getByRole("button", { name: "Move file", exact: true })
-        .click();
-    await main
+    const map = main.locator(".file-row").filter({ hasText: "map" });
+    const rootFolder = main
         .getByRole("navigation", { name: "Folder path" })
-        .getByRole("button", { name: "Files", exact: true })
-        .click();
-    await main.getByRole("button", { name: "Move map", exact: true }).click();
-    await dialog.getByLabel("Destination folder").selectOption("Trips");
-    await dialog
-        .getByRole("button", { name: "Move file", exact: true })
-        .click();
-
+        .getByRole("button", { name: "Files", exact: true });
+    await map.dragTo(rootFolder);
+    await map.waitFor({ state: "hidden" });
+    await rootFolder.click();
+    const trips = main.getByRole("button", { name: "Trips", exact: true });
+    await map.dragTo(trips);
+    await map.waitFor({ state: "hidden" });
     await server.connect(page);
     const before = await until(async () => {
         const files = (await server.snapshot()).documents.filter((doc) =>
@@ -1116,7 +1130,7 @@ test("reconnecting after a case-only folder rename keeps linked files together o
         await exactButton(page.locator(".recent-nav"), "A").click();
         await exactButton(page.locator(".linked"), "B").click();
         await page.getByLabel("Note body").getByText("linked").waitFor();
-        await exactButton(page.locator(".doc-meta"), "notes").waitFor();
+        await exactButton(page.locator(".breadcrumbs"), "notes").waitFor();
     }
     assert.deepEqual(await paths(), ["notes/A.md", "notes/B.md"]);
 });
@@ -1171,7 +1185,7 @@ test("file and folder confirmation cannot delete unseen remote changes", async (
     await exactButton(dialog, "Delete file").click();
     await dialog.getByRole("alert").filter({ hasText: "file changed" }).waitFor();
     await exactButton(dialog, "Cancel").click();
-    await exactButton(page.locator(".doc-meta"), "Old").click();
+    await exactButton(page.locator(".breadcrumbs"), "Old").click();
     await exactButton(page, "Delete folder").click();
     await server.publish(crypto.randomUUID(), "Old/B.md", "new note");
     await page.locator(".file-list strong").filter({ hasText: /^B$/u }).waitFor();
@@ -1271,10 +1285,364 @@ test("the global sync status includes both the unsaved draft and locally queued 
     await page.getByText("Saving…", { exact: true }).waitFor();
     const pill = page.locator(".sync-pill");
     assert.equal(await pill.innerText(), "Sync pending");
+    assert.match(await page.locator(".doc-info").innerText(), /Last edited by browser-test/u);
     await page.evaluate(() => window.releaseTimer(120));
     await page.getByText("Saved on this device · Sync pending", { exact: true }).waitFor();
     assert.equal(await pill.innerText(), "Sync pending");
     await page.evaluate(() => window.releaseTimer(350));
     await page.getByText(syncedLabel, { exact: true }).waitFor();
     assert.equal(await pill.innerText(), "Up to date");
+});
+
+test("task markers reveal their source inside the brackets and toggle outside", async (t) => {
+    const { page } = await workspace(t);
+    await createNote(page, "Tasks");
+    await typeNote(page, "- [ ] test");
+    const body = page.getByLabel("Note body");
+    const box = body.getByRole("checkbox");
+    await box.waitFor();
+    await page.keyboard.press("Home");
+    for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowRight");
+    await body.getByText("- [ ] test").waitFor();
+    assert.equal(await box.count(), 0);
+    await page.keyboard.press("Delete");
+    await page.keyboard.insertText("x");
+    await page.keyboard.press("ArrowRight");
+    await box.waitFor();
+    assert.ok(await box.isChecked());
+    await box.click();
+    assert.ok(!(await box.isChecked()));
+});
+
+test("Find uses the note toolbar style and supports keyboard navigation and replacement", async (t) => {
+    const { page } = await workspace(t);
+    await createNote(page, "Search");
+    await typeNote(page, "one One stone");
+    await exactButton(page, "Find in note").click();
+    const find = page.getByRole("textbox", { name: "Find", exact: true });
+    await find.fill("one");
+    const panel = page.getByRole("search");
+    await panel.getByText("3", { exact: true }).waitFor();
+    await find.press("Enter");
+    await panel.getByText("1 of 3").waitFor();
+    await find.press("Shift+Enter");
+    await panel.getByText("3 of 3").waitFor();
+    await exactButton(panel, "Match case").click();
+    await exactButton(panel, "Whole word").click();
+    await panel.getByText("1", { exact: true }).waitFor();
+    await exactButton(panel, "Toggle replace").click();
+    await page.setViewportSize({ width: 320, height: 700 });
+    await panel.getByRole("textbox", { name: "Replace" }).fill("two");
+    assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await exactButton(panel, "Replace all").click();
+    await page.getByLabel("Note body").getByText("two One stone").waitFor();
+    await panel.getByRole("textbox", { name: "Replace" }).press("Escape");
+    await panel.waitFor({state: "hidden"});
+});
+
+test("Markdown previews show code, wiki links and editable tables", async (t) => {
+    const { page } = await workspace(t);
+    const text = [
+        "See [[Target]] and [[Target|reference]].", "",
+        "```js", "const message = '[[Target]]'", "```", "",
+        "| Tool | Price | Note |", "|---|---:|:---:|",
+        "| **Item** | [£12](https://example.org/) | [[Target]] |",
+        "| a \\| b || `code` |", "", "End"
+    ].join("\n");
+    await importFiles(page, [["Source.md", text], ["Target.md", "Hello"]]);
+    const tree = page.getByRole("tree");
+    await tree.getByRole("treeitem", {name: "Source"}).click();
+    const body = page.getByLabel("Note body");
+    const table = body.getByRole("table");
+    await table.getByRole("columnheader", {name: "Price"}).waitFor();
+    assert.equal(await table.locator("strong").innerText(), "Item");
+    const price = table.getByRole("link", {name: "£12"});
+    assert.equal(await price.getAttribute("href"), "https://example.org/");
+    assert.equal(await price.evaluate(a => getComputedStyle(a.parentElement).textAlign), "right");
+    assert.deepEqual(await table.locator("tr").last().locator("td").allTextContents(), ["a | b", "", "code"]);
+    await body.locator(".code-keyword").getByText("const").waitFor();
+    assert.equal(await body.locator(".md-fence a").count(), 0);
+    assert.equal(await body.getByRole("link", {name: "Target"}).count(), 2);
+    await page.setViewportSize({ width: 320, height: 780 });
+    assert.ok(await page.locator(".main-scroll").evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await page.locator(".md-table").evaluate(el => el.scrollWidth > el.clientWidth));
+    await table.getByText("Item").click();
+    const cell = table.getByRole("textbox", { name: "Edit table cell" });
+    assert.equal(await cell.inputValue(), "Item");
+    await cell.pressSequentially("Edited Item");
+    await cell.press("Tab");
+    assert.equal(await cell.inputValue(), "£12");
+    await cell.fill("£14");
+    await cell.press("Enter");
+    await table.locator("strong").getByText("Edited Item").waitFor();
+    await table.getByRole("link", {name: "£14"}).waitFor();
+    await body.getByRole("link", {name: "reference"}).click();
+    await page.getByRole("heading", {name: "Target"}).waitFor();
+    await page.getByLabel("Note body").getByText("Hello").waitFor();
+});
+
+test("the sidebar can expand and collapse all and drag an open file into another folder", async (t) => {
+    const { page } = await workspace(t);
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("A/Nested");
+    await exactButton(page, "Create folder").click();
+    const tree = page.getByRole("tree");
+    const item = name => tree.getByRole("treeitem", { name, exact: true });
+    await item("Files").click();
+    await createNote(page, "Draft");
+    await exactButton(page, "Collapse all folders").click();
+    assert.equal(await tree.getByRole("treeitem").count(), 1);
+    await exactButton(page, "Expand all folders").click();
+    await item("Nested").waitFor();
+    await page.getByLabel("Note body").focus();
+    await page.keyboard.insertText("In progress");
+    await item("Draft").dragTo(item("Nested"));
+    await page.locator(".breadcrumbs").getByText("Nested").waitFor();
+    await page.reload();
+    await page.getByLabel("Note body").getByText("In progress").waitFor();
+    await item("Draft").dragTo(item("Files"));
+    await page.locator(".breadcrumbs").getByText("Files").waitFor();
+});
+
+test("image thumbnails load in file lists, tree, recent files and search", async (t) => {
+    const { page } = await workspace(t);
+    await importFiles(page, [["Photo.png", await readFile(new URL("icon-192.png", root))]]);
+    for (const scope of ["main", "[role=tree]", ".recent-nav"]) {
+        await page.locator(scope + " .thumbnail img").evaluate(img => img.decode());
+    }
+    await page.locator(".searchbox").click();
+    await page.locator("dialog .thumbnail img").evaluate(img => img.decode());
+});
+
+test("the PDF frame fills the remaining workspace on desktop and mobile", async (t) => {
+    const { page } = await workspace(t);
+    const title = "A very long title ".repeat(5).trim();
+    await importFiles(page, [[title + ".pdf", "%PDF-1.4\n%%EOF"]]);
+    await page.getByRole("treeitem", { name: title }).click();
+    const frame = page.locator(".pdf-viewer");
+    await frame.waitFor();
+    for (const size of [{width: 1440, height: 900}, {width: 375, height: 812}]) {
+        await page.setViewportSize(size);
+        const area = await page.locator(".main-scroll").boundingBox();
+        const box = await frame.boundingBox();
+        assert.ok(Math.abs(box.width - area.width) <= 1);
+        assert.ok(box.height >= area.height * 0.8);
+        assert.ok(Math.abs(box.y + box.height - size.height) <= 1);
+    }
+    await exactButton(page, "Download file").waitFor();
+});
+
+test("desktop resize, single breadcrumb trail and appearance preferences survive reload", async (t) => {
+    const { page } = await workspace(t, undefined, { colorScheme: "dark" });
+    const divider = page.getByRole("separator", {name: "Resize sidebar"});
+    const aside = page.locator("aside");
+    const width = (await aside.boundingBox()).width;
+    const {x, y} = await divider.boundingBox();
+    await page.mouse.move(x + 4, y + 40);
+    await page.mouse.down();
+    await page.mouse.move(x + 84, y + 40);
+    await page.mouse.up();
+    assert.equal((await aside.boundingBox()).width, width + 80);
+    const scheme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme);
+    assert.equal(await scheme(), "dark");
+    await exactButton(page, "Workspace settings").click();
+    await page.getByLabel("Appearance").selectOption("light");
+    assert.equal(await scheme(), "light");
+    await exactButton(page, "Close dialog").click();
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("One/Two/Three");
+    await exactButton(page, "Create folder").click();
+    await page.getByRole("heading", {name: "Three"}).waitFor();
+    await page.reload();
+    const nav = page.getByRole("navigation", {name:"Folder path"});
+    await nav.getByRole("heading", {name: "Three"}).waitFor();
+    assert.equal(await page.locator("main nav").count(), 1);
+    assert.equal(await scheme(), "light");
+    assert.equal((await aside.boundingBox()).width, width + 80);
+    await divider.press("ArrowLeft");
+    assert.equal((await aside.boundingBox()).width, width + 64);
+    await divider.dblclick();
+    assert.equal((await aside.boundingBox()).width, width);
+    await exactButton(nav, "One").click();
+    await page.getByRole("heading", {name:"One"}).waitFor();
+});
+
+test("folder drag moves nested contents and keeps the active path and note", async (t) => {
+    const { page } = await workspace(t);
+    const tree = page.getByRole("tree");
+    const item = name => tree.getByRole("treeitem", {name,exact:true});
+    const nav = page.getByRole("navigation", {name:"Folder path"});
+    for (const path of ["Archive", "Work/Empty"]) {
+        await exactButton(page, "New folder").click();
+        await page.getByLabel("Folder name").fill(path);
+        await exactButton(page, "Create folder").click();
+        await nav.getByRole("heading", {name: path.split("/").pop()}).waitFor();
+        await exactButton(nav, "Files").click();
+    }
+    const row = name => exactButton(page.locator(".file-list"), name);
+    await row("Work").dragTo(row("Archive"));
+    await row("Work").waitFor({state:"hidden"});
+    await row("Archive").click();
+    await row("Work").click();
+    await row("Empty").waitFor();
+    await item("Work").dragTo(item("Empty"));
+    await row("Empty").waitFor();
+    await item("Work").dragTo(item("Files"));
+    await exactButton(nav, "Archive").waitFor({state: "hidden"});
+    await createNote(page,"Draft");
+    await page.keyboard.insertText("Still writing");
+    await item("Work").dragTo(item("Archive"));
+    await exactButton(nav,"Archive").waitFor();
+    await page.reload();
+    await page.getByLabel("Note body").getByText("Still writing").waitFor();
+    await exactButton(nav,"Work").click();
+    await row("Empty").waitFor();
+});
+
+test("file and folder menus act on the selected item, including keyboard and touch triggers", async (t) => {
+    const {page} = await workspace(t);
+    await importFiles(page,[["Alpha.md","Contents"],["Beta.md","Keep"]]);
+    const menu = page.getByRole("menu");
+    const option = name => menu.getByRole("menuitem", {name,exact:true});
+    const item = name => page.getByRole("treeitem",{name,exact:true});
+    await item("Alpha").click({button:"right"});
+    await option("Duplicate").click();
+    await item("Alpha copy").press("Shift+F10");
+    await option("Rename").click();
+    await page.getByLabel("File path").fill("Renamed");
+    await exactButton(page.getByRole("dialog"),"Save").click();
+    await exactButton(page,"Actions for Renamed").click();
+    await option("Star file").click();
+    await exactButton(page.locator('[aria-label="Starred files"]'),"Renamed").waitFor();
+    await item("Beta").click();
+    await item("Renamed").click({button:"right"});
+    await option("Delete file").click();
+    await exactButton(page.getByRole("dialog"),"Delete file").click();
+    await item("Renamed").waitFor({state:"hidden"});
+    await page.getByLabel("Note body").getByText("Keep").waitFor();
+    await item("Files").click({button:"right"});
+    await option("New folder").click();
+    await page.getByLabel("Folder name").fill("Shelf");
+    await exactButton(page,"Create folder").click();
+    await item("Shelf").click({button:"right"});
+    await option("New note").click();
+    await page.getByLabel("Note name").fill("Book");
+    await exactButton(page,"Create note").click();
+    await page.getByRole("heading", { name: "Book" }).waitFor();
+    await exactButton(page.locator(".breadcrumbs"),"Shelf").waitFor();
+});
+
+test("inline images, quotes, rules and links reveal source and leave code literal", async (t) => {
+    const {page} = await workspace(t);
+    const text = [
+        "> Quoted text", "", "---", "", "[Example](https://example.org/) and https://example.com",
+        "", "![Sample](<Photo%20one.png>)", "", "![[Photo one.png]]", "",
+        "```md","> unchanged","---","![[Photo one.png]]","```"
+    ].join("\n");
+    await importFiles(page,[["Readme.md",text],["Photo one.png", await readFile(new URL("icon-192.png",root))]]);
+    await page.getByRole("treeitem",{name:"Readme"}).click();
+    const body = page.getByLabel("Note body");
+    await body.locator(".md-blockquote").getByText("Quoted text").first().waitFor();
+    const rule = body.getByRole("separator");
+    await rule.waitFor();
+    const link = body.getByRole("link",{name:"Example",exact:true});
+    assert.equal(await link.getAttribute("href"),"https://example.org/");
+    assert.equal(await link.getAttribute("rel"),"noopener noreferrer");
+    assert.equal(await body.getByRole("link").count(),2);
+    await body.getByAltText("Sample").evaluate(img => img.decode());
+    await body.getByAltText("Photo one.png").evaluate(img => img.decode());
+    assert.equal(await body.locator(".md-fence img, .md-fence hr").count(),0);
+    await link.click({modifiers: ["Alt"]});
+    await link.waitFor({state: "hidden"});
+    assert.match(await body.innerText(), /\[Example\]\(https:\/\/example\.org\/\)/u);
+    await body.blur();
+    await link.waitFor();
+    await body.getByAltText("Sample").click();
+    await body.getByText("![Sample](<Photo%20one.png>)").waitFor();
+    await body.blur();
+    await rule.click();
+    await rule.waitFor({state:"hidden"});
+    await body.blur();
+    await rule.waitFor();
+    await body.locator(".md-blockquote").first().click();
+    assert.match(await body.locator(".cm-line").first().innerText(), /^> Quoted text/u);
+});
+
+test("wiki autocomplete fills a link and stays out of code", async (t) => {
+    const {page} = await workspace(t);
+    await importFiles(page,[["Destination.md","Welcome"]]);
+    await createNote(page,"Start");
+    await page.keyboard.type("[[Des");
+    const choice = page.getByRole("option").filter({hasText:"Destination"});
+    await choice.waitFor();
+    await page.keyboard.press("Enter");
+    const body = page.getByLabel("Note body");
+    const link = body.getByRole("link",{name:"Destination"});
+    await link.waitFor();
+    await page.keyboard.insertText("\n\n```js\n[[Des");
+    await delay(250);
+    assert.equal(await choice.count(),0);
+    await link.click();
+    await page.getByRole("heading", {name:"Destination"}).waitFor();
+});
+
+test("cell edits preserve a table with empty, short and pipe-containing cells", async (t) => {
+    const { page } = await workspace(t);
+    await importFiles(page, [["Grid.md", "Name | Qty | Note\n---|---|---\nA || C\nB | 2\n| **Item** |"]]);
+    await page.getByRole("treeitem", {name: "Grid"}).click();
+    const table = page.getByRole("table");
+    const input = table.getByRole("textbox", {name: "Edit table cell"});
+    await table.getByRole("columnheader", {name: "Name"}).click();
+    await input.fill("");
+    await input.press("Tab");
+    await input.fill("Ignore");
+    await input.press("Escape");
+    assert.deepEqual(await table.locator("th").allTextContents(), ["", "Qty", "Note"]);
+    const rows = table.locator("tbody tr");
+    const row = i => rows.nth(i).locator("td");
+    await row(0).nth(1).click();
+    await input.fill("A | B");
+    await input.press("Enter");
+    await row(1).last().click();
+    await input.fill("Third");
+    await input.press("Shift+Tab");
+    assert.equal(await input.inputValue(), "2");
+    await input.press("Enter");
+    await row(2).last().click();
+    await input.fill("New");
+    await input.press("Enter");
+    await row(2).first().click();
+    await input.fill("");
+    await input.press("Enter");
+    await exactButton(page.locator(".breadcrumbs"), "Files").click();
+    await page.getByRole("treeitem", {name: "Grid"}).click();
+    await table.waitFor();
+    assert.deepEqual(await row(0).allTextContents(), ["A", "A | B", "C"]);
+    assert.deepEqual(await row(1).allTextContents(), ["B", "2", "Third"]);
+    assert.deepEqual(await row(2).allTextContents(), ["", "", "New"]);
+});
+
+test("pasted Markdown tables render immediately and allow typing below", async (t) => {
+    const { page } = await workspace(t);
+    await createNote(page, "Paste");
+    const body = page.getByLabel("Note body");
+    await body.evaluate(element => {
+        const data = new DataTransfer();
+        data.setData("text/plain", "| First | Second |\n| --- | --- |\n| A | B |");
+        element.dispatchEvent(new ClipboardEvent("paste", {
+            clipboardData: data, bubbles: true, cancelable: true
+        }));
+    });
+    const table = body.getByRole("table");
+    await table.waitFor();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("After the table");
+    await body.locator(".cm-line").getByText("After the table").waitFor();
+    assert.deepEqual(await table.locator("td").allTextContents(), ["A", "B"]);
+    await table.getByText("B", {exact: true}).click();
+    const input = table.getByRole("textbox");
+    await input.fill("Edited");
+    await input.press("Enter");
+    assert.deepEqual(await table.locator("td").allTextContents(), ["A", "Edited"]);
 });

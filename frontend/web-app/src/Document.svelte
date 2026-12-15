@@ -19,15 +19,15 @@
     import Search from "@lucide/svelte/icons/search";
     import Paperclip from "@lucide/svelte/icons/paperclip";
     import File from "@lucide/svelte/icons/file";
-    import FolderInput from "@lucide/svelte/icons/folder-input";
     import History from "@lucide/svelte/icons/history";
     import Download from "@lucide/svelte/icons/download";
     import Star from "@lucide/svelte/icons/star";
     import Trash2 from "@lucide/svelte/icons/trash-2";
     import { createEditor, applyIncoming, format, type Format } from "./editor";
-    import { basename, folderOf, formatBytes, isMarkdown, isNote, mimeFor, titleOf } from "./files";
+    import { downloadFile, formatBytes, isMarkdown, isNote, mimeFor, titleOf } from "./files";
     import FileTitle from "./FileTitle.svelte";
-    import { attachmentLink, linkedPaths } from "./links";
+    import { setLinks } from "./previews";
+    import { attachmentLink, linkedPaths, resolveHref, WikiIndex } from "./links";
     import type { Entry, Vault } from "./storage";
     import type { DocumentSession } from "./document-session.svelte";
 
@@ -36,7 +36,6 @@
         entry,
         client,
         lastEditor,
-        fileSynced,
         remoteCursors,
         queued,
         onmissing,
@@ -45,8 +44,6 @@
         ondelete,
         onattach,
         onopen,
-        onfolder,
-        onmove,
         onhistory,
         report,
         focusBody = false
@@ -55,7 +52,6 @@
         entry: Entry;
         client?: SyncClient;
         lastEditor?: string;
-        fileSynced: boolean;
         remoteCursors: MaybeOutdatedClientCursors[];
         queued: boolean;
         onmissing: () => void;
@@ -64,13 +60,12 @@
         ondelete: () => void;
         onattach: () => void;
         onopen: (id: string) => void;
-        onfolder: (path: string) => void;
-        onmove: () => void;
         onhistory: () => void;
         report: (err: unknown) => void;
         focusBody?: boolean;
     } = $props();
     let editable = $derived(session.snapshot.text !== undefined);
+    let pdf = $derived(mimeFor(entry.path) === "application/pdf");
     let canDownloadFile = $derived(!editable || !isMarkdown(entry.path));
     let editorHost = $state<HTMLDivElement>();
     let view = $state.raw<EditorView>();
@@ -82,13 +77,41 @@
         isNote(entry.path) && !editable ? "This file contains binary data or invalid UTF-8." : ""
     );
     let filesByPath = $derived(new Map(files.map((file) => [file.path, file])));
+    let wiki = $derived(new WikiIndex(filesByPath.keys()));
+    $effect(() => {
+        if (!view) {
+            return;
+        }
+        const index = wiki;
+        const entries = filesByPath;
+        const note = cursorPath;
+        view.dispatch({
+            effects: setLinks.of({
+                resolve: (href, internal) => {
+                    const target = internal ? index.resolve(note, href) : resolveHref(note, href);
+                    return target ? entries.get(target)?.id : undefined;
+                },
+                open: onopen,
+                choices: imagesOnly => index.suggestions(note, imagesOnly),
+                image: async id => {
+                    const snapshot = await vault.snapshot(id);
+                    if (snapshot) {
+                        const mime = mimeFor(snapshot.entry.path);
+                        if (mime.startsWith("image/")) {
+                            return snapshot.blob.slice(0, snapshot.blob.size, mime);
+                        }
+                    }
+                }
+            })
+        });
+    });
     let paths = $derived.by(() => {
         const text = session.savedText;
         const state = view?.state;
         if (state && syntaxTreeAvailable(state, state.doc.length) && state.sliceDoc() === text) {
-            return linkedPaths(state.doc.toString(), entry.path, syntaxTree(state));
+            return linkedPaths(state.doc.toString(), entry.path, syntaxTree(state), wiki);
         }
-        return linkedPaths(text, entry.path);
+        return linkedPaths(text, entry.path, undefined, wiki);
     });
     let linked = $derived(
         Array.from(paths, (path) => filesByPath.get(path)).filter((file) => file !== undefined)
@@ -184,14 +207,7 @@
         }
     }
     function download() {
-        const temp = URL.createObjectURL(
-            editable ? new Blob([session.text]) : session.snapshot.blob
-        );
-        const a = document.createElement("a");
-        a.href = temp;
-        a.download = basename(entry.path);
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(temp), 30000);
+        downloadFile(entry.path, editable ? new Blob([session.text]) : session.snapshot.blob);
     }
     const formats = [
         ["heading", "Heading", Heading2],
@@ -207,27 +223,18 @@
 </script>
 
 <svelte:document bind:visibilityState={visibility} />
-<article class="document document-column">
-    <div class="doc-meta">
-        <span class="eyeline">{editable ? "Note" : "File"}</span><span class="meta-dot">/</span
-        ><button class="text-btn" onclick={() => onfolder(folderOf(entry.path))}
-            >{folderOf(entry.path) || "Workspace"}</button
-        >
-    </div>
+<article class="document document-column" class:pdf>
     <FileTitle path={entry.path} rename={(from, to) => session.rename(from, to)} {report} />
     <div class="doc-info">
         <span>
             {formatBytes(entry.size)}
             {#if lastEditor}
-                · {fileSynced ? "Last edited by" : "Last synced edit by"} <strong>{lastEditor}</strong>
+                · Last edited by <strong>{lastEditor}</strong>
             {/if}
         </span>
         <div class="flex-space"></div>
         <button class="icon" title="File history" aria-label="File history" onclick={onhistory}
             ><History size={17} /></button
-        >
-        <button class="icon" title="Move file" aria-label="Move file" onclick={onmove}
-            ><FolderInput size={17} /></button
         >
         <button
             class:starred={entry.starred}
@@ -238,7 +245,7 @@
             ><Star size={17} fill={entry.starred ? "currentColor" : "none"} /></button
         >
         {#if canDownloadFile}
-            <button class="icon" title="Download" aria-label="Download" onclick={download}
+            <button class="icon" title={pdf ? "Download file" : "Download"} aria-label={pdf ? "Download file" : "Download"} onclick={download}
                 ><Download size={17} /></button
             >
         {/if}
@@ -310,16 +317,14 @@
                     >{/each}
             </div>
         {/if}
+    {:else if url && pdf}
+        <iframe class="pdf-viewer" title={titleOf(entry.path)} src={url}></iframe>
     {:else if url}
         <div class="preview">
             {#if mimeFor(entry.path).startsWith("image/")}<img
                     src={url}
                     alt={titleOf(entry.path)}
                 />
-            {:else if mimeFor(entry.path) === "application/pdf"}<iframe
-                    title={titleOf(entry.path)}
-                    src={url}
-                ></iframe>
             {:else}<File size={40} />
                 <p>{previewReason || "Download this file to open it in another app."}</p>{/if}
         </div>

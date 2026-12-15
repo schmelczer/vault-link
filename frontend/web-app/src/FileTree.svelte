@@ -1,6 +1,11 @@
 <script lang="ts">
     import { tick, untrack } from "svelte";
     import { SvelteSet } from "svelte/reactivity";
+    import FileIcon from "./FileIcon.svelte";
+    import type { Workspace } from "./workspace.svelte";
+    import type { FileDrag, BrowserItem } from "./file-drag";
+    import ChevronsUpDown from "@lucide/svelte/icons/chevrons-up-down";
+    import ChevronsDownUp from "@lucide/svelte/icons/chevrons-down-up";
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import Folder from "@lucide/svelte/icons/folder";
     import FolderOpen from "@lucide/svelte/icons/folder-open";
@@ -15,7 +20,9 @@
         ready,
         openFolder,
         openFile,
-        fileIcon
+        workspace,
+        drag,
+        showMenu
     }: {
         files: Pick<Entry, "path" | "id">[];
         folders: string[];
@@ -24,10 +31,12 @@
         ready: boolean;
         openFolder: (path: string) => void;
         openFile: (id: string) => void;
-        fileIcon: (path: string) => typeof Folder;
+        workspace: Workspace;
+        drag: FileDrag;
+        showMenu: (event: MouseEvent, item: BrowserItem) => void;
     } = $props();
 
-    type Item = { path: string; id?: string };
+    type Item = BrowserItem;
     const root = { path: "" };
     const expanded = new SvelteSet([""]);
     let focusedPath = $state("");
@@ -87,6 +96,12 @@
             }
         });
     });
+
+    function expandAll() {
+        for (const path of children.keys()) {
+            expanded.add(path);
+        }
+    }
 
     function toggle(path: string) {
         if (!expanded.delete(path)) {
@@ -158,13 +173,25 @@
 </script>
 
 <nav aria-label="Workspace">
+    <div class="tree-heading">
+        <p class="eyeline">Workspace</p>
+        <div class="flex-space"></div>
+        <button class="icon" title="Expand all folders" aria-label="Expand all folders" onclick={expandAll}>
+            <ChevronsUpDown size={15} />
+        </button>
+        <button class="icon" title="Collapse all folders" aria-label="Collapse all folders" onclick={() => expanded.clear()}>
+            <ChevronsDownUp size={15} />
+        </button>
+    </div>
     <div role="tree" aria-label="File tree" bind:this={tree}>
         {#each visible as { item, level, position, siblings }, index (item.path)}
             {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Files"}
             {@const branch = !!children.get(item.path)?.length}
             {@const isOpen = branch && expanded.has(item.path)}
-            {@const Icon = item.id ? fileIcon(item.path) : isOpen ? FolderOpen : Folder}
+            {@const Icon = isOpen ? FolderOpen : Folder}
             <button
+                {...(item.path ? drag.item(item) : {})}
+                {...(item.id ? {} : drag.folder(item.path))}
                 class="nav-item tree-row"
                 role="treeitem"
                 class:active={selectedPath === item.path}
@@ -181,6 +208,7 @@
                 disabled={!ready}
                 onfocus={() => (focusedPath = item.path)}
                 onkeydown={(event) => keydown(event, index)}
+                oncontextmenu={event => showMenu(event, item)}
                 onclick={(event) => activate(event, item)}
             >
                 <span
@@ -191,7 +219,12 @@
                 >
                     {#if branch}<ChevronRight size={13} />{/if}
                 </span>
-                <Icon size={16} /><span class="ellip">{label}</span>
+                {#if item.id}
+                    <FileIcon {workspace} id={item.id} path={item.path} />
+                {:else}
+                    <Icon size={16} />
+                {/if}
+                <span class="ellip">{label}</span>
             </button>
         {/each}
     </div>
@@ -201,6 +234,14 @@
 </nav>
 
 <style>
+    .tree-heading {
+        display: flex;
+        align-items: center;
+        margin: -7px 0 3px 11px;
+    }
+    .tree-heading .icon {
+        min-width: 28px;
+    }
     .tree-row {
         min-height: 32px;
         padding: 0 8px 0 min(calc(var(--depth) * 13px), 40%);

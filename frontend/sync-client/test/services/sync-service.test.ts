@@ -12,7 +12,10 @@ import {
     PermanentSyncError,
     SyncResetError
 } from "../../src/errors/errors";
-import { SyncService } from "../../src/services/sync-service";
+import {
+    ContentLimitExceeded,
+    SyncService
+} from "../../src/services/sync-service";
 import { awaitAll } from "../../src/utils/await-all";
 
 const getSettings = (): SyncSettings => ({
@@ -42,8 +45,12 @@ test("uploads distinguish empty bytes from a rename without content", async () =
         getSettings,
         async (_, options) => {
             assert.equal(options?.method, "PUT");
-            assert.ok(typeof options.body === "string");
-            bodies.push(JSON.parse(options.body));
+            const headers = new Headers(options.headers);
+            assert.equal(
+                headers.get("content-type"),
+                "application/octet-stream"
+            );
+            bodies.push([headers.has("vaultlink-sha256"), options.body]);
             return Response.json({ type: "Conflict", headEventId: 1 });
         }
     );
@@ -58,9 +65,9 @@ test("uploads distinguish empty bytes from a rename without content", async () =
     await service.putDocument("doc", request, new Uint8Array([0, 255, 13, 10]));
     await service.putDocument("doc", request);
     assert.deepEqual(bodies, [
-        { ...request, content: "" },
-        { ...request, content: "AP8NCg==" },
-        request
+        [true, new Uint8Array()],
+        [true, new Uint8Array([0, 255, 13, 10])],
+        [false, new Uint8Array()]
     ]);
 });
 
@@ -410,4 +417,70 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             }
         }
     }
+});
+
+test("a large snapshot uses binary HTTP with separate UTF-8 metadata and digest", async () => {
+    const bytes = new Uint8Array(65537).fill(255);
+    const request = {
+        path: "été.md",
+        requestId: "xyz",
+        baseStateTag: "0:empty",
+        parentVersionId: null
+    };
+    const client = new SyncService(
+        "device",
+        getSettings,
+        async (_, options) => {
+            const headers = new Headers(options?.headers);
+            assert.equal(
+                headers.get("content-type"),
+                "application/octet-stream"
+            );
+            const metadata = headers.get("vaultlink-metadata");
+            assert.ok(metadata !== null);
+            assert.deepEqual(
+                JSON.parse(Buffer.from(metadata, "base64").toString("utf8")),
+                request
+            );
+            assert.deepEqual(options?.body, bytes);
+            assert.equal(
+                headers.get("vaultlink-sha256"),
+                Buffer.from(
+                    await crypto.subtle.digest("SHA-256", bytes)
+                ).toString("hex")
+            );
+            return Response.json({ type: "Conflict", headEventId: 1 });
+        }
+    );
+    client.resume();
+    await client.putDocument("doc", request, bytes);
+});
+
+test("stops a historical merge download at the byte limit without requiring Content-Length", async () => {
+    let cancelled = false;
+    const service = new SyncService(
+        "device",
+        getSettings,
+        async () =>
+            new Response(
+                new ReadableStream({
+                    pull(controller): void {
+                        controller.enqueue(new Uint8Array(8192));
+                    },
+                    cancel(): void {
+                        cancelled = true;
+                    }
+                })
+            )
+    );
+    service.resume();
+    await assert.rejects(
+        service.getDocumentVersionContent(
+            { documentId: "id", vaultUpdateId: 1, stateTag: "1:test" },
+            undefined,
+            65536
+        ),
+        ContentLimitExceeded
+    );
+    assert.equal(cancelled, true);
 });

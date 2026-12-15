@@ -2,7 +2,7 @@
     import { normalizePath } from "sync-client";
     import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
-    import { basename, folderOf, inFolder, titleOf } from "./files";
+    import { basename, folderOf, inFolder } from "./files";
 
     let {
         kind,
@@ -13,7 +13,7 @@
         close,
         form
     }: {
-        kind: "new-folder" | "edit-folder" | "delete-folder" | "move-file";
+        kind: "new-folder" | "edit-folder" | "delete-folder";
         source: string;
         folders: string[];
         fileCount: number;
@@ -40,7 +40,7 @@
             if (kind === "delete-folder") {
                 await save(source);
             } else {
-                const leaf = kind === "move-file" ? name : normalizePath(name.trim());
+                const leaf = normalizePath(name.trim());
                 if (!leaf) {
                     throw new Error("Enter a folder name.");
                 }
@@ -59,20 +59,16 @@
                 {fileCount === 1 ? "file" : "files"} will sync to your connected vault.{/if}
         </p>
     {:else}
-        {#if kind === "move-file"}
-            <p>Move <strong>{titleOf(source)}</strong> to a folder.</p>
-        {:else}
-            <label
-                >Folder name<input
-                    required
-                    bind:this={field}
-                    bind:value={name}
-                    autocomplete="off"
-                /></label
-            >
-        {/if}
         <label
-            >{kind === "move-file" ? "Destination folder" : "Parent folder"}
+            >Folder name<input
+                required
+                bind:this={field}
+                bind:value={name}
+                autocomplete="off"
+            /></label
+        >
+        <label
+            >Parent folder
             <select bind:value={parent}>
                 <option value="">Workspace root</option>
                 {#each choices as path (path)}<option value={path}>{path}</option>{/each}
@@ -91,9 +87,7 @@
                 ? "Create folder"
                 : kind === "delete-folder"
                   ? "Delete folder"
-                  : kind === "move-file"
-                    ? "Move file"
-                    : "Save"}
+                  : "Save"}
         </button>
     </div>
 </form>

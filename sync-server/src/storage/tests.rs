@@ -150,8 +150,9 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
         "
         INSERT INTO events VALUES (1, 'first', '00000000-0000-0000-0000-000000000001', X'01'),
                                  (2, 'rename', '00000000-0000-0000-0000-000000000002', X'02');
-        INSERT INTO documents VALUES (1, '00000000-0000-0000-0000-000000000003',
-                                      '2026-12-06T00:00:00Z', 'alice', 'laptop', X'00FF');
+        INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size) VALUES (1, '00000000-0000-0000-0000-000000000003',
+                                      '2026-12-06T00:00:00Z', 'alice', 'laptop', 2);
+        INSERT INTO document_chunks VALUES (1, 0, X'00FF');
         INSERT INTO current_documents VALUES ('00000000-0000-0000-0000-000000000003',
                                               'New.bin', 'NEW.BIN', 2, 1);
     ",
@@ -558,7 +559,9 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         device_id: "device".to_owned(),
         content_size: 5,
     };
-    tx.insert_document_version(&doc, b"other").await.unwrap();
+    tx.insert_document_version(&doc, &b"other"[..])
+        .await
+        .unwrap();
     let err = tx
         .upsert_current_document(&doc, &path_sort_key(&doc.path))
         .await
@@ -570,12 +573,22 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
     tx.rollback().await.unwrap();
 }
 
-#[test]
-fn storage_budget_includes_variable_length_metadata() {
-    let large = usize::MAX;
-    assert_eq!(document_byte_limit(8, "alice", "phone").unwrap(), 8);
-    assert_eq!(
-        document_byte_limit(large, "é", "phone").unwrap(),
-        1_000_000_000 - 128 - 7
-    );
+#[tokio::test]
+async fn chunk_boundaries_preserve_the_final_short_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::try_new(&config(&directory)).await.unwrap();
+    let vault = vault("chunks");
+    let id = uuid::Uuid::new_v4();
+    let bytes = vec![17; crate::consts::CHUNK_SIZE + 7];
+    let (head, _) = insert_document(&database, &vault, id, "large.bin", &bytes).await;
+    let mut tx = database.create_readonly_transaction(&vault).await.unwrap();
+    for (i, chunk) in bytes.chunks(crate::consts::CHUNK_SIZE).enumerate() {
+        assert_eq!(
+            tx.queries()
+                .content_chunk(head.event_id, i64::try_from(i).unwrap())
+                .await
+                .unwrap(),
+            chunk
+        );
+    }
 }

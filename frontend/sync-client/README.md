@@ -9,9 +9,13 @@ state, and atomic `PUT /documents/{id}` commits local changes. Unique-hash move
 inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
 
-Every create and edit sends the complete file in `content` as a base64
-string. An empty string represents an empty file. Renames and deletions
-omit `content`. Clients merge concurrent text edits locally.
+The CLI supplies `FileStreams` and an HTTP transport to hash, transfer and
+stage content incrementally. All hosts send file bytes directly in the PUT
+body with metadata and a SHA-256 digest in headers. Renames and deletions
+omit the digest and send an empty body.
+Concurrent text edits are merged only when each input fits in 16 KiB.
+An oversized local file, remote version or common ancestor causes the
+client to keep both conflicting edits under separate names.
 Hosts need Web Crypto with `crypto.randomUUID()` and either a global
 `WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 

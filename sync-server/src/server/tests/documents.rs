@@ -105,7 +105,7 @@ async fn document_attribution_survives_retries_and_restart() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
-        "content": "aGVsbG8="
+        "content": "hello"
     });
 
     let (status, body) =
@@ -163,14 +163,14 @@ async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
     let mut tag = json!("0:empty");
     let mut parent = Value::Null;
     let mut tags = vec![tag.clone()];
-    for value in [Some("YQ=="), Some("Yg=="), Some("Yw=="), None] {
+    for value in [Some("a"), Some("b"), Some("c"), None] {
         let mut body = json!({
             "requestId": uuid::Uuid::new_v4(), "baseStateTag": tag,
             "parentVersionId": parent, "path": null
         });
-        if let Some(encoded) = value {
+        if let Some(text) = value {
             body["path"] = json!("x.md");
-            body["content"] = json!(encoded);
+            body["content"] = json!(text);
         }
         let (status, reply) = request(router.clone(), &path, "admin", Some(body)).await;
         assert_eq!(status, StatusCode::OK);
@@ -206,7 +206,7 @@ async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
 }
 
 #[tokio::test]
-async fn uploads_require_an_explicit_parent_and_plain_base64_content() {
+async fn uploads_require_an_explicit_parent_and_reject_inline_content() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
@@ -268,7 +268,6 @@ async fn document_history_paginates_versions_and_validates_queries() {
     let mut parent = Value::Null;
     let mut version_ids = Vec::new();
     for text in ["first", "second", "third"] {
-        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text);
         let (status, body) = request(
             router.clone(),
             &format!("/vaults/test/documents/{doc}"),
@@ -278,7 +277,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
                 "baseStateTag": base_tag,
                 "parentVersionId": parent,
                 "path": "note.md",
-                "content": encoded
+                "content": text
             })),
         )
         .await;
@@ -415,7 +414,7 @@ async fn missing_path_is_rejected_and_explicit_null_deletes() {
         "admin",
         Some(json!({
             "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
-            "parentVersionId": null, "path": "note.md", "content": "YQ=="
+            "parentVersionId": null, "path": "note.md", "content": "a"
         })),
     )
     .await;
@@ -525,25 +524,19 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
         original.clone(),
         &path,
         "admin",
-        Some(write(&json!("0:empty"), None, "YQ==")),
+        Some(write(&json!("0:empty"), None, "a")),
     )
     .await;
     let common = &first["stateTag"];
 
     restore_vault_backup(&original_dir, &restored_dir).await;
 
-    let (_, old) = request(
-        original,
-        &path,
-        "admin",
-        Some(write(common, Some(1), "Yg==")),
-    )
-    .await;
+    let (_, old) = request(original, &path, "admin", Some(write(common, Some(1), "b"))).await;
     let (_, live) = request(
         restored.clone(),
         &path,
         "admin",
-        Some(write(common, Some(1), "Yw==")),
+        Some(write(common, Some(1), "c")),
     )
     .await;
     assert_eq!(old["document"]["version"], 2);
@@ -558,7 +551,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
     check_restored_downloads(&restored, &path, common, &old, &live, &third).await;
 
     for mut stale in [
-        json!({"path":"note.md","content":"ZA=="}),
+        json!({"path":"note.md","content":"d"}),
         json!({"path":"rename.md"}),
         json!({"path":null}),
     ] {
@@ -574,11 +567,11 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
         restored.clone(),
         &path,
         "admin",
-        Some(write(common, Some(2), "ZA==")),
+        Some(write(common, Some(2), "d")),
     )
     .await;
     assert_eq!(reply["type"], "Conflict");
-    let mut missing_checkpoint = write(common, Some(2), "ZA==");
+    let mut missing_checkpoint = write(common, Some(2), "d");
     missing_checkpoint
         .as_object_mut()
         .unwrap()
@@ -604,7 +597,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
         restored,
         &path,
         "admin",
-        Some(write(&live["stateTag"], Some(2), "ZA==")),
+        Some(write(&live["stateTag"], Some(2), "d")),
     )
     .await;
     assert_eq!(reply["type"], "Accepted");

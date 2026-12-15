@@ -12,7 +12,7 @@ use std::{fmt, future::Future, sync::Arc, time::Duration};
 use anyhow::{Context as _, Result, anyhow};
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Request},
+    extract::Request,
     http::{HeaderValue, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -68,7 +68,6 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .method_not_allowed_fallback(|| async {
             ErrorKind::MethodNotAllowed.error(anyhow!("Method not allowed"))
         })
-        .layer(DefaultBodyLimit::max(app_state.config.max_body_bytes()))
         .layer(middleware::from_fn(
             move |req: Request, next: Next| async move {
                 match tokio::time::timeout(response_timeout, next.run(req)).await {

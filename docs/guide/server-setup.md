@@ -2,7 +2,7 @@
 
 One server can host several vaults. It creates a private `config.yml` with a random access token on first start and stores each vault in its own SQLite database.
 
-Before upgrading to API v6, let pending sync operations finish, then update the server and clients together. The upload format and retry fingerprints have changed. Existing files and document history remain readable. Allow enough space in reverse proxy request limits for the largest file after base64 encoding.
+Use matching client and server builds and a fresh database directory. Earlier builds also report API v6 but use a different upload format. Back up existing vaults before switching. There is no migration for older document history. Configure reverse proxies to allow the largest raw file and forward the `VaultLink-Metadata` and `VaultLink-SHA256` headers.
 
 ## Start with Docker
 
@@ -57,4 +57,4 @@ Start it from the directory where you want to keep `config.yml` and `databases/`
 
 ### Raspberry Pi Zero 2 W
 
-On 32-bit Raspberry Pi OS, use `sync-server-linux-armv7` or the `linux/arm/v7` Docker image. On 64-bit, use `sync-server-linux-aarch64` or `linux/arm64`. Make a downloaded binary executable with `chmod +x` before running it. On a memory-constrained Pi, set `server.max_concurrent_uploads` to `1` and size `server.max_body_size_mb` for your attachments. [Server configuration](../config/server)
+On 32-bit Raspberry Pi OS, use `sync-server-linux-armv7` or the `linux/arm/v7` Docker image. On 64-bit, use `sync-server-linux-aarch64` or `linux/arm64`. Make a downloaded binary executable with `chmod +x` before running it. The server defaults to one transfer at a time. Set `server.max_body_size_mb` to accommodate your largest attachment. [Server configuration](../config/server)

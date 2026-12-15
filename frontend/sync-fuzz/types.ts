@@ -110,16 +110,19 @@ export type WorkerCommand =
     | ["network", boolean]
     | ["continue", string];
 
+// The oracle captures a copy of the raw request body for byte comparisons.
+export type CapturedWrite = PutDocument & { content?: string };
+
 export interface AcceptedWrite {
     documentId: string;
-    request: PutDocument;
+    request: CapturedWrite;
     ack: Exclude<DocumentUpdateResponse, { type: "Conflict" }>;
 }
 export const eventId = ({ ack }: AcceptedWrite): number =>
     ack.type === "Accepted" ? ack.document.version : ack.vaultUpdateId;
 export interface RejectedWrite {
     documentId: string;
-    request: PutDocument;
+    request: CapturedWrite;
     status: number;
     conflictHead?: number;
 }

@@ -46,3 +46,11 @@ export {
     ServerVersionMismatchError,
     LocalChangesDuringReconciliation
 } from "./errors/errors";
+export type {
+    FileStreams,
+    UploadSource,
+    Download,
+    StagedFile
+} from "./file-operations/streams";
+export type { HttpTransport } from "./services/sync-service";
+export { MERGE_LIMIT } from "./sync-operations/content";

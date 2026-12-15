@@ -12,7 +12,7 @@ import {
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
 import { Logger } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
-import { SyncService } from "./services/sync-service";
+import { SyncService, type HttpTransport } from "./services/sync-service";
 import {
     WebSocketManager,
     type WebSocketConstructor
@@ -137,6 +137,7 @@ export class SyncClient {
         fs,
         persistence,
         fetch,
+        transport,
         webSocket,
         clock = systemClock,
         logger = new Logger(),
@@ -145,6 +146,7 @@ export class SyncClient {
         fs: FileSystemOperations;
         persistence: MetadataPersistenceProvider;
         fetch?: typeof globalThis.fetch;
+        transport?: HttpTransport;
         webSocket?: WebSocketConstructor;
         clock?: SyncClock;
         logger?: Logger;
@@ -154,7 +156,13 @@ export class SyncClient {
         const deviceId = createClientId();
         const getSettings = (): SyncSettings => store.settings;
 
-        const service = new SyncService(deviceId, getSettings, fetch, clock);
+        const service = new SyncService(
+            deviceId,
+            getSettings,
+            fetch,
+            clock,
+            transport
+        );
         const websocket = new WebSocketManager(
             deviceId,
             logger,

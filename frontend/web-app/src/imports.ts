@@ -1,3 +1,4 @@
+import { writable } from "svelte/store";
 import { normalizePath } from "sync-client";
 import { inFolder } from "./files";
 import { message } from "./forms.svelte";
@@ -14,8 +15,12 @@ export function requestPersistence(): void {
 }
 
 export class Imports {
+    public readonly progress = writable<
+        { done: number; total: number } | undefined
+    >();
     public picker?: HTMLInputElement;
     public folderPicker?: HTMLInputElement;
+    private pending = 0;
     private attachTo?: string;
 
     public constructor(
@@ -92,7 +97,7 @@ export class Imports {
         list: FileList | null | undefined,
         target?: string
     ): Promise<void> {
-        const { db, folder, generation } = this.workspace;
+        const { folder, generation } = this.workspace;
         const failures: string[] = [];
         const files = Array.from(list ?? [], (blob) => ({
             path: inFolder(
@@ -105,6 +110,54 @@ export class Imports {
             return;
         }
         requestPersistence();
+        this.pending++;
+        this.progress.update((previous) => ({
+            done: previous?.done ?? 0,
+            total: (previous?.total ?? 0) + files.length
+        }));
+        try {
+            await this.save(files, target, failures);
+        } finally {
+            this.pending--;
+            if (this.pending === 0) {
+                this.progress.set(undefined);
+            }
+        }
+        if (
+            target === undefined &&
+            this.workspace.current &&
+            generation === this.workspace.generation
+        ) {
+            await this.workspace.openFolder(folder);
+        }
+        if (failures.length) {
+            this.report(
+                failures.length > 5
+                    ? [
+                          `${failures.length.toLocaleString()} files could not be imported.`,
+                          ...failures.slice(0, 5)
+                      ].join("\n")
+                    : failures.join("\n")
+            );
+        }
+    }
+
+    private advance(count: number): void {
+        this.progress.update(
+            (progress) =>
+                progress && {
+                    ...progress,
+                    done: progress.done + count
+                }
+        );
+    }
+
+    private async save(
+        files: { path: string; blob: File }[],
+        target: string | undefined,
+        failures: string[]
+    ): Promise<void> {
+        const { db } = this.workspace;
         const attach = (path: string): void => {
             if (
                 target !== undefined &&
@@ -136,6 +189,7 @@ export class Imports {
                 for (const { path } of imported) {
                     attach(path);
                 }
+                this.advance(batch.length);
                 continue;
             }
             for (const { path, blob } of batch) {
@@ -145,17 +199,8 @@ export class Imports {
                 } catch (error) {
                     failures.push(blob.name + " — " + message(error));
                 }
+                this.advance(1);
             }
-        }
-        if (
-            target === undefined &&
-            this.workspace.current &&
-            generation === this.workspace.generation
-        ) {
-            await this.workspace.openFolder(folder);
-        }
-        if (failures.length) {
-            this.report(failures.join("\n"));
         }
     }
 }

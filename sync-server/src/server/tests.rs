@@ -44,23 +44,16 @@ async fn request_with_device(
     device: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri(path)
-                .method(if body.is_some() {
-                    Method::PUT
-                } else {
-                    Method::GET
-                })
-                .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .header("Device-Id", device)
-                .body(body.map_or_else(Body::empty, |value| Body::from(value.to_string())))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let builder = Request::builder()
+        .uri(path)
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("Device-Id", device);
+    let request = if let Some(metadata) = body {
+        put(builder, metadata)
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     (
@@ -80,4 +73,27 @@ async fn assert_json_error(
     let body: Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
     assert_eq!(body["errorType"], expected_type);
+}
+
+// Fixtures specify raw text. Only metadata goes in the header.
+fn put(mut builder: http::request::Builder, mut metadata: Value) -> Request {
+    use sha2::{Digest as _, Sha256};
+    let mut body = Body::empty();
+    if metadata["content"].is_string() {
+        let content = metadata.as_object_mut().unwrap().remove("content").unwrap();
+        let bytes = content.as_str().unwrap().as_bytes();
+        builder = builder.header("VaultLink-SHA256", hex::encode(Sha256::digest(bytes)));
+        body = Body::from(bytes.to_vec());
+    }
+    builder
+        .method(Method::PUT)
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header("VaultLink-Metadata", encode_metadata(&metadata))
+        .body(body)
+        .unwrap()
+}
+
+fn encode_metadata(metadata: &Value) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    STANDARD.encode(metadata.to_string())
 }

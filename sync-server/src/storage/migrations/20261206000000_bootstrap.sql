@@ -17,10 +17,17 @@ CREATE TABLE documents (
     updated_date TEXT NOT NULL,
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
-    content BLOB NOT NULL
+    content_size INTEGER NOT NULL CHECK(content_size >= 0)
 );
 
 CREATE INDEX documents_by_id ON documents(document_id);
+
+CREATE TABLE document_chunks (
+    version INTEGER NOT NULL REFERENCES documents(vault_update_id),
+    chunk_index INTEGER NOT NULL,
+    bytes BLOB NOT NULL CHECK(length(bytes) BETWEEN 1 AND 65536),
+    PRIMARY KEY (version, chunk_index)
+) WITHOUT ROWID;
 
 CREATE TABLE current_documents (
     document_id TEXT PRIMARY KEY,
@@ -33,5 +40,5 @@ CREATE TABLE current_documents (
 
 CREATE VIEW live_document_metadata AS
 SELECT c.document_id, c.path, c.version, c.content_version,
-       d.updated_date, d.user_id, d.device_id, length(d.content) AS content_size
+       d.updated_date, d.user_id, d.device_id, d.content_size
 FROM current_documents c JOIN documents d ON d.vault_update_id = c.content_version;

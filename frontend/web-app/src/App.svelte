@@ -9,13 +9,14 @@
     import Settings2 from "@lucide/svelte/icons/settings-2";
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import ArrowLeft from "@lucide/svelte/icons/arrow-left";
-    import FileText from "@lucide/svelte/icons/file-text";
+    import SidebarResize from "./SidebarResize.svelte";
+    import FileIcon from "./FileIcon.svelte";
+    import ItemMenu, { type MenuCommand } from "./ItemMenu.svelte";
+    import { FileDrag, type BrowserItem } from "./file-drag";
     import PanelLeft from "@lucide/svelte/icons/panel-left";
     import Upload from "@lucide/svelte/icons/upload";
     import HardDrive from "@lucide/svelte/icons/hard-drive";
     import X from "@lucide/svelte/icons/x";
-    import ImageIcon from "@lucide/svelte/icons/image";
-    import File from "@lucide/svelte/icons/file";
     import Info from "@lucide/svelte/icons/info";
     import Check from "@lucide/svelte/icons/check";
     import LoaderCircle from "@lucide/svelte/icons/loader-circle";
@@ -30,11 +31,11 @@
     import { offlineShell } from "./offline";
     import { estimateStorage, type Entry, type FolderSnapshot } from "./storage";
     import {
-        folderOf,
+        basename,
+        downloadFile,
+        folderChain,
         inFolder,
         formatBytes,
-        isNote,
-        mimeFor,
         titleOf,
         withoutExtension
     } from "./files";
@@ -42,13 +43,13 @@
     type Modal =
         | "new"
         | "delete"
+        | "rename"
         | "settings"
         | "search"
         | "link"
         | "new-folder"
         | "edit-folder"
         | "delete-folder"
-        | "move-file"
         | "history"
         | null;
     const workspace = new Workspace(report, () => {
@@ -56,15 +57,17 @@
         closeModal();
     });
     const { sync, openFile, openFolder } = workspace;
+    const drag = new FileDrag(workspace, report);
     const imports = new Imports(workspace, (path) => doc?.insertAttachment(path), report);
+    const { progress } = imports;
     let { ready, db, current, currentFile, folder, folders, files, Document } = $derived(workspace);
     let { client, online } = $derived(sync);
     let currentSync = $derived(sync.file);
     let fatal = $state("");
-    let deleteFile = $state.raw<Entry>();
+    let actionFile = $state.raw<Entry>();
+    let menu: ItemMenu;
     let deleteFolder = $state.raw<FolderSnapshot>();
-    let actionPath = $state(""),
-        moveSource = $state.raw<Entry>();
+    let actionPath = $state("");
     let doc = $state<DocumentView>(),
         mobileNav = $state(false),
         collapsed = $state(false);
@@ -77,6 +80,14 @@
     const form = new Submission();
     let toast = $state(""),
         toastTimer: ReturnType<typeof setTimeout> | undefined;
+    let sidebarWidth = $state(248);
+    let trail: HTMLElement;
+    $effect(() => {
+        const path = currentFile?.path ?? folder;
+        if (path) {
+            void tick().then(() => { trail.scrollLeft = trail.scrollWidth; });
+        }
+    });
     const mobileWidth = "(max-width: 760px)";
     const shortcut =
         typeof navigator !== "undefined" && /Mac|iPhone|iPad/u.test(navigator.platform)
@@ -152,9 +163,8 @@
         pressedBackdrop = false;
         dialog?.close();
         modal = null;
-        deleteFile = undefined;
+        actionFile = undefined;
         deleteFolder = undefined;
-        moveSource = undefined;
     }
     function onBackdrop(event: MouseEvent) {
         if (event.target !== dialog || !dialog.open) {
@@ -165,34 +175,83 @@
         return event.clientX < left || event.clientX >= right ||
             event.clientY < top || event.clientY >= bottom;
     }
-    async function openModal(next: Exclude<Modal, null>, file?: Entry) {
+    function showMenu(event: MouseEvent, item: BrowserItem) {
+        void menu.show(event, item);
+    }
+    async function runCommand(command: MenuCommand, item: BrowserItem) {
+        const file = item.id ? db.entry(item.id) : undefined;
+        if (item.id ? file?.path !== item.path : item.path && !folders.includes(item.path)) {
+            throw new Error("This item has moved or was deleted.");
+        }
+        if (command === "open") {
+            return file ? openFile(file.id) : openFolder(item.path);
+        }
+        if (command === "copy") {
+            const url = new URL(location.href);
+            url.hash = file ? "file=" + file.id : item.path ? "folder=" + encodeURIComponent(item.path) : "";
+            await navigator.clipboard.writeText(url.href);
+            report("Link copied");
+            return;
+        }
+        if (command === "star") {
+            return db.star(item.path);
+        }
+        if (command === "duplicate" || command === "download") {
+            if (!file) {
+                return;
+            }
+            if (current?.id === file.id) {
+                await current.flush();
+            }
+            const snapshot = await db.snapshot(file.id);
+            if (!snapshot || snapshot.entry.path !== file.path) {
+                throw new Error("The file has moved or was deleted.");
+            }
+            if (command === "download") {
+                downloadFile(file.path, snapshot.blob);
+                return;
+            }
+            const stem = withoutExtension(file.path);
+            const extension = file.path.slice(stem.length);
+            const taken = new Set([...files.map(entry => entry.path), ...folders].map(p => p.toLowerCase()));
+            let next = stem + " copy" + extension;
+            for (let n = 2; taken.has(next.toLowerCase()); n++) {
+                next = stem + " copy " + n + extension;
+            }
+            await db.create(next, snapshot.blob);
+            return;
+        }
+        await openModal(command, item.path, file);
+    }
+    async function openModal(next: Exclude<Modal, null>, path = folder, file = currentFile) {
         if (!ready || form.busy) {
             return;
         }
         if (next === "settings" && !client && !sync.unavailable) {
             return;
         }
-        if (next === "delete") {
+        if (next === "delete" || next === "delete-folder" || next === "rename") {
             const session = current;
-            if (!session) {
-                return;
-            }
             try {
-                await session.flush();
+                await session?.flush();
             } catch (error) {
                 report(error);
                 return;
             }
-            if (session !== current || session.dirty || modal) {
+            if (session !== current || session?.dirty || modal) {
                 return;
             }
-            deleteFile = session.snapshot.entry;
+            if (next === "delete-folder") {
+                deleteFolder = db.folderSnapshot(path);
+            } else {
+                actionFile = file && db.entry(file.id);
+                if (!actionFile || actionFile.path !== file?.path) {
+                    report("The file has moved or was deleted.");
+                    return;
+                }
+            }
         }
-        if (next === "delete-folder") {
-            deleteFolder = db.folderSnapshot(folder);
-        }
-        actionPath = file?.path ?? folder;
-        moveSource = file;
+        actionPath = path;
         if (next === "settings") {
             void refreshStorage();
         }
@@ -218,22 +277,14 @@
     }
     async function saveFolderAction(path: string) {
         const source = actionPath;
-        if (modal === "move-file" && moveSource) {
-            if (current?.id === moveSource.id) {
-                await current.rename(source, path);
-            } else {
-                await db.rename(source, path, "local", moveSource.id);
-            }
-        } else if (modal === "new-folder") {
+        if (modal === "new-folder") {
             requestPersistence();
             await db.createFolder(path);
             await openFolder(path);
         } else if (modal === "edit-folder") {
-            await db.moveFolder(source, path);
-            await openFolder(path, false);
+            await workspace.moveFolder(source, path);
         } else if (modal === "delete-folder" && deleteFolder) {
             await db.deleteFolder(source, deleteFolder);
-            await openFolder(folderOf(source), false);
         }
     }
     async function saveFile(path: string) {
@@ -242,10 +293,10 @@
             requestPersistence();
             const file = await db.create(path, new Uint8Array());
             await openFile(file.id, true);
-        } else if (modal === "delete" && deleteFile) {
-            const source = deleteFile;
-            await db.deleteFile(source.path, "local", source);
-            await openFolder(folderOf(source.path), false);
+        } else if (modal === "delete" && actionFile) {
+            await db.deleteFile(actionFile.path, "local", actionFile);
+        } else if (modal === "rename" && actionFile) {
+            await db.rename(actionFile.path, path, "local", actionFile.id);
         }
     }
     function linkFile(id: string) {
@@ -257,6 +308,12 @@
         doc?.insertAttachment(entry.path);
     }
     function keys(event: KeyboardEvent) {
+        if (!modal && (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
+            && event.target instanceof HTMLElement && event.target.closest(".nav-item, .file-row")) {
+            event.preventDefault();
+            event.target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+            return;
+        }
         if (event.key === "Escape" && mobileNav) {
             mobileNav = false;
         }
@@ -271,9 +328,6 @@
             event.preventDefault();
             void openModal("new");
         }
-    }
-    function fileIcon(path: string) {
-        return isNote(path) ? FileText : mimeFor(path).startsWith("image/") ? ImageIcon : File;
     }
     const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format;
 </script>
@@ -308,26 +362,31 @@
 />
 <input type="file" multiple hidden bind:this={imports.picker} onchange={imports.selected} />
 {#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile)}
-    {@const Icon = fileIcon(f.path)}
-    <button class="file-row" onclick={() => select(f.id)}>
-        <span class="tile small sage"><Icon size={19} /></span>
+    <button class="file-row" {...(detail === undefined ? drag.item(f) : {})}
+        oncontextmenu={detail === undefined ? event => showMenu(event, f) : undefined}
+        onclick={() => select(f.id)}>
+        <span class="tile small sage"><FileIcon {workspace} id={f.id} path={f.path} size={19} /></span>
         <span class="row-copy"
             ><strong>{titleOf(f.path)}</strong><small>{detail ?? formatBytes(f.size)}</small></span
         >
         {#if f.starred}<Star size={13} class="starred" />{/if}
-        <small class="row-date">{date(f.modified)}</small><ChevronRight size={15} />
+        <small class="row-date">{date(f.modified)}</small>
+        {#if detail !== undefined}<ChevronRight size={15} />{/if}
     </button>
 {/snippet}
-<div class="app" class:collapsed class:drawer={mobileNav}>
+<div class="app" style:--sidebar-width={sidebarWidth + "px"} class:collapsed class:drawer={mobileNav}>
     {#if mobileNav}<button
             class="scrim"
             aria-label="Close navigation"
             onclick={() => (mobileNav = false)}
         ></button>{/if}
     <aside>
-        <button class="brand" disabled={!ready} onclick={() => openFolder("")}
-            ><img src="./logo.svg" alt="" /><span>VaultLink</span></button
-        >
+        <button class="brand" disabled={!ready} onclick={() => openFolder("")}>
+            <svg width="35" height="35" viewBox="9 6 78 78" aria-hidden="true">
+                <use href="./logo.svg#mark" />
+            </svg>
+            <span>VaultLink</span>
+        </button>
         {#if current}
             <button class="primary new-note" disabled={!ready} onclick={() => openModal("new")}
                 ><Plus size={18} />New note</button
@@ -341,14 +400,15 @@
                 <div class="nav-group recent-nav" aria-label={label}>
                     <p class="eyeline">{label}</p>
                     {#each entries as f (f.id)}
-                        {@const Icon = fileIcon(f.path)}
                         <button
+                            {...drag.item(f)}
+                            oncontextmenu={event => showMenu(event, f)}
                             class="nav-item"
                             class:active={current?.id === f.id}
                             title={withoutExtension(f.path)}
                             onclick={() => openFile(f.id)}
                         >
-                            <Icon size={16} /><span class="ellip">{titleOf(f.path)}</span>
+                            <FileIcon {workspace} id={f.id} path={f.path} /><span class="ellip">{titleOf(f.path)}</span>
                         </button>
                     {/each}
                 </div>
@@ -356,7 +416,6 @@
         {/snippet}
         <div class="sidebar-scroll">
             <div class="nav-group">
-                <p class="eyeline">Workspace</p>
                 <FileTree
                     files={workspace.treeFiles}
                     {folders}
@@ -365,7 +424,9 @@
                     {ready}
                     {openFolder}
                     {openFile}
-                    {fileIcon}
+                    {workspace}
+                    {drag}
+                    {showMenu}
                 />
             </div>
             {@render shortcuts("Starred files", workspace.starred)}
@@ -391,6 +452,7 @@
             {/if}
         </div>
     </aside>
+    {#if !collapsed}<SidebarResize bind:width={sidebarWidth} />{/if}
     <main inert={mobileNav}>
         <header class="topbar">
             <button
@@ -406,11 +468,23 @@
             >
             {#if current}<button class="icon" aria-label="Go back" title="Go back" onclick={workspace.goBack}
                     ><ArrowLeft size={17} /></button
-                >{:else}<img class="mobile-mark" src="./logo.svg" alt="VaultLink" />{/if}<span
-                class="crumb">Workspace</span
-            ><ChevronRight size={13} /><strong class="ellip"
-                >{currentFile ? titleOf(currentFile.path) : folder || "Files"}</strong
-            >
+                >{/if}
+            <nav class="breadcrumbs" bind:this={trail} aria-label="Folder path">
+                {#each ["", ...folderChain(folder)] as path (path)}
+                    {#if path}<ChevronRight size={13} />{/if}
+                    {#if path === folder && !current}
+                        <h1 aria-current="page" {...drag.folder(path)}>{basename(path) || "Files"}</h1>
+                    {:else}
+                        <button {...drag.folder(path)} onclick={() => openFolder(path)}>
+                            {basename(path) || "Files"}
+                        </button>
+                    {/if}
+                {/each}
+                {#if currentFile}
+                    <ChevronRight size={13} />
+                    <strong aria-current="page">{titleOf(currentFile.path)}</strong>
+                {/if}
+            </nav>
             <div class="flex-space"></div>
             <button class="sync-pill" disabled={!ready} onclick={() => openModal("settings")}
                 ><i class:warn={sync.attempt === "failed" || !online || !!current?.problem}></i>{sync.label}</button
@@ -423,6 +497,14 @@
                 onclick={() => openModal("settings")}><Settings2 size={17} /></button
             >
         </header>
+        {#if $progress}
+            <div class="import-progress" role="status">
+                <Upload size={15} />
+                <span>Importing files</span>
+                <progress aria-label="Importing files" max={$progress.total} value={$progress.done}></progress>
+                <span>{$progress.done.toLocaleString()} of {$progress.total.toLocaleString()}</span>
+            </div>
+        {/if}
         <div
             class="main-scroll"
             class:note={current?.snapshot.text !== undefined}
@@ -453,7 +535,8 @@
                         newFolder={() => openModal("new-folder")}
                         editFolder={() => openModal("edit-folder")}
                         deleteFolder={() => openModal("delete-folder")}
-                        moveFile={(file) => openModal("move-file", file)}
+                        {drag}
+                        {showMenu}
                     />{/key}
             {:else if Document}
                 {#key current.id}<Document
@@ -462,7 +545,6 @@
                         entry={currentFile ?? current.snapshot.entry}
                         client={currentFile && sync.enabled ? client : undefined}
                         lastEditor={currentSync?.document?.userId}
-                        fileSynced={!!currentSync?.synced}
                         remoteCursors={sync.remoteCursors}
                         queued={!!currentSync?.queued}
                         onmissing={() => openFolder(folder, false)}
@@ -472,8 +554,6 @@
                         {report}
                         ondelete={() => openModal("delete")}
                         onopen={openFile}
-                        onfolder={openFolder}
-                        onmove={() => openModal("move-file", currentFile)}
                         onhistory={() => openModal("history")}
                         onattach={() => openModal("link")}
                     />{/key}
@@ -494,6 +574,7 @@
     </main>
 </div>
 
+<ItemMenu bind:this={menu} {workspace} run={(command, target) => runCommand(command, target).catch(report)} />
 <dialog
     class:history-dialog={modal === "history"}
     aria-labelledby="dialog-title"
@@ -512,10 +593,10 @@
                 {{
                     new: "New note",
                     delete: "Delete file?",
+                    rename: "Rename file",
                     "new-folder": "New folder",
                     "edit-folder": "Rename or move folder",
                     "delete-folder": "Delete folder?",
-                    "move-file": "Move file",
                     history: "File history",
                     settings: "Workspace settings",
                     search: "Search workspace",
@@ -578,7 +659,7 @@
                 close={closeModal}
                 {form}
             />
-        {:else if modal === "new-folder" || modal === "edit-folder" || modal === "delete-folder" || modal === "move-file"}
+        {:else if modal === "new-folder" || modal === "edit-folder" || modal === "delete-folder"}
             <FolderForm
                 kind={modal}
                 source={actionPath}
@@ -592,7 +673,7 @@
             <FileForm
                 kind={modal}
                 folder={actionPath}
-                initial={modal === "delete" ? (deleteFile?.path ?? "") : input}
+                initial={actionFile?.path ?? input}
                 save={saveFile}
                 close={closeModal}
                 {form}

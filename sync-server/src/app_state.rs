@@ -18,8 +18,7 @@ pub struct AppState {
     pub access: AccessControl,
     pub database: Database,
     pub vault_hubs: VaultHubs,
-    pub upload_slots: Arc<Semaphore>,
-    pub download_slots: Arc<Semaphore>,
+    pub transfer_slots: Arc<Semaphore>,
     pub shutdown: ShutdownCoordinator,
 }
 
@@ -28,15 +27,13 @@ impl AppState {
         let vault_hubs = VaultHubs::new(config.server.max_clients_per_vault);
         let database = Database::try_new(&config.database).await?;
 
-        let upload_slots = Arc::new(Semaphore::new(config.server.max_concurrent_uploads));
-        let download_slots = Arc::new(Semaphore::new(config.server.max_concurrent_uploads));
+        let transfer_slots = Arc::new(Semaphore::new(config.server.max_concurrent_transfers));
         Ok(Arc::new(Self {
             access: AccessControl::new(config.users),
             config: config.server,
             database,
             vault_hubs,
-            upload_slots,
-            download_slots,
+            transfer_slots,
             shutdown: ShutdownCoordinator::new(),
         }))
     }
@@ -45,7 +42,6 @@ impl AppState {
         DocumentWriter {
             database: &self.database,
             shutdown: &self.shutdown,
-            max_body_bytes: self.config.max_body_bytes(),
             hubs: &self.vault_hubs,
         }
     }

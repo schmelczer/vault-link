@@ -63,7 +63,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
-        "content": "aGVsbG8="
+        "content": "hello"
     });
     let (status, accepted) = request(router, &composed, "composed", Some(push)).await;
     assert_eq!(status, StatusCode::OK);
@@ -179,7 +179,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
                 .header("Access-Control-Request-Method", "PUT")
                 .header(
                     "Access-Control-Request-Headers",
-                    "authorization,content-type,device-id,if-none-match",
+                    "authorization,content-type,device-id,if-none-match,vaultlink-metadata,vaultlink-sha256",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -199,6 +199,8 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
     for header_name in [
         "authorization",
         "content-type",
+        "vaultlink-metadata",
+        "vaultlink-sha256",
         "device-id",
         "if-none-match",
     ] {
@@ -218,17 +220,14 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         "content": ""
     });
     let response = router
-        .oneshot(
+        .oneshot(super::put(
             Request::builder()
-                .method(Method::PUT)
                 .uri(&path)
                 .header("Origin", origin)
                 .header("Authorization", "Bearer admin")
-                .header("Content-Type", "application/json")
-                .header("Device-Id", "browser")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+                .header("Device-Id", "browser"),
+            body,
+        ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -342,15 +341,12 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         "content": ""
     });
     let missing_device = router
-        .oneshot(
+        .oneshot(super::put(
             Request::builder()
-                .method(Method::PUT)
                 .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
-                .header(http::header::AUTHORIZATION, "Bearer admin")
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(Body::from(push.to_string()))
-                .unwrap(),
-        )
+                .header(http::header::AUTHORIZATION, "Bearer admin"),
+            push,
+        ))
         .await
         .unwrap();
     assert_eq!(missing_device.status(), StatusCode::BAD_REQUEST);
@@ -402,19 +398,10 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
             .method(Method::PUT)
             .uri(format!("/vaults/test/documents/{doc}"))
             .header(header::AUTHORIZATION, "Bearer admin")
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
             .header("Device-Id", "one")
             .header("Device-Id", "two")
-            .body(Body::from(
-                json!({
-                    "requestId": uuid::Uuid::new_v4(),
-                    "baseStateTag": "0:empty",
-                    "parentVersionId": null,
-                    "path": "a.md",
-                    "content": ""
-                })
-                .to_string(),
-            ))
+            .body(Body::empty())
             .unwrap(),
         StatusCode::BAD_REQUEST,
         "ClientError",

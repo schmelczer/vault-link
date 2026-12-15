@@ -4,6 +4,7 @@
     import Cloud from "@lucide/svelte/icons/cloud";
     import type { SyncClient } from "sync-client";
     import { serverURL } from "./endpoint";
+    import { theme, setTheme } from "./theme";
     import { formatBytes } from "./files";
     let {
         client,
@@ -65,6 +66,14 @@
     }
 </script>
 
+<label class="appearance">
+    Appearance
+    <select value={theme} onchange={e => setTheme(e.currentTarget.value)}>
+        <option value="system">System</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+    </select>
+</label>
 <form
     onsubmit={(e) => {
         e.preventDefault();
@@ -131,3 +140,15 @@
             >{/if}
     </div>
 </form>
+
+<style>
+    .appearance {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 13px;
+        font-weight: 600;
+        margin-bottom: 14px;
+    }
+    .appearance select { width: 130px; font-weight: 500; }
+</style>

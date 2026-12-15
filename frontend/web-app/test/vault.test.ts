@@ -12,7 +12,7 @@ import {
     validatePath,
     withoutExtension
 } from "../src/files";
-import { attachmentLink, linkedPaths } from "../src/links";
+import { attachmentLink, linkedPaths, WikiIndex } from "../src/links";
 import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
 
 function present<T>(value: T | undefined): T {
@@ -716,4 +716,48 @@ test("batch imports validate all files before publishing a single change", async
     await vault.createBatch([first, other]);
     assert.deepEqual(batches, [[first.path, other.path]]);
     assert.equal(vault.used, 3);
+});
+
+test("wiki links follow local moves, preserve aliases and ignore literal examples", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const note = await vault.create(
+        "Journal/Trip.md",
+        new Blob([
+            "[[Log]] [[Journal/Log.md#Day|first day]] [[Photo.jpg]] ![[Photo.jpg]]\n\n" +
+                "`[[Log]]` \\[[Log]]\n\n```js\n[[Log]]\n```"
+        ])
+    );
+    await vault.create("Journal/Log.md", new Blob());
+    await vault.create("Images/Photo.jpg", new Blob());
+    await vault.rename("Journal/Log.md", "Archive/Old Log.md", "local");
+    await vault.rename("Images/Photo.jpg", "Images/Camp.jpg", "local");
+    assert.equal(
+        (await vault.snapshot(note.id))?.text,
+        "[[Old Log]] [[Archive/Old Log.md#Day|first day]] [[Camp.jpg]] ![[Camp.jpg]]\n\n" +
+            "`[[Log]]` \\[[Log]]\n\n```js\n[[Log]]\n```"
+    );
+});
+
+test("moving a wiki link into a folder with a duplicate title keeps the original destination", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const note = await vault.create("A/Note.md", new Blob(["[[Project]]"]));
+    await vault.create("A/Project.md", new Blob());
+    await vault.create("B/Project.md", new Blob());
+    await vault.rename(note.path, "B/Note.md", "local");
+    assert.equal((await vault.snapshot(note.id))?.text, "[[A/Project]]");
+});
+
+test("wiki suggestions disambiguate titles and filter embeds to images", () => {
+    const source = "A/Source.md";
+    const wiki = new WikiIndex([source, "A/Plan.md", "B/Plan.md", "Photo.png"]);
+    const choices = wiki.suggestions(source, false);
+    assert.deepEqual(
+        choices.map((option) => option.href),
+        ["Plan", "B/Plan", "Photo.png"]
+    );
+    assert.deepEqual(
+        choices.map((option) => option.detail),
+        ["A", "B", "Files"]
+    );
+    assert.deepEqual(wiki.suggestions(source, true), choices.slice(-1));
 });

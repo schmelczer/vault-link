@@ -345,6 +345,10 @@ export async function sandbox(
             exec("mkdir", "/tmp/vl-fault");
         }
         const config = JSON.stringify({
+            // These races deliberately hold one writer while the other PUTs stage.
+            ...(observePreparation && {
+                server: { max_concurrent_transfers: 3 }
+            }),
             database: {
                 databases_directory_path: "/db/vaults"
             },

@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use tracing::error;
 
-use super::{Action, DocumentWriter, Precondition, Prepared, Upload};
+use super::{Action, DocumentWriter, Precondition, Upload};
 use crate::{
     errors::{ErrorKind, SyncServerError},
     protocol::http::DocumentUpdateResponse,
@@ -22,10 +22,10 @@ impl DocumentWriter<'_> {
     pub(super) async fn commit(
         self,
         vault: VaultId,
-        prepared: Prepared,
+        upload: Upload,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         let mut tx = self.database.create_write_transaction(&vault).await?;
-        match prepared.write_if_current(&mut tx).await {
+        match upload.write_if_current(&mut tx).await {
             Ok(WriteOutcome::Commit { head, reply }) => {
                 self.commit_and_notify(tx, vault, head).await?;
                 Ok(reply)
@@ -69,19 +69,15 @@ impl DocumentWriter<'_> {
     }
 }
 
-impl<C> Upload<C> {
-    // Resolve parents in this transaction. Repeat after decoding because
-    // another upload may have committed while we were preparing the bytes.
+impl Upload {
+    // Recheck inside the write transaction in case another writer won the race.
     pub(super) async fn check_preconditions(
-        self,
+        &self,
         mut tx: VaultRead<'_>,
-    ) -> Result<Precondition<C>, SyncServerError> {
-        let parent_id = match &self.action {
-            Action::Write(_, parent, _) => parent.unwrap_or(0),
-            Action::Rename(_, parent) | Action::Delete(parent) => *parent,
-        };
+    ) -> Result<Precondition, SyncServerError> {
+        let request = &self.request;
         if tx
-            .resolve_state_tag(&self.request.base_state_tag, parent_id)
+            .resolve_state_tag(&request.base_state_tag, self.parent.unwrap_or(0))
             .await?
             .is_none()
         {
@@ -90,39 +86,20 @@ impl<C> Upload<C> {
         if let Some(reply) = self.replay_response(&mut tx).await? {
             return Ok(Precondition::Reply(reply));
         }
-        let Self {
-            request,
-            action,
-            permit,
-        } = self;
         let current = tx.get_current_document(&request.document_id).await?;
-        let action = match (action, current) {
-            (Action::Write(dest, None, snapshot), None)
-                if !tx.has_document_history(&request.document_id).await? =>
-            {
-                Action::Write(dest, None, snapshot)
-            }
-            (Action::Write(dest, Some(parent), content), Some(doc)) if parent == doc.version => {
-                Action::Write(dest, Some(doc), content)
-            }
-            (Action::Rename(dest, parent), Some(doc)) if parent == doc.version => {
-                Action::Rename(dest, doc)
-            }
-            (Action::Delete(parent), Some(doc)) if parent == doc.version => Action::Delete(doc),
-            _ => return conflict(&mut tx).await,
-        };
-        if let Action::Write(dest, _, _) | Action::Rename(dest, _) = &action
+        if current.as_ref().map(|doc| doc.version) != self.parent
+            || (self.parent.is_none() && tx.has_document_history(&request.document_id).await?)
+        {
+            return conflict(&mut tx).await;
+        }
+        if let Action::Write(dest, _) | Action::Rename(dest) = &self.action
             && !tx
                 .path_available(&dest.path, &dest.key, &request.document_id)
                 .await?
         {
             return conflict(&mut tx).await;
         }
-        Ok(Precondition::Ready(Upload {
-            action,
-            request,
-            permit,
-        }))
+        Ok(Precondition::Ready(current))
     }
 
     async fn replay_response(
@@ -139,12 +116,12 @@ impl<C> Upload<C> {
                 .error(anyhow!("Request ID was reused with a different payload")));
         }
         let reply = match &self.action {
-            Action::Delete(_) => DocumentUpdateResponse::Deleted {
+            Action::Delete => DocumentUpdateResponse::Deleted {
                 document_id: self.request.document_id,
                 vault_update_id: event.event_id,
                 state_tag: event.state_tag,
             },
-            Action::Write(destination, _, _) => {
+            Action::Write(destination, _) => {
                 let document = tx
                     .replay_content_write(event.event_id, &destination.path)
                     .await?
@@ -175,23 +152,15 @@ impl<C> Upload<C> {
         };
         Ok(Some(reply))
     }
-}
 
-impl Prepared {
     async fn write_if_current(
         self,
         tx: &mut WriteTransaction,
     ) -> Result<WriteOutcome, SyncServerError> {
-        match self.check_preconditions(tx.queries()).await? {
-            Precondition::Reply(reply) => Ok(WriteOutcome::Unchanged(reply)),
-            Precondition::Ready(checked) => checked.write(tx).await,
-        }
-    }
-}
-
-impl Upload<Vec<u8>, VaultDocument> {
-    async fn write(self, tx: &mut WriteTransaction) -> Result<WriteOutcome, SyncServerError> {
-        // Hold the upload permit until SQLite has buffered the row.
+        let current = match self.check_preconditions(tx.queries()).await? {
+            Precondition::Reply(reply) => return Ok(WriteOutcome::Unchanged(reply)),
+            Precondition::Ready(current) => current,
+        };
         let event = tx
             .allocate_event(self.request.request_id, &self.request.fingerprint)
             .await?;
@@ -199,7 +168,7 @@ impl Upload<Vec<u8>, VaultDocument> {
         let state_tag = event.state_tag;
 
         let (document, path_key) = match self.action {
-            Action::Write(destination, _, content) => {
+            Action::Write(destination, content) => {
                 let document = VaultDocument {
                     document_id: self.request.document_id,
                     path: destination.path,
@@ -208,19 +177,18 @@ impl Upload<Vec<u8>, VaultDocument> {
                     updated_date: time::OffsetDateTime::now_utc(),
                     user_id: self.request.user_id,
                     device_id: self.request.device_id,
-                    content_size: content.len(),
+                    content_size: content.size,
                 };
-                tx.insert_document_version(&document, &content).await?;
-                // Release the decoded buffer before waiting for durable commit.
-                drop(content);
+                tx.insert_document_version(&document, content.file).await?;
                 (document, destination.key)
             }
-            Action::Rename(destination, mut current) => {
+            Action::Rename(destination) => {
+                let mut current = current.expect("rename requires a checked parent");
                 current.path = destination.path;
                 current.version = vault_update_id;
                 (current, destination.key)
             }
-            Action::Delete(_) => {
+            Action::Delete => {
                 tx.delete_current_document(&self.request.document_id)
                     .await?;
                 return Ok(WriteOutcome::Commit {
@@ -245,7 +213,7 @@ impl Upload<Vec<u8>, VaultDocument> {
     }
 }
 
-async fn conflict<C>(tx: &mut VaultRead<'_>) -> Result<Precondition<C>, SyncServerError> {
+async fn conflict(tx: &mut VaultRead<'_>) -> Result<Precondition, SyncServerError> {
     Ok(Precondition::Reply(DocumentUpdateResponse::Conflict {
         head_event_id: tx.get_latest_event_id().await?,
     }))

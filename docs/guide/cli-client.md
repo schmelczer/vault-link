@@ -47,6 +47,20 @@ node local-client-cli/dist/cli.js \
 
 The CLI creates the folder if needed and syncs in both directions. Keep it running to receive updates. Press Ctrl+C to stop it. To check the connection, save a note here and open it on another connected device.
 
+## Running the server and CLI in 128 MB
+
+The default server allows one upload or download at a time across all vaults and uses up to two SQLite connections per vault. On Linux and macOS the CLI starts Node with `--max-old-space-size=16 --max-semi-space-size=1` automatically. On platforms without `process.execve`, pass those options to Node at startup.
+
+The file-size limits are separate. The CLI accepts 10 MiB by default and the server accepts 512 MiB. To sync a 1 GiB file, set `server.max_body_size_mb` to `1024` and run the CLI from `frontend/` with the following command.
+
+```sh
+node local-client-cli/dist/cli.js --config client.yaml --max-file-size-mb 1024
+```
+
+Both processes stream files and stage writes on disk. Allow several times the file size in free space for staging, SQLite history and the write-ahead log. Check proxy request sizes and timeouts. If any input to a three-way text merge exceeds 16 KiB, the client saves concurrent edits as separate files.
+
+The heap settings limit only part of the CLI's memory. To enforce a budget, run both processes in a shared Linux cgroup with swap disabled. The file-size test runs one server and one CLI with one vault, sets a 120,000,000-byte cgroup limit and checks the peak against 128,000,000 bytes. Many files or multiple clients can require more memory.
+
 ## Run with a YAML config
 
 Save `client.yaml` in the client service directory, outside the folder being synced. Restrict read access if it contains a token. Use a new or empty `files/` directory when joining an existing vault.
@@ -88,7 +102,7 @@ local-client-cli:
 
 ## Choose what to sync
 
-The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. An old JSON checkpoint requires a new local folder. Preserve any unsynced edits in the old folder. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MB file limit, or `--help` to see all options.
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. An old JSON checkpoint requires a new local folder. Preserve any unsynced edits in the old folder. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MiB file limit, or `--help` to see all options.
 
 ## Run the CLI with Docker
 

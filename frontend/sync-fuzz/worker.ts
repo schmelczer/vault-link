@@ -6,9 +6,9 @@ import { existsSync, readSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { SyncClient as Client } from "sync-client";
 import type { DocumentUpdateResponse } from "../../frontend/sync-client/src/services/types/DocumentUpdateResponse.ts";
-import type { PutDocument } from "../../frontend/sync-client/src/services/types/PutDocument.ts";
 import {
     errorOf,
+    type CapturedWrite,
     type Diagnostics,
     type Fault,
     type WorkerCommand,
@@ -176,10 +176,18 @@ const transport: typeof fetch = async (url, options = {}) => {
         "/vaults/test/"
     )[1];
     const label = "http " + options.method + " " + path;
-    const put: PutDocument | undefined =
-        options.method === "PUT" && typeof options.body === "string"
-            ? JSON.parse(options.body)
-            : undefined;
+    let put: CapturedWrite | undefined;
+    if (options.method === "PUT") {
+        const headers = new Headers(options.headers);
+        const metadata = headers.get("VaultLink-Metadata");
+        assert(metadata && options.body instanceof Uint8Array);
+        put = {
+            ...JSON.parse(Buffer.from(metadata, "base64").toString("utf8")),
+            ...(headers.has("VaultLink-SHA256") && {
+                content: Buffer.from(options.body).toString("base64")
+            })
+        };
+    }
     const observed = (phase: string) => {
         if (!put) {
             return phase + " " + label;

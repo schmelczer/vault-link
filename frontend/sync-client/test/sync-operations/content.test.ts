@@ -5,7 +5,10 @@ import {
     toHashedSnapshot,
     type HashedSnapshot
 } from "../../src/utils/content-utils";
-import { planContentWrite } from "../../src/sync-operations/content";
+import {
+    MERGE_LIMIT,
+    planContentWrite
+} from "../../src/sync-operations/content";
 import { reconcile } from "reconcile-text";
 
 const extensions = ["md"];
@@ -220,4 +223,34 @@ describe("content reconciliation without file timestamps", () => {
             }
         }
     });
+});
+
+it("preserves concurrent edits if any text merge input exceeds the budget", async () => {
+    const big = await createSnapshot("é".repeat(MERGE_LIMIT / 2) + "a");
+    const small = await createSnapshot("a");
+    const other = await createSnapshot("b");
+    const noFetch = async (): Promise<never> => {
+        throw Error("oversized inputs must not fetch history");
+    };
+
+    for (const [base, local, remote] of [
+        [big, small, other],
+        [noFetch, big, small],
+        [noFetch, small, big],
+        [async (): Promise<null> => null, small, other]
+    ] as const) {
+        const plan = await planContentWrite(
+            "a.md",
+            base,
+            local,
+            remote,
+            extensions
+        );
+        assert.equal(plan?.preserveLocal, true);
+        assert.equal(plan.expected?.hash, local.hash);
+    }
+
+    const clean = await planContentWrite("a.md", small, small, big, extensions);
+    assert.equal(clean?.replacement.hash, big.hash);
+    assert.equal(clean.mergeableText, false);
 });

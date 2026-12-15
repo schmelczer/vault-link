@@ -5,7 +5,7 @@ import type {
     LocalOperation,
     SyncState
 } from "../persistence/store";
-import { hash } from "../utils/content-utils";
+import { inspectFile } from "./streams";
 import type { FileSystemOperations } from "./filesystem-operations";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 
@@ -114,10 +114,8 @@ export async function recoverFileMoves(
             if (dest && doc?.localId !== undefined) {
                 published = dest.localId === doc.localId;
             } else if (dest && !(await fs.stat(op.from))) {
-                const file = await fs.read(op.path);
-                published =
-                    file !== undefined &&
-                    (await hash(file.content)) === op.expectedHash;
+                const source = await inspectFile(fs, op.path);
+                published = source?.hash === op.expectedHash;
             }
         }
 

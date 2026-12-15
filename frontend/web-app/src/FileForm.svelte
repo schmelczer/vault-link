@@ -2,7 +2,7 @@
     import { normalizePath } from "sync-client";
     import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
-    import { inFolder, isNote, withoutExtension } from "./files";
+    import { inFolder, isNote, withoutExtension, pathForTitle } from "./files";
     let {
         kind,
         initial,
@@ -11,14 +11,14 @@
         close,
         form
     }: {
-        kind: "new" | "delete";
+        kind: "new" | "delete" | "rename";
         initial: string;
         folder: string;
         save: (path: string) => Promise<void>;
         close: () => void;
         form: Submission;
     } = $props();
-    let path = $state(untrack(() => initial));
+    let path = $state(untrack(() => kind === "rename" ? withoutExtension(initial) : initial));
     let field = $state<HTMLInputElement>();
     onMount(() => {
         field?.focus();
@@ -33,7 +33,8 @@
             if (kind === "new" && !isNote(name)) {
                 name += ".md";
             }
-            await save(kind === "new" ? inFolder(folder, name) : name);
+            await save(kind === "new" ? inFolder(folder, name)
+                : kind === "rename" ? pathForTitle(initial, name) : name);
             close();
         });
     }
@@ -50,7 +51,7 @@
             vault.
         </p>
     {:else}<label
-            >Note name<input
+            >{kind === "rename" ? "File path" : "Note name"}<input
                 required
                 bind:this={field}
                 bind:value={path}
@@ -58,14 +59,14 @@
             /></label
         >
         <p class="hint">
-            {folder ? "Create in " + folder : "Use a slash to organize files in folders."}
+            {kind === "rename" ? "The file extension stays the same." : folder ? "Create in " + folder : "Use a slash to organize files in folders."}
         </p>{/if}
     {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         <div class="flex-space"></div>
         <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button
         ><button class="primary" disabled={form.busy}
-            >{kind === "new" ? "Create note" : "Delete file"}</button
+            >{kind === "new" ? "Create note" : kind === "rename" ? "Save" : "Delete file"}</button
         >
     </div>
 </form>

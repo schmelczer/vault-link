@@ -31,10 +31,7 @@ export class Workspace {
     );
     public starred = $derived(this.recent.filter((entry) => entry.starred));
     public recentFive = $derived(this.recent.slice(0, 5));
-    public currentFile = $derived.by(() => {
-        void this.content;
-        return this.current && this.db.entry(this.current.id);
-    });
+    public currentFile = $derived(this.current && this.file(this.current.id));
     private vault = $state.raw<Vault>();
     private structure = $state(0);
     private content = $state(0);
@@ -75,6 +72,11 @@ export class Workspace {
         );
     }
 
+    public file(id: string): Entry | undefined {
+        void this.content;
+        return this.vault?.entry(id);
+    }
+
     public async open(): Promise<void> {
         const db = await Vault.open();
         this.vault = db;
@@ -108,6 +110,19 @@ export class Workspace {
         };
         await this.restoreRoute();
         await this.sync.start(db);
+    }
+
+    public async moveFolder(from: string, to: string): Promise<void> {
+        await this.current?.flush();
+        const { folder, generation } = this;
+        await this.db.moveFolder(from, to);
+        if (
+            !this.current &&
+            generation === this.generation &&
+            (folder === from || folder.startsWith(from + "/"))
+        ) {
+            await this.openFolder(to + folder.slice(from.length), false);
+        }
     }
 
     public openFolder = async (path: string, push = true): Promise<void> =>

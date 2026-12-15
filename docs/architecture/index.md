@@ -27,7 +27,7 @@ Every device edits its own files. The Obsidian plugin and the CLI share a sync c
     </div>
 </figure>
 
-A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. For a new file or an edit, the client sends the full file as a base64 snapshot. A rename alone sends no file bytes. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
+A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. All clients send new and edited files as raw bytes. The CLI streams these bytes, and the server stores them in 64 KiB chunks. Renames and deletions send no file bytes. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
 
 Vault API routes sit under `/vaults/{vault}`. The client checks API compatibility and access with `GET /config`. It sends a bearer token on data requests and authenticates its WebSocket with a token and device ID. Use HTTPS across a network. The server can read the vault contents.
 
@@ -97,6 +97,6 @@ If another write has already changed the parent version, the server returns `Con
 | Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path.                 |
 | Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                        |
 
-By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. [Configure mergeable extensions](../config/server#common-settings)
+By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. If the local, remote or common version exceeds 16 KiB, the client preserves concurrent edits in separate files. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
 
 <style src="./diagrams.css"></style>

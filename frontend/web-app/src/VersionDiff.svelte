@@ -69,7 +69,7 @@
     }
     code { display: block; min-width: 100%; width: max-content; }
     code span { display: block; padding: 0 8px; }
-    .added { color: #185633; background: #e9f4e9; }
-    .removed { color: #842e23; background: #fbebe7; }
+    .added { color: light-dark(#185633, #b7e6ba); background: light-dark(#e9f4e9, #293b2d); }
+    .removed { color: light-dark(#842e23, #ffb29e); background: light-dark(#fbebe7, #482e2b); }
     .range { color: var(--dim); background: var(--panel); }
 </style>

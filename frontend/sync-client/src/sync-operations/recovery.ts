@@ -1,3 +1,4 @@
+import type { FileStreams } from "../file-operations/streams";
 import type {
     ContentBase,
     DocumentId,
@@ -10,7 +11,8 @@ import { hash } from "../utils/content-utils";
 type HistoryReader = Pick<
     SyncService,
     "firstContentAfter" | "getDocumentVersionContent"
->;
+> &
+    Partial<Pick<SyncService, "streamDocument">>;
 
 // Establish which base the local bytes actually descend from *before* deciding
 // whether a remote deletion wins or a local edit needs a new identity.
@@ -19,7 +21,8 @@ export async function recoverUploads(
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     stateTag: string,
     service: HistoryReader,
-    excluded: ReadonlyMap<DocumentId, unknown>
+    excluded: ReadonlyMap<DocumentId, unknown>,
+    streams?: FileStreams
 ): Promise<void> {
     for (const [id, receipt] of Object.entries(state.inFlight ?? {})) {
         if (excluded.has(id) || receipt.kind !== "upload") {
@@ -39,7 +42,8 @@ export async function recoverUploads(
                 id,
                 parent,
                 remote,
-                stateTag
+                stateTag,
+                streams
             );
             const missingCreate = !remote && receipt.parentVersion === null;
             if (!candidate && missingCreate) {
@@ -74,7 +78,8 @@ async function firstWrite(
     documentId: DocumentId,
     parent: number,
     remote: RemoteDocMeta | undefined,
-    stateTag: string
+    stateTag: string,
+    streams?: FileStreams
 ): Promise<ContentBase | undefined> {
     // A rename leaves the content version unchanged. An adjacent content
     // version is necessarily the first change after the parent.
@@ -88,6 +93,19 @@ async function firstWrite(
             : await service.firstContentAfter(documentId, parent, stateTag);
     if (version === null) {
         return undefined;
+    }
+
+    if (streams && service.streamDocument) {
+        const download = service.streamDocument.bind(service);
+        return {
+            version,
+            hash: await streams.digest(async (consume) =>
+                download(
+                    { documentId, vaultUpdateId: version, stateTag },
+                    consume
+                )
+            )
+        };
     }
 
     const bytes = await service.getDocumentVersionContent({

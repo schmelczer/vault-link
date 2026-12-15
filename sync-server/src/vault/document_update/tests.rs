@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use axum::body::Body;
 
 use super::*;
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
 struct Push {
     document_id: DocumentId,
     body: PutDocument,
+    content: Option<Vec<u8>>,
     user_id: UserId,
     device_id: DeviceId,
 }
@@ -23,8 +24,10 @@ impl Push {
         checkpoint: &str,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         self.body.base_state_tag = checkpoint.to_owned();
+        let upload = vault.upload(self).await?;
         vault
-            .send_document(self.document_id, self.user_id, self.device_id, self.body)
+            .writer()
+            .apply_document_update(vault.vault.clone(), upload)
             .await
     }
 
@@ -85,23 +88,34 @@ impl TestVault {
         DocumentWriter {
             database: &self.database,
             shutdown: &self.shutdown,
-            max_body_bytes: self.max_body_bytes,
             hubs: &self.hubs,
         }
     }
 
-    async fn send_document(
-        &self,
-        document_id: DocumentId,
-        user_id: UserId,
-        device_id: String,
-        push: PutDocument,
-    ) -> Result<DocumentUpdateResponse, SyncServerError> {
+    async fn upload(&self, push: Push) -> Result<Upload, SyncServerError> {
         let permit = self.upload_slots.clone().acquire_owned().await.unwrap();
-        let upload = Upload::parse(push, document_id, user_id, device_id, permit)?;
-        self.writer()
-            .apply_document_update(self.vault.clone(), upload)
-            .await
+        let content = if let Some(bytes) = push.content {
+            let expected = Sha256::digest(&bytes).into();
+            Some(
+                StagedContent::receive(
+                    self.directory.path(),
+                    Body::from(bytes),
+                    self.max_body_bytes,
+                    expected,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        Upload::new(
+            push.body,
+            content,
+            push.document_id,
+            push.user_id,
+            push.device_id,
+            permit,
+        )
     }
 
     async fn send_at_head(&self, push: Push) -> DocumentUpdateResponse {
@@ -150,7 +164,7 @@ fn push(
     document_id: DocumentId,
     parent_version_id: Option<VaultUpdateId>,
     path: Option<&str>,
-    content: Option<String>,
+    content: Option<Vec<u8>>,
 ) -> Push {
     Push {
         document_id,
@@ -161,8 +175,8 @@ fn push(
             base_state_tag: crate::storage::EMPTY_STATE_TAG.into(),
             parent_version_id,
             path: path.map(str::to_owned),
-            content,
         },
+        content,
     }
 }
 
@@ -172,7 +186,12 @@ fn snapshot(
     path: &str,
     text: &str,
 ) -> Push {
-    push(document_id, parent, Some(path), Some(STANDARD.encode(text)))
+    push(
+        document_id,
+        parent,
+        Some(path),
+        Some(text.as_bytes().to_vec()),
+    )
 }
 fn rename(document_id: DocumentId, parent: VaultUpdateId, path: &str) -> Push {
     push(document_id, Some(parent), Some(path), None)
@@ -205,7 +224,7 @@ async fn oversized_snapshot_does_not_consume_a_version_or_request_id() {
     let request_id = edit.body.request_id;
     assert!(matches!(
         edit.send_at_head(&vault).await,
-        Err(e) if e.kind == ErrorKind::ClientError
+        Err(e) if e.kind == ErrorKind::PayloadTooLarge
     ));
     let mut retry = snapshot(document, Some(base.version), "a.md", "1234");
     retry.body.request_id = request_id;
@@ -215,49 +234,17 @@ async fn oversized_snapshot_does_not_consume_a_version_or_request_id() {
 }
 
 #[tokio::test]
-async fn json_snapshot_preserves_bytes_and_rejects_invalid_base64_without_a_version() {
+async fn binary_snapshot_preserves_bytes() {
     let vault = TestVault::new().await;
     let document = uuid::Uuid::new_v4();
     let content = [0, 255, 13, 10, 42];
-    let request: PutDocument = serde_json::from_value(serde_json::json!({
-        "requestId": uuid::Uuid::new_v4(),
-        "baseStateTag": "0:empty",
-        "parentVersionId": null,
-        "path": "bin.dat",
-        "content": STANDARD.encode(content),
-    }))
-    .unwrap();
-    let (base, _) = accepted(
-        vault
-            .send_document(document, UserId::from("user"), "device".to_owned(), request)
-            .await
-            .unwrap(),
-    );
+    let create = push(document, None, Some("bin.dat"), Some(content.to_vec()));
+    accepted(vault.send_at_head(create).await);
     assert_eq!(vault.latest_content(document).await, content);
-    assert_eq!(base.path, "bin.dat");
-
-    let invalid: PutDocument = serde_json::from_value(serde_json::json!({
-        "requestId": uuid::Uuid::new_v4(),
-        "baseStateTag": vault.snapshot().await.state_tag,
-        "parentVersionId": base.version,
-        "path": "bin.dat",
-        "content": "not base64!",
-    }))
-    .unwrap();
-    assert!(matches!(
-        vault
-            .send_document(document, UserId::from("user"), "device".to_owned(), invalid,)
-            .await,
-        Err(e) if e.kind == ErrorKind::ClientError
-    ));
-    assert_eq!(
-        vault.current_doc(document).await.unwrap().version,
-        base.version
-    );
 }
 
 #[tokio::test]
-async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_or_write() {
+async fn staged_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_or_write() {
     use futures_util::FutureExt as _;
 
     let vault = TestVault::new().await;
@@ -270,21 +257,8 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
             .await
             .unwrap();
         let document_id = DocumentId::new_v4();
-        let permit = slots.clone().acquire_owned().await.unwrap();
         let push = snapshot(document_id, None, "queued.md", "buffered");
-        let upload =
-            Upload::parse(push.body, document_id, push.user_id, push.device_id, permit).unwrap();
-        let mut tx = vault
-            .database
-            .create_readonly_transaction(&vault.vault)
-            .await
-            .unwrap();
-        let Precondition::Ready(checked) = upload.check_preconditions(tx.queries()).await.unwrap()
-        else {
-            panic!("fresh document should be ready to create");
-        };
-        let prepared = checked.prepare(64).await.unwrap();
-        drop(tx);
+        let prepared = vault.upload(push).await.unwrap();
         let mut pending = Box::pin(vault.writer().commit(vault.vault.clone(), prepared));
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
@@ -303,7 +277,7 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
 }
 
 #[tokio::test]
-async fn receipts_conflicts_and_decoding_do_not_wait_for_the_writer() {
+async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
     let vault = TestVault::new().await;
     let document = uuid::Uuid::new_v4();
     let create = snapshot(document, None, "base.md", "base");
@@ -329,14 +303,14 @@ async fn receipts_conflicts_and_decoding_do_not_wait_for_the_writer() {
             DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == base.version
         ));
         let mut invalid = snapshot(document, Some(base.version), "base.md", "");
-        invalid.body.content = Some("invalid base64".to_owned());
+        invalid.body.path = None;
         assert!(matches!(
             invalid.send_at_head(&vault).await,
             Err(e) if e.kind == ErrorKind::ClientError
         ));
     })
     .await
-    .expect("read checks and decoding should complete with another writer active");
+    .expect("read checks and validation should complete with another writer active");
     drop(writer);
 }
 
@@ -626,7 +600,7 @@ async fn path_collisions_return_conflict_and_invalid_shapes_return_client_error(
     // Invalid operation shapes return ClientError.
     for bad in [
         push(doc_b, None, None, None),
-        push(doc_a, Some(a.version), None, Some(String::new())),
+        push(doc_a, Some(a.version), None, Some(Vec::new())),
         push(doc_b, None, Some("ok.md"), None),
         snapshot(doc_b, None, "../escape.md", "bad"),
     ] {
@@ -643,21 +617,9 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     let doc = uuid::Uuid::new_v4();
     let create = snapshot(doc, None, "a.md", "original");
     let request_id = create.body.request_id;
-    let permit = vault.upload_slots.clone().acquire_owned().await.unwrap();
     let mut retry = snapshot(doc, None, "a.md", "different");
     retry.body.request_id = request_id;
-    let upload = Upload::parse(retry.body, doc, retry.user_id, retry.device_id, permit).unwrap();
-    let mut tx = vault
-        .database
-        .create_readonly_transaction(&vault.vault)
-        .await
-        .unwrap();
-    let Precondition::Ready(checked) = upload.check_preconditions(tx.queries()).await.unwrap()
-    else {
-        panic!("fresh document should be ready to create");
-    };
-    let prepared = checked.prepare(64).await.unwrap();
-    drop(tx);
+    let prepared = vault.upload(retry).await.unwrap();
     let (base, _) = accepted(vault.send_at_head(create).await);
     assert!(matches!(
         vault

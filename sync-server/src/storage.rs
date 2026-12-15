@@ -16,8 +16,6 @@ use tokio::sync::{OnceCell, OwnedMutexGuard};
 mod mutations;
 mod queries;
 
-pub use mutations::document_byte_limit;
-
 #[cfg(test)]
 mod tests;
 
@@ -183,6 +181,10 @@ impl Database {
             .join(format!("{}.sqlite", hex::encode(digest)))
     }
 
+    pub fn staging_directory(&self) -> &Path {
+        &self.config.databases_directory_path
+    }
+
     async fn open_database(&self, file_name: &Path) -> Result<Pool<Sqlite>> {
         let connection_options = SqliteConnectOptions::new()
             .filename(file_name)
@@ -193,6 +195,7 @@ impl Database {
             .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
             .synchronous(sqlx::sqlite::SqliteSynchronous::Full)
             .pragma("fullfsync", "ON")
+            .pragma("cache_size", "-1024")
             .foreign_keys(true);
 
         let pool = SqlitePoolOptions::new()

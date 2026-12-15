@@ -17,9 +17,6 @@ pub struct PutDocument {
     pub base_state_tag: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub path: Option<String>,
-    // The full file encoded as base64. Omit for a rename or deletion.
-    #[cfg_attr(test, ts(optional))]
-    pub content: Option<String>,
 }
 
 /// Response to a unified document create / edit / rename / delete request.

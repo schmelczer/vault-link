@@ -126,3 +126,14 @@ export function mimeFor(path: string): string {
         ? types[extension]
         : "application/octet-stream";
 }
+
+export function downloadFile(path: string, blob: Blob): void {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = basename(path);
+    a.click();
+    setTimeout(() => {
+        URL.revokeObjectURL(url);
+    }, 30000);
+}

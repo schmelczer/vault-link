@@ -14,6 +14,7 @@ use tracing::debug;
 
 use crate::{
     app_state::AppState,
+    consts::CHUNK_SIZE,
     errors::{ErrorKind, SyncServerError},
     server::{auth::VaultContext, extractors::DocumentVersionParam},
 };
@@ -46,7 +47,7 @@ pub async fn fetch_document_version_content(
     let deadline = Instant::now() + state.config.response_timeout;
 
     let permit = state
-        .download_slots
+        .transfer_slots
         .clone()
         .acquire_owned()
         .await
@@ -68,34 +69,47 @@ pub async fn fetch_document_version_content(
             "Checkpoint does not cover this version. Refresh the vault snapshot."
         )));
     }
-    let content = tx
+    let content_len = tx
         .queries()
-        .get_document_content(&document_id, vault_update_id)
+        .content_size(&document_id, vault_update_id)
         .await?
         .ok_or_else(|| {
             ErrorKind::NotFound.error(anyhow!(
                 "Document `{document_id}` does not have version `{vault_update_id}`",
             ))
         })?;
-    drop(tx);
 
-    let content_len = content.len();
-    let chunks = stream::unfold(
-        (Bytes::from(content), permit),
-        move |(mut bytes, permit)| async move {
-            if bytes.is_empty() {
-                return None;
+    let content_len = usize::try_from(content_len).map_err(anyhow::Error::from)?;
+    let chunks = stream::try_unfold(
+        (tx, permit, 0_i64, content_len),
+        move |(mut tx, permit, index, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
             }
-            let chunk = if Instant::now() >= deadline {
-                bytes.clear();
-                Err(io::Error::new(
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Download response timed out",
-                ))
-            } else {
-                Ok(bytes.split_to(bytes.len().min(64 * 1024)))
-            };
-            Some((chunk, (bytes, permit)))
+                ));
+            }
+            let chunk = tokio::time::timeout_at(
+                deadline,
+                tx.queries().content_chunk(vault_update_id, index),
+            )
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+            let len = remaining.min(CHUNK_SIZE);
+            if chunk.len() != len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Incomplete stored version",
+                ));
+            }
+            Ok(Some((
+                Bytes::from(chunk),
+                (tx, permit, index + 1, remaining - len),
+            )))
         },
     );
     let body = Body::from_stream(chunks);

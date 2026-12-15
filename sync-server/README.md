@@ -11,21 +11,18 @@ extractor runs first on protected HTTP routes. It and the WebSocket handshake
 use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
-On a document PUT, the extractor acquires an upload permit before reading the
-body. A blocking worker parses the request and computes its receipt fingerprint.
-`DocumentWriter::apply_document_update` checks the request against a read
-snapshot and decodes content outside the write lock. The permit stays with the
-buffers through cancellation and while waiting for the writer. The write
-transaction rechecks preconditions and updates the document and its receipt
-atomically. A tracked task commits the transaction and publishes the vault head
-after success.
+The document PUT extractor acquires a permit before reading the body. It
+stages binary uploads in anonymous files on the database volume, checking
+size and SHA-256 as the body arrives. The writer rechecks
+preconditions and commits the version, chunks, event and receipt in a single
+transaction. The server publishes the vault head only after commit.
 
 `src/storage.rs` manages per-vault SQLite pools. Reads and writes live in
 `src/storage/queries.rs` and `src/storage/mutations.rs`. SQLx initializes new
 vaults from `src/storage/migrations/` and verifies the checksum on reopen.
 `src/vault/document.rs` defines shared document metadata and snapshots.
 `src/vault/document_update.rs` hashes the document ID, parent version, path
-and content to recognize retries. The identifier and portable-path
+and verified file digest to recognize retries. The identifier and portable-path
 rules live in `src/vault/ids.rs` and `src/vault/portable_path.rs`.
 
 HTTP payloads and WebSocket messages live in `src/protocol/`.
@@ -62,25 +59,24 @@ Apple M5 (Docker 29.2.1, one CPU quota). Peak memory includes recovery.
 
 | Clients | Binary file | SQLite connections per vault |      Runs | Mixed requests/s | Highest operation p95 | Peak memory |
 | ------: | ----------: | ---------------------------: | --------: | ---------------: | --------------------: | ----------: |
-|       8 |      64 KiB |                 12 (default) |  3 × 30 s |      1,551–1,574 |               42.7 ms |    30.15 MB |
-|       8 |      64 KiB |                 12 (default) | 1 × 180 s |            1,280 |               43.6 ms |    30.15 MB |
+|       8 |      64 KiB |                           12 |  3 × 30 s |      1,551–1,574 |               42.7 ms |    30.15 MB |
+|       8 |      64 KiB |                           12 | 1 × 180 s |            1,280 |               43.6 ms |    30.15 MB |
 |      12 |     256 KiB |                            2 |  3 × 30 s |      1,036–1,195 |               46.6 ms |    30.35 MB |
 
 All seven runs in the table passed the performance and recovery checks with zero OOM events.
 The 180-second run committed 1.48 GB of document versions and recovered all
 78,123 acknowledged mutations. Its slowest request took 1.39 s.
 
-With the default SQLite pool, the kernel OOM-killed the server in both trials
+With the former 12-connection SQLite pool, the kernel OOM-killed the server in both trials
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
 ## API v6
 
-Finish pending writes before upgrading clients and the server together.
-API v6 uses a base64 string for file content and a new request fingerprint.
-Receipts from earlier versions cannot be replayed. The database schema
-and stored file history are unchanged. Every content download requires a
-checkpoint, including previews, restores, and merge bases.
+Upgrade clients and server together. Start with a fresh database directory.
+Earlier SQLite databases are incompatible and there is no history migration.
+Keep a backup of existing data. Every content download requires a checkpoint,
+including previews, restores and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
@@ -119,25 +115,31 @@ HTTP 409. Use the same checkpoint to download the candidate bytes.
 ### Unified document updates
 
 `PUT /documents/:document_id` handles create, edit, edit+rename, rename-only,
-and delete in one atomic transaction:
+and delete in one atomic transaction. Use `Content-Type: application/octet-stream`
+for every PUT. Set `VaultLink-Metadata` to standard base64 of the following
+UTF-8 JSON object, with a maximum encoded header size of 16 KiB.
 
 ```json
 {
   "requestId": "2e3ac3fe-a8d2-49ef-bdba-30ab5b7336f1",
   "parentVersionId": null,
   "baseStateTag": "0:empty",
-  "path": "notes/hello.md",
-  "content": "aGVsbG8="
+  "path": "notes/hello.md"
 }
 ```
 
-- **Create**: `parentVersionId: null`, `path: "..."`, `content: "<base64>"`.
-- **Edit (optionally with rename)**: `parentVersionId: v`, `path: "..."`, `content: "<base64>"`.
-- **Rename-only**: `parentVersionId: v`, `path: "..."`, omit `content` (bumps `version` while keeping `contentVersion` unchanged so peers do not re-download bytes).
-- **Delete**: `parentVersionId: v`, `path: null`, omit `content`.
+| Operation                    | `parentVersionId` | `path`      | Body       | `VaultLink-SHA256` |
+| ---------------------------- | ----------------- | ----------- | ---------- | ------------------ |
+| Create                       | `null`            | New path    | File bytes | Hex digest         |
+| Edit, optionally with rename | Current version   | Target path | File bytes | Hex digest         |
+| Rename                       | Current version   | New path    | Empty      | Omitted            |
+| Delete                       | Current version   | `null`      | Empty      | Omitted            |
 
-For an empty file, send `"content": ""`. Every PUT requires both `path` and
-`parentVersionId`, even when their values are null. Omitting either returns HTTP 422.
+Include the digest even for an empty file. Failed or incomplete transfers
+publish no version. A rename advances `version` and keeps `contentVersion`
+and `contentSize` unchanged. Both `path` and `parentVersionId` are required,
+even when null. Omitting either returns HTTP 422.
+
 Send the `stateTag` from the snapshot or acknowledgement used to prepare the operation
 as `baseStateTag`. The server checks that this checkpoint belongs to its history
 and covers the parent version. Unrelated commits after the checkpoint can proceed
@@ -198,9 +200,10 @@ decomposed characters.
 
 Databases use `vaults/<sha256-of-normalized-vault-name>.sqlite` underneath
 `database.databases_directory_path`. SQLite uses WAL, `synchronous=FULL`,
-`fullfsync`, and foreign keys. `documents` stores `content` as its final column so
-metadata and snapshot queries never traverse blob overflow pages; live state is
-indexed in `current_documents`.
+`fullfsync`, and foreign keys. Versions store their byte length in
+`documents` and up to 64 KiB per row in `document_chunks`. Downloads read one
+chunk at a time.
+The live state is indexed in `current_documents`.
 
 Only one server can use a database directory. At startup the server acquires
 an exclusive OS lock on `vaults/.server.lock` for the lifetime of the process.
@@ -210,17 +213,13 @@ Leave the lock file in place and use a filesystem that supports file locking.
 Stop the server before backing up or restoring database files (or use SQLite's
 online backup API for a single vault).
 
-## Upload limits
+## Transfer limits
 
-`server.max_body_size_mb` (default `512`) bounds both the encoded HTTP request body
-and the decoded snapshot size. Base64 adds about a third to the file size,
-so a 512 MiB limit permits files just under 384 MiB after accounting for the
-JSON envelope. SQLite's 1,000,000,000-byte row limit also
-bounds the document, including attribution and record overhead.
-Across all vaults, `server.max_concurrent_uploads` (default `4`) limits the number
-of document PUTs that may buffer a body, decode content, or wait to write it.
-The same setting sizes a separate pool of permits for in-memory content downloads.
-Adjust it to the memory available for the largest documents your server accepts.
+`server.max_body_size_mb` (default `512`) bounds raw uploads in MiB.
+`server.max_concurrent_transfers` (default `1`) limits the total number
+of simultaneous uploads and downloads across all vaults. Each vault uses up
+to two SQLite connections by default. Allow disk space for staging, SQLite
+history and its write-ahead log.
 
 ## Configuration and logging
 
@@ -240,13 +239,13 @@ trailing whitespace so they can be sent in HTTP headers.
 ```yaml
 database:
   databases_directory_path: databases
-  max_connections_per_vault: 12
+  max_connections_per_vault: 2
 server:
   cursor_timeout: 1m
   host: 127.0.0.1
   port: 3000
   max_body_size_mb: 512
-  max_concurrent_uploads: 4
+  max_concurrent_transfers: 1
   max_clients_per_vault: 256
   response_timeout: 30m
   websocket_send_timeout: 10s

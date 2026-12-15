@@ -1,17 +1,8 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use super::{VaultHead, WriteTransaction};
-use crate::{vault::document::VaultDocument, vault::ids::DocumentId};
-
-// SQLite caps the whole encoded row. The fixed allowance covers UUID, timestamp,
-// integer fields and record headers; the two variable-width metadata fields are charged separately.
-pub fn document_byte_limit(configured: usize, user: &str, device: &str) -> anyhow::Result<usize> {
-    let available = (1_000_000_000usize - 128)
-        .checked_sub(user.len())
-        .and_then(|size| size.checked_sub(device.len()))
-        .ok_or_else(|| anyhow!("Document metadata exceeds SQLite's row limit"))?;
-    Ok(configured.min(available))
-}
+use crate::{consts::CHUNK_SIZE, vault::document::VaultDocument, vault::ids::DocumentId};
 
 impl WriteTransaction {
     pub async fn allocate_event(
@@ -36,21 +27,36 @@ impl WriteTransaction {
     pub async fn insert_document_version(
         &mut self,
         document: &VaultDocument,
-        content: &[u8],
+        mut source: impl AsyncRead + Unpin,
     ) -> Result<()> {
+        let version = document.content_version;
+        let size = i64::try_from(document.content_size)?;
         sqlx::query(
-            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content)
+            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size)
              VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(document.content_version)
+        .bind(version)
         .bind(document.document_id.hyphenated())
         .bind(document.updated_date)
         .bind(&document.user_id)
         .bind(&document.device_id)
-        .bind(content)
+        .bind(size)
         .execute(&mut *self.tx)
         .await?;
 
+        let mut buffer = vec![0; CHUNK_SIZE];
+        for (index, offset) in (0..document.content_size).step_by(CHUNK_SIZE).enumerate() {
+            let len = (document.content_size - offset).min(CHUNK_SIZE);
+            source.read_exact(&mut buffer[..len]).await?;
+            sqlx::query(
+                "INSERT INTO document_chunks(version, chunk_index, bytes) VALUES (?, ?, ?)",
+            )
+            .bind(version)
+            .bind(i64::try_from(index)?)
+            .bind(&buffer[..len])
+            .execute(&mut *self.tx)
+            .await?;
+        }
         Ok(())
     }
 

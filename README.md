@@ -83,17 +83,26 @@ Replay client and server failures, check user edits against an independent model
 
 #### Measure CLI and server memory under load
 
-On macOS or Linux with Python 3, build the production CLI and release server from the same checkout, then run the suite.
+The file-size test runs one release server and one CLI at a time. It checks SHA-256 digests and paths after a server restart, then repeats the check with a saved CLI checkpoint. The default cases cover empty files, 4 KiB, 16 MiB and 256 MiB plus one byte. `--conflicts` also tests divergent large text, two small edits with a large common ancestor, and a dense 16 KiB merge followed by a 96 MiB download in the same process.
+
+For the CI check, use Python 3 and a Docker daemon with Linux cgroup v2. This runs both processes in **one** cgroup with swap disabled and a 120,000,000-byte limit. The test checks the kernel high-water mark against 128,000,000 bytes, leaving room for accounting overshoot. Any OOM event, missing counter, sync failure, timeout or content mismatch fails the run. The 1 GiB case needs several GiB of free disk for staging, the database, WAL and copies.
 
 ```sh
-(cd frontend && npm ci && npm run build -w vaultlink-web && npm run build -w local-client-cli)
-(cd sync-server && cargo build --locked --release)
-scripts/load-test.py
+(cd frontend && npm ci && npm run build -w sync-client -w local-client-cli)
+docker build -f sync-server/Dockerfile -t vaultlink-memory-server .
+scripts/load-test.py --cgroup vaultlink-memory-server --conflicts --timeout 600 \
+  1x0 1x4096 1x16777216 1x268435457 1x1073741824
 ```
 
-The defaults compare one 4 KiB file, one 16 MiB file, and 512 files of 4 KiB each. Each case uploads to a temporary server, downloads into an empty folder with a fresh CLI, and checks every filename and SHA-256 digest. To choose other loads, pass the file count and bytes per file, e.g. `scripts/load-test.py 1x33554432 2000x4096 --timeout 900`.
+For a native macOS or Linux check, build the CLI as above, then run the following commands. This samples combined RSS about every 20 ms and fails above the same 128 MB budget. Sampling can miss short peaks.
 
-The script samples both processes together about every 20 ms and reports their highest combined resident set size (RSS). It exits nonzero if any sample exceeds 200 MB (200,000,000 bytes) or a sync fails verification or times out. Peaks between samples can be higher.
+```sh
+(cd frontend && npm run build -w vaultlink-web)
+(cd sync-server && cargo build --locked --release)
+scripts/load-test.py --conflicts
+```
+
+Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness raises both file limits to fit the case and keeps the [default memory settings](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). File counts and concurrent clients can still increase memory usage.
 
 #### Run E2E tests
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { constants, readFileSync, rmSync, type BigIntStats } from "node:fs";
+import { constants, rmSync, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -12,6 +12,7 @@ import {
     type TextWithCursors
 } from "sync-client";
 import {
+    hashFile,
     moveFile,
     finishMove,
     readDirectoryAfterRecovery,
@@ -37,8 +38,8 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     public readonly verifyRoot: () => void;
 
     public constructor(
-        private readonly root: string,
-        private readonly probes: NativeFileProbes = {}
+        protected readonly root: string,
+        protected readonly probes: NativeFileProbes = {}
     ) {
         this.verifyRoot = pinPath(root, true);
     }
@@ -180,8 +181,15 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         updater: (current: TextWithCursors) => TextWithCursors
     ): Promise<string> {
         const file = await this.resolve(relative);
-        const expected = readFileSync(file.absolute);
-        const text = expected.toString("utf8");
+        const snapshot = await this.read(relative);
+        if (!snapshot) {
+            throw new LocalChangesDuringReconciliation(relative);
+        }
+
+        const expected = snapshot.content;
+        const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+            expected
+        );
         this.probes.checkpoint?.(`native:text-read:${relative}`);
         const result = updater({ text, cursors: [] });
         if (text !== result.text) {
@@ -193,7 +201,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
 
     public async deleteFile(
         relative: string,
-        expected?: Uint8Array
+        expected?: Uint8Array | string
     ): Promise<void> {
         const { absolute } = await this.resolve(relative);
         const before = entryAtSync(absolute);
@@ -206,7 +214,11 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         }
 
         this.probes.checkpoint?.(`native:before-unlink:${relative}`);
-        if (expected !== undefined) {
+        if (typeof expected === "string") {
+            if (hashFile(absolute) !== expected) {
+                throw new LocalChangesDuringReconciliation(relative);
+            }
+        } else if (expected !== undefined) {
             const live = await this.read(relative);
             if (!live) {
                 return;
@@ -270,7 +282,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         finishMove(parent, ticket);
     }
 
-    private async resolve(relative: string): Promise<VaultPath> {
+    protected async resolve(relative: string): Promise<VaultPath> {
         const parts = validatedParts(relative);
         this.verifyRoot();
         let current = this.root;

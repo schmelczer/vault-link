@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { LocalChangesDuringReconciliation } from "sync-client";
@@ -73,28 +73,16 @@ export async function replaceFile(
     probes: NativeFileProbes,
     condition?: WriteCondition
 ): Promise<void> {
-    const { absolute, relative } = file;
-    const before = entryAtSync(absolute);
-    if (condition && Boolean(before) !== (condition.expected !== undefined)) {
-        throw new LocalChangesDuringReconciliation(relative);
-    }
-
-    if (before) {
-        assert(isIndependentFile(before), `Unsupported file: ${relative}`);
-        fs.closeSync(
-            fs.openSync(
-                absolute,
-                fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW
-            )
-        );
-    }
-
-    const parent = path.dirname(absolute);
+    const before = checkDestination(
+        file,
+        condition ? condition.expected !== undefined : undefined
+    );
+    const parent = path.dirname(file.absolute);
     const staged = temporary(parent, "write", randomUUID());
     const fd = fs.openSync(staged, "wx", 0o600);
     try {
         try {
-            probes.checkpoint?.(`native:staging:${relative}`);
+            probes.checkpoint?.(`native:staging:${file.relative}`);
             (probes.write ?? fs.writeFileSync)(fd, content);
             if (before) {
                 fs.fchmodSync(fd, Number(before.mode & 0o777n));
@@ -105,26 +93,41 @@ export async function replaceFile(
             fs.closeSync(fd);
         }
 
-        if (before) {
-            if (
-                !sameVersion(before, entryAtSync(absolute)) ||
-                (condition?.expected !== undefined &&
-                    !fs.readFileSync(absolute).equals(condition.expected))
-            ) {
-                throw new LocalChangesDuringReconciliation(relative);
-            }
-
-            fs.renameSync(staged, absolute);
-        } else if (!(await copyIfVacant(staged, absolute))) {
-            throw new LocalChangesDuringReconciliation(relative);
-        }
-
-        flush(parent, true);
-        probes.checkpoint?.(`native:published:${relative}`);
+        const expected =
+            condition?.expected === undefined
+                ? undefined
+                : createHash("sha256").update(condition.expected).digest("hex");
+        await publish(file, staged, before, expected);
+        probes.checkpoint?.(`native:published:${file.relative}`);
     } finally {
         fs.rmSync(staged, { force: true });
         flush(parent, true);
     }
+}
+
+export async function publishDownload(
+    file: VaultPath,
+    staged: string,
+    fd: number,
+    hash: string,
+    expected: string | undefined
+): Promise<void> {
+    const before = checkDestination(file, expected !== undefined);
+    const original = fs.fstatSync(fd, { bigint: true });
+    if (
+        !isIndependentFile(original) ||
+        !sameVersion(original, entryAtSync(staged)) ||
+        hashFile(staged) !== hash
+    ) {
+        throw new LocalChangesDuringReconciliation(file.relative);
+    }
+
+    if (before) {
+        fs.fchmodSync(fd, Number(before.mode & 0o777n));
+    }
+
+    fs.fsyncSync(fd);
+    await publish(file, staged, before, expected);
 }
 
 export async function moveFile(
@@ -193,6 +196,74 @@ export function finishMove(parent: string, ticket: string): void {
     flush(parent, true);
 }
 
+export function hashFile(absolute: string): string {
+    const fd = fs.openSync(
+        absolute,
+        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
+    );
+    try {
+        assert(isIndependentFile(fs.fstatSync(fd, { bigint: true })));
+        const hash = createHash("sha256");
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        for (;;) {
+            const size = fs.readSync(fd, buffer);
+            if (!size) {
+                return hash.digest("hex");
+            }
+
+            hash.update(buffer.subarray(0, size));
+        }
+    } finally {
+        fs.closeSync(fd);
+    }
+}
+
+function checkDestination(
+    file: VaultPath,
+    exists: boolean | undefined
+): fs.BigIntStats | undefined {
+    const { absolute, relative } = file;
+    const before = entryAtSync(absolute);
+    if (exists !== undefined && Boolean(before) !== exists) {
+        throw new LocalChangesDuringReconciliation(relative);
+    }
+
+    if (before) {
+        assert(isIndependentFile(before), `Unsupported file: ${relative}`);
+        fs.closeSync(
+            fs.openSync(
+                absolute,
+                fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW
+            )
+        );
+    }
+
+    return before;
+}
+
+async function publish(
+    file: VaultPath,
+    staged: string,
+    before: fs.BigIntStats | undefined,
+    expected: string | undefined
+): Promise<void> {
+    const { absolute, relative } = file;
+    if (before) {
+        if (
+            (expected !== undefined && hashFile(absolute) !== expected) ||
+            !sameVersion(before, entryAtSync(absolute))
+        ) {
+            throw new LocalChangesDuringReconciliation(relative);
+        }
+
+        fs.renameSync(staged, absolute);
+    } else if (!(await copyIfVacant(staged, absolute))) {
+        throw new LocalChangesDuringReconciliation(relative);
+    }
+
+    flush(path.dirname(absolute), true);
+}
+
 function temporary(parent: string, kind: string, id: string): string {
     return path.join(parent, `.vaultlink-${kind}-${id}.tmp`);
 }
@@ -222,7 +293,16 @@ async function copyIfVacant(
     }
 
     try {
-        await fs.promises.writeFile(output, input.createReadStream());
+        const buffer = Buffer.allocUnsafe(64 * 1024);
+        for (;;) {
+            const { bytesRead } = await input.read(buffer);
+            if (!bytesRead) {
+                break;
+            }
+
+            await output.writeFile(buffer.subarray(0, bytesRead));
+        }
+
         await output.chmod(Number(source.mode & 0o777n));
         await output.sync();
         return await output.stat({ bigint: true });
@@ -257,7 +337,7 @@ async function restoreMove(
         copy = await copyIfVacant(receipt, target);
     } else if (
         !isIndependentFile(copy) ||
-        !fs.readFileSync(receipt).equals(fs.readFileSync(target))
+        hashFile(receipt) !== hashFile(target)
     ) {
         throw Error(
             `Recovery conflict: ${target} is occupied. Move it aside to recover ${receipt}.`

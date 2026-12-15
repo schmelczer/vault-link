@@ -1,30 +1,57 @@
-use anyhow::ensure;
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use std::path::Path;
 
-pub(super) fn decode_snapshot(encoded: String, limit: usize) -> anyhow::Result<Vec<u8>> {
-    // For standard padded base64, a valid input of this length decodes
-    // to at most two bytes more than the limit. Check the exact result too.
-    ensure!(
-        encoded.len() <= base64::encoded_len(limit, true).unwrap_or(usize::MAX),
-        "Snapshot exceeds decoded byte limit"
-    );
-    let decoded = STANDARD.decode(encoded)?;
-    ensure!(
-        decoded.len() <= limit,
-        "Snapshot exceeds decoded byte limit"
-    );
-    Ok(decoded)
+use anyhow::anyhow;
+use axum::body::Body;
+use futures_util::StreamExt as _;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+
+use crate::{
+    consts::CHUNK_SIZE,
+    errors::{ErrorKind, SyncServerError},
+};
+
+#[derive(Debug)]
+pub struct StagedContent {
+    pub(super) file: tokio::fs::File,
+    pub(super) size: usize,
+    pub(super) hash: [u8; 32],
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decoding_respects_byte_boundaries() {
-        let snapshot = || STANDARD.encode([0xff, 0, 1, 2]);
-        assert_eq!(decode_snapshot(snapshot(), 4).unwrap(), [0xff, 0, 1, 2]);
-        assert!(decode_snapshot(snapshot(), 3).is_err());
-        assert!(decode_snapshot(STANDARD.encode([0, 1, 2]), 2).is_err());
+impl StagedContent {
+    /// Verify bytes before taking the writer lock. Dropping or cancelling the
+    /// request closes the anonymous file on the database volume.
+    pub async fn receive(
+        dir: &Path,
+        body: Body,
+        limit: usize,
+        expected: [u8; 32],
+    ) -> Result<Self, SyncServerError> {
+        let file = tempfile::tempfile_in(dir).map_err(anyhow::Error::from)?;
+        let mut file = tokio::fs::File::from_std(file);
+        let mut digest = Sha256::new();
+        let mut stream = body.into_data_stream();
+        let mut size = 0;
+        while let Some(frame) = stream.next().await {
+            let bytes = frame.map_err(|e| ErrorKind::ClientError.error(e))?;
+            if bytes.len() > limit - size {
+                return Err(ErrorKind::PayloadTooLarge.error(anyhow!("File exceeds upload limit")));
+            }
+            size += bytes.len();
+            digest.update(&bytes);
+            for chunk in bytes.chunks(CHUNK_SIZE) {
+                file.write_all(chunk).await.map_err(anyhow::Error::from)?;
+            }
+        }
+        if <[u8; 32]>::from(digest.finalize()) != expected {
+            return Err(ErrorKind::ClientError.error(anyhow!("Upload SHA-256 mismatch")));
+        }
+        file.flush().await.map_err(anyhow::Error::from)?;
+        file.rewind().await.map_err(anyhow::Error::from)?;
+        Ok(Self {
+            file,
+            size,
+            hash: expected,
+        })
     }
 }

@@ -3,7 +3,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:net";
 import {
@@ -106,14 +106,18 @@ async function vault(t, files = {}, settings = {}) {
             ...settings
         }
     });
-    const peer = async (path, body) => {
+    const peer = async (path, metadata, text) => {
         const response = await fetch(prefix + path, {
             headers: {
                 Authorization: "Bearer " + token,
                 "Device-Id": "peer",
-                "Content-Type": "application/json"
+                ...(metadata && {
+                    "Content-Type": "application/octet-stream",
+                    "VaultLink-Metadata": Buffer.from(JSON.stringify(metadata)).toString("base64"),
+                    ...(text !== undefined && {"VaultLink-SHA256":createHash("sha256").update(text).digest("hex")})
+                })
             },
-            ...(body ? { method: "PUT", body: JSON.stringify(body) } : {})
+            ...(metadata ? { method: "PUT", body: text ?? "" } : {})
         });
         assert.ok(response.ok, "Peer request failed, HTTP " + response.status);
         return response.json();
@@ -127,10 +131,7 @@ async function vault(t, files = {}, settings = {}) {
             path,
             parentVersionId:
                 documents.find((d) => d.documentId === id)?.version ?? null,
-            ...(text === undefined
-                ? {}
-                : { content: Buffer.from(text).toString("base64") })
-        });
+        }, text);
         assert.equal(reply.type, path === null ? "Deleted" : "Accepted");
     };
     const writes = [];
@@ -178,7 +179,7 @@ async function vault(t, files = {}, settings = {}) {
                     throw Error("Injected read failure");
                 const isPut = options.method === "PUT";
                 if (isPut) {
-                    writes.push(JSON.parse(options.body).path);
+                    writes.push(JSON.parse(Buffer.from(options.headers["VaultLink-Metadata"],"base64").toString()).path);
                     if (writes.length > 10)
                         throw Error(
                             "Stopped after 10 client PUTs. Targets were " +

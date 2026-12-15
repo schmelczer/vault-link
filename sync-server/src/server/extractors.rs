@@ -3,22 +3,23 @@ use std::sync::Arc;
 use anyhow::anyhow;
 use axum::{
     Json,
-    body::Bytes,
+    body::to_bytes,
     extract::{
         FromRequest, FromRequestParts, Path, Request,
-        rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 
 use crate::{
     app_state::AppState,
-    consts::DEVICE_ID_HEADER_NAME,
+    consts::{DEVICE_ID_HEADER_NAME, HASH_HEADER, METADATA_HEADER},
     errors::{ErrorKind, SyncServerError},
     protocol::http::PutDocument,
     vault::{
-        document_update::Upload,
+        document_update::{StagedContent, Upload},
         ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId, deserialize_uuid},
     },
 };
@@ -100,12 +101,12 @@ impl From<QueryRejection> for SyncServerError {
     }
 }
 
-/// Acquires upload admission before buffering the request body and offloads
-/// JSON deserialization to Tokio's blocking pool while keeping admission held.
+/// Hold admission from the first byte through the write transaction.
 #[derive(Debug)]
 pub struct DocumentUpload {
     permit: tokio::sync::OwnedSemaphorePermit,
-    bytes: Bytes,
+    metadata: PutDocument,
+    content: Option<StagedContent>,
     device: DeviceId,
 }
 
@@ -113,69 +114,78 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
     type Rejection = SyncServerError;
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
-        let device = device_id(req.headers())?;
-        if !is_json_content_type(req.headers()) {
-            return Err(ErrorKind::UnsupportedMediaType.error(anyhow!(
-                "Expected request with `Content-Type: application/json`"
-            )));
+        let headers = req.headers();
+        let device = device_id(headers)?;
+        if !headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+            v.as_bytes()
+                .eq_ignore_ascii_case(b"application/octet-stream")
+        }) {
+            return Err(
+                ErrorKind::UnsupportedMediaType.error(anyhow!("Expected application/octet-stream"))
+            );
         }
-
         let permit = state
-            .upload_slots
+            .transfer_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(anyhow::Error::from)?;
-        let bytes = Bytes::from_request(req, state)
-            .await
-            .map_err(map_bytes_rejection)?;
-
+        let header = single_header(headers, &METADATA_HEADER)
+            .ok()
+            .flatten()
+            .filter(|v| v.len() <= 16 * 1024)
+            .ok_or_else(|| {
+                ErrorKind::ClientError.error(anyhow!("Missing or invalid {METADATA_HEADER}"))
+            })?;
+        let bytes = STANDARD
+            .decode(header.as_bytes())
+            .map_err(|e| ErrorKind::ClientError.error(e))?;
+        let Json(metadata) = Json::<PutDocument>::from_bytes(&bytes).map_err(map_json_rejection)?;
+        let hash = single_header(headers, &HASH_HEADER)
+            .map_err(|_| ErrorKind::ClientError.error(anyhow!("Multiple {HASH_HEADER} headers")))?;
+        let content = if let Some(hash) = hash {
+            let mut expected = [0; 32];
+            hex::decode_to_slice(hash.as_bytes(), &mut expected)
+                .map_err(|e| ErrorKind::ClientError.error(e))?;
+            Some(
+                StagedContent::receive(
+                    state.database.staging_directory(),
+                    req.into_body(),
+                    state.config.max_body_bytes(),
+                    expected,
+                )
+                .await?,
+            )
+        } else {
+            to_bytes(req.into_body(), 0).await.map_err(|_| {
+                ErrorKind::ClientError.error(anyhow!("File bodies require {HASH_HEADER}"))
+            })?;
+            None
+        };
         Ok(Self {
             permit,
-            bytes,
+            metadata,
+            content,
             device,
         })
     }
 }
 
 impl DocumentUpload {
-    pub async fn parse(
+    pub fn into_upload(
         self,
         document_id: DocumentId,
         user: UserId,
     ) -> Result<Upload, SyncServerError> {
-        tokio::task::spawn_blocking(move || {
-            let Json(body) =
-                Json::<PutDocument>::from_bytes(&self.bytes).map_err(map_json_rejection)?;
-            drop(self.bytes);
-            Upload::parse(body, document_id, user, self.device, self.permit)
-        })
-        .await?
+        Upload::new(
+            self.metadata,
+            self.content,
+            document_id,
+            user,
+            self.device,
+            self.permit,
+        )
     }
-}
-
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    let Some(content_type) = headers.get(header::CONTENT_TYPE) else {
-        return false;
-    };
-    let Ok(content_type) = content_type.to_str() else {
-        return false;
-    };
-
-    let essence = content_type
-        .split_once(';')
-        .map_or(content_type, |(essence, _)| essence)
-        .trim();
-
-    let Some((ty, subtype)) = essence.split_once('/') else {
-        return false;
-    };
-
-    ty.eq_ignore_ascii_case("application")
-        && (subtype.eq_ignore_ascii_case("json")
-            || subtype.rsplit_once('+').is_some_and(|(prefix, suffix)| {
-                !prefix.is_empty() && suffix.eq_ignore_ascii_case("json")
-            }))
 }
 
 fn map_json_rejection(error: JsonRejection) -> SyncServerError {
@@ -183,48 +193,5 @@ fn map_json_rejection(error: JsonRejection) -> SyncServerError {
         ErrorKind::UnprocessableEntity.error(error)
     } else {
         ErrorKind::ClientError.error(error)
-    }
-}
-
-fn map_bytes_rejection(error: BytesRejection) -> SyncServerError {
-    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        ErrorKind::PayloadTooLarge.error(error)
-    } else {
-        ErrorKind::ClientError.error(error)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn detects_json_content_types() {
-        for valid in [
-            "application/json",
-            "APPLICATION/JSON",
-            "application/json; charset=utf-8",
-            "application/problem+json",
-            "application/vnd.api+json; charset=utf-8",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, valid.parse().unwrap());
-            assert!(is_json_content_type(&headers), "rejected {valid}");
-        }
-
-        let empty = HeaderMap::new();
-        assert!(!is_json_content_type(&empty));
-
-        for invalid in [
-            "text/plain",
-            "text/json",
-            "application/+json",
-            "application / json",
-            "application/json-patch",
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, invalid.parse().unwrap());
-            assert!(!is_json_content_type(&headers), "accepted {invalid}");
-        }
     }
 }

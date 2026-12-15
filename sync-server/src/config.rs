@@ -62,8 +62,8 @@ impl TryFrom<ConfigFile> for Config {
             "server.max_clients_per_vault must be at least 1"
         );
         ensure!(
-            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&server.max_concurrent_uploads),
-            "server.max_concurrent_uploads is out of range"
+            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&server.max_concurrent_transfers),
+            "server.max_concurrent_transfers is out of range"
         );
         for (key, duration) in [
             ("server.cursor_timeout", server.cursor_timeout),
@@ -121,7 +121,7 @@ impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
             databases_directory_path: PathBuf::from("databases"),
-            max_connections_per_vault: 12,
+            max_connections_per_vault: 2,
         }
     }
 }
@@ -132,7 +132,7 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
     pub max_body_size_mb: usize,
-    pub max_concurrent_uploads: usize,
+    pub max_concurrent_transfers: usize,
     pub max_clients_per_vault: usize,
     #[serde(with = "config_duration")]
     pub cursor_timeout: Duration,
@@ -160,7 +160,7 @@ impl Default for ServerConfig {
             host: default_host_from_env(std::env::var("VAULT_LINK_DEFAULT_HOST").ok().as_deref()),
             port: 3000,
             max_body_size_mb: 512,
-            max_concurrent_uploads: 4,
+            max_concurrent_transfers: 1,
             max_clients_per_vault: 256,
             cursor_timeout: Duration::from_mins(1),
             response_timeout: Duration::from_mins(30),
@@ -367,7 +367,8 @@ mod tests {
         let explicit = Config::parse("database: {}\nserver: {}\nusers: []").unwrap();
         let defaults = ServerConfig::default();
         for config in [fresh, reread, omitted, explicit] {
-            assert_eq!(config.database.max_connections_per_vault, 12);
+            assert_eq!(config.database.max_connections_per_vault, 2);
+            assert_eq!(config.server.max_concurrent_transfers, 1);
             assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(
@@ -438,7 +439,7 @@ mod tests {
             "server: { cursor_timeout: 18446744073709551615s }",
             "server: { max_body_size_mb: 0 }",
             "server: { max_clients_per_vault: 0 }",
-            "server: { max_concurrent_uploads: 0 }",
+            "server: { max_concurrent_transfers: 0 }",
             "server: { response_timeout: 0s }",
             "server: { response_timeout: 18446744073709551615s }",
             "server: { websocket_send_timeout: 0s }",

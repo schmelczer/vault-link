@@ -130,7 +130,7 @@ impl VaultRead<'_> {
         Ok(sqlx::query_as::<_, VaultDocument>(
             "SELECT document_id, ? AS path, vault_update_id AS version,
                     vault_update_id AS content_version, updated_date, user_id, device_id,
-                    length(content) AS content_size
+                    content_size
              FROM documents WHERE vault_update_id = ?",
         )
         .bind(path)
@@ -199,7 +199,7 @@ impl VaultRead<'_> {
         let upper_bound = before.unwrap_or(i64::MAX);
         Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
-                    length(content) AS content_size, event_id || ':' || event_token AS state_tag
+                    content_size, event_id || ':' || event_token AS state_tag
              FROM documents JOIN events ON event_id = vault_update_id
              WHERE document_id = ? AND vault_update_id < ?
              ORDER BY vault_update_id DESC
@@ -212,22 +212,52 @@ impl VaultRead<'_> {
         .await?)
     }
 
-    pub async fn get_document_content(
+    pub async fn content_size(
         &mut self,
         document_id: &DocumentId,
         version: VaultUpdateId,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Result<Option<i64>> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
-
         Ok(sqlx::query_scalar(
-            "SELECT content FROM documents WHERE vault_update_id = ? AND document_id = ?",
+            "SELECT content_size
+             FROM documents WHERE vault_update_id = ? AND document_id = ?",
         )
         .bind(version)
         .bind(document_id.hyphenated())
         .fetch_optional(tx)
         .await?)
+    }
+
+    pub async fn content_chunk(&mut self, version: VaultUpdateId, index: i64) -> Result<Vec<u8>> {
+        let tx = self
+            .0
+            .as_deref_mut()
+            .ok_or_else(|| anyhow::anyhow!("Missing vault"))?;
+        Ok(sqlx::query_scalar(
+            "SELECT bytes FROM document_chunks WHERE version = ? AND chunk_index = ?",
+        )
+        .bind(version)
+        .bind(index)
+        .fetch_one(tx)
+        .await?)
+    }
+
+    #[cfg(test)]
+    pub async fn get_document_content(
+        &mut self,
+        document_id: &DocumentId,
+        version: VaultUpdateId,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some(len) = self.content_size(document_id, version).await? else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        for i in 0..usize::try_from(len)?.div_ceil(crate::consts::CHUNK_SIZE) {
+            out.extend(self.content_chunk(version, i64::try_from(i)?).await?);
+        }
+        Ok(Some(out))
     }
 
     pub async fn get_vault_snapshot_with_head(

@@ -10,13 +10,38 @@ import {
     SyncAttemptStatus,
     SyncClient
 } from "sync-client";
-import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
+import { StreamingFiles } from "./streaming-files";
+import { nodeTransport } from "./http";
 import { loadClientConfig } from "./config";
 import { parseArgs } from "./args";
 import { checkHealth, serveHealth } from "./health";
 import { watchVault } from "./file-watcher";
 import { printLog } from "./logger-formatter";
 import packageJson from "../package.json";
+
+// V8 reads heap limits at process startup. Replace the current process so
+// direct Node invocations, the npm bin and containers use the same defaults.
+const heapDefaults = [
+    "--max-old-space-size=16",
+    "--max-semi-space-size=1"
+].filter(
+    (flag) =>
+        !process.execArgv.some(
+            (arg) => arg.split("=")[0] === flag.split("=")[0]
+        )
+);
+if (heapDefaults.length && process.execve) {
+    process.execve(
+        process.execPath,
+        [
+            process.execPath,
+            ...heapDefaults,
+            ...process.execArgv,
+            ...process.argv.slice(1)
+        ],
+        process.env
+    );
+}
 
 async function run(): Promise<void> {
     if (process.argv[2] === "healthcheck") {
@@ -47,7 +72,7 @@ async function run(): Promise<void> {
         );
     }
     await mkdir(root, { recursive: true });
-    const disk = new NodeFileSystemOperations(root, {
+    const disk = new StreamingFiles(root, {
         unsupported: (name): void => {
             logger.warn(`Skipping unsupported file: ${name}`);
         }
@@ -109,6 +134,7 @@ async function run(): Promise<void> {
     try {
         const client = await SyncClient.create({
             fs: disk,
+            transport: nodeTransport,
             persistence: state,
             logger,
             historyLimit: 0

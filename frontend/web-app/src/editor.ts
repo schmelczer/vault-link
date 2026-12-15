@@ -1,3 +1,6 @@
+import { mount, unmount } from "svelte";
+import FindPanel from "./FindPanel.svelte";
+import { languages } from "@codemirror/language-data";
 import {
     autocompletion,
     completionKeymap,
@@ -13,10 +16,11 @@ import {
 } from "@codemirror/lang-markdown";
 import {
     HighlightStyle,
+    LanguageDescription,
     syntaxHighlighting,
     syntaxTree
 } from "@codemirror/language";
-import { search, searchKeymap } from "@codemirror/search";
+import { search, searchKeymap, searchPanelOpen } from "@codemirror/search";
 import {
     Annotation,
     Compartment,
@@ -35,9 +39,12 @@ import {
     ViewPlugin,
     WidgetType,
     type DecorationSet,
+    type Panel,
     type ViewUpdate
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import { wikiSyntax } from "./links";
+import { completeWiki, markdownPreviews } from "./previews";
 import { remoteCursors } from "./cursors";
 
 const lineEnding = new Compartment();
@@ -54,7 +61,30 @@ const styles = HighlightStyle.define([
     { tag: tags.url, class: "md-link" },
     { tag: tags.processingInstruction, class: "md-mark" },
     { tag: tags.monospace, class: "md-code" },
-    { tag: tags.quote, class: "md-quote" }
+    { tag: tags.quote, class: "md-quote" },
+    {
+        tag: [tags.keyword, tags.modifier, tags.operatorKeyword],
+        class: "code-keyword"
+    },
+    {
+        tag: [tags.string, tags.regexp, tags.attributeValue],
+        class: "code-string"
+    },
+    {
+        tag: [tags.number, tags.bool, tags.null, tags.atom],
+        class: "code-literal"
+    },
+    {
+        tag: [
+            tags.typeName,
+            tags.className,
+            tags.tagName,
+            tags.function(tags.variableName)
+        ],
+        class: "code-name"
+    },
+    { tag: [tags.propertyName, tags.attributeName], class: "code-property" },
+    { tag: tags.comment, class: "code-comment" }
 ]);
 const commands = [
     { label: "Heading", detail: "#", apply: "# " },
@@ -115,18 +145,22 @@ class Checkbox extends WidgetType {
 }
 function decorate(view: EditorView): DecorationSet {
     const marks: Range<Decoration>[] = [];
+    const searching = searchPanelOpen(view.state);
     for (const { from, to } of view.visibleRanges) {
         syntaxTree(view.state).iterate({
             from,
             to,
             enter(node) {
                 const activeLine =
-                    view.hasFocus &&
-                    view.state.selection.ranges.some(
-                        (range) =>
-                            range.from <= view.state.doc.lineAt(node.to).to &&
-                            range.to >= view.state.doc.lineAt(node.from).from
-                    );
+                    searching ||
+                    (view.hasFocus &&
+                        view.state.selection.ranges.some(
+                            (range) =>
+                                range.from <=
+                                    view.state.doc.lineAt(node.to).to &&
+                                range.to >=
+                                    view.state.doc.lineAt(node.from).from
+                        ));
                 if (
                     !activeLine &&
                     [
@@ -140,7 +174,71 @@ function decorate(view: EditorView): DecorationSet {
                         Decoration.replace({}).range(node.from, node.to)
                     );
                 }
-                if (node.name === "TaskMarker") {
+                if (node.name === "QuoteMark" && !activeLine) {
+                    const space =
+                        view.state.doc.sliceString(node.to, node.to + 1) ===
+                        " ";
+                    marks.push(
+                        Decoration.replace({}).range(
+                            node.from,
+                            node.to + Number(space)
+                        )
+                    );
+                }
+                if (node.name === "Blockquote" && !searching) {
+                    const { doc } = view.state;
+                    const end = doc.lineAt(Math.min(to, node.to)).number;
+                    for (
+                        let n = doc.lineAt(Math.max(from, node.from)).number;
+                        n <= end;
+                        n++
+                    ) {
+                        const line = doc.line(n);
+                        if (
+                            !view.hasFocus ||
+                            !view.state.selection.ranges.some(
+                                (range) =>
+                                    range.from <= line.to &&
+                                    range.to >= line.from
+                            )
+                        ) {
+                            marks.push(
+                                Decoration.line({
+                                    class: "md-blockquote"
+                                }).range(line.from)
+                            );
+                        }
+                    }
+                }
+                if (node.name === "FencedCode" || node.name === "Table") {
+                    const { doc } = view.state;
+                    const style = Decoration.line({
+                        class:
+                            node.name === "FencedCode"
+                                ? "md-fence"
+                                : "md-table-source"
+                    });
+                    const end = doc.lineAt(Math.min(to, node.to)).number;
+                    for (
+                        let n = doc.lineAt(Math.max(from, node.from)).number;
+                        n <= end;
+                        n++
+                    ) {
+                        marks.push(style.range(doc.line(n).from));
+                    }
+                    return false;
+                }
+                if (
+                    node.name === "TaskMarker" &&
+                    !searching &&
+                    !(
+                        view.hasFocus &&
+                        view.state.selection.ranges.some(
+                            (range) =>
+                                range.from < node.to && range.to > node.from
+                        )
+                    )
+                ) {
                     marks.push(
                         Decoration.replace({
                             widget: new Checkbox(
@@ -168,6 +266,8 @@ const tasks = ViewPlugin.fromClass(
                 change.viewportChanged ||
                 change.selectionSet ||
                 change.focusChanged ||
+                searchPanelOpen(change.startState) !==
+                    searchPanelOpen(change.state) ||
                 syntaxTree(change.startState) !== syntaxTree(change.state)
             ) {
                 this.decorations = decorate(change.view);
@@ -238,6 +338,31 @@ export function format(view: EditorView, command: Format): void {
     view.focus();
 }
 
+function findPanel(view: EditorView): Panel {
+    const dom = document.createElement("div");
+    const panel = mount<
+        { view: EditorView },
+        {
+            keydown: (event: KeyboardEvent) => void;
+            update: (update: ViewUpdate) => void;
+        }
+    >(FindPanel, { target: dom, props: { view } });
+    dom.onkeydown = panel.keydown;
+    return {
+        dom,
+        top: true,
+        mount(): void {
+            const field = dom.querySelector("input");
+            field?.setAttribute("main-field", "true");
+            field?.select();
+        },
+        update: panel.update,
+        destroy(): void {
+            void unmount(panel);
+        }
+    };
+}
+
 export function createEditor(
     parent: HTMLElement,
     text: string,
@@ -260,7 +385,21 @@ export function createEditor(
                     autocapitalize: "sentences"
                 }),
                 history(),
-                markdown({ base: markdownLanguage, addKeymap: false }),
+                markdown({
+                    base: markdownLanguage,
+                    addKeymap: false,
+                    codeLanguages: (name) =>
+                        LanguageDescription.matchLanguageName(
+                            languages,
+                            name,
+                            false
+                        ) ??
+                        LanguageDescription.matchFilename(
+                            languages,
+                            "file." + name.toLowerCase()
+                        ),
+                    extensions: wikiSyntax
+                }),
                 Prec.high(
                     keymap.of([
                         {
@@ -274,12 +413,22 @@ export function createEditor(
                 ),
                 syntaxHighlighting(styles),
                 tasks,
+                markdownPreviews,
                 remoteCursors,
                 EditorView.lineWrapping,
                 placeholder("Start writing, or type / for formatting…"),
-                search({ top: true }),
-                autocompletion({ override: [slash], icons: false }),
-                Prec.high(keymap.of(completionKeymap)),
+                search({
+                    top: true,
+                    createPanel: findPanel,
+                    scrollToMatch: (range) =>
+                        EditorView.scrollIntoView(range, { y: "center" })
+                }),
+                EditorState.allowMultipleSelections.of(true),
+                autocompletion({
+                    override: [completeWiki, slash],
+                    icons: false
+                }),
+                Prec.highest(keymap.of(completionKeymap)),
                 keymap.of([
                     {
                         key: "Mod-b",

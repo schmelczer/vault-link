@@ -12,7 +12,6 @@ anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws", "macros", "tracing"] }
 base64 = "0.23.1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-digest-io = "0.1.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 headers = "0.4.0"
 hex = "0.4.3"
@@ -24,7 +23,7 @@ sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "uuid", "time", "macros", "migrate"] }
 tempfile = "3.27.0"
 time = { version = "0.3.55", features = ["serde-well-known"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "sync", "time", "io-util"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace"] }
 tungstenite = { version = "0.29.0", default-features = false }
 tracing = "0.1.44"

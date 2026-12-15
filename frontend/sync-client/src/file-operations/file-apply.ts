@@ -77,54 +77,65 @@ export async function applyFilePlan(
         existing: boolean
     ): Promise<void> {
         const doc = result.docs[id];
+        if (!doc) {
+            return;
+        }
+
         const plan = await contentIO(id, path, prepare);
-        if (!plan || !doc) {
+        if (!plan) {
             return;
         }
 
         const { write, baseContent, baseVersion, observedHash } = plan;
-        if (write?.preserveLocal === true && write.expected) {
-            // Give unsent binary work a durable identity of its own before
-            // ordinary path reconciliation allocates its conflict sibling.
-            const fork = store.cloneSync();
-            forkLocalDocument(fork, id, path, write.expected.hash);
-            await store.commitSync(fork);
-            throw new LocalChangesDuringReconciliation(path);
-        }
-
         if (write) {
-            const destination = existing
-                ? path
-                : await resolveDestination(fs, result, id, path);
-            await journal.begin(id, {
-                kind: "write",
-                path: destination,
-                ...(!existing &&
-                    doc.basePath !== undefined && { basePath: doc.basePath }),
-                resultHash: observedHash,
-                base: baseContent,
-                baseVersion
-            });
-            if (!existing) {
-                await createParentDirectory(fs, destination);
-            }
+            try {
+                if (write.preserveLocal === true && write.expected) {
+                    // Give unsent work its own durable identity before allocating a conflict path.
+                    const fork = store.cloneSync();
+                    forkLocalDocument(fork, id, path, write.expected.hash);
+                    await store.commitSync(fork);
+                    throw new LocalChangesDuringReconciliation(path);
+                }
 
-            await contentIO(id, destination, async () =>
-                writePlannedContent(fs, destination, write)
-            );
-            if (deferred?.has(id) ?? false) {
-                await journal.finish(id, store.state.docs[id]);
-                return;
-            }
+                const destination = existing
+                    ? path
+                    : await resolveDestination(fs, result, id, path);
+                await journal.begin(id, {
+                    kind: "write",
+                    path: destination,
+                    ...(!existing &&
+                        doc.basePath !== undefined && {
+                            basePath: doc.basePath
+                        }),
+                    resultHash: observedHash,
+                    base: baseContent,
+                    baseVersion
+                });
+                if (!existing) {
+                    await createParentDirectory(fs, destination);
+                }
 
-            changedDisk = true;
-            written.add(id);
-            delete doc.fingerprint;
-            if (!existing) {
-                doc.path = destination;
-                const localId = (await fs.stat(destination))?.localId;
-                if (localId !== undefined) {
-                    doc.localId = localId;
+                await contentIO(id, destination, async () =>
+                    writePlannedContent(fs, destination, write)
+                );
+                if (deferred?.has(id) ?? false) {
+                    await journal.finish(id, store.state.docs[id]);
+                    return;
+                }
+
+                changedDisk = true;
+                written.add(id);
+                delete doc.fingerprint;
+                if (!existing) {
+                    doc.path = destination;
+                    const localId = (await fs.stat(destination))?.localId;
+                    if (localId !== undefined) {
+                        doc.localId = localId;
+                    }
+                }
+            } finally {
+                if ("dispose" in write.replacement) {
+                    write.replacement.dispose();
                 }
             }
         }
@@ -221,18 +232,22 @@ export async function applyFilePlan(
             }
 
             await journal.begin(id, { kind: "delete" });
-            const live = await fs.read(from);
-            if (
-                !live ||
-                (await hash(live.content)) !== currentDoc.observedHash
-            ) {
-                throw new LocalChangesDuringReconciliation(from);
-            }
-
-            if (fs.deleteIfUnchanged) {
-                await fs.deleteIfUnchanged(from, live.content);
+            if (fs.streams) {
+                await fs.streams.delete(from, currentDoc.observedHash);
             } else {
-                await fs.deleteFile(from);
+                const live = await fs.read(from);
+                if (
+                    !live ||
+                    (await hash(live.content)) !== currentDoc.observedHash
+                ) {
+                    throw new LocalChangesDuringReconciliation(from);
+                }
+
+                if (fs.deleteIfUnchanged) {
+                    await fs.deleteIfUnchanged(from, live.content);
+                } else {
+                    await fs.deleteFile(from);
+                }
             }
 
             changedDisk = true;
@@ -346,8 +361,13 @@ async function writePlannedContent(
     path: RelativePath,
     { expected, replacement, mergeableText }: PlannedContentWrite
 ): Promise<void> {
-    if (mergeableText === true && expected && fs.atomicUpdateText) {
-        const original = decodeText(expected.content);
+    if ("publish" in replacement) {
+        return replacement.publish(path, expected?.hash);
+    }
+
+    const before = expected?.content;
+    if (mergeableText === true && before && fs.atomicUpdateText) {
+        const original = decodeText(before);
         const updated = decodeText(replacement.content);
         await fs.atomicUpdateText(path, (live) => {
             if (live.text !== original) {
@@ -364,7 +384,7 @@ async function writePlannedContent(
     }
 
     if (fs.writeIfUnchanged) {
-        await fs.writeIfUnchanged(path, expected?.content, {
+        await fs.writeIfUnchanged(path, before, {
             content: replacement.content
         });
         return;
@@ -372,10 +392,10 @@ async function writePlannedContent(
 
     const current = await fs.read(path);
     if (
-        current?.content.length !== expected?.content.length ||
+        current?.content.length !== before?.length ||
         (current &&
-            expected &&
-            current.content.some((byte, i) => byte !== expected.content[i]))
+            before &&
+            current.content.some((byte, i) => byte !== before[i]))
     ) {
         throw new LocalChangesDuringReconciliation(path);
     }
