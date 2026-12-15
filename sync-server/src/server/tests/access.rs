@@ -106,7 +106,10 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     let response = reopened
         .oneshot(
             Request::builder()
-                .uri(format!("{composed}/versions/{version_id}/content"))
+                .uri(format!(
+                    "{composed}/versions/{version_id}/content?baseStateTag={}",
+                    history[0]["stateTag"].as_str().unwrap()
+                ))
                 .header(http::header::AUTHORIZATION, "Bearer composed")
                 .body(Body::empty())
                 .unwrap(),
@@ -446,5 +449,29 @@ async fn configured_cors_normalizes_case_and_default_ports() {
             .await
             .unwrap();
         assert_eq!(response.headers()["access-control-allow-origin"], origin);
+    }
+}
+
+#[tokio::test]
+async fn every_protected_route_authenticates_before_validating_inputs() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    for (method, path) in [
+        (Method::GET, "vault-snapshot?bad=1"),
+        (Method::GET, "documents/invalid/history?limit=bad"),
+        (Method::GET, "documents/invalid/versions/bad/content"),
+        (Method::PUT, "documents/invalid"),
+    ] {
+        assert_json_error(
+            router.clone(),
+            Request::builder()
+                .method(method)
+                .uri(format!("/vaults/test/{path}"))
+                .body(Body::from("not JSON"))
+                .unwrap(),
+            StatusCode::UNAUTHORIZED,
+            "Unauthenticated",
+        )
+        .await;
     }
 }

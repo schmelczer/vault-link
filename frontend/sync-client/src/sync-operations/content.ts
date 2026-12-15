@@ -5,7 +5,7 @@ import type {
     ClientStore,
     DocState,
     DocumentId,
-    InFlightDoc,
+    ContentBase,
     RelativePath,
     RemoteDocMeta,
     VaultUpdateId
@@ -23,7 +23,20 @@ import {
     LocalChangesDuringReconciliation,
     PermanentSyncError
 } from "../errors/errors";
-import type { PlannedContentWrite } from "../file-operations/file-apply";
+
+export interface PlannedContentWrite {
+    expected?: HashedSnapshot;
+    replacement: HashedSnapshot;
+    mergeableText?: boolean;
+    preserveLocal?: boolean;
+}
+
+export interface DownloadPlan {
+    write: PlannedContentWrite | undefined;
+    baseContent: ContentBase;
+    baseVersion: VaultUpdateId;
+    observedHash: string;
+}
 
 export async function planContentWrite(
     path: RelativePath,
@@ -85,18 +98,17 @@ export function createUploadPayload(
     return { type: "Snapshot", value: bytesToBase64(content) };
 }
 
-export async function planDownload(
+export async function prepareDownload(
     service: Pick<SyncService, "getConfig" | "getDocumentVersionContent">,
     fs: Pick<FileSystemOperations, "read">,
     store: Pick<ClientStore, "isOversized">,
     id: DocumentId,
     path: RelativePath,
     currentPath: RelativePath | undefined,
-    doc: DocState,
+    doc: Readonly<DocState>,
     remote: RemoteDocMeta,
-    inFlight: InFlightDoc | undefined,
-    discardedBranchHash?: string
-): Promise<PlannedContentWrite | undefined> {
+    stateTag: string
+): Promise<DownloadPlan> {
     let local: HashedSnapshot | undefined = undefined;
     if (currentPath !== undefined) {
         const snapshot = await fs.read(currentPath);
@@ -113,20 +125,18 @@ export async function planDownload(
     const remoteSnapshot = await toHashedSnapshot({
         content: await service.getDocumentVersionContent({
             documentId: id,
-            vaultUpdateId: remote.contentVersion
+            vaultUpdateId: remote.contentVersion,
+            stateTag
         })
     });
     const { mergeableFileExtensions } = await service.getConfig();
 
     let base: HashedSnapshot | undefined = undefined;
     if (local !== undefined) {
-        if (local.hash === discardedBranchHash) {
+        if (local.hash === doc.discardedBranchHash) {
             // An intentional server restore discards this already incorporated
             // version. A later local edit still needs conflict preservation.
             base = local;
-        } else if (inFlight?.hash === remoteSnapshot.hash) {
-            // The upload committed before its reply arrived.
-            base = remoteSnapshot;
         } else if (
             doc.baseContent !== undefined &&
             doc.baseContent.version < remote.contentVersion
@@ -144,42 +154,59 @@ export async function planDownload(
                 base = await fetchMergeBase(
                     service,
                     id,
-                    doc.baseContent.version
+                    doc.baseContent.version,
+                    stateTag
                 );
             }
         }
     }
 
-    const write = await planContentWrite(
+    return planDownload(
         path,
         base,
         local,
         remoteSnapshot,
+        remote,
         mergeableFileExtensions
     );
+}
 
-    doc.baseVersion = remote.version;
-    doc.baseContent = {
-        version: remote.contentVersion,
-        hash: remoteSnapshot.hash
+// Only the executor publishes this metadata, after the corresponding bytes.
+export async function planDownload(
+    path: RelativePath,
+    base: HashedSnapshot | undefined,
+    local: HashedSnapshot | undefined,
+    snapshot: HashedSnapshot,
+    remote: RemoteDocMeta,
+    extensions: string[]
+): Promise<DownloadPlan> {
+    const write = await planContentWrite(
+        path,
+        base,
+        local,
+        snapshot,
+        extensions
+    );
+    return {
+        write,
+        baseVersion: remote.version,
+        baseContent: { version: remote.contentVersion, hash: snapshot.hash },
+        observedHash: write?.replacement.hash ?? local?.hash ?? snapshot.hash
     };
-    if (local !== undefined) {
-        doc.observedHash = local.hash;
-    }
-
-    return write;
 }
 
 export async function fetchMergeBase(
     service: Pick<SyncService, "getDocumentVersionContent">,
     documentId: DocumentId,
-    vaultUpdateId: VaultUpdateId
+    vaultUpdateId: VaultUpdateId,
+    stateTag: string
 ): Promise<HashedSnapshot | undefined> {
     try {
         return await toHashedSnapshot({
             content: await service.getDocumentVersionContent({
                 documentId,
-                vaultUpdateId
+                vaultUpdateId,
+                stateTag
             })
         });
     } catch (error) {

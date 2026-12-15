@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -73,6 +74,7 @@ type VaultPools = Mutex<HashMap<VaultId, Arc<VaultPool>>>;
 pub struct Database {
     config: DatabaseConfig,
     pools: Arc<VaultPools>,
+    directory_lock: Arc<File>,
 }
 
 /// Read-only snapshot transaction for one vault. When a vault has no database
@@ -96,6 +98,8 @@ impl ReadTransaction {
 pub struct WriteTransaction {
     tx: sqlx::Transaction<'static, Sqlite>,
     _write_guard: OwnedMutexGuard<()>,
+    // A detached commit may outlive the request and the router.
+    _directory_lock: Arc<File>,
 }
 
 impl WriteTransaction {
@@ -131,14 +135,13 @@ impl Database {
                     vault_directory.display()
                 )
             })?;
-        #[cfg(unix)]
-        {
-            let target = vault_directory.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::utils::fs_sync::flush_storage_ancestors(&target)
-            })
-            .await??;
-        }
+        let directory_lock = tokio::task::spawn_blocking(move || {
+            let lock = lock_directory(&vault_directory)?;
+            #[cfg(unix)]
+            crate::utils::fs_sync::flush_storage_ancestors(&vault_directory)?;
+            Ok::<_, anyhow::Error>(Arc::new(lock))
+        })
+        .await??;
 
         let pools = Arc::new(VaultPools::default());
         let registry = Arc::downgrade(&pools);
@@ -155,6 +158,7 @@ impl Database {
         Ok(Self {
             config: config.clone(),
             pools,
+            directory_lock,
         })
     }
 
@@ -227,8 +231,7 @@ impl Database {
     }
 
     async fn run_migrations(pool: &Pool<Sqlite>) -> Result<()> {
-        // SQLx's SQLite migrator has no lock of its own. Serialize the history
-        // check and pending migrations across processes opening the same vault.
+        // Check history and apply all pending migrations atomically.
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
@@ -299,6 +302,30 @@ impl Database {
         Ok(WriteTransaction {
             tx,
             _write_guard: write_guard,
+            _directory_lock: Arc::clone(&self.directory_lock),
         })
+    }
+}
+
+// Notifications and presence live in one process. Keep the same lock file across
+// restarts so concurrent openers always contend for the same OS lock.
+fn lock_directory(directory: &Path) -> Result<File> {
+    let path = directory.join(".server.lock");
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => anyhow::bail!(
+            "Another sync server is already using {}",
+            directory.display()
+        ),
+        Err(TryLockError::Error(error)) => {
+            Err(error).with_context(|| format!("Cannot lock {}", path.display()))
+        }
     }
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { Submission } from "./forms.svelte";
     import { tick } from "svelte";
     import { pathForTitle, titleOf, withoutExtension } from "./files";
 
@@ -13,8 +14,7 @@
     } = $props();
     let source = $state<string>();
     let draft = $state("");
-    let error = $state("");
-    let saving = $state(false);
+    const form = new Submission();
     let field = $state<HTMLInputElement>();
     let title = $state<HTMLButtonElement>();
 
@@ -30,7 +30,7 @@
     async function finish() {
         const focused = field && document.activeElement === field;
         source = undefined;
-        error = "";
+        form.error = "";
         if (focused) {
             await tick();
             title?.focus();
@@ -38,29 +38,24 @@
     }
 
     async function save() {
-        if (source === undefined || saving) {
+        const from = source;
+        if (from === undefined) {
             return;
         }
-        saving = true;
-        try {
-            const destination = pathForTitle(source, draft);
-            if (destination !== source) {
-                await rename(source, destination);
+        await form.run(async () => {
+            const destination = pathForTitle(from, draft);
+            if (destination !== from) {
+                await rename(from, destination);
             }
             await finish();
-        } catch (e) {
-            if (field?.isConnected) {
-                error = e instanceof Error ? e.message : String(e);
-            } else {
-                report(e);
-            }
-        } finally {
-            saving = false;
+        });
+        if (form.error && !field?.isConnected) {
+            report(form.error);
         }
     }
 
     function keydown(event: KeyboardEvent) {
-        if (event.isComposing || saving) {
+        if (event.isComposing || form.busy) {
             return;
         }
         if (event.key === "Enter" || event.key === "Escape") {
@@ -84,16 +79,16 @@
             bind:this={field}
             bind:value={draft}
             aria-label="File path"
-            aria-invalid={!!error}
-            aria-describedby={error ? "title-error" : undefined}
-            readonly={saving}
+            aria-invalid={!!form.error}
+            aria-describedby={form.error ? "title-error" : undefined}
+            readonly={form.busy}
             autocomplete="off"
             spellcheck="false"
             enterkeyhint="done"
-            oninput={() => (error = "")}
+            oninput={() => (form.error = "")}
             onkeydown={keydown}
             onblur={save}
         />
     {/if}
 </h1>
-{#if error}<p id="title-error" class="notice" role="alert">{error}</p>{/if}
+{#if form.error}<p id="title-error" class="notice" role="alert">{form.error}</p>{/if}

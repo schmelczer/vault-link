@@ -1,4 +1,4 @@
-pub mod auth;
+mod auth;
 mod endpoints;
 mod extractors;
 mod timed_write;
@@ -39,7 +39,23 @@ pub async fn create_server(config: Config) -> Result<()> {
 fn build_router(app_state: Arc<AppState>) -> Router {
     let cors = app_state.config.cors_allowed_origins.cors_layer();
     let response_timeout = app_state.config.response_timeout;
-    let vault_routes = create_authenticated_routes(app_state.clone())
+    let vault_routes = Router::new()
+        .route(
+            "/vault-snapshot",
+            get(endpoints::vault_snapshot::vault_snapshot),
+        )
+        .route(
+            "/documents/{document_id}",
+            put(endpoints::put_document::put_document),
+        )
+        .route(
+            "/documents/{document_id}/history",
+            get(endpoints::document_history::document_history),
+        )
+        .route(
+            "/documents/{document_id}/versions/{vault_update_id}/content",
+            get(endpoints::document_version_content::fetch_document_version_content),
+        )
         .route("/config", get(endpoints::server_config::get_server_config))
         .route("/ws", get(endpoints::websocket::websocket_handler));
     website_routes()
@@ -93,33 +109,9 @@ fn website_routes() -> Router<Arc<AppState>> {
         })
 }
 
-fn create_authenticated_routes(app_state: Arc<AppState>) -> Router<Arc<AppState>> {
-    Router::new()
-        .route(
-            "/vault-snapshot",
-            get(endpoints::vault_snapshot::vault_snapshot),
-        )
-        .route(
-            "/documents/{document_id}",
-            put(endpoints::put_document::put_document),
-        )
-        .route(
-            "/documents/{document_id}/history",
-            get(endpoints::document_history::document_history),
-        )
-        .route(
-            "/documents/{document_id}/versions/{vault_update_id}/content",
-            get(endpoints::document_version_content::fetch_document_version_content),
-        )
-        .layer(middleware::from_fn_with_state(
-            app_state,
-            auth::auth_middleware,
-        ))
-}
-
 async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
     let config = &app_state.config;
-    let listener = tokio::net::TcpListener::bind((config.host.as_str(), config.port))
+    let listener = tokio::net::TcpListener::bind((config.bind_host(), config.port))
         .await
         .with_context(|| {
             format!(

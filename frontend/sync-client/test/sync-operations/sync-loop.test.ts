@@ -13,53 +13,6 @@ import type { VaultDocument } from "../../src/services/types/VaultDocument";
 import { undiff } from "reconcile-text";
 
 describe("SyncClient sync loop", () => {
-    it("fetches missing authors in an older workspace even when the vault has no new edits", async (context) => {
-        const document = vaultDoc("a", "a.md", 1, "first");
-        const tags: (string | null)[] = [];
-        const f = await fixture(
-            { "a.md": "first" },
-            {
-                getVaultSnapshot: async (etag, checkpoint) => {
-                    tags.push(etag);
-                    assert.equal(checkpoint, "1:head");
-                    if (etag !== null) {
-                        return undefined;
-                    }
-
-                    return {
-                        headEventId: 1,
-                        stateTag: "1:head",
-                        documents: [document]
-                    };
-                }
-            },
-            (state) => {
-                state.headEventId = 1;
-                state.stateTag = "1:head";
-                state.remoteDocs.a = {
-                    path: "a.md",
-                    version: 1,
-                    contentVersion: 1,
-                    contentSize: 5
-                };
-                const doc = state.docs.a;
-                assert.ok(doc?.observedHash !== undefined);
-                doc.baseVersion = 1;
-                doc.basePath = "a.md";
-                doc.baseContent = { version: 1, hash: doc.observedHash };
-            }
-        );
-        context.after(async () => f.client.destroy());
-        await f.client.start();
-        assert.equal(
-            f.persistence.snapshot().sync?.remoteDocs.a?.userId,
-            document.userId
-        );
-        f.client.requestSync();
-        await f.client.waitUntilFinished();
-        assert.deepEqual(tags, [null, '"1:head"']);
-    });
-
     it("lets a status listener wait for requests coalesced during a pass", async (context) => {
         let snapshots = 0;
         const f = await fixture(
@@ -170,6 +123,7 @@ describe("SyncClient sync loop", () => {
                     path: "a.md",
                     version: 1,
                     contentVersion: 1,
+                    userId: "u",
                     contentSize: bytes(v1).length
                 };
                 initial.docs.a = {
@@ -183,6 +137,8 @@ describe("SyncClient sync loop", () => {
                 // before the response arrived; user then edited locally to v3 (h3).
                 initial.inFlight = {
                     a: {
+                        kind: "upload",
+                        baseStateTag: "1:h",
                         requestId: "req-v2",
                         parentVersion: 1,
                         path: "a.md",
@@ -335,6 +291,7 @@ describe("SyncClient sync loop", () => {
                         path: srv.path,
                         version: srv.version,
                         contentVersion: srv.contentVersion,
+                        userId: srv.userId,
                         contentSize: srv.contentSize
                     };
                 }
@@ -381,6 +338,41 @@ describe("SyncClient sync loop", () => {
         assert.deepEqual(fetched, [3, 5]);
         assert.deepEqual(f.disk.userFiles().get("note-9.md"), bytes("updated"));
         assert.equal(f.persistence.snapshot().sync?.headEventId, 5);
+    });
+
+    it("refreshes the snapshot before retrying a download across a restore", async (context) => {
+        const reads: (string | null)[] = [];
+        const f = await fixture(
+            {},
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: 2,
+                    stateTag: reads.length === 0 ? "2:old" : "2:restored",
+                    documents: [vaultDoc("a", "a.md", 2, "new")]
+                }),
+                getDocumentVersionContent: async ({ baseStateTag }) => {
+                    reads.push(baseStateTag);
+                    if (baseStateTag === "2:old") {
+                        return Response.json(
+                            { errorType: "HistoryReset" },
+                            { status: 409 }
+                        );
+                    }
+
+                    assert.equal(baseStateTag, "2:restored");
+                    return bytes("new");
+                }
+            }
+        );
+        context.after(async () => f.client.destroy());
+        await assert.rejects(f.client.start(), /HTTP 409/u);
+        assert.equal(f.disk.userFiles().size, 0);
+
+        f.client.requestSync();
+        await f.client.waitUntilFinished();
+        assert.deepEqual(reads, ["2:old", "2:restored"]);
+        assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("new"));
+        assert.equal(f.persistence.snapshot().sync?.stateTag, "2:restored");
     });
 
     it("applies each download before fetching the next and resumes after a later download fails", async (context) => {
@@ -494,6 +486,7 @@ describe("SyncClient sync loop", () => {
                     path,
                     version: 1,
                     contentVersion: 1,
+                    userId: "u",
                     contentSize: bytes(original).length
                 };
                 assert.ok(initial.docs.note);
@@ -539,10 +532,9 @@ describe("SyncClient sync loop", () => {
         );
         const durable = f.persistence.snapshot().sync;
         assert.equal(durable?.headEventId, 1);
-        assert.equal(
-            durable.docs.note?.pendingMerge?.resultHash,
-            await hash(bytes(merged))
-        );
+        const pending = durable.inFlight?.note;
+        assert.ok(pending?.kind === "write");
+        assert.equal(pending.resultHash, await hash(bytes(merged)));
         assert.deepEqual(f.disk.userFiles().get(path), bytes(merged));
         assert.equal(writes, 1);
 
@@ -550,10 +542,7 @@ describe("SyncClient sync loop", () => {
         await f.client.reset();
         assert.deepEqual(uploaded, [merged]);
         assert.equal(writes, 1);
-        assert.equal(
-            f.persistence.snapshot().sync?.docs.note?.pendingMerge,
-            undefined
-        );
+        assert.equal(f.persistence.snapshot().sync?.inFlight, undefined);
         assert.equal(f.persistence.snapshot().sync?.headEventId, 3);
     });
 
@@ -774,12 +763,14 @@ describe("SyncClient sync loop", () => {
                         path: "a.md",
                         version: 1,
                         contentVersion: 1,
+                        userId: "u",
                         contentSize: 5
                     },
                     b: {
                         path: "b.md",
                         version: 2,
                         contentVersion: 2,
+                        userId: "u",
                         contentSize: 4
                     }
                 };
@@ -837,6 +828,7 @@ describe("SyncClient sync loop", () => {
                     path: "a.md",
                     version: 10,
                     contentVersion: 10,
+                    userId: "u",
                     contentSize: 5
                 };
                 assert.ok(initial.docs.a?.observedHash !== undefined);
@@ -857,11 +849,7 @@ describe("SyncClient sync loop", () => {
         assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("hello"));
     });
 
-    for (const saved of [
-        "complete snapshot",
-        "pending acknowledgement",
-        "legacy partial snapshot"
-    ]) {
+    for (const saved of ["complete snapshot", "pending acknowledgement"]) {
         it(`reconciles reused versions after a fork with a higher head and a ${saved}`, async (context) => {
             const restored = "restored";
             const f = await fixture(
@@ -878,16 +866,11 @@ describe("SyncClient sync loop", () => {
                                 ? '"2:discarded"'
                                 : null
                         );
-                        assert.equal(
-                            checkpoint,
-                            saved === "legacy partial snapshot"
-                                ? null
-                                : "2:discarded"
-                        );
+                        assert.equal(checkpoint, "2:discarded");
                         return {
                             headEventId: 3,
                             stateTag: "3:new",
-                            ...(checkpoint !== null && { historyReset: true }),
+                            historyReset: true,
                             documents: [vaultDoc("a", "a.bin", 2, restored)]
                         };
                     },
@@ -940,6 +923,7 @@ describe("SyncClient sync loop", () => {
             path: "a.md",
             version: 2,
             contentVersion: 2,
+            userId: "u",
             contentSize: 5
         };
         state.docs.a = {
@@ -952,15 +936,21 @@ describe("SyncClient sync loop", () => {
         const clean = (): boolean => false;
         const ignoredFiles = new Set<string>();
         assert.equal(
-            isDocumentUpToDate(state, "a.md", clean, ignoredFiles, clean),
+            isDocumentUpToDate(state, "a.md", "a", clean, ignoredFiles, clean),
             true
         );
 
         state.inFlight = {
-            a: { requestId: "r1", parentVersion: 2, path: "a.md" }
+            a: {
+                kind: "upload",
+                baseStateTag: "2:h",
+                requestId: "r1",
+                parentVersion: 2,
+                path: "a.md"
+            }
         };
         assert.equal(
-            isDocumentUpToDate(state, "a.md", clean, ignoredFiles, clean),
+            isDocumentUpToDate(state, "a.md", "a", clean, ignoredFiles, clean),
             false
         );
     });

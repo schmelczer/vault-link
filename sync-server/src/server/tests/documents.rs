@@ -1,16 +1,10 @@
 use super::{app, request, request_with_device};
-use crate::{
-    app_state::AppState,
-    config::Config,
-    server::{auth, endpoints},
-};
 use axum::{
     Router,
     body::{Body, to_bytes},
     extract::Request,
     http::{self, StatusCode, header},
     middleware,
-    routing::get,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt as _;
@@ -19,55 +13,39 @@ use tower::ServiceExt as _;
 async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
     let directory = tempfile::tempdir().unwrap();
     let writer = app(&directory).await;
-    let mut config: Config = serde_json::from_value(json!({
-        "users": [{ "name": "admin", "token": "admin" }]
-    }))
-    .unwrap();
-    config.database.databases_directory_path = directory.path().join("databases");
-    let state = AppState::try_new(config).await.unwrap();
     let snapshot_path = "/vaults/test/vault-snapshot";
     let doc_path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
 
     // Force a second connection to commit after the snapshot handler returns
     // to confirm the ETag matches the snapshot's transaction, not a later write.
     let other = writer.clone();
-    let reader = Router::new()
-        .route(
-            "/vaults/{vault_id}/vault-snapshot",
-            get(endpoints::vault_snapshot::vault_snapshot),
-        )
-        .layer(middleware::from_fn(
-            move |req: Request, next: middleware::Next| {
-                let other = other.clone();
-                let doc_path = doc_path.clone();
-                async move {
-                    let response = next.run(req).await;
-                    assert_eq!(
-                        request(
-                            other,
-                            &doc_path,
-                            "admin",
-                            Some(json!({
-                                "requestId": uuid::Uuid::new_v4(),
-                                "baseStateTag": "0:empty",
-                                "parentVersionId": null,
-                                "path": "first.md",
-                                "content": { "type": "Snapshot", "value": "" }
-                            })),
-                        )
-                        .await
-                        .0,
-                        StatusCode::OK
-                    );
-                    response
-                }
-            },
-        ))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::auth_middleware,
-        ))
-        .with_state(state);
+    let reader = writer.clone().layer(middleware::from_fn(
+        move |req: Request, next: middleware::Next| {
+            let other = other.clone();
+            let doc_path = doc_path.clone();
+            async move {
+                let response = next.run(req).await;
+                assert_eq!(
+                    request(
+                        other,
+                        &doc_path,
+                        "admin",
+                        Some(json!({
+                            "requestId": uuid::Uuid::new_v4(),
+                            "baseStateTag": "0:empty",
+                            "parentVersionId": null,
+                            "path": "first.md",
+                            "content": { "type": "Snapshot", "value": "" }
+                        })),
+                    )
+                    .await
+                    .0,
+                    StatusCode::OK
+                );
+                response
+            }
+        },
+    ));
 
     let get_snapshot = |app: Router, if_none_match: Option<&str>| {
         let mut builder = Request::builder()
@@ -298,9 +276,9 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             StatusCode::NOT_FOUND,
         ),
         (
-            format!("/vaults/ghost/documents/{doc}/versions/1/content"),
+            format!("/vaults/ghost/documents/{doc}/versions/1/content?baseStateTag=1:lost"),
             None,
-            StatusCode::NOT_FOUND,
+            StatusCode::CONFLICT,
         ),
         (
             format!("/vaults/ghost/documents/{doc}"),
@@ -332,7 +310,13 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             expected
         );
     }
-    assert_eq!(std::fs::read_dir(vaults_dir).unwrap().count(), 0);
+    assert_eq!(
+        std::fs::read_dir(vaults_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>(),
+        [".server.lock"]
+    );
 }
 
 #[tokio::test]
@@ -385,8 +369,55 @@ async fn restore_vault_backup(original_dir: &tempfile::TempDir, restored_dir: &t
     connection.close().await.unwrap();
 }
 
+async fn check_restored_downloads(
+    restored: &Router,
+    path: &str,
+    common: &Value,
+    old: &Value,
+    live: &Value,
+    later: &Value,
+) {
+    let content_url = format!("{path}/versions/2/content");
+    assert_eq!(
+        request(restored.clone(), &content_url, "admin", None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    for tag in [&old["stateTag"], common, &json!("0:empty")] {
+        let url = format!("{content_url}?baseStateTag={}", tag.as_str().unwrap());
+        let (status, error) = request(restored.clone(), &url, "admin", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["errorType"], "HistoryReset");
+    }
+    let (_, history) = request(restored.clone(), &format!("{path}/history"), "admin", None).await;
+    assert_eq!(history[0]["stateTag"], live["stateTag"]);
+    assert_eq!(history[1]["stateTag"], *common);
+    for tag in [&history[0]["stateTag"], &later["stateTag"]] {
+        let response = restored
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "{content_url}?baseStateTag={}",
+                        tag.as_str().unwrap()
+                    ))
+                    .header(header::AUTHORIZATION, "Bearer admin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap().as_ref(),
+            b"c"
+        );
+    }
+}
+
 #[tokio::test]
-async fn restored_branch_rejects_writes_based_on_reused_versions() {
+async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
     let original_dir = tempfile::tempdir().unwrap();
     let restored_dir = tempfile::tempdir().unwrap();
     let original = app(&original_dir).await;
@@ -432,6 +463,8 @@ async fn restored_branch_rejects_writes_based_on_reused_versions() {
     create["path"] = json!("other.md");
     let (_, third) = request(restored.clone(), &other, "admin", Some(create)).await;
     assert_eq!(third["document"]["version"], 3);
+
+    check_restored_downloads(&restored, &path, common, &old, &live, &third).await;
 
     for mut stale in [
         json!({"path":"note.md","content":{"type":"Snapshot","value":"ZA=="}}),
@@ -486,4 +519,48 @@ async fn restored_branch_rejects_writes_based_on_reused_versions() {
     .await;
     assert_eq!(reply["type"], "Accepted");
     assert_eq!(reply["document"]["version"], 4);
+}
+
+#[tokio::test]
+async fn portable_collisions_match_client_in_both_insertion_orders() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        left: String,
+        right: String,
+        conflict: bool,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_str(include_str!("../../vault/portable_path/collisions.json")).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    for (
+        index,
+        Case {
+            left,
+            right,
+            conflict,
+        },
+    ) in cases.iter().enumerate()
+    {
+        for (order, paths) in [[left, right], [right, left]].into_iter().enumerate() {
+            for (position, path) in paths.into_iter().enumerate() {
+                let (status, reply) = request(
+                    router.clone(),
+                    &format!("/vaults/pair-{index}-{order}/documents/{}", uuid::Uuid::new_v4()),
+                    "admin",
+                    Some(json!({
+                        "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+                        "parentVersionId": null, "path": path, "content": {"type":"Snapshot","value":""}
+                    })),
+                ).await;
+                assert_eq!(status, StatusCode::OK, "{path:?}: {reply}");
+                let expected = if position == 1 && *conflict {
+                    "Conflict"
+                } else {
+                    "Accepted"
+                };
+                assert_eq!(reply["type"], expected, "{left:?} / {right:?}");
+            }
+        }
+    }
 }

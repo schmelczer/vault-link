@@ -307,7 +307,7 @@ export class SyncClient {
     public async getDocumentVersionContent(
         version: Pick<
             DocumentVersionWithoutContent,
-            "documentId" | "vaultUpdateId"
+            "documentId" | "vaultUpdateId" | "stateTag"
         >,
         signal?: AbortSignal
     ): Promise<Uint8Array> {
@@ -315,10 +315,11 @@ export class SyncClient {
     }
 
     public async restoreDocumentVersion(
-        { documentId, vaultUpdateId }: DocumentVersionWithoutContent,
+        version: DocumentVersionWithoutContent,
         expectedContentVersion: VaultUpdateId
     ): Promise<void> {
         const { state } = this.store;
+        const { documentId } = version;
         const remote = state.remoteDocs[documentId];
         const baseStateTag = state.pendingStateTag ?? state.stateTag;
         if (
@@ -333,11 +334,8 @@ export class SyncClient {
             );
         }
 
-        const bytes = await this.service.getDocumentVersionContent({
-            documentId,
-            vaultUpdateId
-        });
         try {
+            const bytes = await this.service.getDocumentVersionContent(version);
             const result = await this.service.putDocument(documentId, {
                 requestId: uuid(),
                 baseStateTag,

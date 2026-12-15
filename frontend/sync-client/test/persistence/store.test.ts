@@ -4,7 +4,7 @@ import { MemoryPersistence } from "../test-helpers";
 import {
     ClientStore,
     getVaultKey,
-    hasInFlightUploads
+    hasPendingOperations
 } from "../../src/persistence/store";
 
 describe("ClientStore", () => {
@@ -25,7 +25,7 @@ describe("ClientStore", () => {
         assert.equal(store.state.docs.dead, undefined);
         assert.equal(store.state.docs.live?.path, "live.md");
         assert.equal(store.state.inFlight, undefined);
-        assert.equal(hasInFlightUploads(store.state.inFlight), false);
+        assert.equal(hasPendingOperations(store.state.inFlight), false);
     });
 
     it("receipt commits preserve prior snapshots and isolate subsequent draft edits", async () => {
@@ -36,7 +36,13 @@ describe("ClientStore", () => {
         await store.commitSync(draft);
         const initial = store.state;
         draft.inFlight = {
-            edit: { requestId: "r", path: "edit.md", parentVersion: null }
+            edit: {
+                kind: "upload",
+                baseStateTag: "0:empty",
+                requestId: "r",
+                path: "edit.md",
+                parentVersion: null
+            }
         };
         await store.commitSync(draft, new Set(["edit"]));
         const pending = store.state;
@@ -51,6 +57,22 @@ describe("ClientStore", () => {
         assert.equal(store.state.docs.edit, undefined);
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.headEventId, 1);
+    });
+
+    it("never commits two owners for one path, including incremental saves", async () => {
+        const persistence = new MemoryPersistence();
+        const store = await ClientStore.load(persistence);
+        const draft = store.cloneSync();
+        draft.docs.first = { path: "x", observedHash: "h" };
+        await store.commitSync(draft);
+        draft.docs.second = { path: "x" };
+        await assert.rejects(store.commitSync(draft), /Multiple documents/u);
+        await assert.rejects(
+            store.commitSync(draft, new Set(["second"])),
+            /Multiple documents/u
+        );
+        assert.equal(store.findDocumentId("x"), "first");
+        assert.equal(persistence.snapshot().sync?.docs.second, undefined);
     });
 
     it("persists settings and empty-store vaultKey binding atomically, and rejects switching once non-empty", async () => {

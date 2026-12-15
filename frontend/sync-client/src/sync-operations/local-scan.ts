@@ -12,11 +12,7 @@ import type {
     SyncState
 } from "../persistence/store";
 import { EMPTY_HASH, hash } from "../utils/content-utils";
-import {
-    getPathKey,
-    arePathAliases,
-    isInternalPath
-} from "../utils/portable-path";
+import { getPathKey, isInternalPath } from "../utils/portable-path";
 import type { FileManifestEntries } from "./manifest";
 
 interface FileObservation {
@@ -67,12 +63,12 @@ export async function scanLocal(
         policy.isIgnored(path) || isBlocked(path);
 
     const knownByPath = new Map<RelativePath, FileObservation>();
-    for (const doc of Object.values(next.docs)) {
+    for (const [id, doc] of Object.entries(next.docs)) {
         if (
             doc.path !== undefined &&
             doc.observedHash !== undefined &&
             doc.observedHash !== "" &&
-            doc.pendingMerge === undefined
+            next.inFlight?.[id]?.kind !== "write"
         ) {
             knownByPath.set(doc.path, {
                 hash: doc.observedHash,
@@ -201,8 +197,18 @@ export async function scanLocal(
         initialEntries
     );
 
-    for (const doc of Object.values(next.docs)) {
+    for (const [id, doc] of Object.entries(next.docs)) {
+        const operation = next.inFlight?.[id];
         const { path } = doc;
+        if (operation?.kind === "delete" || operation?.kind === "write") {
+            if (
+                path === undefined ||
+                (!isIgnored(path) && !ignoredFiles.has(path))
+            ) {
+                delete next.inFlight?.[id];
+            }
+        }
+
         if (path === undefined) {
             continue;
         }
@@ -213,15 +219,14 @@ export async function scanLocal(
         }
 
         const { hash: digest, fingerprint } = file;
-        if (doc.pendingMerge) {
-            if (doc.pendingMerge.resultHash === digest) {
-                doc.baseContent = { ...doc.pendingMerge.base };
-                if (doc.pendingMerge.baseVersion !== undefined) {
-                    doc.baseVersion = doc.pendingMerge.baseVersion;
-                }
+        if (operation?.kind === "write" && operation.resultHash === digest) {
+            doc.baseContent = operation.base;
+            doc.baseVersion = operation.baseVersion;
+            if (operation.basePath !== undefined) {
+                doc.basePath = operation.basePath;
             }
 
-            delete doc.pendingMerge;
+            delete doc.discardedBranchHash;
         }
 
         const localId = idsByPath.get(path);
@@ -252,6 +257,12 @@ function assignFileIdentities(
     const missing = new Map<DocumentId, DocState>();
     const missingByHash = new Map<string, DocumentId | undefined>();
     const unknown = new Map(files);
+    const initialByPath = new Map(
+        Object.entries(initialEntries ?? {}).map(([id, path]) => [
+            getPathKey(path),
+            id
+        ])
+    );
 
     for (const [id, doc] of Object.entries(next.docs)) {
         if (doc.path === undefined) {
@@ -293,12 +304,14 @@ function assignFileIdentities(
         ) {
             id = match;
             missing.delete(id);
-        } else if (initialEntries !== undefined) {
-            id = Object.entries(initialEntries).find(
-                ([remoteId, remotePath]) =>
-                    next.docs[remoteId]?.path === undefined &&
-                    arePathAliases(remotePath, path)
-            )?.[0];
+        } else {
+            const initialId = initialByPath.get(getPathKey(path));
+            if (
+                initialId !== undefined &&
+                next.docs[initialId]?.path === undefined
+            ) {
+                id = initialId;
+            }
         }
 
         id ??= createId();

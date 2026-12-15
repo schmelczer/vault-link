@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use axum::{Extension, Json, extract::State};
+use axum::{
+    Json,
+    extract::{FromRequestParts, Query, State},
+};
 use serde::Deserialize;
 use tracing::debug;
 
@@ -9,15 +12,13 @@ use crate::{
     app_state::AppState,
     consts::{DEFAULT_HISTORY_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE},
     errors::{ErrorKind, SyncServerError},
-    server::{
-        auth::VaultContext,
-        extractors::{DocumentParam, ValidatedPath, ValidatedQuery},
-    },
+    server::{auth::VaultContext, extractors::DocumentParam},
     vault::document::DocumentVersionWithoutContent,
     vault::ids::VaultUpdateId,
 };
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Query), rejection(SyncServerError))]
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     before: Option<VaultUpdateId>,
@@ -26,9 +27,9 @@ pub struct HistoryQuery {
 
 #[axum::debug_handler]
 pub async fn document_history(
-    Extension(ctx): Extension<VaultContext>,
-    ValidatedPath(DocumentParam { document_id }): ValidatedPath<DocumentParam>,
-    ValidatedQuery(query): ValidatedQuery<HistoryQuery>,
+    ctx: VaultContext,
+    DocumentParam { document_id }: DocumentParam,
+    query: HistoryQuery,
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<DocumentVersionWithoutContent>>, SyncServerError> {
     if query.before.is_some_and(|id| id < 0) {

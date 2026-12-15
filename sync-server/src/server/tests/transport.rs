@@ -83,12 +83,13 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let version = accepted["document"]["contentVersion"].as_i64().unwrap();
+    let tag = accepted["stateTag"].as_str().unwrap();
 
     let response = router
         .oneshot(
             Request::builder()
                 .uri(format!(
-                    "/vaults/test/documents/{doc}/versions/{version}/content"
+                    "/vaults/test/documents/{doc}/versions/{version}/content?baseStateTag={tag}"
                 ))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
@@ -238,6 +239,7 @@ async fn stalled_download_times_out_and_releases_slot() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let version = accepted["document"]["contentVersion"].as_i64().unwrap();
+    let tag = accepted["stateTag"].as_str().unwrap();
 
     // The vault pool is already open; lower response_timeout so only the stalled body exceeds it.
     Arc::get_mut(&mut state).unwrap().config.response_timeout = Duration::from_millis(150);
@@ -246,7 +248,7 @@ async fn stalled_download_times_out_and_releases_slot() {
         .oneshot(
             Request::builder()
                 .uri(format!(
-                    "/vaults/test/documents/{doc}/versions/{version}/content"
+                    "/vaults/test/documents/{doc}/versions/{version}/content?baseStateTag={tag}"
                 ))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
@@ -317,6 +319,7 @@ async fn shutdown_bounds_stalled_http() {
     .await;
     assert_eq!(status, StatusCode::OK);
     let version = accepted["document"]["contentVersion"].as_i64().unwrap();
+    let tag = accepted["stateTag"].as_str().unwrap();
 
     let (conn_tx, conn_rx) = tokio::sync::mpsc::channel(4);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
@@ -335,7 +338,7 @@ async fn shutdown_bounds_stalled_http() {
     client
         .write_all(
             format!(
-                "GET /vaults/test/documents/{doc}/versions/{version}/content HTTP/1.1\r\n\
+                "GET /vaults/test/documents/{doc}/versions/{version}/content?baseStateTag={tag} HTTP/1.1\r\n\
                  Host: localhost\r\n\
                  Authorization: Bearer {token}\r\n\r\n"
             )

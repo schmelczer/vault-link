@@ -7,17 +7,15 @@ import {
     getVaultKey
 } from "../../src/persistence/store";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
-import {
-    applyFilePlan,
-    type PlannedContentWrite
-} from "../../src/file-operations/file-apply";
+import { applyFilePlan } from "../../src/file-operations/file-apply";
+import type { DownloadPlan } from "../../src/sync-operations/content";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 const defaultKey = getVaultKey(undefined);
 
 describe("applyFilePlan", () => {
-    it("persists pendingMerge only for true conflicting 3-way text merges and commits cleanly", async () => {
+    it("journals a conflicting three-way merge before publication and commits cleanly", async () => {
         const disk = new MemoryDisk();
         const base = await toHashedSnapshot({
             content: bytes("line1\nmiddle\nline3\n")
@@ -49,8 +47,7 @@ describe("applyFilePlan", () => {
         persistence.boundary = (label): void => {
             if (label === "durable:save") {
                 savedPendingMerges.push(
-                    persistence.snapshot().sync?.docs.a?.pendingMerge !==
-                        undefined
+                    persistence.snapshot().sync?.inFlight?.a?.kind === "write"
                 );
             }
         };
@@ -73,10 +70,15 @@ describe("applyFilePlan", () => {
             new Map([
                 [
                     "a",
-                    async (): Promise<PlannedContentWrite> => ({
-                        expected: local,
-                        replacement: merged,
-                        mergeableText: true
+                    async (): Promise<DownloadPlan> => ({
+                        write: {
+                            expected: local,
+                            replacement: merged,
+                            mergeableText: true
+                        },
+                        baseVersion: 2,
+                        baseContent: { version: 2, hash: remote.hash },
+                        observedHash: merged.hash
                     })
                 ]
             ])
@@ -87,7 +89,7 @@ describe("applyFilePlan", () => {
         ]);
         assert.equal(savedPendingMerges[0], true);
         assert.equal(savedPendingMerges.at(-1), false);
-        assert.equal(store.state.docs.a?.pendingMerge, undefined);
+        assert.equal(store.state.inFlight, undefined);
         assert.equal(
             new TextDecoder().decode(disk.userFiles().get("note.md")),
             "LOCAL\nmiddle\nREMOTE\n"
@@ -134,10 +136,15 @@ describe("applyFilePlan", () => {
                 new Map([
                     [
                         "a",
-                        async (): Promise<PlannedContentWrite> => ({
-                            expected: base,
-                            replacement: remote,
-                            mergeableText: true
+                        async (): Promise<DownloadPlan> => ({
+                            write: {
+                                expected: base,
+                                replacement: remote,
+                                mergeableText: true
+                            },
+                            baseVersion: 2,
+                            baseContent: { version: 2, hash: remote.hash },
+                            observedHash: remote.hash
                         })
                     ]
                 ])
@@ -201,10 +208,15 @@ describe("applyFilePlan", () => {
                 new Map([
                     [
                         "note",
-                        async (): Promise<PlannedContentWrite> => ({
-                            expected: oldNote,
-                            replacement: remoteNote,
-                            mergeableText: true
+                        async (): Promise<DownloadPlan> => ({
+                            write: {
+                                expected: oldNote,
+                                replacement: remoteNote,
+                                mergeableText: true
+                            },
+                            baseVersion: 2,
+                            baseContent: { version: 2, hash: remoteNote.hash },
+                            observedHash: remoteNote.hash
                         })
                     ]
                 ])
@@ -212,7 +224,7 @@ describe("applyFilePlan", () => {
             LocalChangesDuringReconciliation
         );
 
-        // Neither metadata nor deletes were touched before Phase 1 rejected the concurrent edit.
+        // The interrupted write must not advance the checkpoint or execute deletes.
         assert.equal(store.state.headEventId, 1);
         assert.equal(store.state.docs.del?.path, "delete-me.md");
         assert.equal(disk.userFiles().has("delete-me.md"), true);

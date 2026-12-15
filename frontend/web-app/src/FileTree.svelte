@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { untrack } from "svelte";
+    import { tick, untrack } from "svelte";
     import { SvelteSet } from "svelte/reactivity";
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import Folder from "@lucide/svelte/icons/folder";
@@ -17,7 +17,7 @@
         openFile,
         fileIcon
     }: {
-        files: Entry[];
+        files: Pick<Entry, "path" | "id">[];
         folders: string[];
         folder: string;
         selectedPath: string;
@@ -60,7 +60,11 @@
         visit([root], 1);
         return result;
     });
-    let tabPath = $derived(rows.some(({ item }) => item.path === focusedPath) ? focusedPath : "");
+    const pageSize = 100;
+    let limit = $state(pageSize);
+    let selectedIndex = $derived(rows.findIndex(({ item }) => item.path === selectedPath));
+    let visible = $derived(rows.slice(0, Math.max(limit, selectedIndex + 1)));
+    let tabPath = $derived(visible.some(({ item }) => item.path === focusedPath) ? focusedPath : "");
 
     $effect(() => {
         // Reveal a selection made in the main pane, search, history or another shortcut.
@@ -103,6 +107,13 @@
             openFolder(item.path);
         }
     }
+    async function focusRow(index: number) {
+        if (index >= visible.length) {
+            limit = Math.max(visible.length + pageSize, index + 1);
+            await tick();
+        }
+        (tree.children[index] as HTMLButtonElement | undefined)?.focus();
+    }
     function keydown(event: KeyboardEvent, index: number) {
         if (event.altKey || event.ctrlKey || event.metaKey) {
             return;
@@ -141,14 +152,14 @@
         }
         event.preventDefault();
         if (next !== index) {
-            (tree.children[next] as HTMLButtonElement).focus();
+            void focusRow(next);
         }
     }
 </script>
 
 <nav aria-label="Workspace">
     <div role="tree" aria-label="File tree" bind:this={tree}>
-        {#each rows as { item, level, position, siblings }, index (item.path)}
+        {#each visible as { item, level, position, siblings }, index (item.path)}
             {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Files"}
             {@const branch = !!children.get(item.path)?.length}
             {@const isOpen = branch && expanded.has(item.path)}
@@ -184,6 +195,9 @@
             </button>
         {/each}
     </div>
+    {#if visible.length < rows.length}
+        <button class="nav-item" onclick={() => focusRow(visible.length)}>Show more in tree</button>
+    {/if}
 </nav>
 
 <style>

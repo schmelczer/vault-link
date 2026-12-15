@@ -154,6 +154,7 @@ export class Syncer {
         const upToDate = isDocumentUpToDate(
             this.store.state,
             path,
+            this.store.findDocumentId(path),
             (candidate) => this.isPathDirty(candidate),
             this.ignoredFiles,
             (candidate) => this.store.isIgnored(candidate)

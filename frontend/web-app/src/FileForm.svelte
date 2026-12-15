@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { normalizePath } from "sync-client";
+    import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
     import { inFolder, isNote, withoutExtension } from "./files";
     let {
@@ -7,29 +9,24 @@
         folder,
         save,
         close,
-        busy = $bindable(false)
+        form
     }: {
         kind: "new" | "delete";
         initial: string;
         folder: string;
         save: (path: string) => Promise<void>;
         close: () => void;
-        busy?: boolean;
+        form: Submission;
     } = $props();
     let path = $state(untrack(() => initial));
     let field = $state<HTMLInputElement>();
-    let error = $state("");
     onMount(() => {
         field?.focus();
         field?.select();
     });
-    async function submit() {
-        if (busy) {
-            return;
-        }
-        busy = true;
-        try {
-            let name = path.trim().normalize("NFC");
+    function submit() {
+        return form.run(async () => {
+            let name = normalizePath(path.trim());
             if (!name) {
                 throw new Error("Enter a filename.");
             }
@@ -38,11 +35,7 @@
             }
             await save(kind === "new" ? inFolder(folder, name) : name);
             close();
-        } catch (e) {
-            error = e instanceof Error ? e.message : String(e);
-        } finally {
-            busy = false;
-        }
+        });
     }
 </script>
 
@@ -67,11 +60,11 @@
         <p class="hint">
             {folder ? "Create in " + folder : "Use a slash to organize files in folders."}
         </p>{/if}
-    {#if error}<p class="notice" role="alert">{error}</p>{/if}
+    {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={busy} onclick={close}>Cancel</button
-        ><button class="primary" disabled={busy}
+        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button
+        ><button class="primary" disabled={form.busy}
             >{kind === "new" ? "Create note" : "Delete file"}</button
         >
     </div>

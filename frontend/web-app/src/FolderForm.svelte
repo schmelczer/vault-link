@@ -1,4 +1,6 @@
 <script lang="ts">
+    import { normalizePath } from "sync-client";
+    import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
     import { basename, folderOf, inFolder, titleOf } from "./files";
 
@@ -9,7 +11,7 @@
         fileCount,
         save,
         close,
-        busy = $bindable(false)
+        form
     }: {
         kind: "new-folder" | "edit-folder" | "delete-folder" | "move-file";
         source: string;
@@ -17,11 +19,10 @@
         fileCount: number;
         save: (path: string) => Promise<void>;
         close: () => void;
-        busy?: boolean;
+        form: Submission;
     } = $props();
     let parent = $state(untrack(() => (kind === "new-folder" ? source : folderOf(source))));
     let name = $state(untrack(() => (kind === "new-folder" ? "" : basename(source))));
-    let error = $state("");
     let field = $state<HTMLInputElement>();
     let choices = $derived(
         folders.filter(
@@ -33,28 +34,20 @@
         field?.select();
     });
 
-    async function submit(event: SubmitEvent) {
+    function submit(event: SubmitEvent) {
         event.preventDefault();
-        if (busy) {
-            return;
-        }
-        busy = true;
-        try {
+        return form.run(async () => {
             if (kind === "delete-folder") {
                 await save(source);
             } else {
-                const leaf = kind === "move-file" ? name : name.trim().normalize("NFC");
+                const leaf = kind === "move-file" ? name : normalizePath(name.trim());
                 if (!leaf) {
                     throw new Error("Enter a folder name.");
                 }
                 await save(inFolder(parent, leaf));
             }
             close();
-        } catch (e) {
-            error = e instanceof Error ? e.message : String(e);
-        } finally {
-            busy = false;
-        }
+        });
     }
 </script>
 
@@ -89,11 +82,11 @@
                 Empty folders stay on this device. Files in them sync to your vault.
             </p>{/if}
     {/if}
-    {#if error}<p class="notice" role="alert">{error}</p>{/if}
+    {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={busy} onclick={close}>Cancel</button>
-        <button class="primary" disabled={busy}>
+        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button>
+        <button class="primary" disabled={form.busy}>
             {kind === "new-folder"
                 ? "Create folder"
                 : kind === "delete-folder"

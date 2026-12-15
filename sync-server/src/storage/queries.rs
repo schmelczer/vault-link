@@ -123,8 +123,8 @@ impl VaultRead<'_> {
 
         Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
-                    length(content) AS content_size
-             FROM documents WHERE vault_update_id = ?",
+                    length(content) AS content_size, event_id || ':' || event_token AS state_tag
+             FROM documents JOIN events ON event_id = vault_update_id WHERE vault_update_id = ?",
         )
         .bind(version)
         .fetch_optional(tx)
@@ -171,8 +171,8 @@ impl VaultRead<'_> {
         let upper_bound = before.unwrap_or(i64::MAX);
         Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
-                    length(content) AS content_size
-             FROM documents
+                    length(content) AS content_size, event_id || ':' || event_token AS state_tag
+             FROM documents JOIN events ON event_id = vault_update_id
              WHERE document_id = ? AND vault_update_id < ?
              ORDER BY vault_update_id DESC
              LIMIT ?",

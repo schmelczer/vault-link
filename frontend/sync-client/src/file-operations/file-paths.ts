@@ -1,29 +1,30 @@
 import { posix } from "path";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
 import type { DocumentId, RelativePath, SyncState } from "../persistence/store";
-import { allocatePortablePath, isInternalPath } from "../utils/portable-path";
+import { PathIndex, isInternalPath } from "../utils/portable-path";
 
 export async function allocateFreePath(
     fs: FileSystemOperations,
     target: Readonly<SyncState>,
     id: DocumentId,
-    wanted: RelativePath
+    wanted: RelativePath,
+    parking = false
 ): Promise<RelativePath> {
-    const occupied: RelativePath[] = [];
+    const occupied = new PathIndex();
     for (const [other, doc] of Object.entries(target.docs)) {
-        if (other !== id && doc.path !== undefined) {
-            occupied.push(doc.path);
+        if ((parking || other !== id) && doc.path !== undefined) {
+            occupied.reserve(doc.path);
         }
     }
 
     for (;;) {
-        const candidate = allocatePortablePath(wanted, id, occupied);
+        const candidate = occupied.allocate(wanted, id);
         const collision = await findCollision(fs, candidate);
         if (collision === undefined || collision === "") {
             return candidate;
         }
 
-        occupied.push(collision);
+        occupied.reserve(collision);
     }
 }
 

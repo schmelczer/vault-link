@@ -146,9 +146,9 @@ function makeServer(snapshot: VaultSnapshot, firstBytes = "a") {
             switch (path) {
                 case "/vault-snapshot":
                     return Response.json(snapshot);
-                case "/documents/d/versions/1/content":
+                case `/documents/d/versions/1/content?baseStateTag=${snapshot.stateTag}`:
                     return new Response(firstBytes);
-                case "/documents/d/versions/3/content":
+                case `/documents/d/versions/3/content?baseStateTag=${snapshot.stateTag}`:
                     return new Response("ab");
                 case "/documents/d/history?before=3&page_size=1":
                     return Response.json([

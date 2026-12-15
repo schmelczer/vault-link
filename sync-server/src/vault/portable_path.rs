@@ -3,13 +3,17 @@ use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 const INTERNAL_DIRECTORY_KEY: &str = ".VAULT-LINK-SYNC";
 
-// Match the client's comparison key. Lowercase first so both ẞ and ß expand to SS.
+#[cfg(test)]
+mod unicode;
+
+// Lowercase first so both ẞ and ß expand to SS. The client uses this exact
+// scalar mapping, independent of the browser's Unicode version.
+fn fold_case(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().flat_map(char::to_uppercase)
+}
+
 fn get_path_key(path: &str) -> String {
-    path.nfd()
-        .flat_map(char::to_lowercase)
-        .flat_map(char::to_uppercase)
-        .nfc()
-        .collect()
+    path.nfd().flat_map(fold_case).nfc().collect()
 }
 
 /// Validate a single standalone path without checking inter-path conflicts.

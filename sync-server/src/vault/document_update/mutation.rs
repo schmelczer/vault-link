@@ -1,7 +1,7 @@
 use anyhow::anyhow;
 use tracing::error;
 
-use super::{Action, DocumentMutation, DocumentWriter, Precondition, Upload};
+use super::{Action, DocumentWriter, Precondition, Prepared, Upload};
 use crate::{
     errors::{ErrorKind, SyncServerError},
     protocol::http::DocumentUpdateResponse,
@@ -10,23 +10,35 @@ use crate::{
     vault::ids::{VaultId, VaultUpdateId},
 };
 
+enum WriteOutcome {
+    Commit {
+        head: VaultUpdateId,
+        reply: DocumentUpdateResponse,
+    },
+    Unchanged(DocumentUpdateResponse),
+}
+
 impl DocumentWriter<'_> {
     pub(super) async fn commit(
         self,
         vault: VaultId,
-        prepared: Upload<Vec<u8>>,
+        prepared: Prepared,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         let mut tx = self.database.create_write_transaction(&vault).await?;
         match prepared.write_if_current(&mut tx).await {
-            Ok((Some(head), reply)) => {
+            Ok(WriteOutcome::Commit { head, reply }) => {
                 self.commit_and_notify(tx, vault, head).await?;
                 Ok(reply)
             }
-            outcome => {
-                let rollback = tx.rollback().await;
-                let (_, reply) = outcome?;
-                rollback?;
+            Ok(WriteOutcome::Unchanged(reply)) => {
+                tx.rollback().await?;
                 Ok(reply)
+            }
+            Err(error) => {
+                if let Err(rollback) = tx.rollback().await {
+                    error!("Failed to roll back transaction for vault `{vault}`: {rollback}");
+                }
+                Err(error)
             }
         }
     }
@@ -57,30 +69,21 @@ impl DocumentWriter<'_> {
     }
 }
 
-impl Upload<Vec<u8>> {
-    async fn write_if_current(
-        self,
-        tx: &mut WriteTransaction,
-    ) -> Result<(Option<VaultUpdateId>, DocumentUpdateResponse), SyncServerError> {
-        // A concurrent request may have committed during decoding. Keep the permit
-        // until SQLite has buffered the row, then release it before durable commit.
-        match self.mutation.check_preconditions(tx.queries()).await? {
-            Precondition::Reply(reply) => Ok((None, reply)),
-            Precondition::Ready(current) => {
-                let (head, reply) = self.mutation.write(tx, current, self.content).await?;
-                Ok((Some(head), reply))
-            }
-        }
-    }
-}
-
-impl DocumentMutation {
+impl<S, E> Upload<S, E> {
+    // Resolve parents in this transaction. Repeat after decoding because
+    // another upload may have committed while we were preparing the bytes.
     pub(super) async fn check_preconditions(
-        &self,
+        self,
         mut tx: VaultRead<'_>,
-    ) -> Result<Precondition, SyncServerError> {
+    ) -> Result<Precondition<S, E>, SyncServerError> {
+        let parent_id = match &self.action {
+            Action::Create(..) => 0,
+            Action::Edit(_, parent, _) | Action::Rename(_, parent) | Action::Delete(parent) => {
+                *parent
+            }
+        };
         if !tx
-            .contains_state_tag(&self.base_state_tag, self.parent.unwrap_or(0))
+            .contains_state_tag(&self.request.base_state_tag, parent_id)
             .await?
         {
             return conflict(&mut tx).await;
@@ -88,40 +91,62 @@ impl DocumentMutation {
         if let Some(reply) = self.replay_response(&mut tx).await? {
             return Ok(Precondition::Reply(reply));
         }
-        let current = tx.get_current_document(&self.document_id).await?;
-        if current.as_ref().map(|doc| doc.version) != self.parent
-            || (self.parent.is_none() && tx.has_document_history(&self.document_id).await?)
-        {
-            return conflict(&mut tx).await;
-        }
-        if let Action::Write(dest) | Action::Rename(dest) = &self.action
+        let Self {
+            request,
+            action,
+            permit,
+        } = self;
+        let current = tx.get_current_document(&request.document_id).await?;
+        let action = match (action, current) {
+            (Action::Create(dest, snapshot), None)
+                if !tx.has_document_history(&request.document_id).await? =>
+            {
+                Action::Create(dest, snapshot)
+            }
+            (Action::Edit(dest, parent, content), Some(doc)) if parent == doc.version => {
+                Action::Edit(dest, doc, content)
+            }
+            (Action::Rename(dest, parent), Some(doc)) if parent == doc.version => {
+                Action::Rename(dest, doc)
+            }
+            (Action::Delete(parent), Some(doc)) if parent == doc.version => Action::Delete(doc),
+            _ => return conflict(&mut tx).await,
+        };
+        if let Action::Create(dest, _) | Action::Edit(dest, _, _) | Action::Rename(dest, _) =
+            &action
             && !tx
-                .path_available(&dest.path, &dest.key, &self.document_id)
+                .path_available(&dest.path, &dest.key, &request.document_id)
                 .await?
         {
             return conflict(&mut tx).await;
         }
-        Ok(Precondition::Ready(current))
+        Ok(Precondition::Ready(Upload {
+            action,
+            request,
+            permit,
+        }))
     }
 
     async fn replay_response(
         &self,
         tx: &mut VaultRead<'_>,
     ) -> Result<Option<DocumentUpdateResponse>, SyncServerError> {
-        let Some((event, fingerprint)) = tx.find_event_by_request_id(self.request_id).await? else {
+        let Some((event, fingerprint)) =
+            tx.find_event_by_request_id(self.request.request_id).await?
+        else {
             return Ok(None);
         };
-        if fingerprint != self.fingerprint {
+        if fingerprint != self.request.fingerprint {
             return Err(ErrorKind::ClientError
                 .error(anyhow!("Request ID was reused with a different payload")));
         }
         let reply = match &self.action {
-            Action::Delete => DocumentUpdateResponse::Deleted {
-                document_id: self.document_id,
+            Action::Delete(_) => DocumentUpdateResponse::Deleted {
+                document_id: self.request.document_id,
                 vault_update_id: event.event_id,
                 state_tag: event.state_tag,
             },
-            Action::Write(destination) => {
+            Action::Create(destination, _) | Action::Edit(destination, _, _) => {
                 let meta = tx
                     .get_document_metadata_by_version(event.event_id)
                     .await?
@@ -139,8 +164,8 @@ impl DocumentMutation {
                     state_tag: event.state_tag,
                 }
             }
-            Action::Rename(_) => {
-                if let Some(current) = tx.get_current_document(&self.document_id).await?
+            Action::Rename(..) => {
+                if let Some(current) = tx.get_current_document(&self.request.document_id).await?
                     && current.version == event.event_id
                 {
                     DocumentUpdateResponse::Accepted {
@@ -156,30 +181,39 @@ impl DocumentMutation {
         };
         Ok(Some(reply))
     }
+}
 
-    async fn write(
+impl Prepared {
+    async fn write_if_current(
         self,
         tx: &mut WriteTransaction,
-        current: Option<VaultDocument>,
-        content: Option<Vec<u8>>,
-    ) -> Result<(VaultUpdateId, DocumentUpdateResponse), SyncServerError> {
+    ) -> Result<WriteOutcome, SyncServerError> {
+        match self.check_preconditions(tx.queries()).await? {
+            Precondition::Reply(reply) => Ok(WriteOutcome::Unchanged(reply)),
+            Precondition::Ready(checked) => checked.write(tx).await,
+        }
+    }
+}
+
+impl Upload<Vec<u8>, Vec<u8>, VaultDocument> {
+    async fn write(self, tx: &mut WriteTransaction) -> Result<WriteOutcome, SyncServerError> {
+        // Hold the upload permit until SQLite has buffered the row.
         let event = tx
-            .allocate_event(self.request_id, &self.fingerprint)
+            .allocate_event(self.request.request_id, &self.request.fingerprint)
             .await?;
         let vault_update_id = event.event_id;
         let state_tag = event.state_tag;
 
         let (document, path_key) = match self.action {
-            Action::Write(destination) => {
-                let content = content.ok_or_else(|| anyhow!("Missing prepared content"))?;
+            Action::Create(destination, content) | Action::Edit(destination, _, content) => {
                 let document = VaultDocument {
-                    document_id: self.document_id,
+                    document_id: self.request.document_id,
                     path: destination.path,
                     version: vault_update_id,
                     content_version: vault_update_id,
                     updated_date: time::OffsetDateTime::now_utc(),
-                    user_id: self.user_id,
-                    device_id: self.device_id,
+                    user_id: self.request.user_id,
+                    device_id: self.request.device_id,
                     content_size: content.len(),
                 };
                 tx.insert_document_version(&document, &content).await?;
@@ -187,38 +221,37 @@ impl DocumentMutation {
                 drop(content);
                 (document, destination.key)
             }
-            Action::Rename(destination) => {
-                let mut current =
-                    current.ok_or_else(|| anyhow!("Missing validated rename parent"))?;
+            Action::Rename(destination, mut current) => {
                 current.path = destination.path;
                 current.version = vault_update_id;
                 (current, destination.key)
             }
-            Action::Delete => {
-                tx.delete_current_document(&self.document_id).await?;
-                return Ok((
-                    vault_update_id,
-                    DocumentUpdateResponse::Deleted {
-                        document_id: self.document_id,
+            Action::Delete(_) => {
+                tx.delete_current_document(&self.request.document_id)
+                    .await?;
+                return Ok(WriteOutcome::Commit {
+                    head: vault_update_id,
+                    reply: DocumentUpdateResponse::Deleted {
+                        document_id: self.request.document_id,
                         vault_update_id,
                         state_tag,
                     },
-                ));
+                });
             }
         };
 
         tx.upsert_current_document(&document, &path_key).await?;
-        Ok((
-            vault_update_id,
-            DocumentUpdateResponse::Accepted {
+        Ok(WriteOutcome::Commit {
+            head: vault_update_id,
+            reply: DocumentUpdateResponse::Accepted {
                 document,
                 state_tag,
             },
-        ))
+        })
     }
 }
 
-async fn conflict(tx: &mut VaultRead<'_>) -> Result<Precondition, SyncServerError> {
+async fn conflict<S, E>(tx: &mut VaultRead<'_>) -> Result<Precondition<S, E>, SyncServerError> {
     Ok(Precondition::Reply(DocumentUpdateResponse::Conflict {
         head_event_id: tx.get_latest_event_id().await?,
     }))

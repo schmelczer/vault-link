@@ -1,10 +1,9 @@
 # VaultLink self-hosted Obsidian plugin for file syncing
 
-[![Check](https://github.com/schmelczer/vault-link/actions/workflows/check.yml/badge.svg)](https://github.com/schmelczer/vault-link/actions/workflows/check.yml)
-[![E2E tests](https://github.com/schmelczer/vault-link/actions/workflows/e2e.yml/badge.svg)](https://github.com/schmelczer/vault-link/actions/workflows/e2e.yml)
-[![Publish server Docker image](https://github.com/schmelczer/vault-link/actions/workflows/publish-server-docker.yml/badge.svg)](https://github.com/schmelczer/vault-link/actions/workflows/publish-server-docker.yml)
-[![Publish CLI](https://github.com/schmelczer/vault-link/actions/workflows/publish-cli-docker.yml/badge.svg)](https://github.com/schmelczer/vault-link/actions/workflows/publish-cli-docker.yml)
-[![Publish Obsidian plugin](https://github.com/schmelczer/vault-link/actions/workflows/publish-plugin.yml/badge.svg)](https://github.com/schmelczer/vault-link/actions/workflows/publish-plugin.yml)
+[![Check](https://git.schmelczer.dev/andras/vault-link/badges/workflows/check.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=check.yml)
+[![E2E tests](https://git.schmelczer.dev/andras/vault-link/badges/workflows/e2e.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=e2e.yml)
+[![Docker images](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-docker.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-docker.yml)
+[![Draft release](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-plugin.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-plugin.yml)
 
 ## Develop
 
@@ -60,6 +59,8 @@ npm run dev
 
 #### Before pushing
 
+Run `scripts/check.sh` for the same server, frontend and browser checks as CI. Pass `server`, `frontend` or `browser` to run one suite. Use `--fix` before the suite name to apply available lint and formatting fixes.
+
 ```sh
 scripts/check.sh --fix
 ```
@@ -96,11 +97,12 @@ The script samples both processes together about every 20 ms and reports their h
 
 #### Run E2E tests
 
+With Node 25 and a Linux Docker engine with Buildx and cgroup v2, run one generated sync scenario per worker. The runner prints its artifact directory and seed range. Set `E2E_SEED` to repeat a run and `E2E_ITERATIONS` to choose the number of edit and fault rounds per scenario.
+
 ```sh
+(cd frontend && npm ci --workspace sync-client --workspace local-client-cli)
 E2E_WORKERS=8 scripts/e2e.sh
 ```
-
-And to clean up the logs & database files, run `scripts/clean-up.sh`
 
 ## Projects
 

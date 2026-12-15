@@ -295,15 +295,11 @@ async fn decoded_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_
             .create_readonly_transaction(&vault.vault)
             .await
             .unwrap();
-        let Precondition::Ready(current) = upload
-            .mutation
-            .check_preconditions(tx.queries())
-            .await
-            .unwrap()
+        let Precondition::Ready(checked) = upload.check_preconditions(tx.queries()).await.unwrap()
         else {
             panic!("fresh document should be ready to create");
         };
-        let prepared = upload.prepare(tx, current, 64).await.unwrap();
+        let prepared = checked.prepare(tx, 64).await.unwrap();
         let mut pending = Box::pin(vault.writer().commit(vault.vault.clone(), prepared));
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
@@ -705,17 +701,21 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     let doc = uuid::Uuid::new_v4();
     let create = snapshot(doc, None, "a.md", "original");
     let request_id = create.body.request_id;
-    let (base, _) = accepted(vault.send_at_head(create).await);
-
     let permit = vault.upload_slots.clone().acquire_owned().await.unwrap();
     let mut retry = snapshot(doc, None, "a.md", "different");
     retry.body.request_id = request_id;
     let upload = Upload::parse(retry.body, doc, retry.user_id, retry.device_id, permit).unwrap();
-    let prepared = Upload {
-        mutation: upload.mutation,
-        content: Some(b"different".to_vec()),
-        permit: upload.permit,
+    let mut tx = vault
+        .database
+        .create_readonly_transaction(&vault.vault)
+        .await
+        .unwrap();
+    let Precondition::Ready(checked) = upload.check_preconditions(tx.queries()).await.unwrap()
+    else {
+        panic!("fresh document should be ready to create");
     };
+    let prepared = checked.prepare(tx, 64).await.unwrap();
+    let (base, _) = accepted(vault.send_at_head(create).await);
     assert!(matches!(
         vault
             .writer()

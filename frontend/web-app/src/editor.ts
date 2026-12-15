@@ -250,6 +250,10 @@ export function createEditor(
             doc: text,
             extensions: [
                 lineEnding.of(EditorState.lineSeparator.of(separator(text))),
+                // CodeMirror splits pasted strings on the configured separator only.
+                EditorView.clipboardInputFilter.of((input, state) =>
+                    input.replaceAll(/\r\n?|\n/gu, state.lineBreak)
+                ),
                 EditorView.contentAttributes.of({
                     "aria-label": "Note body",
                     spellcheck: "true",

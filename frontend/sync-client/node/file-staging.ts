@@ -40,12 +40,8 @@ export async function readDirectoryAfterRecovery(
         const [, kind, id] = match;
         assert(id !== undefined);
         const staged = path.join(directory, name);
-        // Reclaim older shared write temporaries before checking whether a move
-        // holds the last copy. Keep single-link publication proofs until last.
-        const linkedWrite =
-            kind === "write" && entryAtSync(staged)?.nlink === 2n;
-        const order = linkedWrite ? 0 : kind === "move" ? 1 : 2;
-        return [{ staged, kind, id, order }];
+        // Check moves before removing the write markers that prove publication.
+        return [{ staged, kind, id, order: kind === "move" ? 0 : 1 }];
     });
     if (!pending.length) {
         return names;
@@ -68,16 +64,10 @@ export async function readDirectoryAfterRecovery(
         }
 
         assert(
-            entry &&
-                entry.isFile() &&
-                (entry.nlink === 1n || entry.nlink === 2n),
+            entry && isIndependentFile(entry),
             `Unexpected staging entry: ${staged}`
         );
-        if (
-            kind === "move" &&
-            isIndependentFile(entry) &&
-            publishedName(directory, id) === undefined
-        ) {
+        if (kind === "move" && publishedName(directory, id) === undefined) {
             await restoreFile(
                 staged,
                 path.join(directory, "recovered-" + id),
@@ -182,18 +172,7 @@ export async function moveFile(
         return false;
     }
 
-    assert(
-        saved.isFile() && (saved.nlink === 1n || saved.nlink === 2n),
-        `Invalid move receipt: ${receipt}`
-    );
-    if (sameFile(saved, entryAtSync(target.absolute))) {
-        return true; // A move published by an older client.
-    }
-
-    if (sameFile(saved, entryAtSync(source.absolute))) {
-        return false;
-    }
-
+    assert(isIndependentFile(saved), `Invalid move receipt: ${receipt}`);
     const marker = temporary(parent, "write", ticket);
     if (!entryAtSync(marker) && !entryAtSync(source.absolute)) {
         const created = await copyIfVacant(receipt, target.absolute);

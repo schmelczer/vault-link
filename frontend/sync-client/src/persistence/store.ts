@@ -48,7 +48,7 @@ export interface RemoteDocMeta {
     version: VaultUpdateId;
     contentVersion: VaultUpdateId;
     contentSize: number;
-    userId?: string; // Absent in metadata persisted before file history was displayed.
+    userId: string;
 }
 
 export interface ContentBase {
@@ -77,17 +77,34 @@ export interface DocState {
     // Last incorporated or acknowledged server content version and SHA-256 hash.
     baseContent?: ContentBase;
 
-    // Saved only before a true conflicting 3-way text merge so an interrupted commit need not merge twice.
-    pendingMerge?: {
-        base: ContentBase;
-        baseVersion?: VaultUpdateId;
-        resultHash: string;
-    };
+    // A clean version on a discarded server branch, retained until the new base is incorporated.
+    discardedBranchHash?: string;
 }
 
+export type PendingOperation = InFlightDoc | LocalOperation;
+
+export type LocalOperation = { requestId: string; path: RelativePath } & (
+    | {
+          kind: "write";
+          expectedHash?: string;
+          resultHash: string;
+          base: ContentBase;
+          baseVersion: VaultUpdateId;
+          basePath?: RelativePath;
+      }
+    | { kind: "delete"; expectedHash: string }
+    | {
+          kind: "move";
+          from: RelativePath;
+          expectedHash: string;
+          recoverable: boolean;
+      }
+);
+
 export interface InFlightDoc {
+    kind: "upload";
     requestId: string;
-    baseStateTag?: string;
+    baseStateTag: string;
     parentVersion: VaultUpdateId | null;
     path: RelativePath | null;
     hash?: string;
@@ -98,17 +115,11 @@ export interface SyncState {
     readonly vaultKey: string;
     headEventId?: VaultUpdateId;
     stateTag?: string;
-    // A write acknowledgement or merge receipt newer than the last complete snapshot.
+    // A checkpoint covering operations newer than the last complete snapshot.
     pendingStateTag?: string;
     remoteDocs: Record<DocumentId, RemoteDocMeta>;
     docs: Record<DocumentId, DocState>;
-    inFlight?: Record<DocumentId, InFlightDoc>;
-    pendingMove?: {
-        id: DocumentId;
-        from: RelativePath;
-        to: RelativePath;
-        ticket: string;
-    };
+    inFlight?: Record<DocumentId, PendingOperation>;
 }
 
 export interface StoredClient {
@@ -121,7 +132,7 @@ export interface MetadataPersistenceProvider {
     // Also protect metadata in a host-specific installation directory.
     readonly vaultRelativePath?: RelativePath;
     load: () => Promise<StoredClient | undefined>;
-    // Upload commits can name the only document IDs whose rows changed.
+    // Incremental commits can name the only document IDs whose rows changed.
     save: (
         data: StoredClient,
         changedIds?: ReadonlySet<DocumentId>
@@ -217,8 +228,8 @@ export function createEmptySyncState(vaultKey: string): SyncState {
     };
 }
 
-export function hasInFlightUploads(
-    inFlight: Readonly<Record<DocumentId, InFlightDoc>> | undefined
+export function hasPendingOperations(
+    inFlight: Readonly<Record<DocumentId, PendingOperation>> | undefined
 ): boolean {
     return inFlight !== undefined && Object.keys(inFlight).length > 0;
 }
@@ -226,7 +237,7 @@ export function hasInFlightUploads(
 export function isSyncStateEmpty(state: Readonly<SyncState>): boolean {
     return (
         state.headEventId === undefined &&
-        !hasInFlightUploads(state.inFlight) &&
+        !hasPendingOperations(state.inFlight) &&
         Object.keys(state.docs).length === 0
     );
 }
@@ -255,6 +266,7 @@ export class ClientStore {
     private currentSettings: SyncSettings;
     private matchesIgnore: (path: RelativePath) => boolean;
     private syncState: SyncState;
+    private owners: Map<RelativePath, DocumentId>;
 
     private constructor(
         stored: StoredClient,
@@ -282,25 +294,8 @@ export class ClientStore {
             );
         }
 
-        // Older clients could save an acknowledgement or merge receipt past
-        // their snapshot without saving a checkpoint for that later revision.
-        const head = initial.headEventId;
-        if (
-            head !== undefined &&
-            initial.pendingStateTag === undefined &&
-            (Object.values(initial.remoteDocs).some(
-                (doc) => doc.version > head
-            ) ||
-                Object.values(initial.docs).some(
-                    (doc) =>
-                        (doc.baseVersion ?? 0) > head ||
-                        (doc.pendingMerge?.baseVersion ?? 0) > head
-                ))
-        ) {
-            delete initial.stateTag;
-        }
-
         this.syncState = { ...initial, vaultKey };
+        this.owners = this.indexChanges(this.syncState);
     }
 
     public get state(): Readonly<SyncState> {
@@ -363,13 +358,7 @@ export class ClientStore {
     }
 
     public findDocumentId(path: RelativePath): DocumentId | undefined {
-        for (const [id, doc] of Object.entries(this.syncState.docs)) {
-            if (doc.path === path) {
-                return id;
-            }
-        }
-
-        return undefined;
+        return this.owners.get(path);
     }
 
     public async saveSettings(
@@ -432,6 +421,7 @@ export class ClientStore {
             }
 
             pruneDeadDocuments(snapshot, changedIds);
+            const owners = this.indexChanges(snapshot, changedIds);
             await this.persistence.save(
                 {
                     settings: this.currentSettings,
@@ -440,14 +430,43 @@ export class ClientStore {
                 changedIds
             );
             this.syncState = snapshot;
+            this.owners = owners;
         });
+    }
+
+    private indexChanges(
+        snapshot: SyncState,
+        ids?: ReadonlySet<DocumentId>
+    ): Map<RelativePath, DocumentId> {
+        if (
+            ids &&
+            [...ids].every(
+                (id) =>
+                    this.syncState.docs[id]?.path === snapshot.docs[id]?.path
+            )
+        ) {
+            return this.owners;
+        }
+
+        const owners = new Map<RelativePath, DocumentId>();
+        for (const [id, doc] of Object.entries(snapshot.docs)) {
+            if (doc.path !== undefined) {
+                if (owners.has(doc.path)) {
+                    throw new Error("Multiple documents claim " + doc.path);
+                }
+
+                owners.set(doc.path, id);
+            }
+        }
+
+        return owners;
     }
 
     private snapshotChanges(
         next: SyncState,
         ids: ReadonlySet<DocumentId>
     ): SyncState {
-        // Reuse the immutable, previously committed entries. The upload draft remains
+        // Reuse the immutable, previously committed entries. The operation draft remains
         // independently mutable while a persistence provider retains its snapshot.
         const { docs, remoteDocs, inFlight, ...header } = next;
         function updated<T>(

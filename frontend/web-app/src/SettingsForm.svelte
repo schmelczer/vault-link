@@ -1,4 +1,5 @@
 <script lang="ts">
+    import type { Submission } from "./forms.svelte";
     import { untrack } from "svelte";
     import Cloud from "@lucide/svelte/icons/cloud";
     import type { SyncClient } from "sync-client";
@@ -13,7 +14,7 @@
         used,
         close,
         persist,
-        busy = $bindable(false)
+        form
     }: {
         client?: SyncClient;
         bound: boolean;
@@ -23,20 +24,17 @@
         used: number;
         close: () => void;
         persist: () => void;
-        busy?: boolean;
+        form: Submission;
     } = $props();
     const prefs = untrack(() => client?.settings);
     let endpoint = $state(prefs?.remoteUri || location.origin);
     let vaultName = $state(prefs?.vaultName || "default");
     let token = $state(prefs?.token || "");
-    let error = $state("");
-    async function save(pause = false) {
-        if (!client || busy) {
-            return;
-        }
-        busy = true;
-        error = "";
-        try {
+    function save(pause = false) {
+        return form.run(async () => {
+            if (!client) {
+                return;
+            }
             if (pause) {
                 await client.setSetting("isSyncEnabled", false);
             } else {
@@ -63,11 +61,7 @@
                 persist();
             }
             close();
-        } catch (e) {
-            error = e instanceof Error ? e.message : String(e);
-        } finally {
-            busy = false;
-        }
+        });
     }
 </script>
 
@@ -122,17 +116,17 @@
                 site (estimated).{:else}{formatBytes(used)} in workspace files.{/if}
         </p>
     </details>
-    {#if error}<p class="notice" role="alert">{error}</p>{/if}
+    {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         {#if prefs?.isSyncEnabled}<button
                 type="button"
                 class="text-btn"
-                disabled={busy}
+                disabled={form.busy}
                 onclick={() => save(true)}>Pause sync</button
             >{/if}
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={busy} onclick={close}>Cancel</button>
-        {#if client}<button class="primary" disabled={busy}
+        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button>
+        {#if client}<button class="primary" disabled={form.busy}
                 >{prefs?.isSyncEnabled ? "Save settings" : "Connect vault"}</button
             >{/if}
     </div>

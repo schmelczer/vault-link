@@ -28,12 +28,10 @@ import {
     isFileTypeMergeable,
     toHashedSnapshot
 } from "../utils/content-utils";
-import {
-    allocatePortablePath,
-    findUnblockedMove
-} from "../utils/portable-path";
+import { allocatePortablePath } from "../utils/portable-path";
+import { planMoves } from "./moves";
 import { createUploadPayload, fetchMergeBase } from "./content";
-import { isDocExcluded, remoteDocMeta } from "./manifest";
+import { type Exclusion, remoteDocMeta } from "./manifest";
 
 interface PendingDocUpload {
     id: DocumentId;
@@ -55,10 +53,8 @@ export async function uploadChanges(
     >,
     fs: Pick<FileSystemOperations, "read">,
     history: SyncHistory,
-    ignoredFiles: ReadonlySet<RelativePath>,
-    isStopped: () => boolean,
-    deferred: ReadonlySet<DocumentId> = new Set(),
-    isIgnored = (path: RelativePath): boolean => store.isIgnored(path)
+    excluded: ReadonlyMap<DocumentId, Exclusion>,
+    isStopped: () => boolean
 ): Promise<boolean> {
     const maxDiffBaseSize = store.settings.diffCacheSizeMB * 1024 * 1024;
     const next = store.cloneSync();
@@ -104,22 +100,25 @@ export async function uploadChanges(
     async function sendWithReceipt(
         id: DocumentId,
         label: RelativePath,
-        spec: Omit<InFlightDoc, "requestId" | "baseStateTag">,
+        spec: Omit<InFlightDoc, "kind" | "requestId" | "baseStateTag">,
         content?: PushContent
     ): Promise<DocumentUpdateResponse> {
         const saved = next.inFlight?.[id];
-        const retry =
-            saved?.parentVersion === spec.parentVersion &&
+        const receipt: InFlightDoc =
+            saved?.kind === "upload" &&
+            saved.parentVersion === spec.parentVersion &&
             saved.path === spec.path &&
             saved.hash === spec.hash &&
             saved.payloadType === spec.payloadType
                 ? saved
-                : undefined;
-        // A legacy receipt keeps its request ID when we add its missing checkpoint.
-        const requestId = retry?.requestId ?? uuid();
-        const baseStateTag = retry?.baseStateTag ?? requireStateTag(next);
-        if (retry?.baseStateTag === undefined) {
-            (next.inFlight ??= {})[id] = { ...spec, requestId, baseStateTag };
+                : {
+                      ...spec,
+                      kind: "upload",
+                      requestId: uuid(),
+                      baseStateTag: requireStateTag(next)
+                  };
+        if (receipt !== saved) {
+            (next.inFlight ??= {})[id] = receipt;
             changed.add(id);
         }
 
@@ -127,16 +126,22 @@ export async function uploadChanges(
 
         const reply = await sendWithErrorHistory(history, label, async () =>
             service.putDocument(id, {
-                requestId,
-                baseStateTag,
+                requestId: receipt.requestId,
+                baseStateTag: receipt.baseStateTag,
                 parentVersionId: spec.parentVersion,
                 path: spec.path,
                 ...(content === undefined ? {} : { content })
             })
         );
-        delete next.inFlight?.[id];
         changed.add(id);
+        if (reply.type !== "Conflict" || spec.parentVersion !== null) {
+            delete next.inFlight?.[id];
+        }
+
         if (reply.type === "Conflict") {
+            // Reconcile a rejected create against history too. A deleted
+            // document can have no live entry even at the same snapshot head.
+            next.pendingStateTag = requireStateTag(next);
             await commitProgress();
         }
 
@@ -145,26 +150,18 @@ export async function uploadChanges(
 
     // Classify all local document mutations against the latest remote state.
     const deletes: [DocumentId, RemoteDocMeta][] = [];
-    const pending = new Set<PendingDocUpload>();
+    const pending: PendingDocUpload[] = [];
 
     for (const id of new Set([
         ...Object.keys(next.docs),
         ...Object.keys(next.remoteDocs)
     ])) {
-        if (deferred.has(id)) {
+        if (excluded.has(id)) {
             continue;
         }
 
         const doc = next.docs[id];
         const remote = next.remoteDocs[id];
-        if (isDocExcluded(doc, remote?.path, isIgnored, ignoredFiles)) {
-            continue;
-        }
-
-        if (remote !== undefined && store.isOversized(remote.contentSize)) {
-            continue;
-        }
-
         if (doc?.path === undefined) {
             if (remote !== undefined) {
                 deletes.push([id, remote]);
@@ -179,7 +176,7 @@ export async function uploadChanges(
                 doc.observedHash !== doc.baseContent?.hash);
         const needsRename = remote !== undefined && doc.path !== remote.path;
         if (needsContent || needsRename) {
-            pending.add({ id, doc, to: doc.path, needsContent });
+            pending.push({ id, doc, to: doc.path, needsContent });
         }
     }
 
@@ -224,71 +221,28 @@ export async function uploadChanges(
     }
 
     // 2. Upload creates, edits, and renames in topological order (parking cycles).
-    while (pending.size > 0) {
+    for (const { move: ready, park } of planMoves(
+        pending,
+        (op) => next.remoteDocs[op.id]?.path
+    )) {
         if (await flushIfStopped()) {
             return false;
         }
 
-        const moves = [...pending];
-        const ready = findUnblockedMove(
-            moves,
-            (op) => next.remoteDocs[op.id]?.path
-        );
-        if (ready === undefined) {
-            // Break a remote rename cycle (e.g. a.md <-> b.md) by parking one document.
-            const park = moves.find(
-                (op) => next.remoteDocs[op.id] !== undefined
-            );
-            if (!park) {
-                break;
-            }
-
-            const occupied = Object.values(next.remoteDocs).map(
-                (doc) => doc.path
-            );
-            const tempPath = allocatePortablePath(park.to, park.id, occupied);
-            const parkRemote = next.remoteDocs[park.id];
-            if (!parkRemote) {
-                break;
-            }
-
-            const parentVersionId = park.doc.baseVersion ?? parkRemote.version;
-            const reply = await sendWithErrorHistory(
-                history,
-                park.to,
-                async () =>
-                    service.putDocument(park.id, {
-                        requestId: uuid(),
-                        baseStateTag: requireStateTag(next),
-                        parentVersionId,
-                        path: tempPath
-                    })
-            );
-            if (reply.type !== "Accepted") {
-                await commitProgress();
-
-                return true;
-            }
-
-            applyAcceptedDocument(next, park.id, reply.document);
-            changed.add(park.id);
-            if (!advanceHead(reply.document.version, reply.stateTag)) {
-                await commitProgress();
-                return true;
-            }
-
-            continue;
-        }
-
-        pending.delete(ready);
-        const { id, doc, to: targetPath, needsContent } = ready;
+        const { id, doc } = ready;
+        const targetPath = park
+            ? allocatePortablePath(ready.to, id, [
+                  ...Object.values(next.remoteDocs).map((item) => item.path),
+                  ...pending.map((item) => item.to)
+              ])
+            : ready.to;
         const remote = next.remoteDocs[id];
         const parentVersionId =
             remote === undefined ? null : (doc.baseVersion ?? remote.version);
         let contentHash: string | undefined = undefined;
         let payload: PushContent | undefined = undefined;
 
-        if (needsContent) {
+        if (!park && ready.needsContent) {
             const raw = await fs.read(targetPath);
             if (!raw) {
                 throw new LocalChangesDuringReconciliation(targetPath);
@@ -306,7 +260,8 @@ export async function uploadChanges(
             contentHash = snapshot.hash;
             const receipt = next.inFlight?.[id];
             const retryingSnapshot =
-                receipt?.payloadType === "Snapshot" &&
+                receipt?.kind === "upload" &&
+                receipt.payloadType === "Snapshot" &&
                 receipt.parentVersion === parentVersionId &&
                 receipt.path === targetPath &&
                 receipt.hash === contentHash;
@@ -326,7 +281,8 @@ export async function uploadChanges(
                 const fetched = await fetchMergeBase(
                     service,
                     id,
-                    doc.baseContent.version
+                    doc.baseContent.version,
+                    requireStateTag(next)
                 );
                 if (
                     fetched?.hash === doc.baseContent.hash &&
@@ -360,25 +316,44 @@ export async function uploadChanges(
             );
         }
 
+        if (reply.document.version <= (next.headEventId ?? 0)) {
+            // A replay describes the historical commit, not current membership.
+            // Never install it over a newer snapshot, even if the next GET would be 304.
+            next.pendingStateTag = requireStateTag(next);
+            doc.basePath = reply.document.path;
+            doc.baseVersion = reply.document.version;
+            if (contentHash !== undefined) {
+                doc.baseContent = {
+                    version: reply.document.contentVersion,
+                    hash: contentHash
+                };
+            }
+
+            await commitProgress();
+            return true;
+        }
+
         const previousPath = remote?.path;
         applyAcceptedDocument(next, id, reply.document, contentHash);
 
-        history.addHistoryEntry({
-            status: SyncStatus.SUCCESS,
-            message: "Document committed",
-            details:
-                previousPath === undefined
-                    ? { type: SyncType.CREATE, relativePath: targetPath }
-                    : previousPath !== targetPath
-                      ? {
-                            type: SyncType.MOVE,
-                            relativePath: targetPath,
-                            movedFrom: previousPath
-                        }
-                      : { type: SyncType.UPDATE, relativePath: targetPath },
-            author: reply.document.userId,
-            timestamp: new Date(reply.document.updatedDate)
-        });
+        if (!park) {
+            history.addHistoryEntry({
+                status: SyncStatus.SUCCESS,
+                message: "Document committed",
+                details:
+                    previousPath === undefined
+                        ? { type: SyncType.CREATE, relativePath: targetPath }
+                        : previousPath !== targetPath
+                          ? {
+                                type: SyncType.MOVE,
+                                relativePath: targetPath,
+                                movedFrom: previousPath
+                            }
+                          : { type: SyncType.UPDATE, relativePath: targetPath },
+                author: reply.document.userId,
+                timestamp: new Date(reply.document.updatedDate)
+            });
+        }
 
         if (!advanceHead(reply.document.version, reply.stateTag)) {
             await commitProgress();
@@ -388,7 +363,7 @@ export async function uploadChanges(
 
     if (next.inFlight !== undefined && Object.keys(next.inFlight).length > 0) {
         for (const id of Object.keys(next.inFlight)) {
-            if (!deferred.has(id)) {
+            if (!excluded.has(id)) {
                 Reflect.deleteProperty(next.inFlight, id);
                 changed.add(id);
             }
@@ -404,7 +379,7 @@ export async function uploadChanges(
     return false;
 }
 
-function requireStateTag(state: SyncState): string {
+export function requireStateTag(state: SyncState): string {
     if (state.stateTag === undefined) {
         throw new PermanentSyncError("Missing vault snapshot checkpoint");
     }

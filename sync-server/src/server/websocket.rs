@@ -16,8 +16,8 @@ use crate::{
     consts::{CURSOR_RATE_LIMIT_BURST, CURSOR_RATE_LIMIT_INTERVAL},
     presence::{AuthenticatedConnection, VaultConnection, VaultSubscriptions},
     protocol::websocket::{
-        CursorPositionFromServer, WebSocketClientMessage, WebSocketHandshake,
-        WebSocketServerMessage, parse_client_message,
+        CursorPositionFromClient, CursorPositionFromServer, WebSocketClientMessage,
+        WebSocketHandshake, WebSocketServerMessage, parse_client_message,
     },
     vault::ids::{UserId, VaultId, VaultUpdateId},
 };
@@ -131,6 +131,23 @@ impl SocketIo {
         }
     }
 
+    async fn handshake_text(&mut self) -> Result<Option<Utf8Bytes>, SocketClose> {
+        loop {
+            let raw = self.recv_raw().await;
+            match self.process_frame(raw).await? {
+                Some(IncomingFrame::Text(text)) => return Ok(Some(text)),
+                Some(IncomingFrame::Control) => {}
+                Some(IncomingFrame::Binary) => {
+                    return Err(SocketClose::policy(
+                        "Expected text handshake",
+                        anyhow!("Expected a text handshake"),
+                    ));
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+
     async fn send_json(&mut self, update: WebSocketServerMessage) -> Result<(), SocketClose> {
         let serialized = serde_json::to_string(&update)
             .context("Failed to serialize update")
@@ -225,6 +242,7 @@ async fn run_connection(
         user_name,
         config: &state.config,
         cursor_rate_limiter: CursorRateLimiter::new(Instant::now()),
+        cursor_deadline: None,
     }
     .run(subscriptions, initial_head, shutdown)
     .await
@@ -246,35 +264,14 @@ async fn authenticate_handshake(
             io.close_for_shutdown().await;
             return Ok(None);
         }
-        result = tokio::time::timeout(state.config.websocket_handshake_timeout, async {
-            loop {
-                let raw = io.recv_raw().await;
-                match io.process_frame(raw).await? {
-                    Some(IncomingFrame::Text(text)) => return Ok(Some(text)),
-                    Some(IncomingFrame::Control) => {}
-                    Some(IncomingFrame::Binary) => {
-                        return Err(SocketClose::policy(
-                            "Expected text handshake",
-                            anyhow!("Expected a text handshake"),
-                        ));
-                    }
-                    None => return Ok(None),
-                }
-            }
-        }) => {
-            match result {
-                Ok(Ok(Some(text))) => text,
-                Ok(Ok(None)) => return Ok(None),
-                Ok(Err(close)) => return Err(close),
-                Err(_) => {
-                    return Err(SocketClose::policy(
-                        "Handshake timeout",
-                        anyhow!("WebSocket handshake deadline expired"),
-                    ));
-                }
-            }
+        result = tokio::time::timeout(state.config.websocket_handshake_timeout, io.handshake_text()) => {
+            result.map_err(|_| SocketClose::policy(
+                "Handshake timeout",
+                anyhow!("WebSocket handshake deadline expired"),
+            ))??
         }
     };
+    let Some(text) = text else { return Ok(None) };
 
     let message = parse_client_message(&text)
         .map_err(|error| SocketClose::policy("Invalid handshake", error))?;
@@ -302,17 +299,13 @@ async fn authenticate_handshake(
     }
 }
 
-enum ClientTextOutcome {
-    Continue,
-    UpdatedCursors,
-}
-
 struct SocketSession<'a> {
     io: &'a mut SocketIo,
     connection: AuthenticatedConnection,
     user_name: UserId,
     config: &'a ServerConfig,
     cursor_rate_limiter: CursorRateLimiter,
+    cursor_deadline: Option<Instant>,
 }
 
 impl SocketSession<'_> {
@@ -322,7 +315,6 @@ impl SocketSession<'_> {
         initial_head: VaultUpdateId,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), SocketClose> {
-        let cursor_timeout = self.config.cursor_timeout();
         let VaultSubscriptions {
             mut updates,
             mut cursors,
@@ -333,16 +325,11 @@ impl SocketSession<'_> {
                 head_event_id: initial_head,
             })
             .await?;
-        let initial_cursors = cursors.borrow_and_update().clone();
-        if !initial_cursors.clients.is_empty() {
-            self.send_other_clients_cursors(&initial_cursors).await?;
-        }
-        drop(initial_cursors);
+        // Initial presence and later changes share a single send path.
+        cursors.mark_changed();
+        let mut last_peers = CursorPositionFromServer::default();
 
         let mut last_sent_head = initial_head;
-        let cursor_expiry = tokio::time::sleep(cursor_timeout);
-        tokio::pin!(cursor_expiry);
-        let mut has_active_cursors = false;
 
         let ping_interval_duration = self.config.websocket_ping_interval;
         let mut ping_interval = tokio::time::interval_at(
@@ -374,11 +361,11 @@ impl SocketSession<'_> {
                     if changed.is_err() {
                         break;
                     }
-                    let update = cursors.borrow_and_update().clone();
-                    self.send_other_clients_cursors(&update).await?;
+                    let snapshot = cursors.borrow_and_update().clone();
+                    self.send_peer_changes(&snapshot, &mut last_peers).await?;
                 }
-                () = &mut cursor_expiry, if has_active_cursors => {
-                    has_active_cursors = false;
+                () = wait_for_cursor_expiry(self.cursor_deadline) => {
+                    self.cursor_deadline = None;
                     self.connection.expire_cursors();
                 }
                 _ = ping_interval.tick() => {
@@ -393,28 +380,8 @@ impl SocketSession<'_> {
                 }
                 incoming = self.io.recv_raw() => {
                     awaiting_pong = false;
-                    match self.io.process_frame(incoming).await? {
-                        Some(IncomingFrame::Text(text)) => {
-                            if matches!(
-                                self.handle_client_text(&text, &mut cursors).await?,
-                                ClientTextOutcome::UpdatedCursors
-                            ) {
-                                cursor_expiry.as_mut().reset(Instant::now() + cursor_timeout);
-                                has_active_cursors = true;
-                            }
-                        }
-                        Some(IncomingFrame::Control) => {}
-                        Some(IncomingFrame::Binary) => {
-                            self.io
-                                .close_with_frame(
-                                    close_code::UNSUPPORTED,
-                                    "Binary frames are not supported",
-                                )
-                                .await;
-                            break;
-                        }
-                        None => break,
-                    }
+                    let Some(frame) = self.io.process_frame(incoming).await? else { break };
+                    self.handle_frame(frame).await?;
                 }
             }
         }
@@ -422,57 +389,74 @@ impl SocketSession<'_> {
         Ok(())
     }
 
-    async fn handle_client_text(
-        &mut self,
-        text: &str,
-        cursors: &mut watch::Receiver<Arc<CursorPositionFromServer>>,
-    ) -> Result<ClientTextOutcome, SocketClose> {
-        let message = parse_client_message(text)
+    async fn handle_frame(&mut self, frame: IncomingFrame) -> Result<(), SocketClose> {
+        let text = match frame {
+            IncomingFrame::Text(text) => text,
+            IncomingFrame::Control => return Ok(()),
+            IncomingFrame::Binary => {
+                return Err(SocketClose::with_frame(
+                    close_code::UNSUPPORTED,
+                    "Binary frames are not supported",
+                    anyhow!("Unexpected binary frame"),
+                ));
+            }
+        };
+        let message = parse_client_message(&text)
             .map_err(|error| SocketClose::policy("Invalid client message", error))?;
         match message {
-            WebSocketClientMessage::CursorPositions(positions) => {
-                if !self.cursor_rate_limiter.allow(Instant::now()) {
-                    return Err(SocketClose::policy(
-                        "Cursor update rate limit exceeded",
-                        anyhow!("Cursor update rate limit exceeded"),
-                    ));
-                }
-                positions
-                    .validate()
-                    .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
-                self.connection
-                    .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
-                let snapshot = cursors.borrow_and_update().clone();
-                self.send_other_clients_cursors(&snapshot).await?;
-                Ok(ClientTextOutcome::UpdatedCursors)
-            }
             WebSocketClientMessage::Ping {} => {
-                self.io.send_json(WebSocketServerMessage::Pong).await?;
-                Ok(ClientTextOutcome::Continue)
+                self.io.send_json(WebSocketServerMessage::Pong).await
             }
             WebSocketClientMessage::Handshake(_) => Err(SocketClose::policy(
                 "Unexpected handshake",
                 anyhow!("Unexpected handshake"),
             )),
+            WebSocketClientMessage::CursorPositions(positions) => self.update_cursors(positions),
         }
     }
 
-    async fn send_other_clients_cursors(
+    // Only consume the watch channel from the send path so an incoming
+    // cursor message cannot swallow a concurrent peer update.
+    async fn send_peer_changes(
         &mut self,
-        positions: &CursorPositionFromServer,
+        snapshot: &CursorPositionFromServer,
+        last_peers: &mut CursorPositionFromServer,
     ) -> Result<(), SocketClose> {
-        let device_id = self.connection.device_id();
-        let filtered = CursorPositionFromServer {
-            clients: positions
-                .clients
-                .iter()
-                .filter(|client| client.device_id != device_id)
-                .cloned()
-                .collect(),
-        };
+        let peers = snapshot
+            .clients
+            .iter()
+            .filter(|client| client.device_id != self.connection.device_id());
+        // The hub keeps clients in stable device order.
+        if peers.clone().eq(&last_peers.clients) {
+            return Ok(());
+        }
+        last_peers.clients = peers.cloned().collect();
         self.io
-            .send_json(WebSocketServerMessage::CursorPositions(filtered))
+            .send_json(WebSocketServerMessage::CursorPositions(last_peers.clone()))
             .await
+    }
+
+    fn update_cursors(&mut self, positions: CursorPositionFromClient) -> Result<(), SocketClose> {
+        if !self.cursor_rate_limiter.allow(Instant::now()) {
+            return Err(SocketClose::policy(
+                "Cursor update rate limit exceeded",
+                anyhow!("Cursor update rate limit exceeded"),
+            ));
+        }
+        positions
+            .validate()
+            .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
+        self.connection
+            .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
+        self.cursor_deadline = Some(Instant::now() + self.config.cursor_timeout());
+        Ok(())
+    }
+}
+
+async fn wait_for_cursor_expiry(deadline: Option<Instant>) {
+    match deadline {
+        Some(when) => tokio::time::sleep_until(when).await,
+        None => std::future::pending().await,
     }
 }
 

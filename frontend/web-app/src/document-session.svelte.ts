@@ -1,13 +1,17 @@
+import { message } from "./forms.svelte";
 import type { Entry, Vault, VaultSnapshot } from "./storage";
 
-/** Owns the unsaved editor state until a write commits or the user discards it. */
+type Draft = () => string;
+type EditState =
+    | { kind: "clean" }
+    | { kind: "dirty" | "saving"; read: Draft }
+    | { kind: "conflicted" | "failed"; read: Draft; problem: string };
+
+/** The snapshot always pairs the committed contents with their own revision. */
 export class DocumentSession {
     public readonly id: string;
     public snapshot: VaultSnapshot;
-    public savedText = $state("");
-    public problem = $state("");
-    private revision: string;
-    private draft = $state.raw<(() => string) | undefined>();
+    private state = $state.raw<EditState>({ kind: "clean" });
     private pending?: Promise<void>;
     private timer?: ReturnType<typeof setTimeout>;
 
@@ -17,19 +21,26 @@ export class DocumentSession {
     ) {
         this.snapshot = $state.raw(snapshot);
         this.id = snapshot.entry.id;
-        this.revision = snapshot.entry.revision;
-        this.load(snapshot);
     }
 
     public get dirty(): boolean {
-        return this.draft !== undefined;
-    }
-    public get text(): string {
-        return this.draft ? this.draft() : this.savedText;
+        return this.state.kind !== "clean";
     }
 
-    public edit(read: () => string): void {
-        this.draft = read;
+    public get problem(): string {
+        return "problem" in this.state ? this.state.problem : "";
+    }
+
+    public get savedText(): string {
+        return this.snapshot.text ?? "";
+    }
+
+    public get text(): string {
+        return this.state.kind === "clean" ? this.savedText : this.state.read();
+    }
+
+    public edit(read: Draft): void {
+        this.state = { kind: "dirty", read };
         if (!this.timer && !this.pending) {
             this.timer = setTimeout(
                 () => void this.flush().catch(() => undefined),
@@ -44,13 +55,13 @@ export class DocumentSession {
         if (this.pending) {
             return this.pending;
         }
-        if (!this.draft) {
-            return Promise.resolve();
+        if (!this.dirty) {
+            return;
         }
         this.pending = this.save().finally(() => {
             this.pending = undefined;
-            if (this.draft && !this.problem) {
-                this.edit(this.draft);
+            if (this.state.kind === "dirty") {
+                this.edit(this.state.read);
             }
         });
         return this.pending;
@@ -64,87 +75,97 @@ export class DocumentSession {
 
     public async refresh(): Promise<void> {
         await this.pending?.catch(() => undefined);
-        const entry = this.vault.entry(this.id);
-        if (
-            !entry ||
-            this.dirty ||
-            (entry.revision === this.revision &&
-                entry.path === this.snapshot.entry.path)
-        ) {
+        if (this.dirty || this.isCurrent(this.snapshot)) {
             return;
         }
         const snapshot = await this.vault.snapshot(this.id);
         if (
             snapshot &&
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- The document can be edited while the snapshot is loading.
-            !this.dirty &&
-            this.vault.entry(this.id)?.revision === snapshot.entry.revision
+            this.state.kind === "clean" &&
+            this.isCurrent(snapshot)
         ) {
-            this.load(snapshot);
+            this.snapshot = snapshot;
         }
     }
 
     public async discard(): Promise<boolean> {
-        const { draft } = this;
+        const { state } = this;
         await this.pending?.catch(() => undefined);
         const snapshot = await this.vault.snapshot(this.id);
-        if (this.draft !== draft) {
+        if (this.state !== state) {
             return true;
         }
         clearTimeout(this.timer);
         this.timer = undefined;
-        this.draft = undefined;
+        this.state = { kind: "clean" };
         if (snapshot) {
-            this.load(snapshot);
+            this.snapshot = snapshot;
         }
         return !!snapshot;
     }
 
     public async saveCopy(): Promise<Entry | undefined> {
         await this.pending?.catch(() => undefined);
-        const { draft } = this;
+        const { state } = this;
         const copy = await this.vault.saveDraft(
             this.vault.entry(this.id)?.path ?? this.snapshot.entry.path,
             this.text
         );
-        if (draft !== this.draft) {
-            return;
+        if (state === this.state) {
+            this.state = { kind: "clean" };
+            return copy;
         }
-        this.draft = undefined;
-        this.problem = "";
-        return copy;
     }
 
-    private load(snapshot: VaultSnapshot): void {
-        this.snapshot = snapshot;
-        this.revision = snapshot.entry.revision;
-        this.savedText = snapshot.text ?? "";
-        this.problem = "";
+    private isCurrent(snapshot: VaultSnapshot): boolean {
+        const entry = this.vault.entry(this.id);
+        return (
+            entry?.revision === snapshot.entry.revision &&
+            entry.path === snapshot.entry.path
+        );
     }
 
     private async save(): Promise<void> {
-        try {
-            while (this.draft) {
-                const read = this.draft;
+        while (this.state.kind !== "clean") {
+            const { read } = this.state;
+            this.state = { kind: "saving", read };
+            try {
                 const text = read();
                 if (text !== this.savedText) {
-                    const stored = await this.vault.edit(
+                    const blob = new Blob([text]);
+                    const entry = await this.vault.edit(
                         this.id,
-                        this.revision,
-                        text
+                        this.snapshot.entry.revision,
+                        blob
                     );
-                    this.revision = stored.revision;
-                    this.savedText = text;
+                    this.snapshot = { entry, blob, text };
+                } else if (!this.isCurrent(this.snapshot)) {
+                    // Undo returned to the old base while a remote edit was waiting.
+                    // Never rebase a newer draft on a snapshot the editor hasn't seen.
+                    const latest = await this.vault.snapshot(this.id);
+                    if (this.state.read !== read) {
+                        continue;
+                    }
+                    if (!latest || !this.isCurrent(latest)) {
+                        throw new Error(
+                            "This note changed or was deleted. Review your draft."
+                        );
+                    }
+                    this.snapshot = latest;
                 }
-                if (this.draft === read) {
-                    this.draft = undefined;
+                if (this.state.read === read) {
+                    this.state = { kind: "clean" };
                 }
+            } catch (error) {
+                this.state = {
+                    kind: this.isCurrent(this.snapshot)
+                        ? "failed"
+                        : "conflicted",
+                    read: "read" in this.state ? this.state.read : read,
+                    problem: message(error)
+                };
+                throw error;
             }
-            this.problem = "";
-        } catch (error) {
-            this.problem =
-                error instanceof Error ? error.message : String(error);
-            throw error;
         }
     }
 }

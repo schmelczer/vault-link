@@ -84,7 +84,9 @@ test("connection checks are independent and validate authentication and version"
     assert.equal((await service.checkConnection()).isSuccessful, false);
     assert.equal(await service.getConfig(), cached);
     service.resetConfig();
-    await assert.rejects(service.getConfig(), /Unsupported API/);
+    await assert.rejects(service.getConfig(), {
+        message: `Unsupported API version. The server uses v${response.supportedApiVersion} and this client requires v${SUPPORTED_API_VERSION}. Use matching builds.`
+    });
     response = validConfig;
     assert.deepEqual(await service.getConfig(), validConfig);
 });
@@ -191,6 +193,31 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
     const unchanged = await service.getVaultSnapshot("2:tag");
     assert.equal(unchanged, undefined);
     assert.deepEqual(seenHeaders, [null, '"2:tag"']);
+});
+
+test("content reads use the original checkpoint and retry after history reset", async () => {
+    const version = {
+        documentId: "doc",
+        vaultUpdateId: 2,
+        stateTag: "4:original"
+    };
+    const service = new SyncService("device", getSettings, async (input) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        assert.equal(
+            url.pathname,
+            "/vaults/test/documents/doc/versions/2/content"
+        );
+        assert.equal(url.searchParams.get("baseStateTag"), version.stateTag);
+        return Response.json({ errorType: "HistoryReset" }, { status: 409 });
+    });
+    service.resume();
+    await assert.rejects(
+        service.getDocumentVersionContent(version),
+        (err: unknown) =>
+            err instanceof Error &&
+            !(err instanceof PermanentSyncError) &&
+            err.message.includes("409")
+    );
 });
 
 test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or retryable Error", async () => {

@@ -1,12 +1,12 @@
 import type {
-    DocState,
+    ClientStore,
     DocumentId,
     RelativePath,
     RemoteDocMeta,
     SyncState
 } from "../persistence/store";
 import type { VaultDocument } from "../services/types/VaultDocument";
-import { allocatePortablePath } from "../utils/portable-path";
+import { PathIndex } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
@@ -44,44 +44,71 @@ export function localFileManifestEntries(
     return entries;
 }
 
-export function isDocExcluded(
-    doc: Readonly<DocState> | undefined,
-    remotePath: RelativePath | undefined,
-    isIgnored: (path: RelativePath) => boolean,
-    ignoredFiles: ReadonlySet<RelativePath>
-): boolean {
-    if (
-        doc?.path !== undefined &&
-        (isIgnored(doc.path) || ignoredFiles.has(doc.path))
-    ) {
-        return true;
-    }
+export type Exclusion = "local" | "remote" | "oversized" | "storage";
 
-    if (remotePath !== undefined && isIgnored(remotePath)) {
-        const movedOutOfIgnored =
-            doc?.observedHash !== undefined &&
-            doc.path !== undefined &&
-            doc.basePath === remotePath;
-
-        return !movedOutOfIgnored;
-    }
-
-    return (
-        doc?.path === undefined &&
-        doc?.basePath !== undefined &&
-        isIgnored(doc.basePath)
+// Freeze both sides of an excluded document for this entire pass. In particular,
+// an untracked oversized local file must protect an incoming remote path too.
+export function documentExclusions(
+    state: Readonly<SyncState>,
+    remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
+    policy: Pick<ClientStore, "isIgnored" | "isOversized">,
+    ignoredFiles: ReadonlySet<RelativePath>,
+    isBlocked: (path: string) => boolean
+): Map<DocumentId, Exclusion> {
+    const excluded = new Map<DocumentId, Exclusion>();
+    const protectedPaths = new PathIndex(ignoredFiles);
+    const unavailable = (path: RelativePath): boolean =>
+        isBlocked(path) ||
+        protectedPaths.conflict(path.split("/")) !== undefined;
+    const ignored = (path: RelativePath): boolean =>
+        policy.isIgnored(path) || unavailable(path);
+    const oversizedPaths = new PathIndex(
+        Object.values(remoteDocs)
+            .filter((doc) => policy.isOversized(doc.contentSize))
+            .map((doc) => doc.path)
     );
+    for (const id of new Set([
+        ...Object.keys(state.docs),
+        ...Object.keys(remoteDocs)
+    ])) {
+        const doc = state.docs[id];
+        const remote = remoteDocs[id];
+        const localPath = doc?.path ?? doc?.basePath;
+        if (localPath !== undefined && ignored(localPath)) {
+            excluded.set(id, "local");
+        } else if (
+            (remote && policy.isOversized(remote.contentSize)) ||
+            (localPath !== undefined &&
+                oversizedPaths.conflict(localPath.split("/")) !== undefined)
+        ) {
+            excluded.set(id, "oversized");
+        } else if (remote && ignored(remote.path)) {
+            const movedOut =
+                doc?.observedHash !== undefined &&
+                doc.path !== undefined &&
+                doc.basePath === remote.path &&
+                !unavailable(remote.path);
+            if (!movedOut) {
+                excluded.set(id, "remote");
+            }
+        }
+    }
+
+    return excluded;
 }
 
 export function isDocumentUpToDate(
     state: Readonly<SyncState>,
     path: RelativePath,
+    id: DocumentId | undefined,
     isPathDirty: (path: RelativePath) => boolean,
     ignoredFiles: ReadonlySet<RelativePath> | undefined,
     isIgnored: (path: RelativePath) => boolean
 ): boolean {
     if (
+        id === undefined ||
         state.headEventId === undefined ||
+        state.pendingStateTag !== undefined ||
         ignoredFiles === undefined ||
         isPathDirty(path) ||
         ignoredFiles.has(path) ||
@@ -90,16 +117,10 @@ export function isDocumentUpToDate(
         return false;
     }
 
-    const entry = Object.entries(state.docs).find(
-        ([, doc]) => doc.path === path
-    );
-    if (entry === undefined) {
-        return false;
-    }
-
-    const [id, doc] = entry;
+    const doc = state.docs[id];
     const remote = state.remoteDocs[id];
     return (
+        doc?.path === path &&
         remote?.path === path &&
         doc.baseVersion === remote.version &&
         doc.baseContent !== undefined &&
@@ -123,7 +144,10 @@ export function resolvePaths(
         }
     }
 
-    const occupied = [...Object.values(result), ...reservedPaths];
+    const occupied = new PathIndex([
+        ...Object.values(result),
+        ...reservedPaths
+    ]);
     const entries = Object.entries(proposed).sort(
         ([aId, aPath], [bId, bPath]) => {
             // Preserve remote paths first, then break ties by document ID.
@@ -150,8 +174,8 @@ export function resolvePaths(
             continue;
         }
 
-        result[id] = allocatePortablePath(path, id, occupied);
-        occupied.push(result[id]);
+        result[id] = occupied.allocate(path, id);
+        occupied.reserve(result[id]);
     }
 
     return result;
@@ -165,7 +189,7 @@ export function resolvePaths(
 export function reconcileManifest(
     state: Readonly<SyncState>,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    isIgnored: (path: RelativePath) => boolean,
+    excluded: ReadonlyMap<DocumentId, Exclusion>,
     ignoredFiles: ReadonlySet<RelativePath>
 ): SyncState {
     const next: SyncState = structuredClone(state);
@@ -190,7 +214,7 @@ export function reconcileManifest(
                 remoteDoc === undefined ||
                 remoteDoc.contentVersion === doc?.baseContent?.version);
         const chosen = remoteUnchanged ? oldPath : remotePath;
-        if (isDocExcluded(doc, remotePath, isIgnored, ignoredFiles)) {
+        if (excluded.has(id)) {
             if (oldPath !== undefined) {
                 proposed[id] = oldPath;
                 protectedIds.push(id);

@@ -1,18 +1,24 @@
 <script lang="ts">
+    import { normalizePath } from "sync-client";
     import type { Snippet } from "svelte";
+    import Folder from "@lucide/svelte/icons/folder";
     import Search from "@lucide/svelte/icons/search";
-    import { decodeNote, folderOf, isNote } from "./files";
+    import { basename, decodeNote, folderOf, isNote } from "./files";
     import type { Entry, Vault } from "./storage";
 
     let {
         vault,
         recent,
+        folders,
+        openFolder,
         row,
         open,
         placeholder = "Search files and note text"
     }: {
         vault: Vault;
         recent: Entry[];
+        folders: string[];
+        openFolder?: (path: string) => void;
         row: Snippet<[Entry, string, (id: string) => void]>;
         open: (id: string) => void;
         placeholder?: string;
@@ -22,15 +28,18 @@
         snippets = $state.raw<{ file: Entry; snippet: string }[]>([]),
         scanning = $state(false),
         error = $state("");
-    let term = $derived(query.trim().toLowerCase());
+    let term = $derived(normalizePath(query.trim()).toLowerCase());
+    let directories = $derived(
+        term ? folders.filter((path) => path.toLowerCase().includes(term)).slice(0, limit) : []
+    );
     let names = $derived.by(() => {
         const result: Entry[] = [];
         for (const file of recent) {
+            if (result.length + directories.length === limit) {
+                break;
+            }
             if (file.path.toLowerCase().includes(term)) {
                 result.push(file);
-            }
-            if (result.length === limit) {
-                break;
             }
         }
         return result;
@@ -66,7 +75,7 @@
     $effect(() => {
         const needle = term,
             candidates = recent,
-            available = limit - names.length;
+            available = limit - directories.length - names.length;
         snippets = [];
         error = "";
         const shouldScan = !!needle && available > 0;
@@ -134,14 +143,25 @@
         aria-label={placeholder}
         placeholder={placeholder + "…"}
         onkeydown={(event) => {
+            if (event.key !== "Enter" || event.isComposing) {
+                return;
+            }
             const first = names[0] ?? snippets[0]?.file;
-            if (event.key === "Enter" && first) {
+            if (directories.length) {
+                openFolder?.(directories[0]);
+            } else if (first) {
                 open(first.id);
             }
         }}
     />
 </div>
 <div class="search-results">
+    {#each directories as path (path)}
+        <button class="file-row" onclick={() => openFolder?.(path)}>
+            <span class="tile small ochre"><Folder size={19} /></span>
+            <span class="row-copy"><strong>{basename(path)}</strong><small>Folder · {folderOf(path) || "Workspace"}</small></span>
+        </button>
+    {/each}
     {#each names as file (file.id)}{@render row(
             file,
             folderOf(file.path) || "Workspace",
@@ -152,10 +172,10 @@
             result.snippet,
             open
         )}{/each}
-    {#if names.length + snippets.length === limit && recent.length > limit}
-        <button class="secondary" onclick={() => (limit += 50)}>Show more files</button>
+    {#if directories.length + names.length + snippets.length === limit && folders.length + recent.length > limit}
+        <button class="secondary" onclick={() => (limit += 50)}>{openFolder ? "Show more results" : "Show more files"}</button>
     {/if}
     {#if scanning}<p class="muted" role="status">Searching note text…</p>
     {:else if error}<p class="notice" role="alert">{error}</p>
-    {:else if !names.length && !snippets.length}<p class="muted">No matching files.</p>{/if}
+    {:else if !directories.length && !names.length && !snippets.length}<p class="muted">No matching files.</p>{/if}
 </div>

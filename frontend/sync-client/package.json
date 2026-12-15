@@ -11,6 +11,7 @@
         "dev": "webpack watch --mode development",
         "build": "webpack --mode production",
         "test": "tsx --test 'test/**/*.test.ts'",
+        "test:integration": "npm run build && cd ../../sync-server && cargo build --locked && node --test ../frontend/sync-client/test/recovery.integration.mjs",
         "lint": "eslint . --max-warnings 0",
         "check": "tsc --noEmit"
     },

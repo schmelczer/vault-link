@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json,
-    extract::State,
+    Json,
+    extract::{FromRequestParts, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -10,13 +10,10 @@ use headers::{ETag, Header, HeaderMapExt as _, IfNoneMatch};
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::{
-    app_state::AppState,
-    errors::SyncServerError,
-    server::{auth::VaultContext, extractors::ValidatedQuery},
-};
+use crate::{app_state::AppState, errors::SyncServerError, server::auth::VaultContext};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Query), rejection(SyncServerError))]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotQuery {
     base_state_tag: Option<String>,
@@ -24,9 +21,9 @@ pub struct SnapshotQuery {
 
 #[axum::debug_handler]
 pub async fn vault_snapshot(
+    ctx: VaultContext,
     headers: HeaderMap,
-    ValidatedQuery(query): ValidatedQuery<SnapshotQuery>,
-    Extension(ctx): Extension<VaultContext>,
+    query: SnapshotQuery,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
     debug!("Fetching vault snapshot for vault `{}`", ctx.vault_id);
@@ -56,6 +53,7 @@ pub async fn vault_snapshot(
         .queries()
         .get_vault_snapshot_with_head(head, history_reset)
         .await?;
+    drop(tx);
     Ok((response_headers, Json(snapshot)).into_response())
 }
 

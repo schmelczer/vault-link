@@ -1,14 +1,8 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
-    import { SvelteSet } from "svelte/reactivity";
-    import {
-        SyncClient,
-        DocumentSyncStatus,
-        LogLevel,
-        DEFAULT_SETTINGS,
-        type SyncSettings,
-        type MaybeOutdatedClientCursors
-    } from "sync-client";
+    import { Workspace } from "./workspace.svelte";
+    import { Imports, requestPersistence } from "./imports";
+    import { message, Submission } from "./forms.svelte";
     import Star from "@lucide/svelte/icons/star";
     import Plus from "@lucide/svelte/icons/plus";
     import Search from "@lucide/svelte/icons/search";
@@ -27,17 +21,14 @@
     import LoaderCircle from "@lucide/svelte/icons/loader-circle";
     import SearchFiles from "./SearchFiles.svelte";
     import type DocumentView from "./Document.svelte";
-    import { DocumentSession } from "./document-session.svelte";
     import SettingsForm from "./SettingsForm.svelte";
     import FileForm from "./FileForm.svelte";
     import FolderForm from "./FolderForm.svelte";
     import FileHistory from "./FileHistory.svelte";
     import FileBrowser from "./FileBrowser.svelte";
     import FileTree from "./FileTree.svelte";
-    import { serverURL } from "./endpoint";
     import { offlineShell } from "./offline";
-    let Document = $state.raw<typeof DocumentView>();
-    import { Vault, estimateStorage, type Entry } from "./storage";
+    import { estimateStorage, type Entry, type FolderSnapshot } from "./storage";
     import {
         folderOf,
         inFolder,
@@ -60,19 +51,21 @@
         | "move-file"
         | "history"
         | null;
-    let db: Vault = $state.raw()!,
-        client = $state.raw<SyncClient>();
-    let remoteCursors = $state.raw<MaybeOutdatedClientCursors[]>([]);
-    let files = $state.raw<Entry[]>([]),
-        ready = $state(false),
-        fatal = $state("");
-    let current = $state.raw<DocumentSession>();
-    let folder = $state(""),
-        folders = $state.raw<string[]>([]);
+    const workspace = new Workspace(report, () => {
+        mobileNav = false;
+        closeModal();
+    });
+    const { sync, openFile, openFolder } = workspace;
+    const imports = new Imports(workspace, (path) => doc?.insertAttachment(path), report);
+    let { ready, db, current, currentFile, folder, folders, files, Document } = $derived(workspace);
+    let { client, online } = $derived(sync);
+    let currentSync = $derived(sync.file);
+    let fatal = $state("");
+    let deleteFile = $state.raw<Entry>();
+    let deleteFolder = $state.raw<FolderSnapshot>();
     let actionPath = $state(""),
         moveSource = $state.raw<Entry>();
     let doc = $state<DocumentView>(),
-        focusBody = $state(false),
         mobileNav = $state(false),
         collapsed = $state(false);
     let scrolled = $state(false);
@@ -80,38 +73,15 @@
         dialog: HTMLDialogElement;
     let pressedBackdrop = false;
     let input = $state(""),
-        sort = $state("name"),
-        busy = $state(false);
+        sort = $state("name");
+    const form = new Submission();
     let toast = $state(""),
         toastTimer: ReturnType<typeof setTimeout> | undefined;
-    let prefs = $state<SyncSettings>({ ...DEFAULT_SETTINGS });
-    let syncUnavailable = $state("");
-    let bound = $state(false);
-    let syncStatus = $state("idle"),
-        lastSyncError = $state(""),
-        online = $state(true);
-    const changedPaths = new SvelteSet<string>();
-    let picker: HTMLInputElement,
-        folderPicker: HTMLInputElement,
-        attachTo: string | undefined,
-        generation = 0;
     const mobileWidth = "(max-width: 760px)";
     const shortcut =
         typeof navigator !== "undefined" && /Mac|iPhone|iPad/u.test(navigator.platform)
             ? "⌘"
             : "Ctrl";
-    const byActivity = (a: Entry, b: Entry) =>
-        b.modified - a.modified || a.path.localeCompare(b.path);
-    let recent = $derived([...files].sort(byActivity));
-    let recentFive = $state.raw<Entry[]>([]);
-    let currentFile = $state.raw<Entry>();
-    let starredFiles = $derived(recent.filter((file) => file.starred));
-    function publishFiles() {
-        files = db.files;
-        folders = db.folders;
-        recentFive = recent.slice(0, 5);
-    }
-    let used = $state(0);
     let storage = $state.raw<Awaited<ReturnType<typeof estimateStorage>>>();
     let storageRequest = 0;
     async function refreshStorage() {
@@ -121,189 +91,10 @@
             storage = estimate;
         }
     }
-    let stateLabel = $derived(
-        syncUnavailable
-            ? "Sync unavailable"
-            : !online
-              ? "Offline"
-              : !prefs.isSyncEnabled
-                ? "Local only"
-                : syncStatus === "failed"
-                  ? "Sync needs attention"
-                  : syncStatus === "syncing"
-                    ? "Syncing…"
-                    : "Up to date"
-    );
-    let currentSync = $derived.by(() => {
-        if (!client || !currentFile) {
-            return;
-        }
-        return {
-            attempt: syncStatus,
-            queued: changedPaths.has(currentFile.path),
-            upToDate: client.getDocumentSyncingStatus(currentFile.path) === DocumentSyncStatus.UP_TO_DATE,
-            document: client.getSyncedDocument(currentFile.path, currentFile.id)
-        };
-    });
-    let fileSynced = $derived(!!currentSync?.upToDate && !currentSync.queued && !current?.dirty);
-    let savedLabel = $derived.by(() => {
-        const local = "Saved on this device";
-        if (!prefs.isSyncEnabled || !currentSync) {
-            return local;
-        }
-        const { attempt, queued, upToDate } = currentSync;
-        if (!queued && upToDate) {
-            return local + " and synced to the server";
-        }
-        if (!online) {
-            return local + " · Offline";
-        }
-        if (attempt === "failed") {
-            return local + " · Sync needs attention";
-        }
-        if (queued || attempt === "syncing") {
-            return local + " · Sync pending";
-        }
-        return local;
-    });
-
-    function message(e: unknown) {
-        return e instanceof DOMException && e.name === "QuotaExceededError"
-            ? "Device storage is full. Free space and retry."
-            : e instanceof Error
-              ? e.message
-              : String(e);
-    }
     function report(e: unknown) {
         toast = message(e);
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => (toast = ""), 10000);
-    }
-    function recordRoute(id: string | undefined, push: boolean) {
-        const hash = id ? "#file=" + id : folder ? "#folder=" + encodeURIComponent(folder) : "";
-        if (location.hash === hash) {
-            return;
-        }
-        const url = location.pathname + location.search + hash;
-        const state = { vaultlink: { back: push || !!history.state?.vaultlink?.back } };
-        if (push) {
-            history.pushState(state, "", url);
-        } else {
-            history.replaceState(state, "", url);
-        }
-    }
-    async function restoreRoute() {
-        if (!ready) {
-            return;
-        }
-        const params = new URLSearchParams(location.hash.slice(1));
-        const id = params.get("file");
-        const request = generation + 1;
-        closeModal();
-        if (id && db.entry(id)) {
-            await openFile(id, false, false);
-        } else {
-            await openFolder(params.get("folder") ?? "", false);
-        }
-        // A failed local save can veto navigation after the browser has already moved back.
-        if (generation === request) {
-            recordRoute(current?.id, false);
-        }
-    }
-    function goBack() {
-        if (history.state?.vaultlink?.back) {
-            history.back();
-        } else {
-            void openFolder(folder, false);
-        }
-    }
-    function status() {
-        if (!client) {
-            return;
-        }
-        bound = client.isVaultBound;
-        prefs = client.settings;
-        syncStatus = client.syncAttemptStatus;
-    }
-    async function initialize() {
-        db = await Vault.open();
-        publishFiles();
-        used = db.used;
-        void refreshStorage();
-        let syncTimer: ReturnType<typeof setTimeout> | undefined;
-        db.onChange = (changes, origin) => {
-            currentFile = current && db.entry(current.id);
-            if (currentFile) {
-                folder = folderOf(currentFile.path);
-            }
-            const entry = changes.length === 1 ? changes[0].content : undefined;
-            if (entry && current && !modal) {
-                recentFive = [entry, ...recentFive.filter((f) => f.id !== entry.id)]
-                    .sort(byActivity)
-                    .slice(0, 5);
-            } else {
-                publishFiles();
-            }
-            if (!current && folder && !folders.includes(folder)) {
-                folder = existingFolder(folder);
-                recordRoute(undefined, false);
-            }
-            used = db.used;
-            if (origin === "local" && changes.length && client) {
-                for (const change of changes) {
-                    changedPaths.add(change.path);
-                    if (change.oldPath) {
-                        changedPaths.add(change.oldPath);
-                    }
-                }
-                if (!syncTimer) {
-                    syncTimer = setTimeout(() => {
-                        syncTimer = undefined;
-                        for (const relativePath of changedPaths) {
-                            void client?.syncLocallyUpdatedFile({ relativePath }).catch(report);
-                        }
-                        changedPaths.clear();
-                    }, 350);
-                }
-            }
-            if (current && origin !== "metadata") {
-                if (!db.entry(current.id) && !current.dirty) {
-                    void openFolder(folder, false);
-                } else if (origin === "engine" || changes.some((change) => change.oldPath)) {
-                    void current.refresh().catch(report);
-                }
-            }
-        };
-        ready = true;
-        await restoreRoute();
-        try {
-            const sync = await SyncClient.create({ fs: db, persistence: db.persistence });
-            sync.logger.onLogEmitted.add((line) => {
-                if (line.level === LogLevel.ERROR) {
-                    lastSyncError = line.message;
-                }
-            });
-            sync.onSettingsChanged.add(status);
-            sync.onSyncAttemptStatusChanged.add(status);
-            sync.onRemoteCursorsUpdated.add((cursors) => (remoteCursors = cursors));
-            if (sync.settings.isSyncEnabled) {
-                try {
-                    serverURL(sync.settings.remoteUri);
-                } catch (e) {
-                    await sync.setSetting("isSyncEnabled", false);
-                    report(e);
-                }
-            }
-            client = sync;
-            status();
-            void sync.start().catch((e) => {
-                lastSyncError = message(e);
-                status();
-            });
-        } catch (e) {
-            syncUnavailable =
-                "Local files are available. Sync could not open its metadata: " + message(e);
-        }
     }
     onMount(() => {
         if (!window.isSecureContext || !navigator.locks) {
@@ -320,24 +111,17 @@
                         "This workspace is open in another tab. Close that tab, then reopen it here.";
                     return;
                 }
-                await initialize();
+                await workspace.open();
+                void refreshStorage();
                 await lifetime;
             })
             .catch((e) => (fatal = message(e)));
-        const connectivity = () => {
-            online = navigator.onLine;
-            if (online) {
-                client?.requestSync();
-            }
-        };
         const resume = () => {
             if (document.hidden) {
                 void current?.flush().catch(report);
             } else {
                 void refreshStorage();
-                if (navigator.onLine) {
-                    client?.requestSync();
-                }
+                sync.reconnect();
             }
         };
         const leave = (event: BeforeUnloadEvent) => {
@@ -352,106 +136,61 @@
             }
         };
         width.addEventListener("change", resized);
-        online = navigator.onLine;
-        window.addEventListener("popstate", restoreRoute);
-        window.addEventListener("online", connectivity);
-        window.addEventListener("offline", connectivity);
         window.addEventListener("beforeunload", leave);
         document.addEventListener("visibilitychange", resume);
 
         return () => {
-            window.removeEventListener("popstate", restoreRoute);
-            window.removeEventListener("online", connectivity);
-            window.removeEventListener("offline", connectivity);
             window.removeEventListener("beforeunload", leave);
             document.removeEventListener("visibilitychange", resume);
             width.removeEventListener("change", resized);
             clearTimeout(toastTimer);
-            void (client?.destroy() ?? Promise.resolve()).finally(release);
+            void sync.destroy().finally(release);
         };
     });
 
-    function existingFolder(path: string) {
-        while (path && !folders.includes(path)) {
-            path = folderOf(path);
-        }
-        return path;
-    }
-    async function transition(id?: string, focus = false, push = true, nextFolder = "") {
-        const request = ++generation;
-        try {
-            let destination = current;
-            if (id && id !== current?.id) {
-                const [snapshot, module] = await Promise.all([
-                    db.snapshot(id),
-                    import("./Document.svelte")
-                ]);
-                if (request !== generation) {
-                    return;
-                }
-                if (!snapshot) {
-                    throw new Error("This file has moved or was deleted.");
-                }
-                Document = module.default;
-                destination = new DocumentSession(db, snapshot);
-            }
-            // Nothing asynchronous may run between the final clean check and handing off the editor.
-            while (current?.dirty) {
-                await current.flush();
-                if (request !== generation) {
-                    return;
-                }
-            }
-            if (request !== generation) {
-                return;
-            }
-            if (id && !db.entry(id)) {
-                throw new Error("This file was deleted.");
-            }
-            current = id ? destination : undefined;
-            currentFile = current && db.entry(current.id);
-            publishFiles();
-            folder = currentFile ? folderOf(currentFile.path) : existingFolder(nextFolder);
-            focusBody = focus;
-            mobileNav = false;
-            recordRoute(id, push);
-            closeModal();
-            if (current) {
-                void current.refresh().catch(report);
-            }
-        } catch (e) {
-            if (request === generation) {
-                closeModal();
-                report(e);
-            }
-        }
-    }
-    function openFolder(path: string, push = true) {
-        return transition(undefined, false, push, path);
-    }
-    function openFile(id: string, focus = false, push = true) {
-        return transition(id, focus, push);
-    }
     function closeModal() {
         pressedBackdrop = false;
         dialog?.close();
         modal = null;
+        deleteFile = undefined;
+        deleteFolder = undefined;
+        moveSource = undefined;
     }
     function onBackdrop(event: MouseEvent) {
-        if (event.target !== dialog || !dialog.open) return false;
+        if (event.target !== dialog || !dialog.open) {
+            return false;
+        }
         // The browser targets the dialog for both its padding and its backdrop.
         const { left, right, top, bottom } = dialog.getBoundingClientRect();
         return event.clientX < left || event.clientX >= right ||
             event.clientY < top || event.clientY >= bottom;
     }
     async function openModal(next: Exclude<Modal, null>, file?: Entry) {
-        if (!ready || busy) {
+        if (!ready || form.busy) {
             return;
         }
-        if (next === "settings" && !client && !syncUnavailable) {
+        if (next === "settings" && !client && !sync.unavailable) {
             return;
         }
-        publishFiles();
+        if (next === "delete") {
+            const session = current;
+            if (!session) {
+                return;
+            }
+            try {
+                await session.flush();
+            } catch (error) {
+                report(error);
+                return;
+            }
+            if (session !== current || session.dirty || modal) {
+                return;
+            }
+            deleteFile = session.snapshot.entry;
+        }
+        if (next === "delete-folder") {
+            deleteFolder = db.folderSnapshot(folder);
+        }
         actionPath = file?.path ?? folder;
         moveSource = file;
         if (next === "settings") {
@@ -466,6 +205,7 @@
                 input = "Untitled " + n;
             }
         }
+        form.error = "";
         modal = next;
         mobileNav = false;
         await tick();
@@ -491,8 +231,8 @@
         } else if (modal === "edit-folder") {
             await db.moveFolder(source, path);
             await openFolder(path, false);
-        } else if (modal === "delete-folder") {
-            await db.deleteFolder(source);
+        } else if (modal === "delete-folder" && deleteFolder) {
+            await db.deleteFolder(source, deleteFolder);
             await openFolder(folderOf(source), false);
         }
     }
@@ -502,13 +242,9 @@
             requestPersistence();
             const file = await db.create(path, new Uint8Array());
             await openFile(file.id, true);
-        } else if (modal === "delete" && currentFile) {
-            const source = currentFile;
-            await current?.flush();
-            if (db.entry(source.id)?.path !== source.path) {
-                throw new Error("The file has moved or was deleted.");
-            }
-            await db.deleteFile(source.path, "local");
+        } else if (modal === "delete" && deleteFile) {
+            const source = deleteFile;
+            await db.deleteFile(source.path, "local", source);
             await openFolder(folderOf(source.path), false);
         }
     }
@@ -519,87 +255,6 @@
         }
         closeModal();
         doc?.insertAttachment(entry.path);
-    }
-    let requestedPersistence = false;
-    function requestPersistence() {
-        if (requestedPersistence) {
-            return;
-        }
-        requestedPersistence = true;
-        void navigator.storage?.persist?.().catch(() => false);
-    }
-    function pick(attach = false) {
-        attachTo = attach ? currentFile?.id : undefined;
-        picker.value = "";
-        picker.click();
-    }
-    function pickFolder() {
-        attachTo = undefined;
-        folderPicker.value = "";
-        folderPicker.click();
-    }
-    async function importFiles(list: FileList | null) {
-        const request = generation;
-        const target = attachTo;
-        const destination = folder;
-        attachTo = undefined;
-        if (!list?.length) {
-            return;
-        }
-        requestPersistence();
-        const failures: string[] = [];
-        for (const file of Array.from(list)) {
-            try {
-                const name = (file.webkitRelativePath || file.name).normalize("NFC");
-                const imported = await db.create(inFolder(destination, name), file);
-                if (target && currentFile?.id === target) {
-                    doc?.insertAttachment(imported.path);
-                }
-            } catch (e) {
-                failures.push(file.name + " — " + message(e));
-            }
-        }
-        if (!target && current && request === generation) {
-            await openFolder(destination);
-        }
-        if (failures.length) {
-            report(failures.join("\n"));
-        }
-    }
-    function dropFiles(event: DragEvent) {
-        if (!event.dataTransfer?.types.includes("Files")) {
-            return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        if (event.type !== "drop" || !ready || modal) {
-            return;
-        }
-        if (
-            Array.from(event.dataTransfer.items).some(
-                (item) => item.webkitGetAsEntry?.()?.isDirectory
-            )
-        ) {
-            report("Use Import folder in Files to keep the folder structure.");
-            return;
-        }
-        attachTo = current?.snapshot.text !== undefined ? current.id : undefined;
-        void importFiles(event.dataTransfer.files);
-    }
-    function pasteFiles(event: ClipboardEvent) {
-        if (
-            modal ||
-            !currentFile ||
-            current?.snapshot.text === undefined ||
-            !event.clipboardData?.files.length ||
-            !(event.target instanceof Element) ||
-            !event.target.closest(".cm-content")
-        ) {
-            return;
-        }
-        event.preventDefault();
-        attachTo = currentFile.id;
-        void importFiles(event.clipboardData.files);
     }
     function keys(event: KeyboardEvent) {
         if (event.key === "Escape" && mobileNav) {
@@ -626,13 +281,18 @@
 <svelte:window
     onpointerdown={(event) => (pressedBackdrop = event.button === 0 && onBackdrop(event))}
     onclick={(event) => {
-        if (pressedBackdrop && onBackdrop(event)) closeModal();
+        if (pressedBackdrop && onBackdrop(event)) {
+            closeModal();
+        }
         pressedBackdrop = false;
     }}
     onkeydown={keys}
-    ondragovercapture={dropFiles}
-    ondropcapture={dropFiles}
-    onpastecapture={pasteFiles}
+    onpopstate={workspace.restoreRoute}
+    ononline={sync.reconnect}
+    onoffline={sync.reconnect}
+    ondragovercapture={(event) => imports.drop(event, !!modal)}
+    ondropcapture={(event) => imports.drop(event, !!modal)}
+    onpastecapture={(event) => imports.paste(event, !!modal)}
 />
 <svelte:head
     ><title>{currentFile ? titleOf(currentFile.path) : folder || "Files"} · VaultLink</title
@@ -643,10 +303,10 @@
     webkitdirectory
     multiple
     hidden
-    bind:this={folderPicker}
-    onchange={() => importFiles(folderPicker.files)}
+    bind:this={imports.folderPicker}
+    onchange={imports.selected}
 />
-<input type="file" multiple hidden bind:this={picker} onchange={() => importFiles(picker.files)} />
+<input type="file" multiple hidden bind:this={imports.picker} onchange={imports.selected} />
 {#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile)}
     {@const Icon = fileIcon(f.path)}
     <button class="file-row" onclick={() => select(f.id)}>
@@ -698,7 +358,7 @@
             <div class="nav-group">
                 <p class="eyeline">Workspace</p>
                 <FileTree
-                    {files}
+                    files={workspace.treeFiles}
                     {folders}
                     {folder}
                     selectedPath={currentFile?.path ?? folder}
@@ -708,8 +368,8 @@
                     {fileIcon}
                 />
             </div>
-            {@render shortcuts("Starred files", starredFiles)}
-            {@render shortcuts("Recent files", recentFive)}
+            {@render shortcuts("Starred files", workspace.starred)}
+            {@render shortcuts("Recent files", workspace.recentFive)}
         </div>
         <div class="side-bottom">
             <button class="storage-button" disabled={!ready} onclick={() => openModal("settings")}>
@@ -719,7 +379,7 @@
                     <small
                         >{storage
                             ? `${formatBytes(storage.usage)} of ${formatBytes(storage.quota)} estimated`
-                            : `${formatBytes(used)} in workspace files`}</small
+                            : `${formatBytes(workspace.used)} in workspace files`}</small
                     >
                 </span>
                 <Settings2 size={16} />
@@ -744,7 +404,7 @@
                     }
                 }}><PanelLeft size={18} /></button
             >
-            {#if current}<button class="icon" aria-label="Go back" title="Go back" onclick={goBack}
+            {#if current}<button class="icon" aria-label="Go back" title="Go back" onclick={workspace.goBack}
                     ><ArrowLeft size={17} /></button
                 >{:else}<img class="mobile-mark" src="./logo.svg" alt="VaultLink" />{/if}<span
                 class="crumb">Workspace</span
@@ -753,7 +413,7 @@
             >
             <div class="flex-space"></div>
             <button class="sync-pill" disabled={!ready} onclick={() => openModal("settings")}
-                ><i class:warn={syncStatus === "failed" || !online}></i>{stateLabel}</button
+                ><i class:warn={sync.attempt === "failed" || !online || !!current?.problem}></i>{sync.label}</button
             >
             <button
                 class="icon"
@@ -769,7 +429,7 @@
             class:scrolled
             onscroll={(event) => (scrolled = event.currentTarget.scrollTop > 0)}
         >
-            {#if syncUnavailable}<p class="notice" role="alert">{syncUnavailable}</p>{/if}
+            {#if sync.unavailable}<p class="notice" role="alert">{sync.unavailable}</p>{/if}
             {#if $offlineShell === "failed"}<p class="notice" role="alert">
                     Offline launch is unavailable. Reopen online to finish installation.
                 </p>{/if}
@@ -788,8 +448,8 @@
                         row={fileRow}
                         open={openFolder}
                         create={() => openModal("new")}
-                        importFiles={() => pick()}
-                        importFolder={pickFolder}
+                        importFiles={() => imports.pick()}
+                        importFolder={() => imports.pick("folder")}
                         newFolder={() => openModal("new-folder")}
                         editFolder={() => openModal("edit-folder")}
                         deleteFolder={() => openModal("delete-folder")}
@@ -800,15 +460,15 @@
                         bind:this={doc}
                         session={current}
                         entry={currentFile ?? current.snapshot.entry}
-                        client={currentFile && prefs.isSyncEnabled ? client : undefined}
+                        client={currentFile && sync.enabled ? client : undefined}
                         lastEditor={currentSync?.document?.userId}
-                        {fileSynced}
-                        {remoteCursors}
-                        queued={!!currentFile && changedPaths.has(currentFile.path)}
+                        fileSynced={!!currentSync?.synced}
+                        remoteCursors={sync.remoteCursors}
+                        queued={!!currentSync?.queued}
                         onmissing={() => openFolder(folder, false)}
                         vault={db}
-                        {files}
-                        {focusBody}
+                        files={workspace.treeFiles}
+                        focusBody={workspace.focusBody}
                         {report}
                         ondelete={() => openModal("delete")}
                         onopen={openFile}
@@ -824,7 +484,7 @@
                     <div class="editor-foot">
                         <span>
                             {#if current.dirty}<LoaderCircle size={13} />{:else}<Check size={14} />{/if}
-                            {current.problem ? "Draft needs saving" : current.dirty ? "Saving…" : savedLabel}
+                            {current.problem ? "Draft needs saving" : current.dirty ? "Saving…" : sync.savedLabel}
                         </span>
                         <span>{words.toLocaleString()} {words === 1 ? "word" : "words"}</span>
                     </div>
@@ -839,7 +499,7 @@
     aria-labelledby="dialog-title"
     bind:this={dialog}
     oncancel={(e) => {
-        if (busy) {
+        if (form.busy) {
             e.preventDefault();
         } else {
             closeModal();
@@ -862,7 +522,7 @@
                     link: "Link a file"
                 }[modal]}
             </h2>
-            <button class="icon" aria-label="Close dialog" disabled={busy} onclick={closeModal}
+            <button class="icon" aria-label="Close dialog" disabled={form.busy} onclick={closeModal}
                 ><X size={19} /></button
             >
         </div>
@@ -872,7 +532,7 @@
                     class="secondary"
                     onclick={() => {
                         closeModal();
-                        pick(true);
+                        imports.pick("attach");
                     }}
                 >
                     <Upload size={16} />Import a file
@@ -880,12 +540,15 @@
             {/if}
             <SearchFiles
                 vault={db}
-                {recent}
+                recent={workspace.recent}
+                folders={modal === "search" ? folders : []}
+                placeholder={modal === "search" ? "Search files, folders and note text" : "Search files and note text"}
+                openFolder={modal === "search" ? openFolder : undefined}
                 row={fileRow}
                 open={modal === "link" ? linkFile : openFile}
             />
         {:else if modal === "history"}
-            {#if !prefs.isSyncEnabled || !client}
+            {#if !sync.enabled || !client}
                 <p>Connect this workspace to a sync server to see file history.</p>
             {:else if !online}
                 <p>Reconnect to the server to see file history.</p>
@@ -896,8 +559,8 @@
                         path={currentFile.path}
                         documentId={currentSync.document.documentId}
                         contentVersion={currentSync.document.contentVersion}
-                        canRestore={fileSynced}
-                        bind:busy
+                        canRestore={!!currentSync?.synced}
+                        bind:busy={form.busy}
                     />
                 {/key}
             {:else}
@@ -906,33 +569,33 @@
         {:else if modal === "settings"}
             <SettingsForm
                 {client}
-                {bound}
-                {stateLabel}
+                bound={sync.bound}
+                stateLabel={sync.label}
                 {storage}
-                {used}
-                lastError={syncUnavailable || (syncStatus === "failed" ? lastSyncError : "")}
+                used={workspace.used}
+                lastError={sync.unavailable || (sync.attempt === "failed" ? sync.lastError : "")}
                 persist={requestPersistence}
                 close={closeModal}
-                bind:busy
+                {form}
             />
         {:else if modal === "new-folder" || modal === "edit-folder" || modal === "delete-folder" || modal === "move-file"}
             <FolderForm
                 kind={modal}
                 source={actionPath}
                 {folders}
-                fileCount={files.filter((file) => file.path.startsWith(actionPath + "/")).length}
+                fileCount={deleteFolder?.files.length ?? 0}
                 save={saveFolderAction}
                 close={closeModal}
-                bind:busy
+                {form}
             />
         {:else}
             <FileForm
                 kind={modal}
                 folder={actionPath}
-                initial={modal === "delete" ? (currentFile?.path ?? "") : input}
+                initial={modal === "delete" ? (deleteFile?.path ?? "") : input}
                 save={saveFile}
                 close={closeModal}
-                bind:busy
+                {form}
             />
         {/if}
     {/if}

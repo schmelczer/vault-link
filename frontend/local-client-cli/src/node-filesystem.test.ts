@@ -346,8 +346,8 @@ test("a scan preserves the staged copy when the published destination was replac
     );
 });
 
-test("a pending legacy copy survives a replaced destination and repeated recovery", async (t) => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-legacy-"));
+test("a pending move survives a replaced destination and repeated recovery", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-pending-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
     const ticket = "11111111-2222-4333-8444-555555555555";
     const receipt = path.join(root, `.vaultlink-move-${ticket}.tmp`);

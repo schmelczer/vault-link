@@ -49,16 +49,24 @@ impl Destination {
 }
 
 #[derive(Debug)]
-enum Action {
-    Write(Destination),
-    Rename(Destination),
-    Delete,
+enum Action<Snapshot, Edit, Parent> {
+    Create(Destination, Snapshot),
+    Edit(Destination, Parent, Edit),
+    Rename(Destination, Parent),
+    Delete(Parent),
+}
+
+// The wire format permits combinations (like a parentless diff) that don't
+// make sense internally. Parse once, then only carry a valid action.
+#[derive(Debug)]
+pub struct Upload<Snapshot = String, Edit = PushContent, Parent = VaultUpdateId> {
+    action: Action<Snapshot, Edit, Parent>,
+    request: Request,
+    permit: OwnedSemaphorePermit,
 }
 
 #[derive(Debug)]
-struct DocumentMutation {
-    action: Action,
-    parent: Option<VaultUpdateId>,
+struct Request {
     document_id: DocumentId,
     request_id: uuid::Uuid,
     fingerprint: [u8; 32],
@@ -67,19 +75,14 @@ struct DocumentMutation {
     device_id: DeviceId,
 }
 
-#[derive(Debug)]
-pub struct Upload<C> {
-    mutation: DocumentMutation,
-    content: Option<C>,
-    permit: OwnedSemaphorePermit,
-}
+type Prepared = Upload<Vec<u8>, Vec<u8>>;
 
-enum Precondition {
+enum Precondition<S, E> {
     Reply(DocumentUpdateResponse),
-    Ready(Option<VaultDocument>),
+    Ready(Upload<S, E, VaultDocument>),
 }
 
-impl Upload<PushContent> {
+impl Upload {
     pub fn parse(
         push: PutDocument,
         document_id: DocumentId,
@@ -100,20 +103,26 @@ impl Upload<PushContent> {
                 ErrorKind::ClientError.error(anyhow!("parentVersionId must be nonnegative"))
             );
         }
-        let action = match (parent, path, &content) {
+        let action = match (parent, path, content) {
             (None, None, _) => Err("Delete requires parentVersionId"),
             (_, None, Some(_)) => Err("Cannot provide content when deleting a document"),
             (None, Some(_), None) => Err("Creating a document requires content"),
             (None, Some(_), Some(PushContent::Diff(_))) => Err("Diff requires a parent"),
-            (_, Some(path), Some(_)) => Ok(Action::Write(Destination::parse(path)?)),
-            (Some(_), Some(path), None) => Ok(Action::Rename(Destination::parse(path)?)),
-            (Some(_), None, None) => Ok(Action::Delete),
+            (None, Some(path), Some(PushContent::Snapshot(snapshot))) => {
+                Ok(Action::Create(Destination::parse(path)?, snapshot))
+            }
+            (Some(parent), Some(path), Some(content)) => {
+                Ok(Action::Edit(Destination::parse(path)?, parent, content))
+            }
+            (Some(parent), Some(path), None) => {
+                Ok(Action::Rename(Destination::parse(path)?, parent))
+            }
+            (Some(parent), None, None) => Ok(Action::Delete(parent)),
         }
         .map_err(|message| ErrorKind::ClientError.error(anyhow!(message)))?;
         Ok(Self {
-            mutation: DocumentMutation {
-                action,
-                parent,
+            action,
+            request: Request {
                 document_id,
                 request_id,
                 fingerprint,
@@ -121,58 +130,74 @@ impl Upload<PushContent> {
                 user_id,
                 device_id,
             },
-            content,
             permit,
         })
     }
+}
 
+impl Upload<String, PushContent, VaultDocument> {
     async fn prepare(
         self,
         mut tx: ReadTransaction,
-        current: Option<VaultDocument>,
         max_body_bytes: usize,
-    ) -> Result<Upload<Vec<u8>>, SyncServerError> {
+    ) -> Result<Prepared, SyncServerError> {
         let Self {
-            mutation,
-            content,
+            request,
+            action,
             permit,
         } = self;
-        let input = match content {
-            None => {
+        let (destination, parent, input) = match action {
+            Action::Rename(destination, parent) => {
                 return Ok(Upload {
-                    mutation,
-                    content: None,
+                    action: Action::Rename(destination, parent.version),
+                    request,
                     permit,
                 });
             }
-            Some(PushContent::Snapshot(encoded)) => EncodedContent::Snapshot(encoded),
-            Some(PushContent::Diff(diff)) => {
-                let base = current.ok_or_else(|| anyhow!("Diff requires a validated parent"))?;
-                let parent = tx
-                    .queries()
-                    .get_document_content(&mutation.document_id, base.content_version)
-                    .await?
-                    .ok_or_else(|| anyhow!("Validated parent version is missing"))?;
-                EncodedContent::Diff { diff, parent }
+            Action::Delete(parent) => {
+                return Ok(Upload {
+                    action: Action::Delete(parent.version),
+                    request,
+                    permit,
+                });
+            }
+            Action::Create(destination, snapshot) => {
+                (destination, None, EncodedContent::Snapshot(snapshot))
+            }
+            Action::Edit(destination, parent, content) => {
+                let input = match content {
+                    PushContent::Snapshot(encoded) => EncodedContent::Snapshot(encoded),
+                    PushContent::Diff(diff) => {
+                        let bytes = tx
+                            .queries()
+                            .get_document_content(&request.document_id, parent.content_version)
+                            .await?
+                            .ok_or_else(|| anyhow!("Validated parent version is missing"))?;
+                        EncodedContent::Diff {
+                            diff,
+                            parent: bytes,
+                        }
+                    }
+                };
+                (destination, Some(parent.version), input)
             }
         };
         drop(tx);
-        let limit = document_byte_limit(
-            max_body_bytes,
-            mutation.user_id.as_ref(),
-            &mutation.device_id,
-        )
-        .map_err(|error| ErrorKind::ClientError.error(error))?;
-        // The worker owns the permit through cancellation and hands it back with the decoded bytes.
+        let limit =
+            document_byte_limit(max_body_bytes, request.user_id.as_ref(), &request.device_id)
+                .map_err(|error| ErrorKind::ClientError.error(error))?;
+        // The worker owns the permit through cancellation and returns it with the bytes.
         tokio::task::spawn_blocking(move || {
-            let content = Some(
-                input
-                    .decode(limit)
-                    .map_err(|error| ErrorKind::ClientError.error(error))?,
-            );
+            let content = input
+                .decode(limit)
+                .map_err(|error| ErrorKind::ClientError.error(error))?;
+            let action = match parent {
+                None => Action::Create(destination, content),
+                Some(parent) => Action::Edit(destination, parent, content),
+            };
             Ok(Upload {
-                mutation,
-                content,
+                action,
+                request,
                 permit,
             })
         })
@@ -184,17 +209,17 @@ impl DocumentWriter<'_> {
     pub async fn apply_document_update(
         self,
         vault: VaultId,
-        upload: Upload<PushContent>,
+        upload: Upload,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         let mut tx = self.database.create_readonly_transaction(&vault).await?;
-        let current = match upload.mutation.check_preconditions(tx.queries()).await? {
+        let checked = match upload.check_preconditions(tx.queries()).await? {
             Precondition::Reply(reply) => return Ok(reply),
-            Precondition::Ready(current) => current,
+            Precondition::Ready(checked) => checked,
         };
-        let prepared = upload.prepare(tx, current, self.max_body_bytes).await?;
+        let prepared = checked.prepare(tx, self.max_body_bytes).await?;
         debug!(
             "Prepared document update {} for commit",
-            prepared.mutation.request_id
+            prepared.request.request_id
         );
         self.commit(vault, prepared).await
     }

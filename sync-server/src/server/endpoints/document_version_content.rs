@@ -2,32 +2,37 @@ use std::{io, sync::Arc};
 
 use anyhow::anyhow;
 use axum::{
-    Extension,
     body::{Body, Bytes},
-    extract::State,
+    extract::{FromRequestParts, Query, State},
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
 use futures_util::stream;
+use serde::Deserialize;
 use tokio::time::Instant;
 use tracing::debug;
 
 use crate::{
     app_state::AppState,
     errors::{ErrorKind, SyncServerError},
-    server::{
-        auth::VaultContext,
-        extractors::{DocumentVersionParam, ValidatedPath},
-    },
+    server::{auth::VaultContext, extractors::DocumentVersionParam},
 };
+
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Query), rejection(SyncServerError))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentQuery {
+    base_state_tag: String,
+}
 
 #[axum::debug_handler]
 pub async fn fetch_document_version_content(
-    Extension(ctx): Extension<VaultContext>,
-    ValidatedPath(DocumentVersionParam {
+    ctx: VaultContext,
+    DocumentVersionParam {
         document_id,
         vault_update_id,
-    }): ValidatedPath<DocumentVersionParam>,
+    }: DocumentVersionParam,
+    query: ContentQuery,
     State(state): State<Arc<AppState>>,
 ) -> Result<Response, SyncServerError> {
     debug!(
@@ -35,6 +40,9 @@ pub async fn fetch_document_version_content(
         ctx.vault_id
     );
 
+    if vault_update_id <= 0 {
+        return Err(ErrorKind::ClientError.error(anyhow!("Version must be positive")));
+    }
     let deadline = Instant::now() + state.config.response_timeout;
 
     let permit = state
@@ -48,6 +56,17 @@ pub async fn fetch_document_version_content(
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
 
+    // Validate and read in one SQLite snapshot. An older common ancestor
+    // cannot identify a version created after it on either branch.
+    if !tx
+        .queries()
+        .contains_state_tag(&query.base_state_tag, vault_update_id)
+        .await?
+    {
+        return Err(ErrorKind::HistoryReset.error(anyhow!(
+            "Checkpoint does not cover this version. Refresh the vault snapshot."
+        )));
+    }
     let content = tx
         .queries()
         .get_document_content(&document_id, vault_update_id)

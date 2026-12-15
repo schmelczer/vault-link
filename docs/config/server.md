@@ -13,15 +13,15 @@ docker cp vaultlink:/data/config.yml ./config.yml
 After editing, install the file and restart the container. Check the logs if the server fails to start.
 
 ```sh
-docker run --rm -i -v vaultlink-data:/data vaultlink-server \
-  sh -c 'umask 077 && cat > /data/config.new && mv /data/config.new /data/config.yml' < config.yml
+docker run --rm -i -v vaultlink-data:/data --entrypoint sh vaultlink-server \
+  -c 'umask 077 && cat > /data/config.new && mv /data/config.new /data/config.yml' < config.yml
 docker restart vaultlink
 docker logs --tail 20 vaultlink
 ```
 
 ## Give someone access
 
-Add an entry under `users` for each person. Generate a different token for each entry with `openssl rand -hex 32`. This example grants Alice read and write access to the `notes` vault.
+Add an entry under `users` for each person. Generate a different token for each entry with `openssl rand -hex 32`. Tokens must be nonempty printable ASCII without surrounding whitespace. This example grants Alice read and write access to the `notes` vault.
 
 ```yaml
 users:
@@ -42,6 +42,8 @@ Omitting `allowed_vaults` grants access to every vault, including future vaults.
 | `server.max_concurrent_uploads`     | `4`                   | Maximum simultaneous uploads across all vaults. A separate download pool uses the same limit.                  |
 | `server.cors_allowed_origins`       | `["*"]`               | Browser origins allowed to connect. If restricting access, include the origin each browser client sends.       |
 | `database.databases_directory_path` | `databases`           | Directory containing the per-vault SQLite databases, relative to the working directory by default.             |
+
+Run one server per database directory. The server takes an exclusive lock on `vaults/.server.lock` inside that directory so all connected clients share one notification hub per vault. Leave the file in place. The operating system releases the lock when the server exits.
 
 ## Back up the server
 

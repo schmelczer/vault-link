@@ -136,12 +136,16 @@ export class SyncService {
     public async getDocumentVersionContent(
         {
             documentId,
-            vaultUpdateId
-        }: Pick<DocumentVersionWithoutContent, "documentId" | "vaultUpdateId">,
+            vaultUpdateId,
+            stateTag
+        }: Pick<
+            DocumentVersionWithoutContent,
+            "documentId" | "vaultUpdateId" | "stateTag"
+        >,
         signal?: AbortSignal
     ): Promise<Uint8Array> {
         return this.request(
-            `/documents/${documentId}/versions/${vaultUpdateId}/content`,
+            `/documents/${documentId}/versions/${vaultUpdateId}/content?baseStateTag=${encodeURIComponent(stateTag)}`,
             {
                 signal,
                 decode: async (response) =>
@@ -212,6 +216,8 @@ export class SyncService {
                 if (
                     response.status >= 400 &&
                     response.status < 500 &&
+                    // A restored history invalidates the read. Retry from a fresh snapshot.
+                    response.status !== 409 &&
                     response.status !== 408 &&
                     response.status !== 429
                 ) {
@@ -231,12 +237,8 @@ export class SyncService {
 
 function validateServerConfig(config: ServerConfigResponse): void {
     if (config.supportedApiVersion !== SUPPORTED_API_VERSION) {
-        const shouldUpgradeClient =
-            config.supportedApiVersion > SUPPORTED_API_VERSION;
         throw new ServerVersionMismatchError(
-            `Unsupported API version: ${config.supportedApiVersion}. Consider upgrading the ${
-                shouldUpgradeClient ? "client" : "sync-server"
-            } to ensure compatibility`
+            `Unsupported API version. The server uses v${config.supportedApiVersion} and this client requires v${SUPPORTED_API_VERSION}. Use matching builds.`
         );
     }
 

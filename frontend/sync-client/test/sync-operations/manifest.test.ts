@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createEmptySyncState } from "../../src/persistence/store";
 import {
+    documentExclusions,
     reconcileManifest,
     resolvePaths
 } from "../../src/sync-operations/manifest";
@@ -14,6 +15,7 @@ describe("manifest reconciliation", () => {
                 path: "shared.md",
                 version: 1,
                 contentVersion: 1,
+                userId: "u",
                 contentSize: 5
             }
         };
@@ -38,16 +40,18 @@ describe("manifest reconciliation", () => {
                     path: "shared.md",
                     version: 1,
                     contentVersion: 1,
+                    userId: "u",
                     contentSize: 5
                 },
                 remoteNew: {
                     path: "clash.md",
                     version: 2,
                     contentVersion: 2,
+                    userId: "u",
                     contentSize: 5
                 }
             },
-            () => false,
+            new Map(),
             new Set()
         );
 
@@ -66,12 +70,14 @@ describe("manifest reconciliation", () => {
                 path: "private/secret.md",
                 version: 1,
                 contentVersion: 1,
+                userId: "u",
                 contentSize: 5
             },
             note: {
                 path: "note.md",
                 version: 2,
                 contentVersion: 2,
+                userId: "u",
                 contentSize: 5
             }
         };
@@ -101,16 +107,24 @@ describe("manifest reconciliation", () => {
                     path: "private/moved-remotely.md",
                     version: 3,
                     contentVersion: 1,
+                    userId: "u",
                     contentSize: 5
                 },
                 note: {
                     path: "note.md",
                     version: 2,
                     contentVersion: 2,
+                    userId: "u",
                     contentSize: 5
                 }
             },
-            isIgnored,
+            documentExclusions(
+                state,
+                state.remoteDocs,
+                { isIgnored, isOversized: () => false },
+                new Set(),
+                () => false
+            ),
             new Set()
         );
 
@@ -118,6 +132,52 @@ describe("manifest reconciliation", () => {
         assert.equal(reconciled.docs.secret?.path, "private/secret.md");
         assert.equal(reconciled.docs.secret.basePath, "private/secret.md");
         assert.equal(reconciled.docs.secret.baseVersion, 1);
+    });
+
+    it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {
+        const state = createEmptySyncState("test");
+        state.docs.local = { path: "large/x", observedHash: "local" };
+        const remote = {
+            small: {
+                path: "N.bin",
+                version: 1,
+                contentVersion: 1,
+                userId: "u",
+                contentSize: 4
+            },
+            large: {
+                path: "large",
+                version: 2,
+                contentVersion: 2,
+                userId: "u",
+                contentSize: 9
+            },
+            other: {
+                path: "other.md",
+                version: 3,
+                contentVersion: 3,
+                userId: "u",
+                contentSize: 4
+            }
+        };
+        const ignored = new Set(["n.bin"]);
+        const excluded = documentExclusions(
+            state,
+            remote,
+            { isIgnored: () => false, isOversized: (size) => size > 5 },
+            ignored,
+            () => false
+        );
+        assert.equal(excluded.get("small"), "remote");
+        assert.equal(excluded.get("large"), "oversized");
+        assert.equal(excluded.get("local"), "oversized");
+        assert.equal(excluded.has("other"), false);
+
+        const next = reconcileManifest(state, remote, excluded, ignored);
+        assert.equal(next.docs.local?.path, "large/x");
+        assert.equal(next.docs.small, undefined);
+        assert.equal(next.docs.large, undefined);
+        assert.equal(next.docs.other?.path, "other.md");
     });
 
     it("keeps reserved paths occupied by ignored local files", () => {

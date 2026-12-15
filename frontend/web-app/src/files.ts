@@ -1,4 +1,9 @@
-import { createIgnoreMatcher, pathsConflict } from "sync-client";
+import {
+    createIgnoreMatcher,
+    isPortableSegment,
+    normalizePath,
+    pathsConflict
+} from "sync-client";
 import { posix } from "path";
 
 export const encoder = new TextEncoder();
@@ -34,7 +39,7 @@ export function pathForTitle(source: string, draft: string): string {
     if (draft === withoutExtension(source)) {
         return source;
     }
-    const name = draft.trim().normalize("NFC");
+    const name = normalizePath(draft.trim());
     if (!basename(name)) {
         throw new Error("Enter a filename.");
     }
@@ -78,24 +83,13 @@ export function validatePath(
     otherPaths: Iterable<string>,
     folders: Iterable<string> = []
 ): void {
-    if (
-        !path.isWellFormed() ||
-        path !== path.normalize("NFC") ||
-        ignored(path)
-    ) {
+    if (!path.isWellFormed() || path !== normalizePath(path) || ignored(path)) {
         throw new Error(
             "Choose a different filename. This path is reserved or invalid."
         );
     }
     for (const part of path.split("/")) {
-        if (
-            !part ||
-            /[<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) ||
-            /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/iu.test(
-                part
-            ) ||
-            encoder.encode(part).length > 255
-        ) {
+        if (!isPortableSegment(part)) {
             throw new Error(
                 "Use a portable filename with up to 255 bytes per folder or filename."
             );

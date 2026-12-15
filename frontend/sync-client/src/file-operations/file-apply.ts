@@ -5,14 +5,18 @@ import { reconcile } from "reconcile-text";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
 import type {
     ClientStore,
-    DocState,
     DocumentId,
     RelativePath,
     SyncState
 } from "../persistence/store";
-import { decodeText, hash, type HashedSnapshot } from "../utils/content-utils";
+import { decodeText, hash } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
-import { findUnblockedMove, pathsConflict } from "../utils/portable-path";
+import { planMoves } from "../sync-operations/moves";
+import type {
+    DownloadPlan,
+    PlannedContentWrite
+} from "../sync-operations/content";
+import { FileJournal } from "./file-journal";
 import {
     allocateFreePath,
     createParentDirectory,
@@ -20,59 +24,12 @@ import {
     resolveDestination
 } from "./file-paths";
 
-export interface PlannedContentWrite {
-    // The replacement is valid only while the observed bytes still match.
-    expected?: HashedSnapshot;
-    replacement: HashedSnapshot;
-    mergeableText?: boolean;
-    preserveLocal?: boolean;
-}
-
-export type PrepareContentWrite = (
-    doc: DocState
-) => Promise<PlannedContentWrite | undefined>;
+export type PrepareContentWrite = () => Promise<DownloadPlan>;
 
 interface PendingMove {
     id: DocumentId;
     from: RelativePath;
     to: RelativePath;
-}
-
-// Commit the identity at each completed move, including temporary parking paths.
-// A restart must resolve a partial adapter operation before enumerating the disk.
-export async function finishFileMove(
-    fs: FileSystemOperations,
-    store: ClientStore,
-    recovering: boolean
-): Promise<boolean> {
-    const move = store.state.pendingMove;
-    if (!move) {
-        return true;
-    }
-
-    if (!fs.recoverableRename) {
-        throw Error(
-            "The adapter that started this file move is required for recovery"
-        );
-    }
-
-    const published = await fs.recoverableRename(
-        move.from,
-        move.to,
-        move.ticket,
-        recovering
-    );
-    const next = store.cloneSync();
-    const doc = next.docs[move.id];
-    if (published && doc) {
-        doc.path = move.to;
-        delete doc.fingerprint;
-    }
-
-    delete next.pendingMove;
-    await store.commitSync(next);
-    await fs.finishRename?.(move.to, move.ticket);
-    return published;
 }
 
 /**
@@ -88,6 +45,7 @@ export async function applyFilePlan(
     deferred?: Map<DocumentId, RelativePath>
 ): Promise<ReadonlySet<DocumentId>> {
     const current = store.state;
+    const journal = new FileJournal(store, result.stateTag);
     let changedDisk = false;
     const written = new Set<DocumentId>();
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
@@ -112,9 +70,89 @@ export async function applyFilePlan(
         }
     }
 
+    async function applyContent(
+        id: DocumentId,
+        path: RelativePath,
+        prepare: PrepareContentWrite,
+        existing: boolean
+    ): Promise<void> {
+        const doc = result.docs[id];
+        const plan = await contentIO(id, path, prepare);
+        if (!plan || !doc) {
+            return;
+        }
+
+        const { write, baseContent, baseVersion, observedHash } = plan;
+        if (write?.preserveLocal === true && write.expected) {
+            // Give unsent binary work a durable identity of its own before
+            // ordinary path reconciliation allocates its conflict sibling.
+            const fork = store.cloneSync();
+            fork.docs[uuid()] = { path, observedHash: write.expected.hash };
+            Reflect.deleteProperty(fork.docs, id);
+            delete fork.inFlight?.[id];
+            await store.commitSync(fork);
+            throw new LocalChangesDuringReconciliation(path);
+        }
+
+        if (write) {
+            const destination = existing
+                ? path
+                : await resolveDestination(fs, result, id, path);
+            await journal.begin(id, {
+                kind: "write",
+                requestId: uuid(),
+                path: destination,
+                ...(write.expected && { expectedHash: write.expected.hash }),
+                ...(!existing &&
+                    doc.basePath !== undefined && { basePath: doc.basePath }),
+                resultHash: observedHash,
+                base: baseContent,
+                baseVersion
+            });
+            if (!existing) {
+                await createParentDirectory(fs, destination);
+            }
+
+            await contentIO(id, destination, async () =>
+                writePlannedContent(fs, destination, write)
+            );
+            if (deferred?.has(id) ?? false) {
+                await journal.finish(id, store.state.docs[id]);
+                return;
+            }
+
+            changedDisk = true;
+            written.add(id);
+            delete doc.fingerprint;
+            if (!existing) {
+                doc.path = destination;
+                const localId = (await fs.stat(destination))?.localId;
+                if (localId !== undefined) {
+                    doc.localId = localId;
+                }
+            }
+        }
+
+        Object.assign(doc, { baseContent, baseVersion, observedHash });
+        delete doc.discardedBranchHash;
+        // A content replacement does not incorporate a still-pending rename.
+        const progress = { ...doc };
+        if (existing) {
+            progress.path = path;
+            const prior = current.docs[id]?.basePath;
+            if (prior === undefined) {
+                delete progress.basePath;
+            } else {
+                progress.basePath = prior;
+            }
+        }
+
+        await journal.finish(id, progress);
+    }
+
     try {
         // Validate existing materialized files before touching disk.
-        const pendingMoves = new Map<DocumentId, PendingMove>();
+        const pendingMoves: PendingMove[] = [];
         const existingWrites: {
             id: DocumentId;
             path: RelativePath;
@@ -156,76 +194,13 @@ export async function applyFilePlan(
             }
 
             if (needsMove) {
-                pendingMoves.set(id, { id, from, to });
+                pendingMoves.push({ id, from, to });
             }
         }
 
         // Phase 1: Load and update one existing file at its current path.
         for (const { id, path, prepare } of existingWrites) {
-            const doc = (result.docs[id] ??= {});
-            const candidate = structuredClone(doc);
-            const write = await contentIO(id, path, async () =>
-                prepare(candidate)
-            );
-            if (deferred?.has(id) ?? false) {
-                continue;
-            }
-
-            if (write === undefined) {
-                Object.assign(doc, candidate);
-                continue;
-            }
-
-            if ((write.preserveLocal ?? false) && write.expected) {
-                // Give the unsent file its own durable identity before changing
-                // disk. On the next pass ordinary path reconciliation parks it
-                // at a conflict sibling and downloads the accepted version.
-                const fork = store.cloneSync();
-                fork.docs[uuid()] = { path, observedHash: write.expected.hash };
-                Reflect.deleteProperty(fork.docs, id);
-                await store.commitSync(fork);
-                throw new LocalChangesDuringReconciliation(path);
-            }
-
-            const base = candidate.baseContent;
-            if (
-                write.expected &&
-                base &&
-                write.replacement.hash !== base.hash
-            ) {
-                // Save the merge receipt before writing so retries won't merge the result twice.
-                const withReceipt = store.cloneSync();
-                if (
-                    result.stateTag !== undefined &&
-                    result.stateTag !== withReceipt.stateTag
-                ) {
-                    withReceipt.pendingStateTag = result.stateTag;
-                }
-
-                (withReceipt.docs[id] ??= {}).pendingMerge = {
-                    base: { ...base },
-                    ...(candidate.baseVersion === undefined
-                        ? {}
-                        : { baseVersion: candidate.baseVersion }),
-                    resultHash: write.replacement.hash
-                };
-                await store.commitSync(withReceipt);
-            }
-
-            await contentIO(id, path, async () =>
-                writePlannedContent(fs, path, write)
-            );
-            if (deferred?.has(id) ?? false) {
-                continue;
-            }
-
-            Object.assign(doc, candidate);
-            changedDisk = true;
-            written.add(id);
-
-            doc.observedHash = write.replacement.hash;
-            delete doc.fingerprint;
-            delete doc.pendingMerge;
+            await applyContent(id, path, prepare, true);
         }
 
         // Phase 2: Delete removed files.
@@ -241,14 +216,7 @@ export async function applyFilePlan(
             const from = currentDoc.path;
             const info = await fs.stat(from);
             if (info?.kind !== FileKind.File) {
-                const doc = result.docs[id];
-                if (doc) {
-                    delete doc.path;
-                    delete doc.observedHash;
-                    delete doc.fingerprint;
-                }
-
-                continue;
+                throw new LocalChangesDuringReconciliation(from);
             }
 
             if (store.isProtected(from, info.size)) {
@@ -256,6 +224,12 @@ export async function applyFilePlan(
                 continue;
             }
 
+            await journal.begin(id, {
+                kind: "delete",
+                requestId: uuid(),
+                path: from,
+                expectedHash: currentDoc.observedHash
+            });
             const live = await fs.read(from);
             if (
                 !live ||
@@ -271,94 +245,79 @@ export async function applyFilePlan(
             }
 
             changedDisk = true;
+            await journal.finish(id, undefined);
             await removeEmptyParents(fs, from);
         }
 
         // Phase 3: Execute cycle-safe renames.
-        const moveFile = async (
-            move: PendingMove,
-            to: RelativePath
-        ): Promise<void> => {
-            if (fs.renameIfUnchanged) {
-                const doc = current.docs[move.id];
-                return fs.renameIfUnchanged(move.from, to, {
-                    ...(doc?.localId !== undefined && { localId: doc.localId }),
-                    ...(!written.has(move.id) &&
-                        doc?.fingerprint !== undefined && {
-                            fingerprint: doc.fingerprint
-                        })
-                });
-            }
-
-            if (!fs.recoverableRename) {
-                return fs.rename(move.from, to);
-            }
-
-            const next = store.cloneSync();
-            next.pendingMove = {
-                id: move.id,
-                from: move.from,
-                to,
-                ticket: uuid()
-            };
-            await store.commitSync(next);
-            if (!(await finishFileMove(fs, store, false))) {
+        for (const { move, park } of planMoves(
+            pendingMoves,
+            (item) => item.from,
+            true
+        )) {
+            const destination = park
+                ? await allocateFreePath(
+                      fs,
+                      result,
+                      move.id,
+                      posix.basename(move.from),
+                      true
+                  )
+                : await resolveDestination(fs, result, move.id, move.to);
+            const ticket = uuid();
+            const recoverable =
+                !fs.renameIfUnchanged && fs.recoverableRename !== undefined;
+            const doc = store.state.docs[move.id];
+            if (doc?.observedHash === undefined) {
                 throw new LocalChangesDuringReconciliation(move.from);
             }
-        };
-
-        const parkSource = async (move: PendingMove): Promise<void> => {
-            const temp = await allocateFreePath(
-                fs,
-                result,
-                move.id,
-                posix.basename(move.from)
-            );
-            await moveFile(move, temp);
-            changedDisk = true;
-            await removeEmptyParents(fs, move.from);
-            move.from = temp;
-        };
-
-        // Vacate aliased source names and directories before resolving destinations.
-        // A genuine second file on a case-sensitive disk still occupies its path.
-        for (const move of pendingMoves.values()) {
-            if (pathsConflict(move.from, move.to)) {
-                await parkSource(move);
-            }
-        }
-
-        while (pendingMoves.size > 0) {
-            const ready = findUnblockedMove(
-                [...pendingMoves.values()],
-                (move) => move.from
-            );
-            if (ready === undefined) {
-                // Break a rename cycle (e.g. a.md <-> b.md) by parking one source temporarily.
-                const park = [...pendingMoves.values()].at(-1);
-                if (!park) {
-                    break;
-                }
-
-                await parkSource(park);
-                continue;
-            }
-
-            pendingMoves.delete(ready.id);
-            const destination = await resolveDestination(
-                fs,
-                result,
-                ready.id,
-                ready.to
-            );
-            const doc = (result.docs[ready.id] ??= {});
-            doc.path = destination;
 
             await createParentDirectory(fs, destination);
-            delete doc.fingerprint;
-            await moveFile(ready, destination);
+            await journal.begin(move.id, {
+                kind: "move",
+                requestId: ticket,
+                from: move.from,
+                path: destination,
+                recoverable,
+                expectedHash: doc.observedHash
+            });
+            if (fs.renameIfUnchanged) {
+                await fs.renameIfUnchanged(move.from, destination, {
+                    ...(doc.localId !== undefined && { localId: doc.localId }),
+                    ...(doc.fingerprint !== undefined && {
+                        fingerprint: doc.fingerprint
+                    })
+                });
+            } else if (fs.recoverableRename) {
+                if (
+                    !(await fs.recoverableRename(
+                        move.from,
+                        destination,
+                        ticket,
+                        false
+                    ))
+                ) {
+                    throw new LocalChangesDuringReconciliation(move.from);
+                }
+            } else {
+                await fs.rename(move.from, destination);
+            }
+
             changedDisk = true;
-            await removeEmptyParents(fs, ready.from);
+            const progress = { ...doc, path: destination };
+            delete progress.fingerprint;
+            await journal.finish(move.id, progress);
+            if (recoverable) {
+                await fs.finishRename?.(destination, ticket);
+            }
+
+            await removeEmptyParents(fs, move.from);
+            move.from = destination;
+            const target = result.docs[move.id];
+            if (!park && target) {
+                target.path = destination;
+                delete target.fingerprint;
+            }
         }
 
         // Phase 4: Download and create new files one at a time.
@@ -376,68 +335,7 @@ export async function applyFilePlan(
                 continue;
             }
 
-            const candidate = structuredClone(doc);
-            const { path } = doc;
-            let write: PlannedContentWrite | undefined = undefined;
-            try {
-                write = await contentIO(id, path, async () =>
-                    prepare(candidate)
-                );
-            } catch (error) {
-                // A new download can fail after disk changes have already succeeded.
-                // Save those paths so the next scan keeps their document identities.
-                if (changedDisk) {
-                    await store.commitSync(result);
-                }
-
-                throw error;
-            }
-
-            if (deferred?.has(id) ?? false) {
-                continue;
-            }
-
-            if (write === undefined) {
-                Object.assign(doc, candidate);
-                continue;
-            }
-
-            const destination = await resolveDestination(
-                fs,
-                result,
-                id,
-                doc.path
-            );
-            // A crash can make the downloaded bytes visible before the final
-            // metadata commit. Reserve their identity before publishing them.
-            if (store.state.docs[id]?.path !== destination) {
-                const reserved = store.cloneSync();
-                (reserved.docs[id] ??= {}).path = destination;
-                await store.commitSync(reserved);
-            }
-
-            await createParentDirectory(fs, destination);
-            const replacement = write;
-            await contentIO(id, destination, async () =>
-                writePlannedContent(fs, destination, replacement)
-            );
-            if (deferred?.has(id) ?? false) {
-                continue;
-            }
-
-            Object.assign(doc, candidate);
-            const localId = (await fs.stat(destination))?.localId;
-            if (localId !== undefined) {
-                doc.localId = localId;
-            }
-
-            changedDisk = true;
-            written.add(id);
-
-            doc.path = destination;
-            doc.observedHash = write.replacement.hash;
-            delete doc.fingerprint;
-            delete doc.pendingMerge;
+            await applyContent(id, doc.path, prepare, false);
         }
 
         if (changedDisk || !equal(current, result)) {

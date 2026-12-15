@@ -37,11 +37,19 @@ async function fixture(t: TestContext): Promise<StateFixture> {
 test("one writer owns durable receipts and releases its lock on close", async (t) => {
     const { dir, open, settings } = await fixture(t);
     const state = open();
-    const sync = {
+    const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
         docs: { id: { path: "x" } },
         remoteDocs: {},
-        inFlight: { id: { requestId: "r", path: "x", parentVersion: null } }
+        inFlight: {
+            id: {
+                kind: "upload",
+                baseStateTag: "0:empty",
+                requestId: "r",
+                path: "x",
+                parentVersion: null
+            }
+        }
     };
     try {
         assert.throws(open, /Another client owns/);
@@ -144,12 +152,14 @@ test("a failed receipt transaction rolls back its document and can be retried", 
         "CREATE TRIGGER reject_receipt BEFORE INSERT ON state WHEN NEW.region='inFlight' BEGIN SELECT RAISE(ABORT, 'fault'); END"
     );
     db.close();
-    const sync = {
+    const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
         docs: { note: { path: "note" } },
         remoteDocs: {},
         inFlight: {
             note: {
+                kind: "upload",
+                baseStateTag: "0:empty",
                 requestId: "same-request",
                 parentVersion: null,
                 path: "note"

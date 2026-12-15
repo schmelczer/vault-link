@@ -1,4 +1,4 @@
-# Sync client (API v5)
+# Sync client (API v4)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
@@ -9,6 +9,10 @@ state, and atomic `PUT /documents/{id}` commits local changes. Unique-hash move
 inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
 
+Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
+or `restoreDocumentVersion`. Its `stateTag` identifies the original history
+even if a backup restore reuses the version number.
+
 ## Main boundaries
 
 | Boundary         | Start here                                                                                                     | Responsibility                                                                                                                                                              |
@@ -18,10 +22,25 @@ inference preserves identities across local moves, while WebSocket
 | State & policy   | [`store.ts`](src/persistence/store.ts)                                                                         | Single serialized owner of settings, ignore/size rules, and `SyncState` (`DocState` with persisted `fingerprint`, `remoteDocs`, `stateTag`, and `inFlight` receipts).       |
 | Network          | [`sync-service.ts`](src/services/sync-service.ts), [`websocket-manager.ts`](src/services/websocket-manager.ts) | HTTP API client with cached/validated server config and `ETag` / `If-None-Match` conditional snapshots; reconnecting WebSocket transport with ping/receive-deadline checks. |
 | Decisions        | [`manifest.ts`](src/sync-operations/manifest.ts), [`content.ts`](src/sync-operations/content.ts)               | Pure 3-way path reconciliation (conflict names, exclusions), up-to-date checks, and content merge/diff decisions (`PushContent::Diff`).                                     |
-| Local scan       | [`local-scan.ts`](src/sync-operations/local-scan.ts)                                                           | Disk observer using `DocState.fingerprint` to skip reading unchanged files, unique-hash move inference, and `pendingMerge` recovery.                                        |
+| Local scan       | [`local-scan.ts`](src/sync-operations/local-scan.ts)                                                           | Scans local files, infers moves and verifies pending writes against the bytes on disk.                                                                                      |
 | Uploads          | [`upload.ts`](src/sync-operations/upload.ts)                                                                   | Read-only-on-disk atomic `PUT /documents/{id}` (delete-first, cycle-breaking topological order) with `requestId` reuse on retries.                                          |
-| File application | [`file-apply.ts`](src/file-operations/file-apply.ts)                                                           | Four-phase filesystem application (in-place updates, deletes, cycle-safe renames, new files) with `pendingMerge` receipts for 3-way text merges.                            |
+| File application | [`file-apply.ts`](src/file-operations/file-apply.ts)                                                           | Applies in-place updates, deletes, cycle-safe renames and new files through the [file journal](src/file-operations/file-journal.ts).                                        |
 | Presence         | [`cursor-tracker.ts`](src/sync-operations/cursor-tracker.ts)                                                   | Synchronous, in-memory collaborative cursor tracking with zero disk I/O and zero timers while idle.                                                                         |
+
+## Recovery and path handling
+
+Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
+The file journal records each completed change before the next operation.
+After a restart, the scanner verifies pending writes by hash. [Upload recovery](src/sync-operations/recovery.ts)
+checks server history for a missing acknowledgement before deciding whether
+to merge, delete or assign a new document ID. A failed download after a
+server restore retains the old branch's content hash until reconciliation.
+
+The same [move planner](src/sync-operations/moves.ts) orders local and remote
+renames. It temporarily moves a member of each blocked cycle outside all
+final destinations. Excluded files keep their paths on both sides. Reserved
+Windows device names get an underscore prefix on disk and on the server.
+For example, `AUX.md` becomes `_AUX.md` when that path is free.
 
 ## Verification
 
@@ -31,7 +50,11 @@ From `frontend/`:
 npm run check -w sync-client
 npm run test -w sync-client
 npm run build -w sync-client
+npm run test:integration -w sync-client
 ```
 
+The integration suite builds the client and Rust server, starts a temporary
+loopback server and injects failures across real file and HTTP operations.
 Unit tests under `test/` mirror the decision and adapter boundaries. Protocol
-types under `src/services/types/` are generated from Rust.
+types and filename Unicode tables under `src/services/types/` are generated
+from Rust with `bash scripts/update-api-types.sh` at the repository root.

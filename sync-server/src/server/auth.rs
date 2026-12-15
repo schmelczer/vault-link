@@ -2,11 +2,8 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use axum::{
-    RequestExt as _,
-    extract::{Request, State},
-    http::{HeaderMap, header},
-    middleware::Next,
-    response::Response,
+    extract::FromRequestParts,
+    http::{HeaderMap, header, request::Parts},
 };
 
 use crate::{
@@ -17,7 +14,7 @@ use crate::{
     vault::ids::{UserId, VaultId},
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct VaultContext {
     pub vault_id: VaultId,
     pub user_id: UserId,
@@ -32,25 +29,22 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
-pub async fn auth_middleware(
-    State(state): State<Arc<AppState>>,
-    mut req: Request,
-    next: Next,
-) -> Result<Response, SyncServerError> {
-    let token = extract_bearer_token(req.headers()).ok_or_else(|| {
-        ErrorKind::Unauthenticated.error(anyhow!("Missing or invalid Authorization header"))
-    })?;
+impl FromRequestParts<Arc<AppState>> for VaultContext {
+    type Rejection = SyncServerError;
 
-    // Check credentials before parsing `VaultId` so unauthenticated requests
-    // always receive 401 even when the vault segment is malformed.
-    let user = state.access.authenticate(token)?;
-    let vault_id = req.extract_parts::<VaultId>().await?;
-    let user_id = user.authorize(&vault_id)?.clone();
-
-    req.extensions_mut()
-        .insert(VaultContext { vault_id, user_id });
-
-    Ok(next.run(req).await)
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, Self::Rejection> {
+        let token = extract_bearer_token(&parts.headers).ok_or_else(|| {
+            ErrorKind::Unauthenticated.error(anyhow!("Missing or invalid Authorization header"))
+        })?;
+        // Even a malformed vault name must return 401 without credentials.
+        let user = state.access.authenticate(token)?;
+        let vault_id = VaultId::from_request_parts(parts, state).await?;
+        let user_id = user.authorize(&vault_id)?.clone();
+        Ok(Self { vault_id, user_id })
+    }
 }
 
 impl From<AccessError> for SyncServerError {

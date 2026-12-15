@@ -86,6 +86,7 @@ async fn unicode_vaults_remain_isolated_after_reopening() {
         insert_document(&database, &v, document, "note.md", name.as_bytes()).await;
     }
 
+    drop(database);
     let reopened = Database::try_new(&config).await.unwrap();
     for name in names {
         let content = latest_content(&reopened, &vault(name), &document)
@@ -93,6 +94,25 @@ async fn unicode_vaults_remain_isolated_after_reopening() {
             .unwrap();
         assert_eq!(content, name.as_bytes());
     }
+}
+
+#[tokio::test]
+async fn database_lock_survives_clones_and_detached_writes_and_releases_on_drop() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(&directory);
+    let first = Database::try_new(&config).await.unwrap();
+    let clone = first.clone();
+    drop(first);
+    let err = Database::try_new(&config).await.unwrap_err();
+    assert!(err.to_string().contains("already using"));
+    let tx = clone
+        .create_write_transaction(&vault("test"))
+        .await
+        .unwrap();
+    drop(clone);
+    assert!(Database::try_new(&config).await.is_err());
+    tx.rollback().await.unwrap();
+    Database::try_new(&config).await.unwrap();
 }
 
 #[tokio::test]

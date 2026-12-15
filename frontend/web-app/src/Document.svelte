@@ -60,7 +60,7 @@
         queued: boolean;
         onmissing: () => void;
         vault: Vault;
-        files: Entry[];
+        files: Pick<Entry, "path" | "id">[];
         ondelete: () => void;
         onattach: () => void;
         onopen: (id: string) => void;
@@ -71,7 +71,7 @@
         focusBody?: boolean;
     } = $props();
     let editable = $derived(session.snapshot.text !== undefined);
-    let canDownloadFile = $derived(!isMarkdown(entry.path));
+    let canDownloadFile = $derived(!editable || !isMarkdown(entry.path));
     let editorHost = $state<HTMLDivElement>();
     let view = $state.raw<EditorView>();
     let visibility = $state<DocumentVisibilityState>();
@@ -115,7 +115,7 @@
     $effect(() => {
         const { text, blob, entry } = session.snapshot;
         if (text !== undefined) {
-            if (view) {
+            if (view && !session.dirty) {
                 applyIncoming(view, text);
             }
             return;

@@ -261,7 +261,8 @@ export interface FakeServerHandlers {
     getDocumentVersionContent?: (params: {
         documentId: string;
         vaultUpdateId: number;
-    }) => Promise<Uint8Array>;
+        baseStateTag: string | null;
+    }) => Promise<Uint8Array | Response>;
     putDocument?: (
         id: string,
         request: PutDocument
@@ -337,7 +338,7 @@ export async function createClientFixture(
             contentVersion: meta.contentVersion,
             contentSize: meta.contentSize,
             updatedDate: "2026-09-19T00:00:00Z",
-            userId: "u",
+            userId: meta.userId,
             deviceId: "d"
         });
     }
@@ -413,16 +414,23 @@ export async function createClientFixture(
             });
         }
 
+        if (suffix.endsWith("/history")) {
+            return new Response("No recorded history", { status: 404 });
+        }
+
         const contentMatch =
             /^\/documents\/([^/]+)\/versions\/(\d+)\/content$/u.exec(suffix);
         if (contentMatch) {
             const data = handlers.getDocumentVersionContent
                 ? await handlers.getDocumentVersionContent({
                       documentId: contentMatch[1] ?? "",
-                      vaultUpdateId: Number(contentMatch[2])
+                      vaultUpdateId: Number(contentMatch[2]),
+                      baseStateTag: url.searchParams.get("baseStateTag")
                   })
                 : new Uint8Array();
-            return new Response(new Uint8Array(data));
+            return data instanceof Response
+                ? data
+                : new Response(new Uint8Array(data));
         }
 
         const putMatch = /^\/documents\/([^/]+)$/u.exec(suffix);

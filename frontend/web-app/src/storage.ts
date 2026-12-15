@@ -1,3 +1,4 @@
+import type { LinkIndex } from "./links";
 import { openDB, unwrap, type DBSchema, type IDBPDatabase } from "idb";
 import {
     FileKind,
@@ -75,7 +76,7 @@ export interface Schema extends DBSchema {
     client: { key: string; value: StoredClient };
     folders: { key: string; value: string };
 }
-interface Change {
+export interface Change {
     path: string;
     oldPath?: string;
     content?: Entry;
@@ -90,6 +91,25 @@ interface FolderChanges {
     remove: string[];
 }
 
+export interface FolderSnapshot {
+    path: string;
+    files: Entry[];
+    folders: string[];
+}
+
+// Empty folders are device-local. Follow the server's spelling for shared
+// ancestors, including any empty descendants. File collisions are checked first.
+function syncedFolder(folder: string, parents: readonly string[]): string {
+    const parts = folder.split("/");
+    for (let i = 0; i < Math.min(parts.length, parents.length); i++) {
+        if (!pathsConflict(parts[i], parents[i])) {
+            break;
+        }
+        parts[i] = parents[i];
+    }
+    return parts.join("/");
+}
+
 export class Vault implements FileSystemOperations {
     public onChange?: (changes: Change[], origin: Origin | "metadata") => void;
     private readonly entries = new Map<string, Entry>();
@@ -98,6 +118,7 @@ export class Vault implements FileSystemOperations {
     private readonly byId = new Map<string, Entry>();
     private totalBytes = 0;
     private supportsBlobs?: boolean;
+    private links?: LinkIndex;
 
     private constructor(private readonly db: IDBPDatabase<Schema>) {}
 
@@ -124,34 +145,7 @@ export class Vault implements FileSystemOperations {
         return {
             load: async (): Promise<StoredClient> => {
                 const stored = await this.db.get("client", "metadata");
-                // Older clients recorded a content revision but no stable local identity.
-                // Backfill only materialized documents whose saved revision still matches.
-                const legacy = Object.values(stored?.sync?.docs ?? {}).filter(
-                    (doc) =>
-                        doc.localId === undefined &&
-                        doc.fingerprint !== undefined &&
-                        doc.observedHash !== undefined
-                );
-                if (legacy.length) {
-                    const byRevision = new Map(
-                        this.files.map((entry) => [entry.revision, entry.id])
-                    );
-                    let changed = false;
-                    for (const doc of legacy) {
-                        const id =
-                            doc.fingerprint === undefined
-                                ? undefined
-                                : byRevision.get(doc.fingerprint);
-                        if (id !== undefined) {
-                            doc.localId = id;
-                            changed = true;
-                        }
-                    }
-                    if (changed && stored) {
-                        await this.db.put("client", stored, "metadata");
-                    }
-                }
-                // IndexedDB enforces capacity, including for vaults with an older file size setting.
+                // IndexedDB enforces capacity for this vault.
                 return {
                     ...stored,
                     settings: { ...stored?.settings, maxFileSizeMB: Infinity }
@@ -225,9 +219,11 @@ export class Vault implements FileSystemOperations {
                 return other;
             }
         }
+        const parents = path.split("/").slice(0, -1);
         for (const folder of this.explicitFolders) {
-            if (conflictsWithFolder(path, folder)) {
-                return folder;
+            const aligned = syncedFolder(folder, parents);
+            if (conflictsWithFolder(path, aligned)) {
+                return aligned;
             }
         }
         return undefined;
@@ -347,6 +343,30 @@ export class Vault implements FileSystemOperations {
         });
     }
 
+    /** Commit a bounded batch together. The importer retries individual files on failure. */
+    public async createBatch(
+        files: { path: string; blob: Blob }[]
+    ): Promise<Entry[]> {
+        return this.serialize(async () => {
+            const paths = new Set(this.entries.keys());
+            const updates = files.map(({ path, blob }) => {
+                validatePath(path, paths, this.explicitFolders);
+                paths.add(path);
+                return { entry: this.nextEntry(path, blob), blob };
+            });
+            await this.commitFiles(updates);
+            const entries = updates.map(({ entry }) => entry);
+            for (const entry of entries) {
+                this.index(entry);
+            }
+            this.onChange?.(
+                entries.map(({ path }) => ({ path })),
+                "local"
+            );
+            return entries;
+        });
+    }
+
     public async createFolder(path: string): Promise<void> {
         return this.serialize(async () => {
             validatePath(path, this.entries.keys(), this.explicitFolders);
@@ -406,26 +426,46 @@ export class Vault implements FileSystemOperations {
         });
     }
 
-    public async deleteFolder(path: string): Promise<void> {
+    public folderSnapshot(path: string): FolderSnapshot {
+        const prefix = path + "/";
+        return {
+            path,
+            files: this.files.filter((file) => file.path.startsWith(prefix)),
+            folders: this.folders.filter(
+                (dir) => dir === path || dir.startsWith(prefix)
+            )
+        };
+    }
+
+    public async deleteFolder(
+        path: string,
+        expected = this.folderSnapshot(path)
+    ): Promise<void> {
         return this.serialize(async () => {
-            if (!this.folders.includes(path)) {
-                throw new Error("The folder has moved or was deleted.");
+            const { files, folders } = this.folderSnapshot(path);
+            if (
+                !folders.length ||
+                path !== expected.path ||
+                files.length !== expected.files.length ||
+                folders.length !== expected.folders.length ||
+                folders.some((dir, i) => dir !== expected.folders[i]) ||
+                expected.files.some((file) => !this.matches(file))
+            ) {
+                throw new Error(
+                    "The folder changed. Review its contents before deleting it."
+                );
             }
-            const prefix = path + "/";
-            const files = this.files.filter((file) =>
-                file.path.startsWith(prefix)
-            );
-            const remove = [...this.explicitFolders].filter(
-                (p) => p === path || p.startsWith(prefix)
-            );
-            await this.removeFiles(files, "local", { add: [], remove });
+            await this.removeFiles(files, "local", {
+                add: [],
+                remove: folders
+            });
         });
     }
 
     public async edit(
         id: string,
         expected: string,
-        next: string
+        next: string | Blob
     ): Promise<Entry> {
         return this.serialize(async () => {
             const entry = this.entry(id);
@@ -434,7 +474,11 @@ export class Vault implements FileSystemOperations {
                     "This note changed elsewhere. Save your draft as a new note to keep both versions."
                 );
             }
-            return this.put(entry.path, new Blob([next]), "local");
+            return this.put(
+                entry.path,
+                typeof next === "string" ? new Blob([next]) : next,
+                "local"
+            );
         });
     }
 
@@ -470,9 +514,20 @@ export class Vault implements FileSystemOperations {
 
     public async deleteFile(
         path: string,
-        origin: Origin = "engine"
+        origin: Origin = "engine",
+        expected = this.entries.get(path)
     ): Promise<void> {
-        return this.serialize(async () => this.remove(path, origin));
+        return this.serialize(async () => {
+            if (
+                origin === "local" &&
+                (!expected || expected.path !== path || !this.matches(expected))
+            ) {
+                throw new Error(
+                    "The file changed. Review it before deleting it."
+                );
+            }
+            await this.remove(path, origin);
+        });
     }
 
     public async deleteIfUnchanged(
@@ -494,12 +549,49 @@ export class Vault implements FileSystemOperations {
             const entry = { ...prior, starred: !prior.starred };
             await this.db.put("entries", entry);
             this.index(entry);
-            this.onChange?.([{ path }], "metadata");
+            this.onChange?.([{ path, content: entry }], "metadata");
         });
+    }
+
+    private validateDestination(
+        path: string,
+        paths: Iterable<string>,
+        origin: Origin
+    ): FolderChanges | undefined {
+        if (origin === "local" || !this.explicitFolders.size) {
+            validatePath(path, paths, this.explicitFolders);
+            return;
+        }
+        validatePath(path, paths);
+        const parents = path.split("/").slice(0, -1);
+        const add: string[] = [],
+            remove: string[] = [];
+        for (const folder of this.explicitFolders) {
+            const aligned = syncedFolder(folder, parents);
+            if (conflictsWithFolder(path, aligned)) {
+                throw new LocalChangesDuringReconciliation(path);
+            }
+            if (folder !== aligned) {
+                remove.push(folder);
+                add.push(aligned);
+            }
+        }
+        return add.length ? { add, remove } : undefined;
+    }
+
+    private matches(expected: Entry): boolean {
+        const file = this.entries.get(expected.path);
+        return file?.id === expected.id && file.revision === expected.revision;
     }
 
     private index(entry: Entry): void {
         const prior = this.byId.get(entry.id);
+        if (
+            prior &&
+            (prior.path !== entry.path || prior.revision !== entry.revision)
+        ) {
+            this.links?.forget(prior.path);
+        }
         if (prior && prior.path !== entry.path) {
             this.entries.delete(prior.path);
         }
@@ -642,17 +734,8 @@ export class Vault implements FileSystemOperations {
         }
     }
 
-    private async put(
-        path: string,
-        content: Uint8Array | Blob,
-        origin: Origin
-    ): Promise<Entry> {
-        const prior = this.entries.get(path);
-        if (!prior) {
-            validatePath(path, this.entries.keys(), this.explicitFolders);
-        }
-        const blob = asBlob(content);
-        const entry: Entry = {
+    private nextEntry(path: string, blob: Blob, prior?: Entry): Entry {
+        return {
             id: prior?.id ?? crypto.randomUUID(),
             starred: prior?.starred ?? false,
             path,
@@ -660,7 +743,20 @@ export class Vault implements FileSystemOperations {
             size: blob.size,
             modified: Date.now()
         };
-        await this.commitFiles([{ entry, blob }]);
+    }
+
+    private async put(
+        path: string,
+        content: Uint8Array | Blob,
+        origin: Origin
+    ): Promise<Entry> {
+        const prior = this.entries.get(path);
+        const folders = prior
+            ? undefined
+            : this.validateDestination(path, this.entries.keys(), origin);
+        const blob = asBlob(content);
+        const entry = this.nextEntry(path, blob, prior);
+        await this.commitFiles([{ entry, blob }], undefined, folders);
         this.index(entry);
         this.onChange?.([prior ? { path, content: entry } : { path }], origin);
         return entry;
@@ -681,8 +777,8 @@ export class Vault implements FileSystemOperations {
         }
         const remaining = new Set(this.entries.keys());
         remaining.delete(from);
-        validatePath(to, remaining, this.explicitFolders);
-        await this.moveFiles(new Map([[from, to]]), origin);
+        const folders = this.validateDestination(to, remaining, origin);
+        await this.moveFiles(new Map([[from, to]]), origin, folders);
     }
 
     private async moveFiles(
@@ -697,37 +793,14 @@ export class Vault implements FileSystemOperations {
             }
             return { ...entry, path };
         });
-        const updates: ContentUpdate[] = [];
+        let updates: ContentUpdate[] = [];
         if (origin === "local" && moves.size) {
-            const { linksAfterMove } = await import("./links");
-            for (const note of this.entries.values()) {
-                if (!isNote(note.path)) {
-                    continue;
-                }
-                const text = decodeNote(
-                    new Uint8Array(
-                        await (await this.contents(note)).arrayBuffer()
-                    )
-                );
-                if (text === undefined) {
-                    continue;
-                }
-                const next = linksAfterMove(text, note.path, moves);
-                if (text === next) {
-                    continue;
-                }
-                const blob = new Blob([next]);
-                updates.push({
-                    entry: {
-                        ...note,
-                        path: moves.get(note.path) ?? note.path,
-                        revision: crypto.randomUUID(),
-                        modified: Date.now(),
-                        size: blob.size
-                    },
-                    blob
-                });
-            }
+            this.links ??= new (await import("./links")).LinkIndex();
+            updates = await this.links.plan(
+                this.entries,
+                moves,
+                async (entry) => this.contents(entry)
+            );
         }
         await this.commitFiles(
             updates,
@@ -783,6 +856,7 @@ export class Vault implements FileSystemOperations {
             folders
         );
         for (const file of files) {
+            this.links?.forget(file.path);
             this.entries.delete(file.path);
             this.byId.delete(file.id);
             this.totalBytes -= file.size;

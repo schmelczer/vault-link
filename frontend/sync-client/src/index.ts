@@ -34,7 +34,12 @@ export {
 } from "./sync-client";
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
-export { pathsConflict, appendSuffix } from "./utils/portable-path";
+export {
+    normalizePath,
+    pathsConflict,
+    appendSuffix,
+    isPortableSegment
+} from "./utils/portable-path";
 export {
     AuthenticationError,
     PermanentSyncError,

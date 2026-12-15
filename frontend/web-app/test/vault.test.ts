@@ -66,46 +66,6 @@ test("a stale editor preserves the remote update and reports a recoverable confl
     assert.equal(vault.used, 11);
 });
 
-test("older sync metadata recovers a renamed file's stable identity on upgrade", async () => {
-    const name = crypto.randomUUID();
-    const vault = await Vault.open(name);
-    const note = await vault.create("Old.md", new Blob(["body"]));
-    await vault.persistence.save({
-        sync: {
-            vaultKey: "workspace",
-            remoteDocs: {},
-            docs: {
-                existing: {
-                    path: note.path,
-                    fingerprint: note.revision,
-                    observedHash: "saved"
-                },
-                unmaterialized: {
-                    path: "Other.md",
-                    fingerprint: note.revision
-                },
-                stale: {
-                    path: "Before.md",
-                    fingerprint: "outdated",
-                    observedHash: "old"
-                }
-            }
-        }
-    });
-    await vault.rename(note.path, "Moved.md", "local");
-    const reopened = await Vault.open(name);
-    const docs = (await reopened.persistence.load())?.sync?.docs;
-    assert.equal(docs?.existing.localId, note.id);
-    assert.equal(docs.unmaterialized.localId, undefined);
-    assert.equal(docs.stale.localId, undefined);
-    const db = await openDB<Schema>(name);
-    assert.equal(
-        (await db.get("client", "metadata"))?.sync?.docs.existing.localId,
-        note.id
-    );
-    db.close();
-});
-
 test("overwrite, alias and prefix collisions leave both files intact", async () => {
     const vault = await Vault.open(crypto.randomUUID());
     const one = await vault.create("Folder/Écho.md", Uint8Array.of(1));
@@ -480,7 +440,7 @@ test("folders upgrade a v1 vault and persist empty siblings independently of syn
             "remote",
             "Trips/PLANS/new.pdf"
         ),
-        "Trips/PLANS (conflict remote)/new.pdf"
+        "Trips/PLANS/new.pdf"
     );
     for (const path of ["Trips/Plans", "trips/other", "Trips/PLANS/note.md"]) {
         await assert.rejects(reopened.create(path, new Blob()), /conflicts/);
@@ -612,4 +572,148 @@ test("a failed folder move rolls back every file, link and folder before notifyi
     }
     await vault.moveFolder("Old", "New");
     assert.equal(changed.mock.callCount(), 1);
+});
+
+test("sync adopts parent spelling only for empty folder metadata and preserves empty descendants", async () => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    await vault.createFolder("Notes/Trip/Empty");
+    await vault.createFolder("Notes/Other");
+    const note = await vault.create("Notes/Trip/A.md", new Blob(["one"]));
+    assert.equal(await vault.findPathCollision("notes/trip/B.md"), note.path);
+    await vault.rename(note.path, "parked.md");
+    assert.equal(await vault.findPathCollision("notes/trip/B.md"), undefined);
+    assert.equal(
+        await vault.findPathCollision("notes/trip/Empty"),
+        "notes/trip/Empty"
+    );
+    await assert.rejects(
+        vault.create("notes/trip/B.md", new Blob()),
+        /conflicts/u
+    );
+    await vault.rename("parked.md", "notes/trip/A.md");
+    const reopened = await Vault.open(name);
+    assert.deepEqual(reopened.folders, [
+        "notes",
+        "notes/Other",
+        "notes/trip",
+        "notes/trip/Empty"
+    ]);
+    assert.equal(reopened.entry(note.id)?.path, "notes/trip/A.md");
+    await reopened.deleteFile("notes/trip/A.md");
+    await reopened.write("NOTES/Other/B.md", {
+        content: encoder.encode("two")
+    });
+    assert.deepEqual((await Vault.open(name)).folders, [
+        "NOTES",
+        "NOTES/Other",
+        "NOTES/trip",
+        "NOTES/trip/Empty"
+    ]);
+});
+
+test("delete checks the confirmed file identity, revision, and folder contents inside the queue", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const note = await vault.create("Old/A.md", new Blob(["before"]));
+    const original = vault.folderSnapshot("Old");
+    const write = vault.write(note.path, { content: encoder.encode("remote") });
+    const stale = vault.deleteFile(note.path, "local", note);
+    await write;
+    await assert.rejects(stale, /file changed/u);
+    await assert.rejects(
+        vault.deleteFolder("Old", original),
+        /folder changed/u
+    );
+    assert.equal((await vault.snapshot(note.id))?.text, "remote");
+    const confirmed = present(vault.entry(note.id));
+    await vault.deleteFile(note.path);
+    const replacement = await vault.create(note.path, new Blob(["remote"]));
+    await assert.rejects(
+        vault.deleteFile(note.path, "local", confirmed),
+        /file changed/u
+    );
+    const beforeFolder = vault.folderSnapshot("Old");
+    await vault.createFolder("Old/Empty");
+    await assert.rejects(
+        vault.deleteFolder("Old", beforeFolder),
+        /folder changed/u
+    );
+    const beforeFile = vault.folderSnapshot("Old");
+    await vault.create("Old/B.md", new Blob(["new"]));
+    await assert.rejects(
+        vault.deleteFolder("Old", beforeFile),
+        /folder changed/u
+    );
+    await vault.deleteFile(note.path, "local", replacement);
+    assert.equal(await vault.stat(note.path), undefined);
+    assert.ok(await vault.stat("Old/B.md"));
+});
+
+test("moves normalize decomposed link targets and leave plain text untouched", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const links = "[literal](Cafe\u0301.pdf) [encoded](Cafe%CC%81.pdf#page)";
+    const note = await vault.create("N.md", new Blob([links]));
+    const plain = await vault.create("Example.txt", new Blob([links]));
+    const pdf = await vault.create("Café.pdf", new Blob());
+    assert.deepEqual([...linkedPaths(links, note.path)], [pdf.path]);
+    await vault.rename(pdf.path, "Archive/Book.pdf", "local");
+    await vault.rename(plain.path, "Archive/Example.txt", "local");
+    assert.equal(
+        (await vault.snapshot(note.id))?.text,
+        "[literal](<Archive/Book.pdf>) [encoded](<Archive/Book.pdf#page>)"
+    );
+    assert.equal((await vault.snapshot(plain.id))?.text, links);
+    assert.equal(vault.entry(plain.id)?.revision, plain.revision);
+});
+
+test("a warm link index skips unrelated notes and invalidates replaced and moved sources", async (t) => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const first = await vault.create("A.md", new Blob(["unrelated"]));
+    const second = await vault.create("B.md", new Blob(["unrelated"]));
+    await vault.create("x.bin", new Blob());
+    await vault.rename("x.bin", "y.bin", "local");
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock invokes the original with the intercepted object store.
+    const { get } = IDBObjectStore.prototype;
+    const reads: IDBValidKey[] = [];
+    t.mock.method(
+        IDBObjectStore.prototype,
+        "get",
+        function (this: IDBObjectStore, key: IDBValidKey) {
+            if (this.name === "bytes") {
+                reads.push(key);
+            }
+            return get.call(this, key);
+        }
+    );
+    await vault.rename("y.bin", "z.bin", "local");
+    assert.equal(reads.length, 0);
+    await vault.write(first.path, { content: encoder.encode("[file](z.bin)") });
+    await vault.rename("z.bin", "new.bin", "local");
+    assert.deepEqual(reads, [first.id]);
+    await vault.rename(first.path, "Docs/A.md", "local");
+    await vault.rename("new.bin", "last.bin", "local");
+    assert.equal(
+        (await vault.snapshot(first.id))?.text,
+        "[file](<../last.bin>)"
+    );
+    assert.ok(!reads.includes(second.id));
+});
+
+test("batch imports validate all files before publishing a single change", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const batches: string[][] = [];
+    vault.onChange = (changes): void => {
+        batches.push(changes.map(({ path }) => path));
+    };
+    const first = { path: "Notes/A.md", blob: new Blob(["A"]) };
+    const other = { path: "Notes/B.md", blob: new Blob(["BB"]) };
+    await assert.rejects(
+        vault.createBatch([first, { ...other, path: "notes/B.md" }]),
+        /conflicts/u
+    );
+    assert.equal(vault.used, 0);
+    assert.deepEqual(batches, []);
+    await vault.createBatch([first, other]);
+    assert.deepEqual(batches, [[first.path, other.path]]);
+    assert.equal(vault.used, 3);
 });

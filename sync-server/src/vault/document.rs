@@ -8,6 +8,8 @@ use super::ids::{DeviceId, DocumentId, UserId, VaultUpdateId};
 #[serde(rename_all = "camelCase")]
 pub struct DocumentVersionWithoutContent {
     pub vault_update_id: VaultUpdateId,
+    // Checkpoint of this exact content event, including across restores.
+    pub state_tag: String,
     #[sqlx(try_from = "uuid::fmt::Hyphenated")]
     pub document_id: DocumentId,
     #[serde(with = "time::serde::rfc3339")]

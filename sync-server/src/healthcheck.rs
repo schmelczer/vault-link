@@ -9,16 +9,11 @@ pub(crate) fn run(config_path: &Path) -> Result<()> {
     let server = Config::load_optional(config_path)
         .context("Failed to load config for healthcheck")?
         .map_or_else(ServerConfig::default, |config| config.server);
-    probe_health(&server.host, server.port)
+    probe_health(server.bind_host(), server.port)
 }
 
 fn probe_address(host: &str, port: u16) -> String {
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-
-    match unbracketed.parse::<std::net::IpAddr>() {
+    match host.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(ip)) if ip.is_unspecified() => format!("127.0.0.1:{port}"),
         Ok(std::net::IpAddr::V6(ip)) if ip.is_unspecified() => format!("[::1]:{port}"),
         Ok(std::net::IpAddr::V6(ip)) => format!("[{ip}]:{port}"),
@@ -80,7 +75,14 @@ mod tests {
             ("127.0.0.1", "127.0.0.1:3000"),
             ("localhost", "localhost:3000"),
         ] {
-            assert_eq!(probe_address(host, 3000), expected, "host: {host}");
+            let mut server = ServerConfig::default();
+            server.host = host.to_owned();
+            assert_eq!(server.bind_host(), host.trim_matches(['[', ']']));
+            assert_eq!(
+                probe_address(server.bind_host(), 3000),
+                expected,
+                "host: {host}"
+            );
         }
     }
 

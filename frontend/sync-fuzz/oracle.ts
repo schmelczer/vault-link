@@ -391,7 +391,7 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
 
     const immutable = new Map<string, Buffer>();
     async function content(id: string, version: number) {
-        const path = `/documents/${id}/versions/${version}/content`;
+        const path = `/documents/${id}/versions/${version}/content?baseStateTag=${encodeURIComponent(stateTag)}`;
         if (!immutable.has(path)) {
             const response = await server.get(path);
             immutable.set(path, Buffer.from(await response.arrayBuffer()));

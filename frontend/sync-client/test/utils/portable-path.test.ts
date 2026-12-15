@@ -3,14 +3,35 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
+import collisions from "../../../../sync-server/src/vault/portable_path/collisions.json" with { type: "json" };
 import { ConflictingPathError } from "../../src/errors/errors";
 import {
     allocatePortablePath,
     validatePortablePaths,
     arePathAliases,
+    pathsConflict,
     isInternalPath,
     normalizePath
 } from "../../src/utils/portable-path";
+
+test("validation and allocation agree with server PUTs in both orders", () => {
+    for (const { left, right, conflict } of collisions) {
+        for (const [first, second] of [
+            [left, right],
+            [right, left]
+        ] as const) {
+            assert.equal(pathsConflict(first, second), conflict);
+            const allocated = allocatePortablePath(second, "id", [first]);
+            assert.equal(allocated !== second, conflict);
+            validatePortablePaths([first, allocated]);
+            if (conflict) {
+                assert.throws(() => {
+                    validatePortablePaths([first, second]);
+                }, ConflictingPathError);
+            }
+        }
+    }
+});
 
 test("portable filenames normalize to NFC", () => {
     for (const text of [
@@ -159,6 +180,10 @@ test("invalid components are rejected and sanitized", () => {
         ["", "_"],
         [".", "_"],
         ["..", "_"],
+        ["AUX.md", "_AUX.md"],
+        ["notes/CONIN$.log", "notes/_CONIN$.log"],
+        ["lpt²/PRN .txt", "_lpt²/_PRN .txt"],
+        ["com9.ext.txt", "_com9.ext.txt"],
         ["a//b.md", "a/_/b.md"],
         ["/a.md", "_/a.md"],
         ["a/../b.md", "a/_/b.md"],

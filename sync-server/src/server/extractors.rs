@@ -5,18 +5,18 @@ use axum::{
     Json,
     body::Bytes,
     extract::{
-        FromRequest, FromRequestParts, Path, Query, Request,
-        rejection::{BytesRejection, JsonRejection},
+        FromRequest, FromRequestParts, Path, Request,
+        rejection::{BytesRejection, JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header, request::Parts},
 };
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::Deserialize;
 
 use crate::{
     app_state::AppState,
     consts::DEVICE_ID_HEADER_NAME,
     errors::{ErrorKind, SyncServerError},
-    protocol::http::{PushContent, PutDocument},
+    protocol::http::PutDocument,
     vault::{
         document_update::Upload,
         ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId, deserialize_uuid},
@@ -47,96 +47,56 @@ impl<S: Send + Sync> FromRequestParts<S> for VaultId {
     type Rejection = SyncServerError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state)
-            .await
-            .map_err(|error| ErrorKind::ClientError.error(error))?;
+        let Path(raw) = Path::<RawVaultParam>::from_request_parts(parts, state).await?;
 
         Ok(raw.vault_id)
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct DeviceIdHeader(pub String);
+fn device_id(headers: &HeaderMap) -> Result<DeviceId, SyncServerError> {
+    let value = single_header(headers, &DEVICE_ID_HEADER_NAME)
+        .map_err(|DuplicateHeader| {
+            ErrorKind::ClientError.error(anyhow!(
+                "Multiple {DEVICE_ID_HEADER_NAME} headers are not allowed"
+            ))
+        })?
+        .ok_or_else(|| ErrorKind::ClientError.error(anyhow!("Missing Device-Id header")))?;
 
-impl DeviceIdHeader {
-    fn parse(headers: &HeaderMap) -> Result<Self, SyncServerError> {
-        let value = single_header(headers, &DEVICE_ID_HEADER_NAME)
-            .map_err(|DuplicateHeader| {
-                ErrorKind::ClientError.error(anyhow!(
-                    "Multiple {DEVICE_ID_HEADER_NAME} headers are not allowed"
-                ))
-            })?
-            .ok_or_else(|| ErrorKind::ClientError.error(anyhow!("Missing Device-Id header")))?;
+    let id = value
+        .to_str()
+        .map_err(|_| ErrorKind::ClientError.error(anyhow!("Invalid Device-Id header")))?;
 
-        let id = value
-            .to_str()
-            .map_err(|_| ErrorKind::ClientError.error(anyhow!("Invalid Device-Id header")))?;
-
-        if id.trim().is_empty() {
-            return Err(ErrorKind::ClientError.error(anyhow!("Device-Id header must not be empty")));
-        }
-
-        Ok(Self(id.to_owned()))
+    if id.trim().is_empty() {
+        return Err(ErrorKind::ClientError.error(anyhow!("Device-Id header must not be empty")));
     }
+
+    Ok(id.to_owned())
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for DeviceIdHeader {
-    type Rejection = SyncServerError;
-
-    fn from_request_parts(
-        parts: &mut Parts,
-        _: &S,
-    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        std::future::ready(Self::parse(&parts.headers))
-    }
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Path), rejection(SyncServerError))]
 pub struct DocumentParam {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub document_id: DocumentId,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, FromRequestParts)]
+#[from_request(via(Path), rejection(SyncServerError))]
 pub struct DocumentVersionParam {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub document_id: DocumentId,
     pub vault_update_id: VaultUpdateId,
 }
 
-#[derive(Debug)]
-pub struct ValidatedPath<T>(pub T);
-
-impl<S, T> FromRequestParts<S> for ValidatedPath<T>
-where
-    S: Send + Sync,
-    T: DeserializeOwned + Send,
-{
-    type Rejection = SyncServerError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Path(value) = Path::<T>::from_request_parts(parts, state)
-            .await
-            .map_err(|error| ErrorKind::ClientError.error(error))?;
-        Ok(Self(value))
+impl From<PathRejection> for SyncServerError {
+    fn from(error: PathRejection) -> Self {
+        ErrorKind::ClientError.error(error)
     }
 }
 
-#[derive(Debug)]
-pub struct ValidatedQuery<T>(pub T);
-
-impl<S, T> FromRequestParts<S> for ValidatedQuery<T>
-where
-    S: Send + Sync,
-    T: DeserializeOwned + Send,
-{
-    type Rejection = SyncServerError;
-
-    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        let Query(value) = Query::<T>::from_request_parts(parts, state)
-            .await
-            .map_err(|error| ErrorKind::ClientError.error(error))?;
-        Ok(Self(value))
+impl From<QueryRejection> for SyncServerError {
+    fn from(error: QueryRejection) -> Self {
+        ErrorKind::ClientError.error(error)
     }
 }
 
@@ -146,12 +106,14 @@ where
 pub struct DocumentUpload {
     permit: tokio::sync::OwnedSemaphorePermit,
     bytes: Bytes,
+    device: DeviceId,
 }
 
 impl FromRequest<Arc<AppState>> for DocumentUpload {
     type Rejection = SyncServerError;
 
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
+        let device = device_id(req.headers())?;
         if !is_json_content_type(req.headers()) {
             return Err(ErrorKind::UnsupportedMediaType.error(anyhow!(
                 "Expected request with `Content-Type: application/json`"
@@ -168,7 +130,11 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             .await
             .map_err(map_bytes_rejection)?;
 
-        Ok(Self { permit, bytes })
+        Ok(Self {
+            permit,
+            bytes,
+            device,
+        })
     }
 }
 
@@ -177,13 +143,12 @@ impl DocumentUpload {
         self,
         document_id: DocumentId,
         user: UserId,
-        device: DeviceId,
-    ) -> Result<Upload<PushContent>, SyncServerError> {
+    ) -> Result<Upload, SyncServerError> {
         tokio::task::spawn_blocking(move || {
             let Json(body) =
                 Json::<PutDocument>::from_bytes(&self.bytes).map_err(map_json_rejection)?;
             drop(self.bytes);
-            Upload::parse(body, document_id, user, device, self.permit)
+            Upload::parse(body, document_id, user, self.device, self.permit)
         })
         .await?
     }

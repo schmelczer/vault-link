@@ -434,7 +434,7 @@ test("file history follows a rename and restoring an older page appends an attri
     assert.deepEqual(older, previous);
     assert.equal(restored.userId, "Taylor");
     assert.ok(restored.vaultUpdateId > previous[0].vaultUpdateId);
-    const content = await fetch(url + `/versions/${restored.vaultUpdateId}/content`, { headers: server.headers });
+    const content = await fetch(url + `/versions/${restored.vaultUpdateId}/content?baseStateTag=${encodeURIComponent(restored.stateTag)}`, { headers: server.headers });
     assert.equal(await content.text(), original);
 });
 
@@ -451,7 +451,7 @@ test("restoring binary content preserves the bytes and rejects a concurrent edit
     await page.getByRole("button", { name: "File history" }).click();
     const url = `${server.url}/vaults/default/documents/${id}`;
     const restore = page.getByRole("button", { name: `Restore version ${first}`, exact: true });
-    const contentUrl = `${url}/versions/${first}/content`;
+    const contentUrl = `${url}/versions/${first}/content?*`;
     await page.route(contentUrl, (route) => route.abort(), { times: 1 });
     await page.getByRole("button", { name: /Show changes/u }).first().click();
     await page.getByRole("button", { name: "Retry comparison" }).click();
@@ -616,16 +616,15 @@ test("sync retains identity across an empty rename and adopts incoming line endi
         .waitFor();
     await typeNote(page, "extra", syncedLabel);
     const updated = await until(async () => {
-        const doc = (await server.snapshot()).documents.find(
-            (doc) => doc.documentId === id
-        );
+        const snapshot = await server.snapshot();
+        const doc = snapshot.documents.find((doc) => doc.documentId === id);
         const response = await fetch(
             server.url +
                 "/vaults/default/documents/" +
                 id +
                 "/versions/" +
                 doc.contentVersion +
-                "/content",
+                "/content?baseStateTag=" + encodeURIComponent(snapshot.stateTag),
             { headers: server.headers }
         );
         const value = await response.text();
@@ -830,6 +829,11 @@ test("the file browser and link picker can reach files beyond the first page", a
         .filter({ hasText: "attachment-104" })
         .waitFor();
     assert.equal(await main.locator(".file-row").count(), 105);
+    const tree = page.getByRole("tree");
+    assert.equal(await tree.getByRole("treeitem").count(), 100);
+    await page.getByRole("button", { name: "Show more in tree" }).click();
+    await tree.getByRole("treeitem", { name: "attachment-104" }).waitFor();
+    assert.equal(await tree.getByRole("treeitem").count(), 106);
     await main.getByLabel("Filter files and folders").fill("attachment-000");
     assert.equal(await main.locator(".file-row").count(), 1);
     await createNote(page, "References");
@@ -1073,4 +1077,207 @@ test("the sidebar tree expands folders and opens notes and attachments on deskto
         .getByRole("treeitem", { name: "Sample", selected: true })
         .waitFor();
     assert.equal(await library.getAttribute("aria-expanded"), "true");
+});
+
+const exactButton = (container, name) => container.getByRole("button", { name, exact: true });
+
+async function importFiles(page, files) {
+    await page.locator('input[type="file"]:not([webkitdirectory])').setInputFiles(
+        files.map(([name, body]) => ({
+            name,
+            mimeType: "application/octet-stream",
+            buffer: Buffer.from(body)
+        }))
+    );
+}
+
+test("reconnecting after a case-only folder rename keeps linked files together on both devices", async (t) => {
+    const server = await syncServer(t);
+    const { page: first } = await workspace(t);
+    const { page: second } = await workspace(t);
+    await exactButton(first, "New folder").click();
+    await first.getByLabel("Folder name").fill("Notes");
+    await exactButton(first, "Create folder").click();
+    await first.getByRole("heading", { name: "Notes", exact: true }).waitFor();
+    await importFiles(first, [["A.md", "[B](B.md)"], ["B.md", "linked"]]);
+    await first.getByRole("treeitem", { name: "B", exact: true }).waitFor();
+    await server.connect(first);
+    await exactButton(first, "Workspace settings").click();
+    await exactButton(first, "Pause sync").click();
+    await first.getByText("Local only", { exact: true }).waitFor();
+    await server.connect(second);
+    await exactButton(second.getByRole("main"), "Notes").click();
+    await exactButton(second, "Rename or move folder").click();
+    await second.getByLabel("Folder name").fill("notes");
+    await exactButton(second, "Save").click();
+    const paths = async () => (await server.snapshot()).documents.map((doc) => doc.path).sort();
+    await until(async () => (await paths()).join() === "notes/A.md,notes/B.md");
+    await exactButton(first, "Workspace settings").click();
+    await exactButton(first, "Connect vault").click();
+    await first.getByText("Up to date", { exact: true }).waitFor();
+    for (const page of [first, second]) {
+        await exactButton(page.locator(".recent-nav"), "A").click();
+        await exactButton(page.locator(".linked"), "B").click();
+        await page.getByLabel("Note body").getByText("linked").waitFor();
+        await exactButton(page.locator(".doc-meta"), "notes").waitFor();
+    }
+    assert.deepEqual(await paths(), ["notes/A.md", "notes/B.md"]);
+});
+
+test("undo to the old base loads the remote revision and the next edit syncs", async (t) => {
+    const server = await syncServer(t);
+    const id = crypto.randomUUID();
+    await server.publish(id, "Overlap.md", "before");
+    const { page } = await workspace(t);
+    await server.connect(page);
+    await exactButton(page.locator(".recent-nav"), "Overlap").click();
+    const body = page.getByLabel("Note body");
+    await body.focus();
+    // Type while the remote transaction is committing, before its refresh.
+    await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (...args) {
+            const request = put.apply(this, args);
+            if (this.name === "bytes" && args[1] !== "blob-support") {
+                IDBObjectStore.prototype.put = put;
+                queueMicrotask(() => document.execCommand("insertText", false, "draft"));
+            }
+            return request;
+        };
+    });
+    await server.publish(id, "Overlap.md", "remote");
+    await exactButton(page, "Discard draft").waitFor();
+    assert.match(await body.innerText(), /draft/u);
+    assert.equal(await page.locator(".sync-pill").innerText(), "Sync needs attention");
+    await exactButton(page, "Undo").click();
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+    assert.equal(await body.innerText(), "remote");
+    await body.focus();
+    await page.keyboard.press("End");
+    await page.keyboard.insertText("!");
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+    await page.reload();
+    await body.getByText("remote!", { exact: true }).waitFor();
+});
+
+test("file and folder confirmation cannot delete unseen remote changes", async (t) => {
+    const server = await syncServer(t);
+    const id = crypto.randomUUID();
+    await server.publish(id, "Old/A.md", "original");
+    const { page } = await workspace(t);
+    await server.connect(page);
+    await exactButton(page.locator(".recent-nav"), "A").click();
+    const dialog = page.getByRole("dialog");
+    await exactButton(page, "Delete file").click();
+    await server.publish(id, "Old/A.md", "new version");
+    await page.locator(".cm-content").getByText("new version").waitFor();
+    await exactButton(dialog, "Delete file").click();
+    await dialog.getByRole("alert").filter({ hasText: "file changed" }).waitFor();
+    await exactButton(dialog, "Cancel").click();
+    await exactButton(page.locator(".doc-meta"), "Old").click();
+    await exactButton(page, "Delete folder").click();
+    await server.publish(crypto.randomUUID(), "Old/B.md", "new note");
+    await page.locator(".file-list strong").filter({ hasText: /^B$/u }).waitFor();
+    await exactButton(dialog, "Delete folder").click();
+    await dialog.getByRole("alert").filter({ hasText: "folder changed" }).waitFor();
+    await exactButton(dialog, "Cancel").click();
+    assert.deepEqual((await server.snapshot()).documents.map((doc) => doc.path).sort(), ["Old/A.md", "Old/B.md"]);
+    await exactButton(page.locator(".recent-nav"), "A").click();
+    await exactButton(page, "Delete file").click();
+    await exactButton(dialog, "Delete file").click();
+    await until(async () => (await server.snapshot()).documents.length === 1);
+    assert.equal((await server.snapshot()).documents[0].path, "Old/B.md");
+});
+
+test("pasting LF into a CRLF note preserves logical lines and the original separator", async (t) => {
+    const { page } = await workspace(t);
+    await importFiles(page, [["Lines.txt", "A\r\nB"]]);
+    await exactButton(page.locator(".recent-nav"), "Lines").click();
+    const body = page.getByLabel("Note body");
+    await body.focus();
+    await page.keyboard.press("End");
+    await body.evaluate((element) => {
+        const data = new DataTransfer();
+        data.setData("text/plain", "1\n2");
+        element.dispatchEvent(new ClipboardEvent("paste", {
+            clipboardData: data, bubbles: true, cancelable: true
+        }));
+    });
+    assert.deepEqual(await body.locator(".cm-line").allTextContents(), ["A1", "2", "B"]);
+    await exactButton(page, "Heading").click();
+    await page.getByText("Saved on this device", { exact: true }).waitFor();
+    const download = page.waitForEvent("download");
+    await exactButton(page, "Download").click();
+    assert.equal(await readFile(await (await download).path(), "utf8"), "A1\r\n## 2\r\nB");
+});
+
+test("undecodable Markdown can be downloaded intact and import retries skip duplicates", async (t) => {
+    const { page } = await workspace(t);
+    const bytes = Buffer.from([255, 254, 0, 1]);
+    await importFiles(page, [["Broken.md", bytes], ["Broken.md", "duplicate"], ["Other.md", "OK"]]);
+    await page.getByRole("status").filter({ hasText: "already exists" }).waitFor();
+    await page.getByRole("treeitem", { name: "Other", exact: true }).waitFor();
+    await exactButton(page.locator(".recent-nav"), "Broken").click();
+    await page.getByText(/invalid UTF-8/u).waitFor();
+    const download = page.waitForEvent("download");
+    await exactButton(page, "Download file").click();
+    assert.deepEqual(await readFile(await (await download).path()), bytes);
+});
+
+test("workspace search opens empty folders, but link search only offers files", async (t) => {
+    const { page } = await workspace(t);
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("Projects/Empty");
+    await exactButton(page, "Create folder").click();
+    const main = page.getByRole("main");
+    await main.getByRole("heading", { name: "Empty", exact: true }).waitFor();
+    await exactButton(main, "Files").click();
+    await createNote(page, "Root");
+    const input = page.getByRole("dialog").getByRole("textbox");
+    await exactButton(page, "Link a file").click();
+    await input.fill("empty");
+    await page.getByText("No matching files.").waitFor();
+    await exactButton(page, "Close dialog").click();
+    await page.locator(".searchbox").click();
+    await input.fill("empty");
+    await page.getByRole("dialog").getByText("Empty", { exact: true }).waitFor();
+    await input.press("Enter");
+    await main.getByRole("heading", { name: "Empty", exact: true }).waitFor();
+    assert.match(page.url(), /#folder=Projects%2FEmpty$/u);
+});
+
+test("the global sync status includes both the unsaved draft and locally queued edit", async (t) => {
+    const server = await syncServer(t);
+    await server.publish(crypto.randomUUID(), "Pending.md", "original");
+    const { page } = await workspace(t);
+    await server.connect(page);
+    await exactButton(page.locator(".recent-nav"), "Pending").click();
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+    await page.getByLabel("Note body").focus();
+    // Hold the two debounce callbacks independently of IndexedDB and network latency.
+    await page.evaluate(() => {
+        const schedule = window.setTimeout;
+        const waiting = new Map();
+        window.setTimeout = (callback, ms, ...args) => {
+            if (ms === 120 || ms === 350) {
+                waiting.set(ms, () => callback(...args));
+                return -ms;
+            }
+            return schedule(callback, ms, ...args);
+        };
+        window.releaseTimer = (ms) => {
+            if (ms === 350) window.setTimeout = schedule;
+            waiting.get(ms)();
+        };
+    });
+    await page.keyboard.insertText("local ");
+    await page.getByText("Saving…", { exact: true }).waitFor();
+    const pill = page.locator(".sync-pill");
+    assert.equal(await pill.innerText(), "Sync pending");
+    await page.evaluate(() => window.releaseTimer(120));
+    await page.getByText("Saved on this device · Sync pending", { exact: true }).waitFor();
+    assert.equal(await pill.innerText(), "Sync pending");
+    await page.evaluate(() => window.releaseTimer(350));
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+    assert.equal(await pill.innerText(), "Up to date");
 });

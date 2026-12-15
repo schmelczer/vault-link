@@ -6,8 +6,9 @@ For Raspberry Pi Zero 2 W binaries, Docker platforms, and memory settings, see t
 ## Code layout
 
 Each HTTP route has a handler in `src/server/endpoints/`. `src/app_state.rs`
-wires the router to storage, presence, access checks, and shutdown. HTTP
-middleware and the WebSocket handshake use the same access policy in
+wires the router to storage, presence, access checks, and shutdown. The `VaultContext`
+extractor runs first on protected HTTP routes. It and the WebSocket handshake
+use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
 On a document PUT, the extractor acquires an upload permit before reading the
@@ -35,8 +36,11 @@ Dropping its `AuthenticatedConnection` releases the slot and clears its
 presence.
 
 Run `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`,
-and `cargo test --locked` in this package. The Rust protocol models generate the client's
-`services/types/` files.
+and `cargo test --locked` in this package. Run `bash scripts/update-api-types.sh`
+at the repository root to regenerate the client protocol types and Unicode
+tables. The server and client tests use the same cases in
+`src/vault/portable_path/collisions.json`. Check existing database keys for
+compatibility before changing the Rust toolchain or Unicode tables.
 
 ## Sync fault and recovery tests
 
@@ -70,7 +74,10 @@ With the default SQLite pool, the kernel OOM-killed the server in both trials
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v5
+## API v4
+
+Use clients and a server from the same revision. API v4 requires a checkpoint on
+every content download, including previews, restores, and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
@@ -78,16 +85,26 @@ public `GET /config` reports the server version, API version, mergeable
 extensions, and whether the token grants access to the vault. The WebSocket
 authenticates its first message.
 
-| Endpoint                                                   | Purpose                                                                                    |
-| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `GET /vault-snapshot`                                      | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
-| `PUT /documents/:document_id`                              | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
-| `GET /documents/:document_id/history`                      | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
-| `GET /documents/:document_id/versions/:version_id/content` | Read the immutable bytes of one content version.                                           |
-| `GET /ws`                                                  | Receive vault-change hints and ephemeral cursor positions.                                 |
+| Endpoint                                                                    | Purpose                                                                                    |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
+| `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
+| `GET /documents/:document_id/history`                                       | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
+| `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                       |
+| `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                                 |
 
 Document IDs and request IDs use lowercase, hyphenated UUIDs in the `8-4-4-4-12`
 format.
+
+### Downloading a version
+
+Use the snapshot's `stateTag` for live files or the history entry's own
+`stateTag` for historical versions. URL-encode the value of `baseStateTag`.
+The server checks the tag and reads bytes in one SQLite transaction. It
+accepts any checkpoint in the current history at or after the requested
+version. A missing tag returns HTTP 400. A stale or earlier tag returns
+HTTP 409 (`HistoryReset`). Refresh the snapshot or history before retrying,
+since a restore can assign the same numeric version to different bytes.
 
 ### Unified document updates
 
@@ -149,7 +166,8 @@ WebSocket server messages are `{type: "vaultChanged", headEventId}` hints,
 `{type: "pong"}` keepalive replies, and ephemeral `cursorPositions` updates;
 clients may send `{type: "ping"}` and `{type: "cursorPositions", ...}`.
 Authenticated sockets for one vault share an in-memory hub that advances on
-every committed mutation. Each connection receives an initial `vaultChanged`
+every committed mutation. Each socket receives a cursor snapshot only when
+the visible set of other clients' cursors changes. Each connection receives an initial `vaultChanged`
 hint carrying the vault's current `headEventId`, expires its own cursors after
 `server.cursor_timeout` without a cursor update, and sends periodic WebSocket pings to reap half-open
 connections.
@@ -172,6 +190,11 @@ Databases use `vaults/<sha256-of-normalized-vault-name>.sqlite` underneath
 `fullfsync`, and foreign keys. `documents` stores `content` as its final column so
 metadata and snapshot queries never traverse blob overflow pages; live state is
 indexed in `current_documents`.
+
+Only one server can use a database directory. At startup the server acquires
+an exclusive OS lock on `vaults/.server.lock` for the lifetime of the process.
+The file stays in place after exit. The OS releases the lock even after a crash.
+Leave the lock file in place and use a filesystem that supports file locking.
 
 Stop the server before backing up or restoring database files (or use SQLite's
 online backup API for a single vault).
@@ -197,8 +220,9 @@ rejected on startup.
 
 The standalone default for `server.host` is `127.0.0.1`. The Docker image sets
 `VAULT_LINK_DEFAULT_HOST=0.0.0.0` so published ports work on first start. An
-explicit `server.host` in the config takes precedence. User tokens must contain
-at least one non-whitespace character and have no surrounding whitespace.
+explicit `server.host` in the config takes precedence. IPv6 addresses work with or
+without brackets. Tokens must be nonempty printable ASCII with no leading or
+trailing whitespace so they can be sent in HTTP headers.
 
 ```yaml
 database:

@@ -49,7 +49,7 @@ The vault's latest event, **41**, saved `draft.md`. Both devices have that copy.
 
 The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket.
 
-A snapshot lists live document IDs, paths and versions. The client sends its last `stateTag` in `If-None-Match` and reuses its saved list on `304 Not Modified`. When it needs file bytes, it fetches `GET /documents/{id}/versions/{version}/content`.
+A snapshot lists live document IDs, paths and versions. The client sends its last `stateTag` in `If-None-Match` and reuses its saved list on `304 Not Modified`. For file bytes, it requests `GET /documents/{id}/versions/{version}/content?baseStateTag={tag}`. The tag comes from the snapshot or a specific history entry. If a restore invalidates that checkpoint, the server returns HTTP 409 and the client refreshes its view before retrying.
 
 ## What SQLite stores
 

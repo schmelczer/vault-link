@@ -1,5 +1,7 @@
+import { normalizePath } from "sync-client";
 import { parser, GFM } from "@lezer/markdown";
-import { folderOf, mimeFor, titleOf } from "./files";
+import { decodeNote, folderOf, isMarkdown, mimeFor, titleOf } from "./files";
+import type { Entry } from "./storage";
 
 const markdown = parser.configure(GFM);
 
@@ -39,7 +41,7 @@ function resolveHref(note: string, href: string): string | undefined {
     } catch {
         return;
     }
-    return parts.join("/");
+    return normalizePath(parts.join("/"));
 }
 
 interface LinkDestination {
@@ -140,12 +142,13 @@ export function linkedPaths(
 export function linksAfterMove(
     text: string,
     note: string,
-    moves: ReadonlyMap<string, string>
+    moves: ReadonlyMap<string, string>,
+    links = destinations(text, note)
 ): string {
     const nextNote = moves.get(note) ?? note;
     let end = 0;
     const chunks: string[] = [];
-    for (const link of destinations(text, note)) {
+    for (const link of links) {
         const target = moves.get(link.target) ?? link.target;
         if (target === link.target && folderOf(note) === folderOf(nextNote)) {
             continue;
@@ -159,4 +162,80 @@ export function linksAfterMove(
         end = link.to;
     }
     return chunks.length ? chunks.join("") + text.slice(end) : text;
+}
+
+// Only keep paths, never note contents. A move needs the notes that point to
+// the moved files, plus notes whose own base directory is changing.
+export class LinkIndex {
+    private readonly targets = new Map<string, Set<string>>();
+    private readonly sources = new Map<string, Set<string>>();
+
+    public forget(path: string): void {
+        for (const target of this.targets.get(path) ?? []) {
+            const sources = this.sources.get(target);
+            sources?.delete(path);
+            if (sources?.size === 0) {
+                this.sources.delete(target);
+            }
+        }
+        this.targets.delete(path);
+    }
+
+    public async plan(
+        entries: ReadonlyMap<string, Entry>,
+        moves: ReadonlyMap<string, string>,
+        read: (entry: Entry) => Promise<Blob>
+    ): Promise<{ entry: Entry; blob: Blob }[]> {
+        const candidates = new Set<string>();
+        for (const [from, to] of moves) {
+            if (folderOf(from) !== folderOf(to)) {
+                candidates.add(from);
+            }
+            for (const source of this.sources.get(from) ?? []) {
+                candidates.add(source);
+            }
+        }
+
+        const updates = [];
+        for (const [path, note] of entries) {
+            if (
+                !isMarkdown(path) ||
+                (this.targets.has(path) && !candidates.has(path))
+            ) {
+                continue;
+            }
+            const text = decodeNote(
+                new Uint8Array(await (await read(note)).arrayBuffer())
+            );
+            const links = text === undefined ? [] : destinations(text, path);
+            if (!this.targets.has(path)) {
+                const targets = new Set(links.map((link) => link.target));
+                this.targets.set(path, targets);
+                for (const target of targets) {
+                    const sources =
+                        this.sources.get(target) ?? new Set<string>();
+                    sources.add(path);
+                    this.sources.set(target, sources);
+                }
+            }
+            if (text === undefined) {
+                continue;
+            }
+            const next = linksAfterMove(text, path, moves, links);
+            if (next !== text) {
+                const blob = new Blob([next]);
+                updates.push({
+                    entry: {
+                        ...note,
+                        path: moves.get(path) ?? path,
+                        revision: crypto.randomUUID(),
+                        modified: Date.now(),
+                        size: blob.size
+                    },
+                    blob
+                });
+            }
+        }
+        return updates;
+    }
 }

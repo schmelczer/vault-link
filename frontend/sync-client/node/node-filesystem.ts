@@ -198,8 +198,8 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         ticket: string,
         recovering: boolean
     ): Promise<boolean> {
-        const source = await this.resolve(from, recovering);
-        const destination = await this.resolve(to, recovering);
+        const source = await this.resolve(from);
+        const destination = await this.resolve(to);
         return moveFile(
             source,
             destination,
@@ -310,10 +310,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         flush(path.dirname(absolute), true);
     }
 
-    private async resolve(
-        relative: string,
-        allowLinkedLeaf = false
-    ): Promise<VaultPath> {
+    private async resolve(relative: string): Promise<VaultPath> {
         const parts = validatedParts(relative);
         this.verifyRoot();
         let current = this.root;
@@ -325,20 +322,9 @@ export class NodeFileSystemOperations implements FileSystemOperations {
                 break;
             }
 
-            if (entry.isDirectory() || isIndependentFile(entry)) {
-                continue;
+            if (!entry.isDirectory() && !isIndependentFile(entry)) {
+                throw unsupportedEntry(current);
             }
-
-            if (
-                allowLinkedLeaf &&
-                current === absolute &&
-                entry.isFile() &&
-                entry.nlink === 2n
-            ) {
-                continue;
-            }
-
-            throw unsupportedEntry(current);
         }
 
         return { absolute, relative };

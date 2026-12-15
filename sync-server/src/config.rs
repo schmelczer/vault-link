@@ -211,6 +211,14 @@ fn write_cursor_timeout<S: serde::Serializer>(
 }
 
 impl ServerConfig {
+    pub fn bind_host(&self) -> &str {
+        self.host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .filter(|host| host.parse::<std::net::Ipv6Addr>().is_ok())
+            .unwrap_or(&self.host)
+    }
+
     pub fn cursor_timeout(&self) -> Duration {
         self.cursor_timeout.unwrap_or(DEFAULT_CURSOR_TIMEOUT)
     }
@@ -309,6 +317,12 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
         if user.token != user.token.trim() {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` has surrounding whitespace",
+                user.name
+            )));
+        }
+        if !user.token.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
+            return Err(D::Error::custom(format!(
+                "Token for user `{}` must use printable ASCII for HTTP authentication",
                 user.name
             )));
         }
@@ -570,6 +584,19 @@ mod tests {
                     .to_string()
                     .contains("surrounding whitespace")
             );
+        }
+    }
+
+    #[test]
+    fn rejects_tokens_unusable_in_http_headers_without_logging_them() {
+        for token in ["café", "a\nb", "abc\0test", "a\tb", "a\u{7f}b"] {
+            let error = serde_json::from_value::<Config>(json!({
+                "users": [{"name": "alice", "token": token}]
+            }))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("printable ASCII"));
+            assert!(!error.contains(token));
         }
     }
 

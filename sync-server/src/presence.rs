@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 
@@ -26,7 +26,7 @@ struct DevicePresence {
 #[derive(Debug, Default)]
 struct VaultState {
     active_connections: usize,
-    devices: HashMap<DeviceId, DevicePresence>,
+    devices: BTreeMap<DeviceId, DevicePresence>,
 }
 
 impl VaultState {

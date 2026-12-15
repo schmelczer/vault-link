@@ -108,7 +108,7 @@ export default {
 } satisfies Scenario;
 ```
 
-API v5 commits the path and bytes together. Creating `note.md` and editing it once advances the vault head twice. After the restart, both clients and the server must contain `note.md = edited again`. When replaying older traces, update any gates on retired endpoints and counts that assumed a separate path publication.
+API v4 commits the path and bytes together. Creating `note.md` and editing it once advances the vault head twice. After the restart, both clients and the server must contain `note.md = edited again`. When replaying older traces, update any gates on retired endpoints and counts that assumed a separate path publication.
 
 ## Commands
 

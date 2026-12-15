@@ -1,5 +1,8 @@
 import { ConflictingPathError } from "../errors/errors";
 import type { DocumentId, RelativePath } from "../persistence/store";
+import { getPathKey, normalizePath } from "./path-unicode";
+
+export { getPathKey, normalizePath };
 
 export const INTERNAL_DIRECTORY = ".vault-link-sync";
 
@@ -8,11 +11,6 @@ const writeTemporaryName =
     /^\.vaultlink-(?:write|move|edit)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
 export const isWriteTemporaryPath = (path: string): boolean =>
     path.split("/").some((part) => writeTemporaryName.test(part));
-
-export const normalizePath = (path: string): string => path.normalize("NFC");
-
-export const getPathKey = (path: string): string =>
-    path.normalize("NFC").toLowerCase().toUpperCase().normalize("NFC");
 
 export const arePathAliases = (
     left: RelativePath,
@@ -30,112 +28,150 @@ export function pathsConflict(
     return findConflictIndex(left.split("/"), right.split("/")) !== undefined;
 }
 
-// A move can run once the other pending sources have vacated its destination.
-export function findUnblockedMove<T extends { to: RelativePath }>(
-    moves: readonly T[],
-    sourceOf: (move: T) => RelativePath | undefined
-): T | undefined {
-    return moves.find(
-        (move) =>
-            !moves.some((other) => {
-                const from = sourceOf(other);
-                return (
-                    other !== move &&
-                    from !== undefined &&
-                    pathsConflict(move.to, from)
-                );
-            })
+const encoder = new TextEncoder();
+
+export function isPortableSegment(part: string): boolean {
+    return (
+        part.length > 0 &&
+        part.isWellFormed() &&
+        !/[/<>:"\\|?*\p{Cc}]|[. ]$/u.test(part) &&
+        !reservedName(part) &&
+        encoder.encode(part).length <= 255
     );
 }
 
-export function validatePortablePaths(paths: Iterable<RelativePath>): void {
-    const nodes = new Map<
-        string,
-        { id: number; spelling: string; file: boolean }
-    >();
-    for (const path of paths) {
-        if (
-            !path ||
-            !path.isWellFormed() ||
-            path !== normalizePath(path) ||
-            isInternalPath(path)
-        ) {
-            throw new Error(`Invalid portable path: ${path}`);
-        }
+interface PathNode<T> {
+    spelling: string;
+    file: boolean;
+    children: Map<string, PathNode<T>>;
+    owners?: T[];
+}
 
+// A prefix may be reserved more than once, including by incompatible local
+// spellings. Such a prefix cannot safely be shared by a new path.
+export class PathIndex<T = never> {
+    private readonly root = new Map<string, PathNode<T>>();
+
+    public constructor(paths: Iterable<RelativePath> = []) {
+        for (const path of paths) {
+            this.reserve(path);
+        }
+    }
+
+    public reserve(path: RelativePath, owner?: T): void {
+        let parent = this.root;
         const parts = path.split("/");
-        let parent = 0;
-        for (let i = 0; i < parts.length; i++) {
-            const spelling = parts[i] ?? "";
-            if (!spelling || spelling === "." || spelling === "..") {
-                throw new Error(`Invalid portable path: ${path}`);
+        for (const [index, part] of parts.entries()) {
+            const key = getPathKey(part);
+            let node = parent.get(key);
+            if (!node) {
+                node = { spelling: part, file: false, children: new Map() };
+                parent.set(key, node);
             }
 
-            const file = i === parts.length - 1;
-            const key = `${parent}/${getPathKey(spelling)}`;
-            const previous = nodes.get(key);
-            if (
-                previous &&
-                (previous.spelling !== spelling || previous.file || file)
-            ) {
-                throw new ConflictingPathError(path);
+            if (owner !== undefined) {
+                (node.owners ??= []).push(owner);
             }
 
-            const node = previous ?? { id: nodes.size + 1, spelling, file };
-            nodes.set(key, node);
-            parent = node.id;
+            if (index === parts.length - 1 || node.spelling !== part) {
+                node.file = true;
+                break;
+            }
+
+            parent = node.children;
         }
+    }
+
+    public conflict(parts: readonly string[]): number | undefined {
+        return this.findConflict(parts)?.index;
+    }
+
+    // A mixed-spelling local directory can contain both matching and
+    // conflicting descendants. Callers check these candidates individually.
+    public candidates(path: RelativePath): readonly T[] {
+        return this.findConflict(path.split("/"))?.node.owners ?? [];
+    }
+
+    public allocate(wanted: RelativePath, id: DocumentId): RelativePath {
+        const parts = wanted.split("/").map(sanitizeSegment);
+        if (isInternalPath(parts.join("/"))) {
+            parts[0] = "_" + parts[0];
+        }
+
+        const current = [...parts];
+        const suffix =
+            " (conflict " + sanitizeSegment(id.replaceAll("/", "_")) + ")";
+        for (let attempt = 0; ; attempt++) {
+            const index = this.conflict(current);
+            if (index === undefined) {
+                return current.join("/");
+            }
+
+            const candidate = appendSuffix(
+                parts[index] ?? "_",
+                suffix + (attempt ? " (" + attempt + ")" : ""),
+                index === current.length - 1
+            );
+            if (candidate === current[index]) {
+                throw new Error(
+                    "Unable to allocate a portable path: " + wanted
+                );
+            }
+
+            current[index] = candidate;
+        }
+    }
+
+    private findConflict(
+        parts: readonly string[]
+    ): { index: number; node: PathNode<T> } | undefined {
+        let parent = this.root;
+        for (const [index, part] of parts.entries()) {
+            const node = parent.get(getPathKey(part));
+            if (!node) {
+                return undefined;
+            }
+
+            if (
+                node.file ||
+                node.spelling !== part ||
+                index === parts.length - 1
+            ) {
+                return { index, node };
+            }
+
+            parent = node.children;
+        }
+
+        return undefined;
     }
 }
 
-// Deterministic conflict allocation; handles case/NFC aliases and file/directory prefix clashes.
+export function validatePortablePaths(paths: Iterable<RelativePath>): void {
+    const occupied = new PathIndex();
+    for (const path of paths) {
+        if (
+            path !== normalizePath(path) ||
+            isInternalPath(path) ||
+            !path.split("/").every(isPortableSegment)
+        ) {
+            throw new Error("Invalid portable path: " + path);
+        }
+
+        if (occupied.conflict(path.split("/")) !== undefined) {
+            throw new ConflictingPathError(path);
+        }
+
+        occupied.reserve(path);
+    }
+}
+
 export function allocatePortablePath(
     wanted: RelativePath,
     id: DocumentId,
     occupied: readonly RelativePath[]
 ): RelativePath {
-    const cleanId = sanitizeSegment(id.replaceAll("/", "_"));
-    const parts = wanted.split("/").map(sanitizeSegment);
-    if (isInternalPath(parts.join("/"))) {
-        parts[0] = "_" + parts[0];
-    }
-
-    const current = [...parts];
-    const occupiedParts = occupied.map((path) => {
-        const spelling = path.split("/");
-        return { spelling, keys: spelling.map(getPathKey) };
-    });
-    const suffix = ` (conflict ${cleanId})`;
-    const limit = (occupied.length + 1) * (parts.length + 1);
-
-    for (let attempt = 0; attempt <= limit; attempt++) {
-        let conflictAt: number | undefined = undefined;
-        for (const other of occupiedParts) {
-            const index = findConflictIndex(
-                current,
-                other.spelling,
-                other.keys
-            );
-            if (
-                index !== undefined &&
-                (conflictAt === undefined || index < conflictAt)
-            ) {
-                conflictAt = index;
-            }
-        }
-
-        if (conflictAt === undefined) {
-            return current.join("/");
-        }
-
-        current[conflictAt] = appendSuffix(
-            parts[conflictAt] ?? "_",
-            suffix + (attempt ? ` (${attempt})` : ""),
-            conflictAt === current.length - 1
-        );
-    }
-
-    throw new Error(`Unable to allocate a portable path: ${wanted}`);
+    return new PathIndex(occupied).allocate(wanted, id);
 }
 
 /** Fit generated names to the portable component limit without splitting a code point. */
@@ -147,7 +183,6 @@ export function appendSuffix(
     const dot = isFile ? name.lastIndexOf(".") : -1;
     const stem = dot > 0 ? name.slice(0, dot) : name;
     const extension = dot > 0 ? name.slice(dot) : "";
-    const encoder = new TextEncoder();
 
     function fit(value: string, budget: number): string {
         let result = "";
@@ -172,15 +207,14 @@ export function appendSuffix(
 
 function findConflictIndex(
     left: readonly string[],
-    right: readonly string[],
-    rightKeys?: readonly string[]
+    right: readonly string[]
 ): number | undefined {
     const shared = Math.min(left.length, right.length);
     for (let i = 0; i < shared; i++) {
         const a = left[i] ?? "";
         const b = right[i] ?? "";
         if (a !== b) {
-            const key = rightKeys?.[i] ?? getPathKey(b);
+            const key = getPathKey(b);
             return getPathKey(a) === key ? i : undefined;
         }
     }
@@ -188,9 +222,24 @@ function findConflictIndex(
     return shared - 1;
 }
 
+function reservedName(part: string): boolean {
+    const stem = getPathKey((part.split(".", 1)[0] ?? "").replace(/ +$/u, ""));
+    return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/u.test(
+        stem
+    );
+}
+
 function sanitizeSegment(part: string): string {
     const result = normalizePath(part.toWellFormed())
         .replace(/[<>:"\\|?*\p{Cc}]/gu, "_")
         .replace(/[. ]+$/u, "_");
-    return !result || result === "." || result === ".." ? "_" : result;
+    const safe = reservedName(result) ? "_" + result : result || "_";
+    if (encoder.encode(safe).length <= 255) {
+        return safe;
+    }
+
+    const shortened = appendSuffix(safe, "").replace(/[. ]+$/u, "_");
+    return reservedName(shortened)
+        ? appendSuffix("_" + shortened, "")
+        : shortened;
 }

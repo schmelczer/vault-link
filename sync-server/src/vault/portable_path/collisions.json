@@ -1,0 +1,17 @@
+[
+    {
+        "left": "\u1f80\u0302.md",
+        "right": "\u1f08\u0302\u0399.md",
+        "conflict": true
+    },
+    {
+        "left": "\u1f80\u0302.md",
+        "right": "\u1f08\u0399\u0302.md",
+        "conflict": false
+    },
+    { "left": "\u0277.md", "right": "\ua7dd.md", "conflict": true },
+    { "left": "Straße/a.md", "right": "STRASSE/b.md", "conflict": true },
+    { "left": "Maẞe", "right": "masse/a.md", "conflict": true },
+    { "left": "Notes/a.md", "right": "Notes/b.md", "conflict": false },
+    { "left": "İ.md", "right": "i.md", "conflict": false }
+]

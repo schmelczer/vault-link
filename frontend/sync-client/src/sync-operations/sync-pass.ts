@@ -3,7 +3,6 @@ import equal from "fast-deep-equal";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import {
     applyFilePlan,
-    finishFileMove,
     type PrepareContentWrite
 } from "../file-operations/file-apply";
 import {
@@ -17,16 +16,18 @@ import {
 import type { SyncService } from "../services/sync-service";
 import type { Logger } from "../tracing/logger";
 import type { SyncHistory } from "../tracing/sync-history";
-import { planDownload } from "./content";
+import { prepareDownload } from "./content";
+import { recoverFileMoves } from "../file-operations/file-journal";
+import { recoverUploads } from "./recovery";
 import { scanLocal } from "./local-scan";
 import {
-    isDocExcluded,
+    documentExclusions,
     localFileManifestEntries,
     reconcileManifest,
     remoteDocMeta,
     remoteDocPaths
 } from "./manifest";
-import { uploadChanges } from "./upload";
+import { requireStateTag, uploadChanges } from "./upload";
 import { validatePortablePaths } from "../utils/portable-path";
 
 /**
@@ -48,15 +49,12 @@ export async function runSyncPass(
     onPathsChanged: () => void,
     onHistoryReset: () => void
 ): Promise<boolean> {
-    await finishFileMove(fs, store, true);
+    await recoverFileMoves(fs, store);
     const current = store.state;
-    const needsAuthors = Object.values(current.remoteDocs).some(
-        (doc) => doc.userId === undefined
-    );
+    const needsRefresh =
+        current.pendingStateTag !== undefined || current.inFlight !== undefined;
     const snapshot = await service.getVaultSnapshot(
-        current.pendingStateTag === undefined && !needsAuthors
-            ? current.stateTag
-            : undefined,
+        needsRefresh ? undefined : current.stateTag,
         current.pendingStateTag ?? current.stateTag
     );
 
@@ -75,8 +73,7 @@ export async function runSyncPass(
         const isHistoryReset =
             snapshot.historyReset === true ||
             (current.headEventId !== undefined &&
-                (current.stateTag === undefined ||
-                    snapshot.headEventId < current.headEventId ||
+                (snapshot.headEventId < current.headEventId ||
                     (snapshot.headEventId === current.headEventId &&
                         snapshot.stateTag !== current.stateTag)));
         if (isHistoryReset) {
@@ -98,8 +95,35 @@ export async function runSyncPass(
     );
     onScanned(scan.ignoredFiles);
 
-    const isIgnored = (path: RelativePath): boolean =>
-        store.isIgnored(path) || scan.isBlocked(path);
+    if (baseState !== current) {
+        for (const [id, doc] of Object.entries(scan.state.docs)) {
+            const prior = current.docs[id];
+            const digest =
+                prior?.discardedBranchHash ?? prior?.baseContent?.hash;
+            if (digest !== undefined && prior?.path === doc.path) {
+                doc.discardedBranchHash = digest;
+            }
+        }
+    }
+
+    const excluded = documentExclusions(
+        scan.state,
+        remoteDocs,
+        store,
+        scan.ignoredFiles,
+        scan.isBlocked
+    );
+
+    if (snapshot) {
+        await recoverUploads(
+            scan.state,
+            remoteDocs,
+            snapshot,
+            service,
+            excluded
+        );
+    }
+
     // A remote deletion may race a local edit made from its parent. The
     // deleted identity stays deleted; publish the surviving local work anew.
     for (const [id, doc] of Object.entries(scan.state.docs)) {
@@ -110,7 +134,7 @@ export async function runSyncPass(
             doc.observedHash !== undefined &&
             (doc.observedHash !== doc.baseContent?.hash ||
                 doc.path !== doc.basePath) &&
-            !isDocExcluded(doc, undefined, isIgnored, scan.ignoredFiles)
+            !excluded.has(id)
         ) {
             scan.state.docs[uuid()] = {
                 path: doc.path,
@@ -127,7 +151,7 @@ export async function runSyncPass(
     const next = reconcileManifest(
         scan.state,
         remoteDocs,
-        isIgnored,
+        excluded,
         scan.ignoredFiles
     );
     if (snapshot !== undefined) {
@@ -148,46 +172,27 @@ export async function runSyncPass(
             remote === undefined ||
             (currentPath !== undefined &&
                 doc.baseContent?.version === remote.contentVersion) ||
-            store.isOversized(remote.contentSize) ||
-            isDocExcluded(doc, remote.path, isIgnored, scan.ignoredFiles)
+            excluded.has(id)
         ) {
             continue;
         }
 
-        const receipt = next.inFlight?.[id];
-        writes.set(id, async (targetDoc) =>
-            planDownload(
+        writes.set(id, async () =>
+            prepareDownload(
                 service,
                 fs,
                 store,
                 id,
                 path,
                 currentPath,
-                targetDoc,
+                doc,
                 remote,
-                receipt,
-                baseState !== current && current.docs[id]?.path === currentPath
-                    ? current.docs[id]?.baseContent?.hash
-                    : undefined
+                requireStateTag(next)
             )
         );
     }
 
-    // Clear in-flight doc receipts superseded or completed in the latest snapshot.
-    if (snapshot !== undefined && next.inFlight !== undefined) {
-        for (const [id, receipt] of Object.entries(next.inFlight)) {
-            const remoteDoc = next.remoteDocs[id];
-            if (
-                (receipt.path === null && remoteDoc === undefined) ||
-                (remoteDoc !== undefined &&
-                    remoteDoc.version > (receipt.parentVersion ?? 0))
-            ) {
-                Reflect.deleteProperty(next.inFlight, id);
-            }
-        }
-    }
-
-    if (initial || !equal(scan.state.docs, store.state.docs)) {
+    if (initial || !equal(scan.state, store.state)) {
         await store.commitSync(scan.state);
     }
 
@@ -212,15 +217,17 @@ export async function runSyncPass(
         return false;
     }
 
+    for (const id of deferred.keys()) {
+        excluded.set(id, "storage");
+    }
+
     const again = await uploadChanges(
         store,
         service,
         fs,
         history,
-        scan.ignoredFiles,
-        isStopped,
-        new Set(deferred.keys()),
-        isIgnored
+        excluded,
+        isStopped
     );
     if (deferred.size && !again) {
         throw new Error(

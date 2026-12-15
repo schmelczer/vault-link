@@ -1,0 +1,161 @@
+import { normalizePath } from "sync-client";
+import { inFolder } from "./files";
+import { message } from "./forms.svelte";
+import type { Workspace } from "./workspace.svelte";
+
+let requestedPersistence = false;
+export function requestPersistence(): void {
+    if (!requestedPersistence) {
+        requestedPersistence = true;
+        if ("storage" in navigator && "persist" in navigator.storage) {
+            void navigator.storage.persist().catch(() => false);
+        }
+    }
+}
+
+export class Imports {
+    public picker?: HTMLInputElement;
+    public folderPicker?: HTMLInputElement;
+    private attachTo?: string;
+
+    public constructor(
+        private readonly workspace: Workspace,
+        private readonly insert: (path: string) => void,
+        private readonly report: (error: unknown) => void
+    ) {}
+
+    public pick(kind: "files" | "folder" | "attach" = "files"): void {
+        const input = kind === "folder" ? this.folderPicker : this.picker;
+        if (input) {
+            this.attachTo =
+                kind === "attach" ? this.workspace.currentFile?.id : undefined;
+            input.value = "";
+            input.click();
+        }
+    }
+
+    public selected = (event: Event): void => {
+        if (event.currentTarget instanceof HTMLInputElement) {
+            void this.importFiles(event.currentTarget.files, this.attachTo);
+        }
+        this.attachTo = undefined;
+    };
+
+    public drop(event: DragEvent, blocked: boolean): void {
+        const data = event.dataTransfer;
+        if (data?.types.includes("Files") !== true) {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.type !== "drop" || !this.workspace.ready || blocked) {
+            return;
+        }
+        if (
+            Array.from(data.items).some(
+                (item) =>
+                    "webkitGetAsEntry" in item &&
+                    item.webkitGetAsEntry()?.isDirectory === true
+            )
+        ) {
+            this.report(
+                "Use Import folder in Files to keep the folder structure."
+            );
+            return;
+        }
+        const note = this.workspace.current;
+        void this.importFiles(
+            data.files,
+            note?.snapshot.text === undefined ? undefined : note.id
+        );
+    }
+
+    public paste(event: ClipboardEvent, blocked: boolean): void {
+        const { current, currentFile } = this.workspace;
+        const files = event.clipboardData?.files;
+        if (
+            blocked ||
+            !currentFile ||
+            current?.snapshot.text === undefined ||
+            !(files?.length ?? 0) ||
+            !(event.target instanceof Element) ||
+            !event.target.closest(".cm-content")
+        ) {
+            return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        void this.importFiles(files, current.id);
+    }
+
+    private async importFiles(
+        list: FileList | null | undefined,
+        target?: string
+    ): Promise<void> {
+        const { db, folder, generation } = this.workspace;
+        const failures: string[] = [];
+        const files = Array.from(list ?? [], (blob) => ({
+            path: inFolder(
+                folder,
+                normalizePath(blob.webkitRelativePath || blob.name)
+            ),
+            blob
+        }));
+        if (!files.length) {
+            return;
+        }
+        requestPersistence();
+        const attach = (path: string): void => {
+            if (
+                target !== undefined &&
+                this.workspace.currentFile?.id === target
+            ) {
+                this.insert(path);
+            }
+        };
+
+        // Bound both request count and memory on browsers that store byte arrays.
+        let i = 0;
+        while (i < files.length) {
+            const start = i;
+            let { size } = files[i++].blob;
+            while (
+                i < files.length &&
+                i - start < 100 &&
+                size + files[i].blob.size <= 16 * 1024 * 1024
+            ) {
+                size += files[i++].blob.size;
+            }
+            const batch = files.slice(start, i);
+            // Retry individually on failure so one duplicate doesn't block a batch.
+            const imported =
+                batch.length > 1
+                    ? await db.createBatch(batch).catch(() => undefined)
+                    : undefined;
+            if (imported) {
+                for (const { path } of imported) {
+                    attach(path);
+                }
+                continue;
+            }
+            for (const { path, blob } of batch) {
+                try {
+                    await db.create(path, blob);
+                    attach(path);
+                } catch (error) {
+                    failures.push(blob.name + " — " + message(error));
+                }
+            }
+        }
+        if (
+            target === undefined &&
+            this.workspace.current &&
+            generation === this.workspace.generation
+        ) {
+            await this.workspace.openFolder(folder);
+        }
+        if (failures.length) {
+            this.report(failures.join("\n"));
+        }
+    }
+}
