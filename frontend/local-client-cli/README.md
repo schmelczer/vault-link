@@ -19,7 +19,7 @@ npm pack
 npm install -g ./local-client-cli-0.14.0.tgz
 ```
 
-The package requires Node 24.12 or later. Set the token in the environment and start the client with a new folder.
+The package requires Node.js 26 or later. Set the token in the environment and start the client with a new folder.
 
 ```sh
 vaultlink --local-path ./notes --remote-uri https://sync.example.com --vault-name notes

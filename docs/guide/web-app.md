@@ -12,7 +12,9 @@ The workspace starts in **Local only** mode. Connecting syncs files in both dire
 2. Set **Vault name** to the name used on your other devices, such as `notes`. Paste your **Access token**. If you run the server, you'll find it under `users` in [`config.yml`](../config/server#give-someone-access).
 3. Select **Connect vault** and wait for **Up to date**. Select the sync status in the top bar to see pending transfers, review errors or choose **Sync now**.
 
-Once the workspace has synced, its server and vault name are fixed. Use a separate browser profile for a different vault. Only one tab can open the same workspace at a time.
+Once the workspace has synced, its server and vault name are fixed. Use a separate browser profile for a different vault.
+
+You can keep different notes open in multiple tabs. When you switch to another VaultLink tab, the previous tab saves your changes and pauses. The focused tab picks up editing and sync automatically. If a draft can’t be saved, return to the previous tab to resolve it before switching.
 
 ## Edit a note
 

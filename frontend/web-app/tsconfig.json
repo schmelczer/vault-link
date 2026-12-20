@@ -1,21 +1,15 @@
 {
+    "extends": "../tsconfig.base.json",
+    "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
     "compilerOptions": {
         "target": "ES2022",
-        "module": "ESNext",
-        "moduleResolution": "Bundler",
-        "lib": ["ESNext", "DOM", "DOM.Iterable"],
-        "strict": true,
-        "skipLibCheck": true,
         "paths": {
             "sync-client": ["../sync-client/src/index.ts"],
             "@codemirror/state": [
                 "./node_modules/@codemirror/state",
                 "../node_modules/@codemirror/state"
             ]
-        },
-        "allowJs": true,
-        "isolatedModules": true,
-        "verbatimModuleSyntax": true
+        }
     },
     "include": ["src/**/*", "test/**/*.ts"]
 }

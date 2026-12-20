@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
+          npm --prefix frontend run check:fuzz
           node --test frontend/sync-fuzz/*.test.ts
           bash frontend/sync-fuzz/test-media.sh
 

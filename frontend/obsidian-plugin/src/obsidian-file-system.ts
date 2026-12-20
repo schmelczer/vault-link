@@ -20,8 +20,13 @@ function fileText(content: Uint8Array): string | undefined {
     }
 }
 
+type NoteEditor = Pick<
+    Editor,
+    "getValue" | "listSelections" | "setValue" | "setSelections"
+>;
+
 export interface OpenNote {
-    editor: Editor;
+    editor: NoteEditor;
     loadedText?: string;
     save: () => Promise<void>;
     rename: (to: string) => Promise<void>;
@@ -34,8 +39,8 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     >;
 
     private readonly serializedNotes = new WeakMap<
-        Editor,
-        { path: string; text: string; hostText?: string }
+        NoteEditor,
+        { path: string; text: string; hostText: string | undefined }
     >();
 
     public constructor(
@@ -389,7 +394,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         throw new Error(`Obsidian has not saved the editor update to ${path}`);
     }
 
-    private editorSnapshot(editor: Editor, text: string): TextWithCursors {
+    private editorSnapshot(editor: NoteEditor, text: string): TextWithCursors {
         const starts = [0];
 
         for (
@@ -400,8 +405,14 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             starts.push(i + 1);
         }
 
-        const offset = (pos: EditorPosition): number =>
-            starts[pos.line] + pos.ch;
+        const offset = (pos: EditorPosition): number => {
+            const start = starts[pos.line];
+            if (start === undefined) {
+                throw new RangeError("Selection outside the editor snapshot");
+            }
+
+            return start + pos.ch;
+        };
 
         return {
             text,
@@ -413,11 +424,11 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     }
 
     private updateEditor(
-        editor: Editor,
+        editor: NoteEditor,
         { text, cursors: positions }: TextWithCursors
     ): void {
         editor.setValue(text);
-        const cursors = [...positions].sort((a, b) => a.id - b.id);
+        const cursors = positions.toSorted((a, b) => a.id - b.id);
 
         const position = (offset: number): EditorPosition => {
             const lines = text.slice(0, offset).split("\n");
@@ -430,10 +441,16 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
 
         const selections = [];
 
-        for (let i = 0; i + 1 < cursors.length; i += 2) {
+        for (let i = 0; i < cursors.length; i += 2) {
+            const anchor = cursors[i];
+            const head = cursors[i + 1];
+            if (!anchor || !head) {
+                break;
+            }
+
             selections.push({
-                anchor: position(cursors[i].position),
-                head: position(cursors[i + 1].position)
+                anchor: position(anchor.position),
+                head: position(head.position)
             });
         }
 

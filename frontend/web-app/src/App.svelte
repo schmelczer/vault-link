@@ -1,6 +1,7 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
     import { Workspace } from "./workspace.svelte";
+    import { coordinateWriter } from "./workspace-writer";
     import { Imports, requestPersistence } from "./imports";
     import { message, Submission } from "./forms.svelte";
     import Star from "@lucide/svelte/icons/star";
@@ -60,17 +61,27 @@
         | "history"
         | null;
 
-    const workspace = new Workspace(report, () => {
-        mobileNav = false;
-        closeModal();
-    });
+    let Document = $state.raw<typeof DocumentView>();
 
-    const { sync, openFile, openFolder } = workspace;
+    async function loadDocument() {
+        Document ??= (await import("./Document.svelte")).default;
+    }
+
+    const workspace = new Workspace(
+        report,
+        () => {
+            mobileNav = false;
+            closeModal();
+        },
+        loadDocument
+    );
+
+    const { openFile, openFolder } = workspace;
     const drag = new FileDrag(workspace, report);
     const imports = new Imports(workspace, (path) => doc?.insertAttachment(path), report);
     const { progress } = imports;
 
-    let { ready, db, current, currentFile, folder, folders, files, Document } = $derived(workspace);
+    let { ready, db, current, currentFile, folder, folders, files, sync } = $derived(workspace);
     let selectedPath = $derived(currentFile?.path ?? folder);
     let origin = $derived(workspace.rowOrigin);
     let table = $derived(origin ?? (workspace.table || (currentFile && isBase(currentFile.path))
@@ -80,6 +91,8 @@
     let currentSync = $derived(sync.file);
 
     let fatal = $state("");
+    let waiting = $state("");
+    let paused: HTMLDialogElement;
     let actionFile = $state.raw<Entry>();
     let menu: ItemMenu;
     let preview = $state<QuickLook>();
@@ -181,6 +194,37 @@
         toastTimer = setTimeout(() => (toast = ""), 10000);
     }
 
+    let idle: PromiseWithResolvers<void> | undefined;
+
+    $effect(() => {
+        if (!form.busy && !$progress) {
+            idle?.resolve();
+            idle = undefined;
+        }
+    });
+
+    async function saveBeforeHandoff() {
+        // A modal makes the whole workspace inert, including other dialogs.
+        // Closing it on return restores focus to the previous editor.
+        paused.showModal();
+
+        try {
+            if (form.busy || $progress) {
+                idle = Promise.withResolvers<void>();
+                await idle.promise;
+            }
+
+            await current?.pendingRename;
+
+            while (current?.dirty) {
+                await current.flush();
+            }
+        } catch (error) {
+            paused.close();
+            throw error;
+        }
+    }
+
     onMount(() => {
         if (!window.isSecureContext || !navigator.locks) {
             fatal =
@@ -188,26 +232,28 @@
             return;
         }
 
-        let release!: () => void;
-        const lifetime = new Promise<void>((r) => (release = r));
-
-        void navigator.locks
-            .request("vaultlink-web-writer", { ifAvailable: true }, async (lock) => {
-                if (!lock) {
-                    fatal =
-                        "This workspace is open in another tab. Close that tab, then reopen it here.";
-                    return;
-                }
-
+        const stop = coordinateWriter({
+            open: async () => {
                 await workspace.open();
                 workspace.db.onUndo = offer;
                 void refreshStorage();
-
-                await lifetime;
-            })
-            .catch((e) => (fatal = message(e)));
+                paused.close();
+            },
+            save: saveBeforeHandoff,
+            close: async () => {
+                await workspace.close();
+                dismissToast();
+            },
+            waiting: (text) => (waiting = text),
+            report,
+            fatal: (error) => (fatal = message(error))
+        });
 
         const resume = () => {
+            if (paused.open) {
+                return;
+            }
+
             if (document.hidden) {
                 void current?.flush().catch(report);
             } else {
@@ -239,7 +285,7 @@
             document.removeEventListener("visibilitychange", resume);
             width.removeEventListener("change", resized);
             clearTimeout(toastTimer);
-            void sync.destroy().finally(release);
+            stop();
         };
     });
 
@@ -333,7 +379,7 @@
     }
 
     async function openModal(next: Exclude<Modal, null>, path = folder, file = currentFile) {
-        if (!ready || form.busy) {
+        if (!ready || paused.open || form.busy) {
             return;
         }
 
@@ -438,7 +484,7 @@
     }
 
     function keys(event: KeyboardEvent) {
-        if (event.defaultPrevented || document.querySelector("dialog[open]") && !modal) { return; }
+        if (paused.open || event.defaultPrevented || document.querySelector("dialog[open]") && !modal) { return; }
 
         if (!modal && event.key === " " && event.target instanceof HTMLElement) {
             const id = event.target.closest<HTMLElement>("[data-file-id]")?.dataset.fileId;
@@ -479,7 +525,15 @@
         }
     }
 
+    function lastEditor(file: Entry) {
+        // Sync can change attribution without changing the local file.
+        void sync.attempt;
+        return client?.getSyncedDocument(file.path, file.id)?.userId;
+    }
+
     const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format;
+    const time = new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format;
+    const timestamp = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" }).format;
 </script>
 
 <svelte:window
@@ -492,12 +546,12 @@
         pressedBackdrop = false;
     }}
     onkeydown={keys}
-    onpopstate={workspace.restoreRoute}
+    onpopstate={() => !paused.open && workspace.restoreRoute()}
     ononline={sync.reconnect}
     onoffline={sync.reconnect}
-    ondragovercapture={(event) => imports.drop(event, !!modal)}
-    ondropcapture={(event) => imports.drop(event, !!modal)}
-    onpastecapture={(event) => imports.paste(event, !!modal)}
+    ondragovercapture={(event) => imports.drop(event, paused.open || !!modal)}
+    ondropcapture={(event) => imports.drop(event, paused.open || !!modal)}
+    onpastecapture={(event) => imports.paste(event, paused.open || !!modal)}
 />
 
 <svelte:head>
@@ -514,6 +568,21 @@
 />
 <input type="file" multiple hidden bind:this={imports.picker} onchange={imports.selected} />
 
+{#snippet modification(file: Entry)}
+    {@const editor = lastEditor(file)}
+    <small class="row-date modification" id={"modified-" + file.id}>
+        <time datetime={new Date(file.modified).toISOString()} title={timestamp(file.modified)}>
+            <span>{date(file.modified)}</span>
+            <span>{time(file.modified)}</span>
+        </time>
+        {#if editor}
+            <span class="ellip" title={"Last edited by " + editor}>
+                <span class="editor-label">Last edited</span> by {editor}
+            </span>
+        {/if}
+    </small>
+{/snippet}
+
 {#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile, activate?: (event: MouseEvent, file: Entry) => void, selection?: () => Entry[])}
     <button class="file-row" data-file-id={detail === undefined ? f.id : undefined} {...(detail === undefined ? drag.item(f, selection) : {})}
         oncontextmenu={detail === undefined ? event => showMenu(event, f) : undefined}
@@ -523,8 +592,12 @@
             ><strong>{titleOf(f.path)}</strong><small>{detail ?? formatBytes(f.size)}</small></span
         >
         {#if f.starred}<Star size={13} class="starred" />{/if}
-        <small class="row-date">{date(f.modified)}</small>
-        {#if detail !== undefined}<ChevronRight size={15} />{/if}
+        {#if detail !== undefined}
+            <small class="row-date">{date(f.modified)}</small>
+            <ChevronRight size={15} />
+        {:else}
+            {@render modification(f)}
+        {/if}
     </button>
 {/snippet}
 
@@ -549,7 +622,7 @@
             >
         {/if}
         <button class="searchbox" disabled={!ready} onclick={() => openModal("search")}
-            ><Search size={16} /><span>Search workspace</span><kbd>{shortcut} K</kbd></button
+            ><Search size={16} /><span>Search</span><kbd>{shortcut} K</kbd></button
         >
 
         {#snippet shortcuts(label: string, entries: Entry[])}
@@ -722,13 +795,14 @@
                     <p>{fatal}</p>
                     <button class="primary" onclick={() => location.reload()}>Try again</button>
                 </section>
-            {:else if !ready}<section class="canvas" role="status">Opening workspace…</section>
+            {:else if !ready}<section class="canvas" role="status">{waiting || "Opening workspace…"}</section>
             {:else if !current}
                 {#key folder}<FileBrowser bind:this={browser} {db} {report} {look} openFile={openFile}
                         path={folder}
                         bind:sort
                         {folders}
-                        {files}
+                        recent={workspace.recent}
+                        {modification}
                         row={fileRow}
                         open={openFolder}
                         create={() => openModal("new")}
@@ -892,6 +966,15 @@
     {/if}
 </dialog>
 
+<dialog class="paused" bind:this={paused} aria-label="Workspace paused" oncancel={(event) => event.preventDefault()}>
+    {#if fatal}
+        <p role="alert">{fatal}</p>
+        <button class="primary" onclick={() => location.reload()}>Try again</button>
+    {:else}
+        <p role="status">{waiting || "Editing in another tab"}</p>
+    {/if}
+</dialog>
+
 {#if toast}<div class="toast" role="status">
         <Info size={17} /><span>{toast}</span>{#if undo}<button class="undo-action" aria-label="Undo file action" onclick={revert}>Undo</button>{/if}<button
             class="icon"
@@ -901,6 +984,35 @@
     </div>{/if}
 
 <style>
+    .paused {
+        margin-bottom: max(18px, env(safe-area-inset-bottom));
+        width: fit-content;
+        max-width: min(95vw, 480px);
+        padding: 9px 15px;
+        font-size: 13px;
+    }
+
+    .paused::backdrop { background: transparent; }
+
+    .modification {
+        display: grid;
+        gap: 4px;
+        max-width: 42%;
+        text-align: right;
+    }
+
+    .modification time {
+        display: flex;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+        column-gap: 6px;
+        white-space: nowrap;
+    }
+
+    @media (max-width: 530px) {
+        .editor-label { display: none; }
+    }
+
     .peeking { position: relative; }
     .row-shade, .row-pane { position: absolute; inset: 58px 0 0; z-index: 2; }
     .row-shade { background: #302b2733; }

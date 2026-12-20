@@ -15,11 +15,7 @@ const common = {
                     {
                         loader: "ts-loader",
                         options: {
-                            compiler: fileURLToPath(
-                                import.meta.resolve("typescript")
-                            ),
-                            configFile: "tsconfig.build.json",
-                            onlyCompileBundledFiles: true
+                            configFile: "tsconfig.build.json"
                         }
                     }
                 ]
@@ -75,7 +71,7 @@ export default [
     }),
 
     merge<Configuration>(common, {
-        target: "node",
+        target: "node26",
         output: {
             path: path.resolve(import.meta.dirname, "dist"),
             filename: "sync-client.node.js",

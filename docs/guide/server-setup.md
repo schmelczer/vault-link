@@ -41,7 +41,7 @@ sync.example.com {
 
 ## Run a native binary
 
-To build the server yourself, install Node.js 25 and rustup and run these commands from the repository root.
+To build the server yourself, install Node.js 26 and rustup and run these commands from the repository root.
 
 ```sh
 cd frontend
@@ -57,4 +57,6 @@ Start it from the directory where you want to keep `config.yml` and `databases/`
 
 ### Raspberry Pi Zero 2 W
 
-On 32-bit Raspberry Pi OS, use `sync-server-linux-armv7` or the `linux/arm/v7` Docker image. On 64-bit, use `sync-server-linux-aarch64` or `linux/arm64`. Make a downloaded binary executable with `chmod +x` before running it. The server defaults to one transfer at a time. Set `server.max_body_size_mb` to accommodate your largest attachment. [Server configuration](../config/server)
+If you built the server with `scripts/release/build.sh`, copy `release/sync-server-linux-armv7` to a Pi running 32-bit Raspberry Pi OS or `release/sync-server-linux-aarch64` for 64-bit. Make the file executable with `chmod +x` if needed. For Docker, use `linux/arm/v7` on 32-bit or `linux/arm64` on 64-bit.
+
+The server defaults to one transfer at a time. Set `server.max_body_size_mb` to accommodate your largest attachment. [Server configuration](../config/server)

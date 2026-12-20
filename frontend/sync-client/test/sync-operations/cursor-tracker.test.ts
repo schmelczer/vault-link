@@ -38,7 +38,9 @@ it("stays idle with zero heartbeats when no cursors or listeners exist", async (
         isWebSocketConnected: true,
         onWebSocketStatusChanged: new EventListeners(),
         onRemoteCursorsUpdateReceived: new EventListeners(),
-        updateLocalCursors: (value: unknown) => sent.push(value)
+        updateLocalCursors: (value: unknown) => {
+            sent.push(value);
+        }
     };
     const tracker = new CursorTracker(store, websocket);
 

@@ -1,12 +1,4 @@
-import { AnnotationType, Annotation, RangeSet, Range } from "@codemirror/state";
-import {
-    ViewUpdate,
-    ViewPlugin,
-    Decoration,
-    WidgetType
-} from "@codemirror/view";
-
-import type { PluginValue, DecorationSet, EditorView } from "@codemirror/view";
+import { WidgetType, type EditorView } from "@codemirror/view";
 import type { UserId } from "sync-client";
 
 export class RemoteCursorWidget extends WidgetType {
@@ -42,7 +34,7 @@ export class RemoteCursorWidget extends WidgetType {
         );
     }
 
-    public eq(other: RemoteCursorWidget): boolean {
+    public override eq(other: RemoteCursorWidget): boolean {
         return other.color === this.color && other.name === this.name;
     }
 }

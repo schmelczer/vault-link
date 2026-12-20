@@ -118,8 +118,7 @@ export function isDocumentUpToDate(
         doc?.path === path &&
         remote?.path === path &&
         doc.baseVersion === remote.version &&
-        doc.baseContent !== undefined &&
-        doc.baseContent.version === remote.contentVersion &&
+        doc.baseContent?.version === remote.contentVersion &&
         doc.observedHash !== undefined &&
         doc.observedHash === doc.baseContent.hash &&
         state.inFlight?.[id] === undefined

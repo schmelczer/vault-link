@@ -55,10 +55,7 @@ export class WebSocketManager {
     ) {}
 
     public get isWebSocketConnected(): boolean {
-        return (
-            this.webSocket !== undefined &&
-            this.webSocket.readyState === this.WebSocketImpl.OPEN
-        );
+        return this.webSocket?.readyState === this.WebSocketImpl.OPEN;
     }
 
     public start(): void {

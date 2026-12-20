@@ -43,7 +43,7 @@ export const wikiSyntax: MarkdownConfig = {
                         cx.slice(start, cx.end)
                     );
 
-                return match !== null && match[1].trim().length > 0
+                return match?.[1] !== undefined && match[1].trim().length > 0
                     ? cx.addElement(
                           cx.elt(
                               embed ? "WikiEmbed" : "WikiLink",
@@ -60,12 +60,14 @@ export const wikiSyntax: MarkdownConfig = {
 const markdown = parser.configure([GFM, wikiSyntax]);
 
 export function wikiParts(raw: string): { href: string; label: string } {
-    const [title, alias = ""] = raw
+    const [title = "", alias = ""] = raw
         .slice(raw.startsWith("!") ? 3 : 2, -2)
         .split("|", 2);
 
+    const [href = ""] = title.split("#", 1);
+
     return {
-        href: title.split("#", 1)[0].trim(),
+        href: href.trim(),
         label: alias.trim() || title.trim()
     };
 }
@@ -259,7 +261,7 @@ function destinations(
             ) {
                 const marks = node.node.getChildren("LinkMark");
 
-                if (marks.length === 2) {
+                if (marks.length === 2 && marks[0] && marks[1]) {
                     const explicit = node.node.getChild("LinkLabel");
 
                     references.add(
@@ -318,9 +320,11 @@ function destinations(
                 to: node.to,
                 target,
                 href,
-                definition,
+                ...(definition !== undefined && { definition }),
                 suffix: at < 0 ? "" : raw.slice(at)
             });
+
+            return true;
         }
     });
 
@@ -382,8 +386,7 @@ export class BacklinkIndex {
             let cached = this.refs.get(file.id);
 
             if (
-                !cached ||
-                cached.path !== file.path ||
+                cached?.path !== file.path ||
                 cached.revision !== file.revision
             ) {
                 const text = await read(file.id, file.revision);
@@ -565,17 +568,16 @@ export class LinkIndex {
             if (next !== text) {
                 const blob = new Blob([next]);
 
-                updates.push({
-                    entry: {
-                        ...note,
-                        path: moves.get(path) ?? path,
-                        revision: crypto.randomUUID(),
-                        modified: Date.now(),
-                        size: blob.size
-                    },
-                    blob
-                });
-                remember?.(original, updates[updates.length - 1].entry);
+                const entry = {
+                    ...note,
+                    path: moves.get(path) ?? path,
+                    revision: crypto.randomUUID(),
+                    modified: Date.now(),
+                    size: blob.size
+                };
+
+                updates.push({ entry, blob });
+                remember?.(original, entry);
             }
         }
 

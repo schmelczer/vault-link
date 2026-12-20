@@ -112,6 +112,8 @@ function hint(line: string): Pick<Column, "type" | "options"> | undefined {
     } catch {
         // An unrelated or edited comment is ordinary user text.
     }
+
+    return undefined;
 }
 
 function parseHeader(
@@ -125,8 +127,9 @@ function parseHeader(
         logLevel: "error"
     });
 
-    if (doc.errors.length || doc.warnings.length) {
-        throw new Error(doc.errors[0]?.message ?? doc.warnings[0].message);
+    const problem = doc.errors[0] ?? doc.warnings[0];
+    if (problem) {
+        throw new Error(problem.message);
     }
 
     if (!doc.contents) {
@@ -222,7 +225,7 @@ function split(text: string): {
 } {
     const open = /^\uFEFF?---[ \t]*(\r?\n)/u.exec(text);
 
-    if (!open) {
+    if (open?.[1] === undefined) {
         const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
 
         return {

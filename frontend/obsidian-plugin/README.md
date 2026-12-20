@@ -1,7 +1,7 @@
 # VaultLink Obsidian plugin
 
 Syncs an Obsidian vault with the VaultLink server, including open editor text,
-selections, remote cursors, history and connection status. Use an API v6 server.
+selections, remote cursors, history and connection status.
 The vault configuration directory, Git metadata and trash are ignored by default.
 
 From `frontend`:

@@ -3,7 +3,7 @@ import { FileView, setIcon } from "obsidian";
 import type { SyncClient } from "sync-client";
 import { DocumentSyncStatus } from "sync-client";
 import "./editor-status-display-manager.scss";
-import type VaultLinkPlugin from "src/vault-link-plugin";
+import type VaultLinkPlugin from "../../vault-link-plugin";
 import { HistoryView } from "../history/history-view";
 
 export class EditorStatusDisplayManager {

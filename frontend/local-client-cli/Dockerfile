@@ -1,8 +1,8 @@
-FROM --platform=$BUILDPLATFORM node:25-slim AS builder
+FROM --platform=$BUILDPLATFORM node:26-slim AS builder
 
 WORKDIR /build
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY sync-client/package.json ./sync-client/
 COPY local-client-cli/package.json ./local-client-cli/
 RUN npm ci --workspace sync-client --workspace local-client-cli
@@ -11,7 +11,7 @@ COPY sync-client/ ./sync-client/
 COPY local-client-cli/ ./local-client-cli/
 RUN npm run build -w sync-client -w local-client-cli
 
-FROM node:25-alpine
+FROM node:26-alpine
 
 LABEL org.opencontainers.image.title="VaultLink Local CLI"
 LABEL org.opencontainers.image.description="Standalone CLI for VaultLink sync client"

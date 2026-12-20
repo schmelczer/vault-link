@@ -25,7 +25,7 @@ for (const [from, to] of [
     ["middle.bin", "left.bin"],
     ["right.bin", "middle.bin"],
     ["parking.bin", "right.bin"]
-]) {
+] as const) {
     rotation.push(
         ["move", "B", from, to],
         ["notify", "B", to, from],

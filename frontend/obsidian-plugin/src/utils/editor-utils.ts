@@ -17,11 +17,11 @@ export function lineAndColumnToPosition(
 ): number {
     const lines = text.replaceAll("\r", "").split("\n");
 
-    if (!Number.isInteger(line) || line < 0 || line >= lines.length) {
+    const selectedLine = lines[line];
+    if (selectedLine === undefined) {
         throw new Error(`Line number ${line} is out of range.`);
     }
 
-    const selectedLine = lines[line];
     if (column > selectedLine.length) {
         throw new Error(`Column number ${column} is out of range.`);
     }
@@ -84,7 +84,9 @@ export function rateLimit<Args extends unknown[], R>(
             typeof minIntervalMs === "function"
                 ? minIntervalMs()
                 : minIntervalMs;
-        cooldown = new Promise((resolve) => setTimeout(resolve, interval));
+        cooldown = new Promise((resolve) => {
+            setTimeout(resolve, interval);
+        });
 
         return fn(...args);
     };

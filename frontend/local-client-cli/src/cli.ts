@@ -129,7 +129,7 @@ async function run(): Promise<void> {
         disk.verifyRoot,
         vaultConfig
     );
-    const cleanup = new AsyncDisposableStack();
+    await using cleanup = new AsyncDisposableStack();
 
     cleanup.defer(() => {
         state.close();
@@ -149,90 +149,86 @@ async function run(): Promise<void> {
         process.off("SIGTERM", stop);
     });
 
-    try {
-        const client = await SyncClient.create({
-            fs: disk,
-            transport: nodeTransport,
-            persistence: state,
-            logger,
-            historyLimit: 0
-        });
+    const client = await SyncClient.create({
+        fs: disk,
+        transport: nodeTransport,
+        persistence: state,
+        logger,
+        historyLimit: 0
+    });
 
-        cleanup.defer(async () => client.destroy());
-        let watching = false;
-        let lastSuccess: number | undefined = undefined;
+    cleanup.defer(async () => client.destroy());
+    let watching = false;
+    let lastSuccess: number | undefined = undefined;
 
-        const status = (): string => {
-            if (!watching) {
-                return "watcher unavailable";
-            }
-
-            if (!client.isWebSocketConnected) {
-                return "server disconnected";
-            }
-
-            try {
-                state.verifyLocation();
-            } catch {
-                return "vault unavailable";
-            }
-
-            if (lastSuccess === undefined) {
-                return "awaiting successful reconciliation";
-            }
-
-            if (
-                performance.now() - lastSuccess >
-                2 * settings.syncIntervalMs + settings.requestTimeoutMs
-            ) {
-                return "last successful reconciliation is overdue";
-            }
-
-            return "healthy";
-        };
-
-        client.onSyncAttemptStatusChanged.add((current) => {
-            if (current === SyncAttemptStatus.IDLE) {
-                lastSuccess = performance.now();
-            }
-
-            if (current === SyncAttemptStatus.FAILED) {
-                lastSuccess = undefined;
-            }
-
-            logger.debug(`Sync status: ${current}`);
-        });
-
-        client.onWebSocketStatusChanged.add(() => {
-            lastSuccess = undefined;
-        });
-
-        if (port !== undefined) {
-            cleanup.defer(await serveHealth(port, status));
+    const status = (): string => {
+        if (!watching) {
+            return "watcher unavailable";
         }
 
-        cleanup.defer(
-            watchVault(root, client, settings.ignorePatterns, (ready) => {
-                watching = ready;
-                lastSuccess = undefined;
-            })
-        );
+        if (!client.isWebSocketConnected) {
+            return "server disconnected";
+        }
 
-        void client.start().catch((error: unknown) => {
-            if (
-                error instanceof AuthenticationError ||
-                error instanceof ServerVersionMismatchError ||
-                error instanceof PermanentSyncError
-            ) {
-                stopped.reject(error);
-            }
-            // The sync engine schedules retries for transient failures.
-        });
+        try {
+            state.verifyLocation();
+        } catch {
+            return "vault unavailable";
+        }
 
-        await stopped.promise;
-    } finally {
-        await cleanup.disposeAsync();
+        if (lastSuccess === undefined) {
+            return "awaiting successful reconciliation";
+        }
+
+        if (
+            performance.now() - lastSuccess >
+            2 * settings.syncIntervalMs + settings.requestTimeoutMs
+        ) {
+            return "last successful reconciliation is overdue";
+        }
+
+        return "healthy";
+    };
+
+    client.onSyncAttemptStatusChanged.add((current) => {
+        if (current === SyncAttemptStatus.IDLE) {
+            lastSuccess = performance.now();
+        }
+
+        if (current === SyncAttemptStatus.FAILED) {
+            lastSuccess = undefined;
+        }
+
+        logger.debug(`Sync status: ${current}`);
+    });
+
+    client.onWebSocketStatusChanged.add(() => {
+        lastSuccess = undefined;
+    });
+
+    if (port !== undefined) {
+        cleanup.defer(await serveHealth(port, status));
     }
+
+    cleanup.defer(
+        watchVault(root, client, settings.ignorePatterns, (ready) => {
+            watching = ready;
+            lastSuccess = undefined;
+        })
+    );
+
+    void client.start().catch((error: unknown) => {
+        if (
+            error instanceof AuthenticationError ||
+            error instanceof ServerVersionMismatchError ||
+            error instanceof PermanentSyncError
+        ) {
+            stopped.reject(error);
+        }
+        // The sync engine schedules retries for transient failures.
+    });
+
+    await stopped.promise;
 }
 
 void run().catch((error: unknown) => {

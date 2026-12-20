@@ -41,7 +41,7 @@ compatibility before changing the Rust toolchain or Unicode tables.
 
 ## Sync fault and recovery tests
 
-From the repository root, build the client and run the pull request scenarios with Node 25 and a Linux Docker engine using cgroup v2.
+From the repository root, build the client and run the pull request scenarios with Node 26 and a Linux Docker engine using cgroup v2.
 
 ```sh
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)

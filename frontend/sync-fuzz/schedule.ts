@@ -60,7 +60,9 @@ export class BoundarySchedule {
                 const label = this.ready.get(index)!;
                 this.ready.delete(index);
 
-                const observed = this.points[index][2];
+                const point = this.points[index];
+                assert(point, "unknown schedule point");
+                const observed = point[2];
 
                 if (observed !== undefined) {
                     assert.equal(

@@ -132,11 +132,13 @@ export function snapshotRuntime(artifacts: string, source = project) {
                 write: false,
                 platform: "node",
                 format: "cjs",
-                target: "node25",
+                target: "node26",
                 external: ["sync-client"]
             });
 
-            save(target, built.outputFiles[0].contents);
+            const [output] = built.outputFiles;
+            assert(output, "esbuild produced no output");
+            save(target, output.contents);
         }
 
         bundle(requireClient.resolve("minimatch"), matcher);

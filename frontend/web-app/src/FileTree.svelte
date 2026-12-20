@@ -54,7 +54,7 @@
             byParent.get(folderOf(path))!.push({ path });
         }
 
-        for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
+        for (const file of files.toSorted((a, b) => a.path.localeCompare(b.path))) {
             byParent.get(folderOf(file.path))!.push(file);
         }
 
@@ -151,7 +151,12 @@
             return;
         }
 
-        const { item, level } = rows[index];
+        const row = rows[index];
+        if (!row) {
+            return;
+        }
+
+        const { item, level } = row;
         let next = index;
 
         switch (event.key) {

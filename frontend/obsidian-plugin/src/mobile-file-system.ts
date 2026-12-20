@@ -60,8 +60,7 @@ export class MobileFileSystemOperations implements FileSystemOperations {
         const after = await this.adapter.stat(path);
 
         if (
-            !after ||
-            before.size !== after.size ||
+            before.size !== after?.size ||
             before.mtime !== after.mtime ||
             before.ctime !== after.ctime
         ) {
@@ -131,8 +130,7 @@ export class MobileFileSystemOperations implements FileSystemOperations {
         const current = await this.read(from);
 
         if (
-            !current ||
-            current.content.length !== snapshot.content.length ||
+            current?.content.length !== snapshot.content.length ||
             current.content.some((byte, i) => byte !== snapshot.content[i])
         ) {
             throw new Error(`Source changed during move: ${from}`);

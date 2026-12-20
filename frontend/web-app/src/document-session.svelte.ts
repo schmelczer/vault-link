@@ -12,11 +12,11 @@ type EditState =
 export class DocumentSession {
     public readonly id: string;
     public snapshot: VaultSnapshot;
-    public pendingRename?: Promise<void>;
+    public pendingRename: Promise<void> | undefined;
 
     private state = $state.raw<EditState>({ kind: "clean" });
-    private pending?: Promise<void>;
-    private timer?: ReturnType<typeof setTimeout>;
+    private pending: Promise<void> | undefined;
+    private timer: ReturnType<typeof setTimeout> | undefined;
 
     public constructor(
         private readonly vault: Vault,
@@ -142,6 +142,8 @@ export class DocumentSession {
             this.state = { kind: "clean" };
             return copy;
         }
+
+        return undefined;
     }
 
     private isCurrent(snapshot: VaultSnapshot): boolean {

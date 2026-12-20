@@ -145,8 +145,7 @@ export async function scanLocal(
         if (
             !(dirtyPaths?.has(path) ?? false) &&
             info.fingerprint !== undefined &&
-            known !== undefined &&
-            known.fingerprint === info.fingerprint
+            known?.fingerprint === info.fingerprint
         ) {
             files.set(path, known);
             continue;

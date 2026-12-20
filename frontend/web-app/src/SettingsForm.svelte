@@ -22,11 +22,11 @@
         persist,
         form
     }: {
-        client?: SyncClient;
+        client: SyncClient | undefined;
         bound: boolean;
         stateLabel: string;
         lastError: string;
-        storage?: { quota: number; usage: number };
+        storage: { quota: number; usage: number } | undefined;
         used: number;
         close: () => void;
         persist: () => void;
@@ -44,6 +44,10 @@
     let vaultName = $state(prefs?.vaultName || "default");
     let token = $state(prefs?.token || "");
 
+    const connection = $derived(
+        bound && client ? client.settings : { remoteUri: endpoint, vaultName }
+    );
+
     function save(pause = false) {
         return form.run(async () => {
             if (!client) {
@@ -53,7 +57,7 @@
             if (pause) {
                 await client.setSetting("isSyncEnabled", false);
             } else {
-                const name = vaultName.trim();
+                const name = connection.vaultName.trim();
                 if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(name)) {
                     throw new Error(
                         "Enter a vault name without path separators or control characters."
@@ -66,7 +70,7 @@
 
                 await client.setSettings(
                     {
-                        remoteUri: serverURL(endpoint),
+                        remoteUri: serverURL(connection.remoteUri),
                         vaultName: name,
                         token: token.trim(),
                         isSyncEnabled: true,
@@ -114,26 +118,24 @@
     </div>
     {#if lastError}<p class="notice" role="alert">{lastError}</p>{/if}
     {#if client}
-        <label
-            >Server URL<input
-                type="url"
-                required
-                readonly={bound}
-                bind:value={endpoint}
-                autocomplete="url"
-            /></label
-        >
-        <label
-            >Vault name<input
-                required
-                readonly={bound}
-                bind:value={vaultName}
-                autocomplete="off"
-            /></label
-        >
-        {#if bound}<p class="hint">
-                This workspace’s sync history belongs to this server and vault.
-            </p>{/if}
+        {#if bound}
+            <dl>
+                <dt>Server URL</dt>
+                <dd>{connection.remoteUri}</dd>
+                <dt>Vault name</dt>
+                <dd>{connection.vaultName}</dd>
+            </dl>
+            <p class="hint">The server and vault are fixed after the first sync.</p>
+        {:else}
+            <label>
+                Server URL
+                <input type="url" required bind:value={endpoint} autocomplete="url" />
+            </label>
+            <label>
+                Vault name
+                <input required bind:value={vaultName} autocomplete="off" />
+            </label>
+        {/if}
         <label
             >Access token<input
                 type="password"
@@ -224,5 +226,23 @@
         color: var(--coral);
         outline: 1px solid var(--line);
         box-shadow: 0 1px 3px #27212214;
+    }
+
+    dl {
+        display: grid;
+        grid-template-columns: max-content minmax(0, 1fr);
+        align-items: baseline;
+        gap: 6px 14px;
+        margin: 14px 0 0;
+    }
+
+    dt {
+        font-size: 12px;
+        font-weight: 600;
+    }
+
+    dd {
+        margin: 0;
+        overflow-wrap: anywhere;
     }
 </style>

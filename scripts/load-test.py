@@ -21,7 +21,7 @@ CLI = ROOT / "frontend/local-client-cli/dist/cli.js"
 MIB = 1024 * 1024
 BUDGET = 128_000_000
 LIMIT = 120_000_000  # Leave headroom for kernel accounting overshoot.
-NODE_IMAGE = "node:25-slim"
+NODE_IMAGE = "node:26-slim"
 
 DEFAULT_CASES = [(1, 0), (1, 4096), (1, 16 * MIB), (1, 256 * MIB + 1)]
 MERGE_BYTES = 16 * 1024

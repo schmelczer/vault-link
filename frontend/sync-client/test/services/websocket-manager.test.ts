@@ -1,5 +1,6 @@
 import { it } from "node:test";
 import assert from "node:assert";
+import { once } from "node:events";
 import { createServer } from "node:net";
 import { WebSocketManager } from "../../src/services/websocket-manager";
 import {
@@ -14,7 +15,7 @@ import {
 
 class MockWebSocket {
     public static OPEN = 1;
-    public readyState: number = WebSocket.CONNECTING;
+    public readyState: WebSocket["readyState"] = WebSocket.CONNECTING;
     public onopen: ((event: Event) => void) | null = null;
     public onclose: ((event: CloseEvent) => void) | null = null;
     public onmessage: ((event: MessageEvent<string>) => void) | null = null;
@@ -128,22 +129,13 @@ it(
     async () => {
         const server = createServer();
 
-        await new Promise<void>((resolve) =>
-            server.listen(0, "127.0.0.1", resolve)
-        );
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
 
         const address = server.address();
         assert(address !== null && typeof address !== "string");
 
-        await new Promise<void>((resolve, reject) =>
-            server.close((error) => {
-                if (error !== undefined) {
-                    reject(error);
-                } else {
-                    resolve();
-                }
-            })
-        );
+        await server[Symbol.asyncDispose]();
 
         const logger = new Logger();
         const settings: SyncSettings = {

@@ -12,12 +12,13 @@ export function* interleavings<T>(lanes: T[][]): Generator<T[]> {
             continue;
         }
 
+        const head = lane.slice(0, 1);
         const rest = lanes.map((other, i) =>
             i === index ? other.slice(1) : other
         );
 
         for (const tail of interleavings(rest)) {
-            yield [lane[0], ...tail];
+            yield [...head, ...tail];
         }
     }
 }
@@ -57,7 +58,7 @@ export function* exploreSchedules(
     }
 
     const window = trace.steps[i];
-    if (window[0] !== "schedule") {
+    if (window?.[0] !== "schedule") {
         throw Error("invalid schedule");
     }
 

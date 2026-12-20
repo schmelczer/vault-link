@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { randomConflict, raceKinds } from "./corpus/recorded-race.ts";
 import { overlapPuts } from "./races.ts";
 import type { Scenario, Step, ClientAction } from "./types.ts";
@@ -18,6 +19,13 @@ export function generate(
         return Math.floor((state / 2 ** 32) * n);
     }
 
+    function choose<T>(values: readonly T[]): T {
+        const value = values[pick(values.length)];
+        assert(value !== undefined, "expected a non-empty choice");
+
+        return value;
+    }
+
     pick(256);
     pick(256);
 
@@ -29,11 +37,24 @@ export function generate(
 
     const shared = "shared.md",
         slot = (a: string, v: number) => "[" + a + " version " + v + "]";
-    const rev = Object.fromEntries(names.map((a) => [a, 0]));
+    const revisions = new Map<string, number>();
+
+    function edit(actor: string): Step {
+        const before = revisions.get(actor) ?? 0;
+        revisions.set(actor, before + 1);
+
+        return [
+            "edit",
+            actor,
+            shared,
+            slot(actor, before),
+            slot(actor, before + 1)
+        ];
+    }
 
     const sharedText = () =>
         names
-            .map((a) => slot(a, rev[a]))
+            .map((a) => slot(a, revisions.get(a) ?? 0))
             .join("\n\nBetween these paragraphs is stable text.\n\n");
 
     const steps: Step[] = [
@@ -67,8 +88,8 @@ export function generate(
     let powerProfile: Scenario["powerProfile"];
 
     for (let i = 0; i < rounds; i++) {
-        const a = names[pick(names.length)],
-            b = names.filter((n) => n !== a)[pick(names.length - 1)];
+        const a = choose(names),
+            b = choose(names.filter((n) => n !== a));
         const file = a + "-" + i + ".md",
             body = seed + "/" + i + "/" + a;
         let growth: number | undefined = 1;
@@ -146,9 +167,9 @@ export function generate(
                 growth = undefined;
                 steps.push(
                     ["network", a, "offline"],
-                    ["edit", a, shared, slot(a, rev[a]), slot(a, ++rev[a])],
+                    edit(a),
                     ["notify", a, shared],
-                    ["edit", b, shared, slot(b, rev[b]), slot(b, ++rev[b])],
+                    edit(b),
                     ["notify", b, shared],
                     ["network", a, "online"],
                     ["expect", shared, sharedText()]
@@ -158,11 +179,11 @@ export function generate(
 
             case 7: {
                 const tag = "fault-" + i;
-                const point = [
+                const point = choose([
                     "before fs read " + file,
                     "after metadata save",
                     "before http PUT documents/*"
-                ][pick(3)];
+                ]);
 
                 steps.push(
                     [
@@ -170,7 +191,7 @@ export function generate(
                         a,
                         tag,
                         point,
-                        { error: ["EIO", "ETIMEDOUT", "ENOSPC"][pick(3)] }
+                        { error: choose(["EIO", "ETIMEDOUT", "ENOSPC"]) }
                     ],
                     ["atomic", a, file, body],
                     ["notify", a, file],
@@ -253,7 +274,7 @@ export function generate(
                 growth = undefined;
                 steps.push(
                     ...randomConflict(
-                        raceKinds[1 + pick(3)],
+                        choose(raceKinds.slice(1, 4)),
                         a,
                         b,
                         "conflict-" + i,
@@ -281,13 +302,7 @@ export function generate(
                 }
 
                 for (const actor of [a, b]) {
-                    steps.push([
-                        "edit",
-                        actor,
-                        shared,
-                        slot(actor, rev[actor]),
-                        slot(actor, ++rev[actor])
-                    ]);
+                    steps.push(edit(actor));
                 }
 
                 steps.push(

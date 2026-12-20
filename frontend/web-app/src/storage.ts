@@ -42,6 +42,8 @@ export async function estimateStorage(): Promise<
     } catch {
         // IndexedDB still enforces its quota when the estimate is unavailable.
     }
+
+    return undefined;
 }
 
 function asBlob(content: Uint8Array | Blob): Blob {
@@ -73,7 +75,7 @@ export interface Entry {
 export interface VaultSnapshot {
     entry: Entry;
     blob: Blob;
-    text?: string;
+    text: string | undefined;
 }
 
 export interface Schema extends DBSchema {
@@ -90,7 +92,7 @@ export interface UndoAction {
 }
 
 function describe(files: Entry[]): string {
-    return files.length === 1
+    return files.length === 1 && files[0]
         ? basename(files[0].path)
         : files.length + " files";
 }
@@ -124,12 +126,13 @@ export interface FolderSnapshot {
 function syncedFolder(folder: string, parents: readonly string[]): string {
     const parts = folder.split("/");
 
-    for (let i = 0; i < Math.min(parts.length, parents.length); i++) {
-        if (!pathsConflict(parts[i], parents[i])) {
+    for (const [i, part] of parts.entries()) {
+        const parent = parents[i];
+        if (parent === undefined || !pathsConflict(part, parent)) {
             break;
         }
 
-        parts[i] = parents[i];
+        parts[i] = parent;
     }
 
     return parts.join("/");
@@ -142,6 +145,7 @@ export class Vault implements FileSystemOperations {
     private readonly entries = new Map<string, Entry>();
     private explicitFolders = new Set<string>();
     private tail = Promise.resolve();
+    private closed = false;
     private readonly byId = new Map<string, Entry>();
     private totalBytes = 0;
     private supportsBlobs?: boolean;
@@ -209,6 +213,15 @@ export class Vault implements FileSystemOperations {
         vault.explicitFolders = new Set(await db.getAllKeys("folders"));
 
         return vault;
+    }
+
+    public async close(): Promise<void> {
+        this.closed = true;
+        await this.tail;
+
+        delete this.onChange;
+        delete this.onUndo;
+        this.db.close();
     }
 
     public entry(id: string): Entry | undefined {
@@ -295,7 +308,7 @@ export class Vault implements FileSystemOperations {
     ): Promise<string | undefined> {
         return this.serialize(async () => {
             const entry = this.entry(id);
-            if (!entry || entry.revision !== revision) {
+            if (entry?.revision !== revision) {
                 return;
             }
 
@@ -556,7 +569,11 @@ export class Vault implements FileSystemOperations {
 
             if (
                 destination.length > source.length &&
-                source.every((part, i) => pathsConflict(part, destination[i]))
+                source.every(
+                    (part, i) =>
+                        destination[i] !== undefined &&
+                        pathsConflict(part, destination[i])
+                )
             ) {
                 throw new Error("A folder cannot be moved inside itself.");
             }
@@ -652,7 +669,7 @@ export class Vault implements FileSystemOperations {
     ): Promise<Entry> {
         return this.serialize(async () => {
             const entry = this.entry(id);
-            if (!entry || entry.revision !== expected) {
+            if (entry?.revision !== expected) {
                 throw new Error(
                     "This note changed elsewhere. Save your draft as a new note to keep both versions."
                 );
@@ -706,7 +723,7 @@ export class Vault implements FileSystemOperations {
         return this.serialize(async () => {
             if (
                 origin === "local" &&
-                (!expected || expected.path !== path || !this.matches(expected))
+                (expected?.path !== path || !this.matches(expected))
             ) {
                 throw new Error(
                     "The file changed. Review it before deleting it."
@@ -861,6 +878,10 @@ export class Vault implements FileSystemOperations {
     }
 
     private async serialize<T>(operation: () => Promise<T>): Promise<T> {
+        if (this.closed) {
+            throw new Error("This workspace is active in another tab.");
+        }
+
         const result = this.tail.then(operation);
 
         this.tail = result.then(
@@ -902,7 +923,7 @@ export class Vault implements FileSystemOperations {
             return;
         }
 
-        if (file && expected && file.size === expected.length) {
+        if (file && file.size === expected?.length) {
             const bytes = new Uint8Array(
                 await (await this.contents(file)).arrayBuffer()
             );
@@ -1168,15 +1189,19 @@ export class Vault implements FileSystemOperations {
             const reverse = new Map(
                 Array.from(moves, ([from, to]) => [to, from])
             );
-            const path = folder?.to ?? moved[0].path;
+            const first = moves.entries().next().value;
+            const path = folder?.to ?? first?.[1];
+            const source = folder?.from ?? first?.[0];
+            if (path === undefined || source === undefined) {
+                return;
+            }
+
             const name = folder ? basename(path) : describe(after);
             const destination = folderOf(path) || "Files";
-            const renamed =
-                folderOf(folder?.from ?? [...moves.keys()][0]) ===
-                folderOf(path);
+            const renamed = folderOf(source) === folderOf(path);
 
             this.onUndo({
-                folderMove: folder,
+                ...(folder && { folderMove: folder }),
                 message: renamed
                     ? "Renamed to " + name
                     : "Moved " + name + " to " + destination,

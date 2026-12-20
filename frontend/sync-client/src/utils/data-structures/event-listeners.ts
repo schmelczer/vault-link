@@ -18,7 +18,9 @@ export class EventListeners<Args extends unknown[]> {
     public add(listener: Listener<Args>): () => void {
         this.listeners.add(listener);
 
-        return () => this.remove(listener);
+        return () => {
+            this.remove(listener);
+        };
     }
 
     public remove(listener: Listener<Args>): boolean {

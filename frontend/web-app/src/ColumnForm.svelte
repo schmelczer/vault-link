@@ -4,7 +4,7 @@
     import { message } from "./forms.svelte";
 
     let {column, save, close, table = false}: {
-        column?: Column;
+        column: Column | undefined;
         save: (field: Column) => void;
         close: () => void;
         table?: boolean;

@@ -1,6 +1,6 @@
 # Working on the documentation
 
-From the repository root, start VitePress with Node.js 25.
+From the repository root, start VitePress with Node.js 26.
 
 ```sh
 cd docs

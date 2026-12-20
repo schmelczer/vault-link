@@ -38,8 +38,8 @@ if (identitySeed) {
             .update(identitySeed + "/" + ordinal++)
             .digest()
             .subarray(0, 16);
-        id[6] = (id[6] & 15) | 64;
-        id[8] = (id[8] & 63) | 128;
+        id[6] = (id.readUInt8(6) & 15) | 64;
+        id[8] = (id.readUInt8(8) & 63) | 128;
 
         const hex = id.toString("hex");
 
@@ -142,11 +142,13 @@ function point(
     counts.set(label, (counts.get(label) || 0) + 1);
     const i = rules.findIndex((r) => r.matcher.test(label));
 
-    if (i < 0 || --rules[i].nth > 0) {
+    const rule = rules[i];
+    if (!rule || --rule.nth > 0) {
         return;
     }
 
-    const [{ effect, tag, scheduled }] = rules.splice(i, 1);
+    const { effect, tag, scheduled } = rule;
+    rules.splice(i, 1);
 
     if (scheduled) {
         onDelivery?.(tag);
@@ -155,14 +157,17 @@ function point(
     send({
         hit: tag,
         label,
-        observed: scheduled ? observation?.() : undefined,
-        requestId
+        ...(scheduled && observation && { observed: observation() }),
+        ...(requestId !== undefined && { requestId })
     });
 
     if (effect === "hold") {
         // The extra pipe releases synchronous native probes as well as async I/O.
         assert.equal(readSync(4, Buffer.alloc(1), 0, 1, null), 1);
-    } else if (effect === "defer") {
+        return;
+    }
+
+    if (effect === "defer") {
         const wait = Promise.withResolvers<void>();
         deferred.set(tag, wait.resolve);
 
@@ -206,9 +211,12 @@ function instrument<T extends object>(object: T, kind: string): T {
 }
 
 const transport: typeof fetch = async (url, options = {}) => {
-    const path = new URL(url instanceof Request ? url.url : url).pathname.split(
-        "/vaults/test/"
-    )[1];
+    const { pathname } = new URL(url instanceof Request ? url.url : url);
+    const prefix = "/vaults/test/";
+    assert(pathname.startsWith(prefix), "unexpected vault URL");
+
+    const path = pathname.slice(prefix.length);
+
     const label = "http " + options.method + " " + path;
     let put: CapturedWrite | undefined;
 
@@ -264,7 +272,7 @@ const transport: typeof fetch = async (url, options = {}) => {
     const reply = (effect: Extract<Fault, { status: number }>) =>
         new Response(effect.body || null, {
             status: effect.status,
-            headers: effect.headers
+            ...(effect.headers && { headers: effect.headers })
         });
 
     async function receive(response: Response) {
@@ -293,7 +301,7 @@ const transport: typeof fetch = async (url, options = {}) => {
 
         if (put) {
             const match = /^documents\/([^/]+)$/.exec(path);
-            assert(match);
+            assert(match?.[1]);
 
             const documentId = match[1];
             const ack: DocumentUpdateResponse | undefined = res.ok
@@ -311,7 +319,7 @@ const transport: typeof fetch = async (url, options = {}) => {
                     documentId,
                     request: put,
                     status: res.status,
-                    conflictHead: ack?.headEventId
+                    ...(ack && { conflictHead: ack.headEventId })
                 });
             }
         }
@@ -435,7 +443,7 @@ class Socket extends WebSocket {
         });
     }
 
-    send(data: Parameters<WebSocket["send"]>[0]) {
+    override send(data: Parameters<WebSocket["send"]>[0]) {
         assert(typeof data === "string");
 
         const effect = point("before ws send " + JSON.parse(data).type);
@@ -534,9 +542,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             );
             clock = new LogicalClock((label) => {
                 const effect = point(label);
-                if (effect instanceof Promise) {
-                    return effect;
-                }
+                return effect instanceof Promise ? effect : undefined;
             });
             break;
 
@@ -620,7 +626,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     persistence: instrument(persistence, "metadata"),
                     fetch: transport,
                     webSocket: Socket,
-                    clock
+                    ...(clock && { clock })
                 });
 
                 client.start().catch(reportStartupFailure);
@@ -643,7 +649,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
 
                     await activeClient().syncLocallyUpdatedFile({
                         relativePath: a,
-                        oldPath: b
+                        ...(b !== undefined && { oldPath: b })
                     });
                 };
 

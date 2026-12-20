@@ -1,40 +1,31 @@
-
-
 Docs
+
 - [ ] support auth through a middleware through a trusted auth header which tells you the username
-- [ ] don't say  Earlier builds also report API v6 but use a different upload format. , we haven't released any of the binaries yet ever. also don't say Back up existing vaults before switching.
-- [ ]
-- [ ] stop repeating Use the server and clients from the same API v6 revision.
 - [ ] let's publish the dockerimage through forgejo and then add instructions for that instead of building docker locally
-- [ ] Use notes as the vault name on each client.  -> choose a name
+- [ ] Use notes as the vault name on each client. -> choose a name
 - [ ] instead of cd frontend
-npm ci -w sync-client -w vaultlink-web
-npm run build -w vaultlink-web
-cd ../sync-server
-cargo build --release --locked just show them a downlaod link, ensure it's always the latest
+      npm ci -w sync-client -w vaultlink-web
+      npm run build -w vaultlink-web
+      cd ../sync-server
+      cargo build --release --locked just show them a downlaod link, ensure it's always the latest
 - [ ] Get main.js, manifest.json and styles.css from whoever runs your server. - lmao
 - [ ] The default limit is 10 MB - make the default unlimited
 - [ ] Sync a folder with the CLI - let's publish the cli and use npm commands
 - [ ] read -rs VAULTLINK_TOKEN
-export VAULTLINK_TOKEN - no
+      export VAULTLINK_TOKEN - no
 - [ ] remove - read -rs VAULTLINK_TOKEN
-export VAULTLINK_TOKEN
+      export VAULTLINK_TOKEN
 - [ ] remove smol references
 - [ ] Back up the server -> or use btrfs
-- [ ] How a rename reaches another device - it's very good, let's do the same for conflicting content updates extending the existing table with a diagram, and cursors.
-- [ ] delete Table columns and keys
-- [ ] explain the state tag in the architecture section
 
 Sync alg:
-- [ ]  why do we need first_content_after?
+
+- [ ] why do we need first_content_after?
 
 UI:
-- [ ] the settings are editable in the web-app but they're not actually editable
-- [ ] the pause button takes a long time to actually succeed, what could we do to fix it?
-- [ ] ![alt text](image-2.png) and ![alt text](image-3.png) have different style, fix it
-- [ ] do we need a custom merge algorithm for yaml files?
-- [ ] show the modification time for folders (as the max of the children) and also show the latest editor in the Files view
 
+- [ ] the pause button takes a long time to actually succeed, what could we do to fix it?
+- [ ] do we need a custom merge algorithm for yaml files?
 
 # VaultLink self-hosted Obsidian plugin for file syncing
 
@@ -45,12 +36,12 @@ UI:
 
 ## Develop
 
-### Set up Node.JS 25 with [nvm](https://github.com/nvm-sh/nvm)
+### Set up Node.js 26 with [nvm](https://github.com/nvm-sh/nvm)
 
 - `curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash`
-- `nvm install 25`
-- `nvm use 25`
-- Optionally, set the system-wide default: `nvm alias default 25`
+- `nvm install 26`
+- `nvm use 26`
+- Optionally, set the system-wide default: `nvm alias default 26`
 
 ### Set up Rust
 
@@ -96,6 +87,8 @@ npm run dev
 ### Scripts
 
 The frontend checks, docs build and release build share `scripts/utils/check-node.sh`. It checks that the Node.js major version matches `.nvmrc`.
+
+Use `npm run check --workspaces --if-present` and `npm run check:fuzz` from `frontend` after building. The workspaces use TypeScript 7. The root TypeScript 6 package provides the compiler API for ESLint.
 
 #### Before pushing
 
@@ -162,7 +155,7 @@ Each positional argument specifies a file count and bytes per file, e.g. `1x3355
 
 #### Run E2E tests
 
-With Node 25 and a Linux Docker engine with Buildx and cgroup v2, run one generated sync scenario per worker. The runner prints its artifact directory and seed range. Set `E2E_SEED` to repeat a run and `E2E_ITERATIONS` to choose the number of edit and fault rounds per scenario.
+With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run one generated sync scenario per worker. The runner prints its artifact directory and seed range. Set `E2E_SEED` to repeat a run and `E2E_ITERATIONS` to choose the number of edit and fault rounds per scenario.
 
 ```sh
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli)

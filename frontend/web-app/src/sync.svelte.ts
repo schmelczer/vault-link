@@ -1,3 +1,4 @@
+import { tick } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import {
     SyncClient,
@@ -47,7 +48,7 @@ export class VaultSync {
     });
 
     private readonly changedPaths = new SvelteSet<string>();
-    private timer?: ReturnType<typeof setTimeout>;
+    private timer: ReturnType<typeof setTimeout> | undefined;
     private stopped = false;
 
     public constructor(
@@ -199,6 +200,10 @@ export class VaultSync {
         this.stopped = true;
         clearTimeout(this.timer);
 
-        await this.client?.destroy();
+        // Let cursor and status subscriptions detach while the client is live.
+        const { client } = this;
+        this.client = undefined;
+        await tick();
+        await client?.destroy();
     }
 }

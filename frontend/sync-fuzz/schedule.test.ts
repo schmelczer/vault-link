@@ -140,7 +140,9 @@ test("overlapping two-writer histories require server-side preparation while the
 
         const steps = trace.steps;
         const wait = steps.findIndex(([op]) => op === "server-prepared");
-        const losingGate = steps[wait][1];
+        const command = steps[wait];
+        assert(command?.[0] === "server-prepared");
+        const losingGate = command[1];
 
         assert.deepEqual(steps.slice(wait - 2, wait), [
             ["hit", "race-commit"],

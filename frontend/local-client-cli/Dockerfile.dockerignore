@@ -1,6 +1,7 @@
 *
 !package.json
 !package-lock.json
+!tsconfig.base.json
 !sync-client/
 !local-client-cli/
 **/node_modules

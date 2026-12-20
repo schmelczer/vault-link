@@ -94,7 +94,7 @@
         {/each}
         {#if adding}
             <input class="add-value" aria-label={"Add to " + label} placeholder="Add values…"
-                bind:value={draft} use:focus onblur={accept}
+                bind:value={draft} {@attach focus} onblur={accept}
                 onkeydown={e => {
                     if (e.key === "Escape") {
                         draft = "";

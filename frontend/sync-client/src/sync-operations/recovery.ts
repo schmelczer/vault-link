@@ -63,7 +63,7 @@ export async function recoverUploads(
                 // under a fresh ID when handling remote deletions.
                 doc.basePath = receipt.path;
             }
-        } else if (doc && remote && remote.path === receipt.path) {
+        } else if (doc && remote?.path === receipt.path) {
             // Includes temporary renames used to break cycles.
             doc.basePath = remote.path;
 

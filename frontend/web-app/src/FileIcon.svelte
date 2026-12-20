@@ -20,11 +20,11 @@
 
     function observe(node: HTMLElement) {
         const observer = new IntersectionObserver(([entry]) => {
-            visible = entry.isIntersecting;
+            visible = entry?.isIntersecting ?? false;
         }, { rootMargin: "100px" });
 
         observer.observe(node);
-        return { destroy: () => observer.disconnect() };
+        return () => observer.disconnect();
     }
 
     $effect(() => {
@@ -57,7 +57,7 @@
 </script>
 
 {#if mime.startsWith("image/")}
-    <span class="thumbnail" use:observe>
+    <span class="thumbnail" {@attach observe}>
         {#if url}
             <img src={url} alt="" draggable="false" decoding="async" onerror={() => (url = "")} />
         {:else}

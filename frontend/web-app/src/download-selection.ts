@@ -20,8 +20,7 @@ export async function downloadSelection(
         const snapshot = await db.snapshot(file.id);
 
         if (
-            !snapshot ||
-            snapshot.entry.revision !== file.revision ||
+            snapshot?.entry.revision !== file.revision ||
             snapshot.entry.path !== file.path
         ) {
             throw new Error("The selection changed. Please try again.");

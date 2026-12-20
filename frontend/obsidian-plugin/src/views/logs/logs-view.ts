@@ -48,7 +48,7 @@ export class LogsView extends ItemView {
     }
 
     private static formatTimestamp(timestamp: Date): string {
-        return timestamp.toTimeString().split(" ")[0];
+        return timestamp.toTimeString().slice(0, 8);
     }
 
     public getViewType(): string {
@@ -59,8 +59,8 @@ export class LogsView extends ItemView {
         return "VaultLink logs";
     }
 
-    public async onOpen(): Promise<void> {
-        const container = this.containerEl.children[1];
+    public override async onOpen(): Promise<void> {
+        const container = this.contentEl;
         container.addClass("logs-view");
 
         const logLevels = [
@@ -94,15 +94,19 @@ export class LogsView extends ItemView {
                 });
 
                 controls.createEl("select", {}, (dropdown) => {
-                    logLevels.forEach(({ label, value }) =>
-                        dropdown.createEl("option", { text: label, value })
-                    );
+                    for (const { label, value } of logLevels) {
+                        dropdown.createEl("option", { text: label, value });
+                    }
 
                     dropdown.value = this.minLogLevel;
 
                     dropdown.addEventListener("change", () => {
-                        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                        this.minLogLevel = dropdown.value as LogLevel;
+                        const level = logLevels[dropdown.selectedIndex];
+                        if (!level) {
+                            return;
+                        }
+
+                        this.minLogLevel = level.value;
 
                         this.logsContainer?.empty();
                         this.logLineToElement.clear();

@@ -4,7 +4,7 @@ A local-first Svelte workspace for Markdown notes, photos, PDFs, and other vault
 
 ## Run locally
 
-Install mkcert (`brew install mkcert` on macOS). From the repository root, using Node 25, start the app and local sync server together.
+Install mkcert (`brew install mkcert` on macOS). From the repository root, using Node 26, start the app and local sync server together.
 
 ```sh
 npm ci --prefix frontend
@@ -13,9 +13,11 @@ scripts/dev.sh
 
 Open `https://localhost:5173` on the dev computer. On another device on the same Wi-Fi, open the HTTPS **On Your Network** address printed by webpack. Restart the dev server if the computer's LAN address changes so the new address is included in the certificate.
 
-In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-e2e.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink API v6 server.
+In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-e2e.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink server.
 
 Connecting includes existing local files in that vault. Pause sync in settings to continue working locally. VaultLink keeps one vault identity and one active editing tab per browser storage partition.
+
+The focused VaultLink tab requests control over BroadcastChannel. The previous tab saves pending edits and stops sync before releasing the exclusive Web Lock. The new writer reloads local files and sync metadata from IndexedDB. Switching to an unrelated site leaves sync running. If saving fails, the original tab keeps the draft and the lock until you resolve the problem and switch tabs again.
 
 ### Trust the development certificate
 
@@ -36,12 +38,14 @@ On iPhone or iPad, open the app in Safari and choose **Share → Add to Home Scr
 ## Editing and files
 
 - The workspace opens at the vault root. Each folder lists its subfolders and files together. Use **New note**, **New folder**, **Import files**, or **Import folder** in the directory where you want them. Click **VaultLink** in the sidebar or the home icon in a folder’s top bar to return to the root.
+- **Files** shows when each file was last modified on this device and who last edited it according to sync. Each folder shows the same details for its most recently modified file, including files in subfolders. Empty folders have no timestamp. **Recently modified** sorts folders and files separately, with folders first.
 - Drag files or whole folders from the list or sidebar tree onto a destination folder. You can also drag files from Starred or Recent. Drop an item on **VaultLink** or the home icon to move it to the root, or on a breadcrumb to move it to a parent folder.
 - Select files with the checkboxes or Cmd/Ctrl-click. Shift-click extends the range. Cmd/Ctrl-A selects all files in the current filtered list. Drag the selection to a folder, or use the selection bar to move, star, download or delete it. Multiple files download as one ZIP archive. Escape clears the selection.
 - For **Quick Look**, focus a file and press Space, or choose Quick Look from its menu. Use the arrow keys to preview adjacent files. Press Space or Escape to close the preview. Markdown previews are read-only.
-- Click **Undo** in the notification within 15 seconds to reverse the latest move, rename, deletion, star change, duplication, folder creation or file browser import. Undo checks for changes and naming conflicts first. Closing the tab clears the notification. Changes to files sync as usual.
+- Click **Undo** in the notification within 15 seconds to reverse the latest move, rename, deletion, star change, duplication, folder creation or file browser import. Undo checks for changes and naming conflicts first. Closing the tab or handing control to another tab clears the notification. Changes to files sync as usual.
 - Right-click a file or folder, press Shift-F10 on a focused item, or tap the three dots in the file list for actions. **Copy link** copies a URL for this browser workspace.
-- Drag the sidebar divider to resize it, or focus it and use the arrow keys. Double-click the divider or press Enter to restore its default width. In **Workspace settings**, choose **System**, **Light**, or **Dark** under **Appearance**. Under **Editor layout**, a sample note updates as you adjust font size, line spacing and content width. The preview scales the width to fit the dialog. The browser remembers these choices.
+- Drag the sidebar divider to resize it, or focus it and use the arrow keys. Double-click the divider or press Enter to restore its default width.
+- In **Workspace settings → Appearance**, **System** follows your device’s theme by default. Choose **Light** or **Dark** to keep a fixed theme. Under **Editor layout**, a sample note updates as you adjust font size, line spacing and line width. The default line width is `80ch`, the width of 80 zeros in the editor font. The preview scales the width to fit the dialog. The browser remembers these choices.
 - In the left sidebar, click a folder’s chevron to expand or collapse it. Use **Expand all folders** and **Collapse all folders** beside **Workspace** to change the whole tree. Select a folder name to browse its contents or a file name to open it. Use **Show more in tree** for longer lists. On a small screen, open the tree with **Toggle navigation**.
 - Inside a folder, use **Rename or move folder** to change its name or parent, or **Delete folder** to remove it and its contents. Empty folders you create stay on this device. Their files and paths sync to the connected vault. A synced path sets the capitalization of matching empty folders on this device. If a file or folder changes while its delete dialog is open, review the changes and open the dialog again.
 - Start a note with **New note**. Include folders in its name, for example `Journal/Monday`. Click or tap the title or the last breadcrumb to edit the filename. The folder and extension stay the same.

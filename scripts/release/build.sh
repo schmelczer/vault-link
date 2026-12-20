@@ -40,10 +40,10 @@ build_servers() (
 package_arm64_cli() (
     cd "$work"
 
-    node_version=v24.24.0
+    node_version=v26.15.1
     node_dist="node-$node_version-linux-arm64"
-    # From https://nodejs.org/dist/v24.24.0/SHASUMS256.txt
-    sha256=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31
+    # From https://nodejs.org/dist/v26.15.1/SHASUMS256.txt
+    sha256=47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
 
     curl --fail --silent --show-error --location --retry 3 \
         "https://nodejs.org/dist/$node_version/$node_dist.tar.xz" -o node.tar.xz

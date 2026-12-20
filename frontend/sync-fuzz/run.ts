@@ -193,7 +193,7 @@ async function run(
             observations.push([e.scheduleStep, e.point[0], e.label]);
             const command = trace.steps[e.scheduleStep];
 
-            assert(command[0] === "schedule");
+            assert(command?.[0] === "schedule");
 
             const order =
                 grants.get(e.scheduleStep) ?? new Map<number, SchedulePoint>();

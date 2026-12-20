@@ -6,7 +6,7 @@
     let { client, version, previous }: {
         client: SyncClient;
         version: DocumentVersionWithoutContent;
-        previous?: DocumentVersionWithoutContent;
+        previous: DocumentVersionWithoutContent | undefined;
     } = $props();
 
     let limit = $state(60);

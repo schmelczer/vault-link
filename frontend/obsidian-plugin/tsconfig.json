@@ -1,13 +1,7 @@
 {
+    "extends": "../tsconfig.base.json",
     "compilerOptions": {
-        "baseUrl": ".",
-        "module": "ESNext",
-        "target": "ES2023",
-        "strict": true,
-        "skipLibCheck": true,
-        "moduleResolution": "bundler",
-        "allowSyntheticDefaultImports": true,
-        "lib": ["DOM", "ES2024"]
+        "target": "ES2023"
     },
     "exclude": ["./dist"]
 }

@@ -52,7 +52,7 @@
             nextVersion = page[pageSize];
             versions = [...versions, ...page.slice(0, pageSize)];
 
-            if (versions.length && versions[0].vaultUpdateId !== contentVersion) {
+            if (versions[0] && versions[0].vaultUpdateId !== contentVersion) {
                 client.requestSync();
             }
         } catch (e) {

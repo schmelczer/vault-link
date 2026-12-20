@@ -25,7 +25,7 @@ export class Imports {
     public folderPicker?: HTMLInputElement;
 
     private pending = 0;
-    private attachTo?: string;
+    private attachTo: string | undefined;
 
     public constructor(
         private readonly workspace: Workspace,
@@ -204,18 +204,24 @@ export class Imports {
         let i = 0;
 
         while (i < files.length) {
-            const start = i;
-            let { size } = files[i++].blob;
-
-            while (
-                i < files.length &&
-                i - start < 100 &&
-                size + files[i].blob.size <= 16 * 1024 * 1024
-            ) {
-                size += files[i++].blob.size;
+            const first = files[i++];
+            if (!first) {
+                continue;
             }
 
-            const batch = files.slice(start, i);
+            const batch = [first];
+            let { size } = first.blob;
+
+            while (batch.length < 100) {
+                const next = files[i];
+                if (!next || size + next.blob.size > 16 * 1024 * 1024) {
+                    break;
+                }
+
+                batch.push(next);
+                size += next.blob.size;
+                i++;
+            }
 
             // Retry individually on failure so one duplicate doesn't block a batch.
             const imported =

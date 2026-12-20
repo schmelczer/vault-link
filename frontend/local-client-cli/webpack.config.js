@@ -5,7 +5,7 @@ module.exports = {
     entry: {
         cli: "./src/cli.ts"
     },
-    target: "node",
+    target: "node26",
     mode: "production",
 
     optimization: {

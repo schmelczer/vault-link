@@ -115,14 +115,18 @@ test("remote selections map once in each split and stay fixed in other notes", a
     function update(index: number, insert = ""): [number, number] | undefined {
         const tx = initial.update({ changes: { from: 0, insert } });
 
-        plugins[index].update({
-            view: views[index].editor.cm,
+        const plugin = plugins[index];
+        const view = views[index];
+        assert.ok(plugin && view);
+
+        plugin.update({
+            view: view.editor.cm,
             startState: initial,
             state: tx.state,
             changes: tx.changes
         } as unknown as ViewUpdate);
 
-        const mark = plugins[index].decorations.iter();
+        const mark = plugin.decorations.iter();
         return mark.value ? [mark.from, mark.to] : undefined;
     }
 

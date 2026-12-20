@@ -162,21 +162,20 @@ export function validatePath(
     }
 }
 
+const mimeTypes = new Map([
+    ["png", "image/png"],
+    ["jpg", "image/jpeg"],
+    ["jpeg", "image/jpeg"],
+    ["gif", "image/gif"],
+    ["webp", "image/webp"],
+    ["avif", "image/avif"],
+    ["pdf", "application/pdf"]
+]);
+
 export function mimeFor(path: string): string {
-    const types: Record<string, string> = {
-        png: "image/png",
-        jpg: "image/jpeg",
-        jpeg: "image/jpeg",
-        gif: "image/gif",
-        webp: "image/webp",
-        avif: "image/avif",
-        pdf: "application/pdf"
-    };
     const extension = path.split(".").at(-1)?.toLowerCase() ?? "";
 
-    return Object.hasOwn(types, extension)
-        ? types[extension]
-        : "application/octet-stream";
+    return mimeTypes.get(extension) ?? "application/octet-stream";
 }
 
 export function downloadFile(path: string, blob: Blob): void {

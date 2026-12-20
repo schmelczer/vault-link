@@ -12,8 +12,8 @@ export interface BrowserItem {
 const type = "application/x-vaultlink-file";
 
 export class FileDrag {
-    private source?: BrowserItem & { selection?: Entry[] };
-    private highlight?: HTMLElement;
+    private source: (BrowserItem & { selection?: Entry[] }) | undefined;
+    private highlight: HTMLElement | undefined;
 
     public constructor(
         private readonly workspace: Workspace,

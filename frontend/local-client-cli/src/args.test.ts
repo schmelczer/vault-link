@@ -52,11 +52,14 @@ test("required flags, canonical identity and defaults", () => {
     assert.equal(opts.quiet, false);
 
     for (let i = 2; i < required.length; i += 2) {
+        const flag = required[i];
+        assert.ok(flag !== undefined);
+
         assert.throws(
             () => parseArgs(required.filter((_, j) => j !== i && j !== i + 1)),
             /required option/
         );
-        assert.throws(() => parseArgs([...required, required[i], " "]));
+        assert.throws(() => parseArgs([...required, flag, " "]));
     }
 
     for (const uri of [

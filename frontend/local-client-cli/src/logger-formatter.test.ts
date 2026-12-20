@@ -17,6 +17,7 @@ test("headless logging filters at source, keeps no history and preserves message
     assert.deepEqual(logger.getMessages(LogLevel.DEBUG), []);
 
     const [line] = lines;
+    assert.ok(line);
 
     assert.equal(
         formatLogLine(line),

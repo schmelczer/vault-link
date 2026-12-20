@@ -8,7 +8,7 @@ import {
 import { isMarkdown } from "./files";
 import type { Entry, Vault } from "./storage";
 
-// Derived data only. Never retain note bodies. Reading one snapshot at a time
+// Derived data only. Never retain note bodies. Reading one note at a time
 // keeps the vault's serialized queue available for edits and incoming sync.
 export class PropertyIndex {
     private readonly cache = new Map<
@@ -45,21 +45,28 @@ export class PropertyIndex {
             let cached = this.cache.get(id);
 
             if (cached?.revision !== revision) {
-                const snapshot = await vault.snapshot(id);
-                if (snapshot?.entry.revision !== revision) {
+                const text = await vault.readText(id, revision);
+                if (vault.entry(id)?.revision !== revision) {
                     continue;
                 }
 
                 const { fields, unsupported, error } =
-                    snapshot.text === undefined
+                    text === undefined
                         ? {
                               fields: [],
                               unsupported: [],
                               error: "Invalid UTF-8 or binary note."
                           }
-                        : readNote(snapshot.text);
+                        : readNote(text);
 
-                cached = { revision, data: { fields, unsupported, error } };
+                cached = {
+                    revision,
+                    data: {
+                        fields,
+                        unsupported,
+                        ...(error !== undefined && { error })
+                    }
+                };
                 this.cache.set(id, cached);
             }
 

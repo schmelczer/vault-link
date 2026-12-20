@@ -516,7 +516,10 @@ export async function replay(
                         );
 
                         r.fired = true;
-                        r.requestId = msg.requestId;
+                        if (msg.requestId !== undefined) {
+                            r.requestId = msg.requestId;
+                        }
+
                         r.ready.resolve();
                         record({ actor: name, ...msg });
 
@@ -539,7 +542,9 @@ export async function replay(
                                 actor: name,
                                 rejected: id,
                                 status: msg.status,
-                                conflictHead: msg.conflictHead
+                                ...(msg.conflictHead !== undefined && {
+                                    conflictHead: msg.conflictHead
+                                })
                             });
                         }
                     }
@@ -591,7 +596,7 @@ export async function replay(
         }
 
         await a.kill();
-        c.actor = undefined;
+        delete c.actor;
         c.frozen = false;
         c.started = false;
         model.replica(name).started = false;
@@ -621,7 +626,7 @@ export async function replay(
 
             const view = await inspect(server, {
                 ...ledger,
-                renameConflicts: ledger.renameConflicts?.slice(),
+                renameConflicts: ledger.renameConflicts?.slice() ?? [],
                 acks
             });
 
@@ -745,30 +750,34 @@ export async function replay(
                 const source = stepIndex;
                 const points = b;
                 const groups = new Map<string, [string, string][]>();
-                const tags = points.map(
-                    (_, index) => "~schedule-" + source + "-" + index
+                const tagAt = (index: number) =>
+                    "~schedule-" + source + "-" + index;
+                scheduleTags = new Map(
+                    points.map((_, index) => [tagAt(index), index])
                 );
-
-                scheduleTags = new Map(tags.map((tag, index) => [tag, index]));
 
                 schedule = new BoundarySchedule(
                     points,
                     a,
                     async (index, label) => {
+                        const point = points[index];
+                        assert(point, "unknown schedule point");
+                        const tag = tagAt(index);
+
                         record({
                             scheduleStep: source,
                             granted: index,
-                            point: points[index],
+                            point,
                             label
                         });
 
-                        await step(["release", tags[index]]);
-                        await deliveries.get(tags[index])?.promise;
+                        await step(["release", tag]);
+                        await deliveries.get(tag)?.promise;
                     }
                 );
 
                 for (const [i, [name, pattern]] of points.entries()) {
-                    const tag = tags[i];
+                    const tag = tagAt(i);
                     assert(!rules.has(tag), "duplicate schedule tag");
 
                     if (pattern.startsWith("deliver http ")) {

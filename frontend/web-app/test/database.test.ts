@@ -90,7 +90,7 @@ test("an edit handles empty properties and block lists without removing neighbou
     });
 
     assert.match(two, /new: ready # keep\ntext: unchanged\n---\nBody\n$/u);
-    assert.deepEqual(readNote(two).fields[0].value, ["blue"]);
+    assert.deepEqual(readNote(two).fields[0]?.value, ["blue"]);
     assert.equal(
         patchProperty(two, "tags"),
         "---\nnew: ready # keep\ntext: unchanged\n---\nBody\n"
@@ -175,23 +175,23 @@ test("the property index follows creates, moves, edits and deletion and refuses 
     const rows = await read();
 
     assert.equal(rows.length, 2);
-    assert.equal(columnsFor(rows, [])[0].type, "number");
+    assert.equal(columnsFor(rows, [])[0]?.type, "number");
 
     view.sort = "points";
-    assert.equal(query(rows, view)[0].entry.path, "Work/Second.markdown");
+    assert.equal(query(rows, view)[0]?.entry.path, "Work/Second.markdown");
 
     view.filters = [{ key: "points", op: ">", value: "3" }];
     assert.equal(query(rows, view).length, 1);
 
     await editCell(vault, initial, status);
-    assert.equal((await read())[0].fields[1].value, "Ready");
+    assert.equal((await read())[0]?.fields[1]?.value, "Ready");
 
     await vault.write(initial.path, {
         content: encoder.encode("---\nstatus: Done\n---\nRemote")
     });
 
     await assert.rejects(editCell(vault, initial, status));
-    assert.equal((await read())[0].fields[0].value, "Done");
+    assert.equal((await read())[0]?.fields[0]?.value, "Done");
 
     await vault.rename(initial.path, "Outside.md");
     assert.equal((await read()).length, 1);

@@ -83,26 +83,6 @@ export default [
                 }
             ],
 
-            "no-restricted-syntax": [
-                "error",
-                {
-                    selector: "CallExpression[callee.property.name='splice'][arguments.length=2][arguments.1.type='Literal'][arguments.1.value=1]",
-                    message: "Use `removeFromArray(array, item)` instead of manually using indexOf + splice(index, 1). Import from 'sync-client/src/utils/remove-from-array'."
-                },
-                {
-                    selector: "CallExpression[callee.property.name='filter'] > ArrowFunctionExpression[body.type='BinaryExpression'][body.operator='!==']",
-                    message: "Use `removeFromArray(array, item)` instead of filter(x => x !== item) for better performance. Import from 'sync-client/src/utils/remove-from-array'."
-                },
-                {
-                    selector: "CallExpression[callee.property.name='filter'] > ArrowFunctionExpression > BlockStatement > ReturnStatement > BinaryExpression[operator='!==']",
-                    message: "Use `removeFromArray(array, item)` instead of filter(x => { return x !== item }) for better performance. Import from 'sync-client/src/utils/remove-from-array'."
-                },
-                {
-                    selector: "CallExpression[callee.property.name='filter'] > FunctionExpression[body.type='BlockStatement'] > BlockStatement > ReturnStatement > BinaryExpression[operator='!==']",
-                    message: "Use `removeFromArray(array, item)` instead of filter(function(x) { return x !== item }) for better performance. Import from 'sync-client/src/utils/remove-from-array'."
-                }
-            ],
-
             "unused-imports/no-unused-vars": [
                 "warn",
                 {
@@ -120,6 +100,15 @@ export default [
             }
         }
     }),
+
+    {
+        basePath: import.meta.dirname,
+        files: ["web-app/src/workspace.svelte.ts"],
+        rules: {
+            // Reading a rune with `void` registers a dependency on external state.
+            "@typescript-eslint/no-meaningless-void-operator": "off"
+        }
+    },
 
     {
         basePath: import.meta.dirname,

@@ -4,7 +4,7 @@ server:
   cursor_timeout: 1m
   host: 0.0.0.0
   port: 3000
-  max_body_size_mb: 512
+  max_body_size_mb: 8192
   max_clients_per_vault: 256
   response_timeout: 30m
   websocket_send_timeout: 10s

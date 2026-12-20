@@ -23,7 +23,8 @@
     let {
         path, db, report, openFile, look,
         folders,
-        files,
+        recent,
+        modification,
         row,
         open,
         create,
@@ -43,7 +44,8 @@
         look: (id: string) => void;
         report: (e: unknown) => void;
         folders: string[];
-        files: Entry[];
+        recent: Entry[];
+        modification: Snippet<[Entry]>;
         row: Snippet<[Entry, undefined, undefined, (event: MouseEvent, file: Entry) => void, () => Entry[]]>;
         open: (path: string) => void;
         create: () => void;
@@ -64,17 +66,34 @@
     const matches = (item: string) =>
         folderOf(item) === path && basename(item).toLowerCase().includes(query);
 
-    let children = $derived(folders.filter(matches));
+    let latest = $derived.by(() => {
+        const byFolder = new Map<string, Entry>();
 
-    let contents = $derived(
-        files
-            .filter((file) => matches(file.path))
-            .sort(
-                (a, b) =>
-                    (sort === "recent" ? b.modified - a.modified : 0) ||
-                    a.path.localeCompare(b.path)
-            )
-    );
+        // Newest first, so a folder and its ancestors only need to be set once.
+        for (const file of recent) {
+            for (let dir = folderOf(file.path); dir && !byFolder.has(dir); dir = folderOf(dir)) {
+                byFolder.set(dir, file);
+            }
+        }
+
+        return byFolder;
+    });
+
+    let children = $derived.by(() => {
+        const result = folders.filter(matches);
+
+        if (sort === "recent") {
+            result.sort((a, b) => (latest.get(b)?.modified ?? -1) - (latest.get(a)?.modified ?? -1));
+        }
+
+        return result;
+    });
+
+    let contents = $derived.by(() => {
+        const result = recent.filter(file => matches(file.path));
+
+        return sort === "recent" ? result : result.sort((a, b) => a.path.localeCompare(b.path));
+    });
 
     let limit = $state(100);
 
@@ -93,6 +112,14 @@
     export function ordered() { return contents; }
 
     export function activeId() { return selectedFiles.find(f => f.id === anchor)?.id ?? selectedFiles[0]?.id; }
+
+    function previewSelection() {
+        const id = activeId();
+
+        if (id) {
+            look(id);
+        }
+    }
 
     function clear() {
         selected.clear();
@@ -218,7 +245,7 @@
             <strong>{selectedFiles.length} selected</strong>
             <button class="text-btn" onclick={selectAll}>Select all</button>
             <div class="flex-space"></div>
-            <button class="icon" title="Quick Look" aria-label="Quick Look" onclick={() => look(activeId())}><Eye size={17}/></button>
+            <button class="icon" title="Quick Look" aria-label="Quick Look" onclick={previewSelection}><Eye size={17}/></button>
             <button class="icon" title="Move selected files" aria-label="Move selected files" disabled={!folders.length || working}
                 onclick={() => promptBatch("move")}><FolderInput size={17}/></button>
             <button class="icon" disabled={working} aria-label={allStarred ? "Unstar selected files" : "Star selected files"}
@@ -234,11 +261,14 @@
     {#if children.length || contents.length}
         <div class="file-list">
             {#each children.slice(0, limit) as folder (folder)}
+                {@const newest = latest.get(folder)}
                 <div class="browser-row">
                     <button class="file-row" {...drag.item({path: folder})} {...drag.folder(folder)}
+                        aria-label={basename(folder)} aria-describedby={newest && "modified-" + newest.id}
                         oncontextmenu={event => showMenu(event, { path: folder })} onclick={() => open(folder)}>
                         <span class="tile small ochre"><Folder size={19} /></span>
                         <span class="row-copy"><strong>{basename(folder)}</strong></span>
+                        {#if newest}{@render modification(newest)}{/if}
                     </button>
                     {@render more({ path: folder })}
                 </div>

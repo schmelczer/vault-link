@@ -93,7 +93,7 @@ export class HistoryView extends ItemView {
     private static getTimestampAndAuthor(entry: HistoryEntry): string {
         let content = intlFormatDistance(entry.timestamp, new Date());
 
-        if ("author" in entry && entry.author !== undefined) {
+        if (entry.author !== undefined) {
             content += ` by ${entry.author}`;
         }
 
@@ -108,8 +108,8 @@ export class HistoryView extends ItemView {
         return "VaultLink history";
     }
 
-    public async onOpen(): Promise<void> {
-        const container = this.containerEl.children[1];
+    public override async onOpen(): Promise<void> {
+        const container = this.contentEl;
         container.createEl("h4", { text: "VaultLink history" });
 
         this.historyContainer = container.createDiv({ cls: "logs-container" });
@@ -128,7 +128,7 @@ export class HistoryView extends ItemView {
         );
     }
 
-    public async onClose(): Promise<void> {
+    public override async onClose(): Promise<void> {
         this.clearTimer();
     }
 

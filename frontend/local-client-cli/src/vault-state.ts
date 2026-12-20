@@ -42,6 +42,7 @@ function header({
 
 /** The exclusive SQLite connection is also the process-lifetime writer lock. */
 export class VaultState implements MetadataPersistenceProvider {
+    public readonly vaultRelativePath?: string;
     private previous?: State;
     private readonly write;
     private readonly remove;
@@ -50,8 +51,12 @@ export class VaultState implements MetadataPersistenceProvider {
         private readonly db: DatabaseSync,
         private readonly settings: SyncSettings,
         public readonly verifyLocation: () => void,
-        public readonly vaultRelativePath?: string
+        vaultRelativePath?: string
     ) {
+        if (vaultRelativePath !== undefined) {
+            this.vaultRelativePath = vaultRelativePath;
+        }
+
         this.write = db.prepare(
             "INSERT OR REPLACE INTO state(region, id, value) VALUES (?, ?, ?)"
         );
@@ -233,7 +238,7 @@ export class VaultState implements MetadataPersistenceProvider {
                 for (const id of ids) {
                     const value = current[id];
 
-                    if (!Object.hasOwn(current, id)) {
+                    if (value === undefined || !Object.hasOwn(current, id)) {
                         if (Object.hasOwn(old, id)) {
                             this.remove.run(region, id);
                         }

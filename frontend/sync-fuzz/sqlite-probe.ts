@@ -17,7 +17,7 @@ export function installProbe(container: string, dir: string) {
             "utf8"
         ).match(/^FROM (\S+) AS builder$/im);
 
-        if (!from) {
+        if (!from?.[1]) {
             throw Error("cannot identify sync-server builder image");
         }
 

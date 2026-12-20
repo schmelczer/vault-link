@@ -102,6 +102,140 @@ async function typeNote(page, text, savedLabel = "Saved on this device") {
     await page.getByText(savedLabel, { exact: true }).waitFor();
 }
 
+// Headless Chromium and WebKit report every page as focused, even after
+// bringToFront(). Keep the real cross-tab messaging, locks and storage.
+async function tabFocus(page, focused) {
+    await page.evaluate((active) => {
+        Object.defineProperty(document, "hasFocus", {
+            configurable: true,
+            value: () => active
+        });
+
+        window.dispatchEvent(new Event(active ? "focus" : "blur"));
+    }, focused);
+}
+
+test("editing and sync follow focus between tabs in the same workspace", async (t) => {
+    const { page, context } = await workspace(t);
+    const server = await syncServer(t);
+    const other = await context.newPage();
+    const errors = [];
+
+    for (const tab of [page, other]) {
+        tab.setDefaultTimeout(10_000);
+        tab.on("pageerror", (error) => errors.push(error.message));
+    }
+
+    await server.connect(page);
+    await createNote(page, "Shared");
+
+    await page.keyboard.insertText("First edit");
+    await tabFocus(page, false);
+    await other.goto(page.url());
+
+    const paused = page.getByRole("dialog", { name: "Workspace paused" });
+    await paused.waitFor();
+    await page.keyboard.press("Escape");
+
+    assert.ok(await paused.isVisible());
+    await other.getByLabel("Note body").getByText("First edit").waitFor();
+    await other.getByText(syncedLabel, { exact: true }).waitFor();
+
+    await typeNote(other, "Second edit. ", syncedLabel);
+    await tabFocus(other, false);
+    await tabFocus(page, true);
+
+    await paused.waitFor({ state: "hidden" });
+    assert.equal(await page.getByLabel("Note body").innerText(), "Second edit. First edit");
+
+    await page.keyboard.insertText("!");
+
+    await page.getByLabel("Note body").getByText(/First edit!/u).waitFor();
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+    assert.deepEqual(errors, []);
+});
+
+test("a background tab waits for visibility and each tab keeps its own note", async (t) => {
+    const { page, context } = await workspace(t);
+    const other = await context.newPage();
+    other.setDefaultTimeout(10_000);
+
+    await createNote(page, "First");
+    const first = page.url();
+    await createNote(page, "Second");
+    await tabFocus(page, false);
+
+    await other.addInitScript(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    });
+
+    await other.goto(first);
+    await other.getByText("Opening workspace…").waitFor();
+
+    const locks = await page.evaluate(() => navigator.locks.query());
+
+    assert.equal(locks.pending.length, 0);
+    assert.ok(locks.held.some((lock) => lock.name === "vaultlink-web-writer"));
+
+    await other.evaluate(() => {
+        delete document.hidden;
+        document.dispatchEvent(new Event("visibilitychange"));
+    });
+
+    await other.getByRole("heading", { name: "First", exact: true }).waitFor();
+
+    await tabFocus(other, false);
+    await tabFocus(page, true);
+
+    await page.getByRole("dialog", { name: "Workspace paused" }).waitFor({ state: "hidden" });
+    await page.getByRole("heading", { name: "Second", exact: true }).waitFor();
+    await other.getByRole("dialog", { name: "Workspace paused" }).waitFor();
+});
+
+test("a failed save keeps the draft and writer until the owning tab can save", async (t) => {
+    const { page, context } = await workspace(t);
+    const other = await context.newPage();
+    other.setDefaultTimeout(10_000);
+
+    await createNote(page, "Draft");
+    await page.evaluate(() => {
+        const put = IDBObjectStore.prototype.put;
+
+        IDBObjectStore.prototype.put = function (...args) {
+            if (this.name === "bytes") {
+                throw new DOMException("Full", "QuotaExceededError");
+            }
+
+            return put.apply(this, args);
+        };
+
+        window.allowWrites = () => {
+            IDBObjectStore.prototype.put = put;
+        };
+    });
+
+    await page.keyboard.insertText("Keep this draft");
+    await tabFocus(page, false);
+    await other.goto(page.url());
+
+    await other.getByRole("status").filter({ hasText: /other tab couldn’t save/u }).waitFor();
+    assert.equal(await other.getByLabel("Note body").count(), 0);
+    assert.equal(await page.getByLabel("Note body").innerText(), "Keep this draft");
+
+    await tabFocus(other, false);
+    await tabFocus(page, true);
+    await other.waitForFunction(async () => !(await navigator.locks.query()).pending.length);
+
+    await page.evaluate(() => window.allowWrites());
+    await exactButton(page, "Retry").click();
+    await page.getByText("Saved on this device", { exact: true }).waitFor();
+
+    await tabFocus(page, false);
+    await tabFocus(other, true);
+
+    await other.getByLabel("Note body").getByText("Keep this draft").waitFor();
+});
+
 test("a backdrop click or tap dismisses the popup without activating the page behind it", async (t) => {
     const { page } = await workspace(t, undefined, { hasTouch: true });
 
@@ -719,6 +853,19 @@ test("sync retains identity across an empty rename and adopts incoming line endi
     await createNote(page, "Empty");
     await server.connect(page);
 
+    async function openBoundSettings() {
+        const dialog = page.getByRole("dialog", { name: "Workspace settings" });
+
+        await exactButton(page, "Workspace settings").click();
+        await dialog.waitFor();
+
+        assert.equal(await dialog.getByLabel("Server URL").count(), 0);
+        assert.equal(await dialog.getByLabel("Vault name").count(), 0);
+        assert.ok(await dialog.getByText(server.url, { exact: true }).isVisible());
+        assert.ok(await dialog.getByText("default", { exact: true }).isVisible());
+        assert.ok(await dialog.getByLabel("Access token").isEditable());
+    }
+
     const before = (await server.snapshot()).documents.find(
         (doc) => doc.path === "Empty.md"
     );
@@ -743,7 +890,7 @@ test("sync retains identity across an empty rename and adopts incoming line endi
 
     assert.equal(renamed.documentId, before.documentId);
 
-    await page.getByRole("button", { name: "Workspace settings" }).click();
+    await openBoundSettings();
     await page.getByRole("button", { name: "Pause sync" }).click();
     await page.getByText("Local only", { exact: true }).waitFor();
 
@@ -767,13 +914,7 @@ test("sync retains identity across an empty rename and adopts incoming line endi
         .getByText("edited while paused")
         .waitFor();
 
-    await page.getByRole("button", { name: "Workspace settings" }).click();
-
-    assert.equal(
-        await page.getByLabel("Server URL").getAttribute("readonly"),
-        ""
-    );
-
+    await openBoundSettings();
     await page.getByRole("button", { name: "Connect vault" }).click();
 
     const afterRestart = await until(async () =>
@@ -1265,6 +1406,58 @@ test("folders organize notes and attachments together and sync moves and deletio
     );
 });
 
+test("Files shows the modification time and synced editor of the newest nested file", async (t) => {
+    const token = crypto.randomUUID();
+    const server = await syncServer(t, [{ name: "Taylor", token }]);
+    const { page } = await workspace(t);
+    const list = page.locator(".file-list");
+    const projects = exactButton(list, "Projects");
+    const drafts = exactButton(list, "Drafts");
+    const overview = list.locator(".file-row").filter({ hasText: "Overview" });
+    const plan = list.locator(".file-row").filter({ hasText: "Plan" });
+    const modified = (row) => row.locator("time").getAttribute("datetime");
+
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("Projects");
+    await exactButton(page, "Create folder").click();
+    await createNote(page, "Overview");
+    await exactButton(page, "VaultLink").click();
+
+    const original = await modified(projects);
+
+    assert.ok(original);
+    assert.doesNotMatch(await projects.innerText(), /Last edited by/u);
+
+    await server.publish(crypto.randomUUID(), "Archive/Notes.md", "Older notes");
+    await server.connect(page, token);
+    await projects.getByText("Last edited by Taylor").waitFor();
+
+    assert.equal(await modified(projects), original);
+
+    await page.getByLabel("Sort files").selectOption("recent");
+    await server.publish(crypto.randomUUID(), "Projects/Drafts/Plan.md", "New plan");
+    await projects.getByText("Last edited by browser-test").waitFor();
+
+    const latest = await modified(projects);
+
+    assert.ok(Date.parse(latest) > Date.parse(original));
+    assert.deepEqual(await list.locator("strong").allTextContents(), ["Projects", "Archive"]);
+
+    await page.getByLabel("Filter files and folders").fill("Projects");
+
+    assert.equal(await modified(projects), latest);
+
+    await projects.click();
+
+    assert.equal(await modified(drafts), latest);
+    assert.equal(await modified(overview), original);
+
+    await drafts.click();
+
+    assert.equal(await modified(plan), latest);
+    assert.match(await plan.innerText(), /Last edited by browser-test/u);
+});
+
 test("a folder lists subfolders, notes and linked imports together", async (t) => {
     const { page } = await workspace(t);
     const main = page.getByRole("main");
@@ -1317,6 +1510,7 @@ test("a folder lists subfolders, notes and linked imports together", async (t) =
         "sample",
         "Sketch"
     ]);
+    assert.equal(await exactButton(main, "Archive").locator("time").count(), 0);
 
     await createNote(page, "Index");
     await page.getByRole("button", { name: "Link a file" }).click();
@@ -2042,13 +2236,17 @@ test("appearance follows the system by default and remembers a manual theme", as
     assert.equal(await scheme(), "light");
 
     await page.setViewportSize({ width: 375, height: 800 });
-    const first = await system.boundingBox();
-    const middle = await light.boundingBox();
-    const last = await dark.boundingBox();
+    const positions = await themes.getByRole("radio").evaluateAll((radios) =>
+        Object.fromEntries(radios.map((radio) => {
+            const { x, y } = radio.getBoundingClientRect();
 
-    assert.equal(first.y, middle.y);
-    assert.equal(middle.y, last.y);
-    assert.ok(first.x < middle.x && middle.x < last.x);
+            return [radio.value, { x, y }];
+        }))
+    );
+
+    assert.equal(positions.system.y, positions.light.y);
+    assert.equal(positions.light.y, positions.dark.y);
+    assert.ok(positions.system.x < positions.light.x && positions.light.x < positions.dark.x);
 
     await page.emulateMedia({ colorScheme: "light" });
     await dark.check();
@@ -2248,6 +2446,8 @@ test("wiki autocomplete fills a link and stays out of code", async (t) => {
     const choice = page.getByRole("option").filter({hasText:"Destination"});
     await choice.waitFor();
 
+    // CodeMirror ignores Enter during the first 75 ms after opening completions.
+    await delay(100);
     await page.keyboard.press("Enter");
 
     const body = page.getByLabel("Note body");
@@ -2540,7 +2740,8 @@ test("Quick Look previews notes, images and PDFs with keyboard navigation", asyn
 
     await importFiles(page,[["A.md","**Draft preview**\n\n- [ ] review"],["B.png",await readFile(new URL("icon-192.png",root))],["C.pdf","%PDF-1.5"]]);
 
-    const row = page.locator(".file-list .file-row").filter({hasText:"A"});
+    const row = page.locator(".file-list .file-row").filter({ has: page.getByText("A", { exact: true }) });
+
     await row.press("Space");
 
     const dialog = page.getByRole("dialog",{name:"Quick Look"});
@@ -2656,7 +2857,7 @@ test("spreadsheet paste and table structure controls change Markdown", async t =
 test("the editor layout preview follows all three sliders and resets", async (t) => {
     const { page } = await workspace(t);
     const preview = page.getByRole("document", { name: "Editor preview" });
-    const width = page.getByRole("slider", { name: /Content width/u });
+    const width = page.getByRole("slider", { name: /Line width/u });
 
     function layout() {
         return preview.evaluate((el) => {
@@ -2674,6 +2875,8 @@ test("the editor layout preview follows all three sliders and resets", async (t)
     await page.getByText("Editor layout", { exact: true }).click();
     const initial = await layout();
 
+    await page.getByText("80ch", { exact: true }).waitFor();
+
     await page.getByRole("slider", { name: /Font size/u }).press("End");
     await page.getByRole("slider", { name: /Line spacing/u }).press("End");
     await width.press("Home");
@@ -2690,6 +2893,52 @@ test("the editor layout preview follows all three sliders and resets", async (t)
     await exactButton(page, "Reset layout").click();
 
     assert.deepEqual(await layout(), initial);
+});
+
+test("saved pixel widths migrate to ch and the text column scales with the editor font", async (t) => {
+    const { page } = await workspace(t, undefined, {
+        viewport: { width: 1600, height: 900 }
+    });
+    const spacing = page.getByRole("slider", { name: /Line spacing/u });
+
+    async function textWidth() {
+        return page.getByLabel("Note body").evaluate(async (el) => {
+            await document.fonts.ready;
+
+            return el.getBoundingClientRect().width;
+        });
+    }
+
+    await createNote(page, "Line width");
+    await page.evaluate(() => {
+        localStorage.setItem(
+            "vaultlink-reading",
+            JSON.stringify({ size: 16, leading: 1.5, width: 830 })
+        );
+    });
+
+    await page.reload();
+    const initial = await textWidth();
+
+    await exactButton(page, "Workspace settings").click();
+    await page.getByText("Editor layout", { exact: true }).click();
+
+    await page.getByText("70ch", { exact: true }).waitFor();
+    assert.equal(await spacing.inputValue(), "1.5");
+
+    await page.getByRole("slider", { name: /Font size/u }).press("End");
+    await exactButton(page, "Close dialog").click();
+    await page.reload();
+    const enlarged = await textWidth();
+
+    assert.ok(Math.abs(enlarged - initial * 24 / 16) < 2);
+    assert.equal((await page.locator(".editor-foot").boundingBox()).width, enlarged);
+
+    await page.setViewportSize({ width: 320, height: 780 });
+
+    assert.ok(
+        await page.locator(".main-scroll").evaluate((el) => el.scrollWidth <= el.clientWidth)
+    );
 });
 
 test("inline image size and editor preferences persist, previews and sync activity open", async t => {

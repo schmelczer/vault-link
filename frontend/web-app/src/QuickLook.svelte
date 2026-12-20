@@ -12,7 +12,7 @@
     let { db, open, current }: {
         db: Vault;
         open: (id: string) => void;
-        current?: DocumentSession;
+        current: DocumentSession | undefined;
     } = $props();
 
     let dialog: HTMLDialogElement;
@@ -34,20 +34,27 @@
         if (index >= 0) { void tick().then(() => dialog.showModal()); }
     }
 
-    function note(parent:HTMLElement, snapshot:VaultSnapshot) {
+    function note(parent: HTMLElement, snapshot: VaultSnapshot) {
         let active = true;
-        let editor: {destroy:()=>void} | undefined;
+        let editor: { destroy: () => void } | undefined;
 
-        void import("./editor").then(({previewNote}) => {
+        void import("./editor").then(({ previewNote }) => {
             if (active) {
-                editor = previewNote(parent,snapshot.text ?? "",snapshot.entry,db,id => {
+                editor = previewNote(parent, snapshot.text ?? "", snapshot.entry, db, id => {
                     dialog.close();
                     open(id);
                 });
             }
-        }).catch(e => {if(active){error = message(e);}});
+        }).catch(e => {
+            if (active) {
+                error = message(e);
+            }
+        });
 
-        return {destroy:()=>{active=false; editor?.destroy();}};
+        return () => {
+            active = false;
+            editor?.destroy();
+        };
     }
 
     function step(delta: number) {
@@ -113,7 +120,8 @@
                 {#if error}<p role="alert">{error}</p>
                 {:else if !data}<p>Loading…</p>
                 {:else if data.text !== undefined && isMarkdown(data.entry.path)}
-                    <div class="note" aria-label="Note preview" role="document" use:note={data}></div>
+                    {@const snapshot = data}
+                    <div class="note" aria-label="Note preview" role="document" {@attach (parent) => note(parent, snapshot)}></div>
                 {:else if data.text !== undefined}
                     <pre>{data.text}</pre>
                 {:else if type.startsWith("image/")}

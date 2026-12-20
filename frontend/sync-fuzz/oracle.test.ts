@@ -28,7 +28,7 @@ test("converging on missing, duplicated, or misplaced bytes fails the independen
         ["d/a", ""],
         ["d/c", "B"],
         ["d/b", "A"]
-    ]) {
+    ] as const) {
         const actual = new Tree();
 
         for (const [p, v] of expected.files) {
@@ -93,7 +93,7 @@ const first: VaultDocument = {
 const renamed = { ...first, path: "b.md", version: 2 };
 const edited = { ...renamed, version: 3, contentVersion: 3, contentSize: 2 };
 
-const mutations: AcceptedWrite[] = [
+const mutations = [
     {
         documentId: "d",
         request: {
@@ -141,7 +141,7 @@ const mutations: AcceptedWrite[] = [
             stateTag: "four"
         }
     }
-];
+] satisfies [AcceptedWrite, AcceptedWrite, AcceptedWrite, AcceptedWrite];
 
 function receipts(writes: AcceptedWrite[]) {
     return { acks: new Map(writes.map((w) => [w.request.requestId, w])) };

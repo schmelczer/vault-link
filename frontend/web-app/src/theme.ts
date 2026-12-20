@@ -38,7 +38,9 @@ export function setTheme(value: string): void {
 apply();
 system.addEventListener("change", apply);
 
-export const defaults = { size: 16, leading: 1.7, width: 930 };
+export const minWidth = 40;
+export const maxWidth = 140;
+export const defaults = { size: 16, leading: 1.7, width: 80 };
 
 const preference = "vaultlink-reading";
 
@@ -49,7 +51,7 @@ export function applyReading(value: typeof defaults): void {
     const { style } = document.documentElement;
     style.setProperty("--editor-size", reading.size + "px");
     style.setProperty("--editor-leading", String(reading.leading));
-    style.setProperty("--editor-width", reading.width + "px");
+    style.setProperty("--editor-width", reading.width + "ch");
 
     try {
         localStorage.setItem(preference, JSON.stringify(reading));
@@ -75,15 +77,17 @@ try {
         typeof saved.leading === "number" &&
         saved.leading >= 1.2 &&
         saved.leading <= 2.2 &&
-        typeof saved.width === "number" &&
-        saved.width >= 560 &&
-        saved.width <= 1500
+        typeof saved.width === "number"
     ) {
-        applyReading({
-            size: saved.size,
-            leading: saved.leading,
-            width: saved.width
-        });
+        // Keep the same number of slider steps from the old 930px default.
+        const width =
+            saved.width >= 560 && saved.width <= 1500
+                ? defaults.width + Math.round((saved.width - 930) / 10)
+                : saved.width;
+
+        if (Number.isInteger(width) && width >= minWidth && width <= maxWidth) {
+            applyReading({ size: saved.size, leading: saved.leading, width });
+        }
     }
 } catch {
     /* Ignore malformed or unavailable browser preferences. */

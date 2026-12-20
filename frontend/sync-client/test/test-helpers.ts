@@ -394,7 +394,7 @@ export async function createClientFixture(
 
     class SilentWebSocket {
         public static OPEN = 1;
-        public readyState = 1;
+        public readyState: WebSocket["readyState"] = 1;
         public onopen: ((e: Event) => void) | null = null;
         public onclose: ((e: CloseEvent) => void) | null = null;
         public onmessage: ((e: MessageEvent<string>) => void) | null = null;

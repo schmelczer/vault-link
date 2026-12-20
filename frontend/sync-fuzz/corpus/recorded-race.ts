@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { interleavings, overlapPuts } from "../races.ts";
 import type { ClientAction, Scenario, Step, SchedulePoint } from "../types.ts";
 
@@ -34,12 +35,15 @@ export function raceSteps(
     const left = tag + "-left",
         right = tag + "-right";
     const points = order ?? lanes(a, b).flat();
+    const [first, second] = points;
+    assert(first && second, "a race requires two writers");
+
     const gate = (name: string) => (name === a ? left : right);
     const window: Step[] =
-        order && points[1][1].startsWith("deliver ")
+        order && second[1].startsWith("deliver ")
             ? overlapPuts(
-                  gate(points[0][0]),
-                  gate(points[1][0]),
+                  gate(first[0]),
+                  gate(second[0]),
                   tag + "-commit",
                   points.slice(2)
               )
@@ -196,6 +200,8 @@ export function* threePreparedWriterOrders(): Generator<Scenario> {
     const permutations = [...interleavings(writers.map((actor) => [actor]))];
 
     for (const [first, ...rest] of permutations) {
+        assert(first);
+
         for (const replies of permutations) {
             const window: Step[] = [
                 ["arm", "server", "commit", "before wal sync", "hold"],

@@ -17,7 +17,7 @@
     import Pencil from "@lucide/svelte/icons/pencil";
     import X from "@lucide/svelte/icons/x";
     import { requestPersistence } from "./imports";
-    import { basename, decodeNote, downloadFile, inFolder, titleOf } from "./files";
+    import { basename, downloadFile, inFolder, titleOf } from "./files";
     import { message, Submission } from "./forms.svelte";
     import { type Entry, type Vault } from "./storage";
     import { columnsFor, fieldValue, folderView, operators, query, readBase, serializeBase,
@@ -31,7 +31,7 @@
         db: Vault;
         files: Entry[];
         folder: string;
-        base?: Entry;
+        base: Entry | undefined;
         showFiles: () => void;
         open: (id:string) => void;
         peek: (id:string) => void;
@@ -82,9 +82,9 @@
     let filterKeys = $derived(["",...catalogue.map(column => column.name)]);
     let modified = $derived(!!base && canUpdate && serializeBase(view,folder) !== source);
 
-    function choose(index:number, available:TableView[]) {
+    function choose(index: number, selected: TableView) {
         active = index;
-        view = structuredClone(available[index]);
+        view = structuredClone(selected);
         panel = undefined;
         search = "";
         limit = 100;
@@ -105,14 +105,8 @@
         loadError = "";
         views = [];
 
-        void db.snapshot(file.id).then(async snapshot => {
-            if (request.signal.aborted || !snapshot || snapshot.entry.revision !== version) {
-                return;
-            }
-
-            const text = decodeNote(new Uint8Array(await snapshot.blob.arrayBuffer()));
-
-            if (request.signal.aborted) {
+        void db.readText(file.id, file.revision).then(text => {
+            if (request.signal.aborted || db.entry(file.id)?.revision !== version) {
                 return;
             }
 
@@ -121,14 +115,16 @@
             }
 
             source = text;
-            views = readBase(text,parent);
+            const available = readBase(text, parent);
+            views = available;
             loadedRevision = version;
             loadedFolder = parent;
 
             // Imported Bases may have comments, other views or plugin settings.
             // Only replace files that round-trip byte for byte.
-            canUpdate = views.length === 1 && serializeBase(views[0],parent) === text;
-            choose(0,views);
+            const [first] = available;
+            canUpdate = available.length === 1 && serializeBase(first, parent) === text;
+            choose(0, first);
         }).catch(error => {
             if (!request.signal.aborted) {
                 loadError = message(error);
@@ -191,7 +187,13 @@
     function move(key:string,delta:number) {
         const order = visible.map(c=>c.name);
         const i = order.indexOf(key);
-        [order[i],order[i+delta]] = [order[i+delta],order[i]];
+        const other = order[i + delta];
+        if (i < 0 || other === undefined) {
+            return;
+        }
+
+        order[i] = other;
+        order[i + delta] = key;
         view.order = order;
     }
 
@@ -316,7 +318,7 @@
         {#if views.length > 1}
             <div class="tabs">
                 {#each views as v,i}
-                    <button aria-pressed={active===i} onclick={() => choose(i,views)}>{v.name}</button>
+                    <button aria-pressed={active===i} onclick={() => choose(i, v)}>{v.name}</button>
                 {/each}
             </div>
         {/if}

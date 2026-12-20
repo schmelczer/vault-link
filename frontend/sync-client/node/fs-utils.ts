@@ -37,9 +37,7 @@ export function sameFile(
     a: BigIntStats | undefined,
     b: BigIntStats | undefined
 ): boolean {
-    return (
-        a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino
-    );
+    return a !== undefined && a.dev === b?.dev && a.ino === b.ino;
 }
 
 export function sameVersion(

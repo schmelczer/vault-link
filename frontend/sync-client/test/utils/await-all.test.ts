@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert";
+import { setImmediate } from "node:timers/promises";
 import { awaitAll } from "../../src/utils/await-all";
 
 void test("awaitAll resolves promises of the same type", async () => {
@@ -67,7 +68,7 @@ void test("awaitAll drains unfinished work before reporting a rejection", async 
         });
 
     try {
-        await new Promise((resolve) => setImmediate(resolve));
+        await setImmediate();
         assert.equal(finished, false);
     } finally {
         pending.resolve(undefined);

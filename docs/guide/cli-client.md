@@ -2,9 +2,9 @@
 
 Run the CLI on a machine where you want a local copy of the vault. It watches the folder while you work in any editor. Use a separate folder if the Obsidian plugin is already syncing on this machine.
 
-## Install the Linux ARM64 release
+## Install the Linux ARM64 package
 
-On 64-bit Raspberry Pi OS, download `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from the VaultLink release. If this host will run both services, also download `sync-server-linux-aarch64` into the same directory. Verify the downloaded files before extracting the client into its service directory.
+If you built the ARM64 package with `scripts/release/build.sh`, copy `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from `release/` to your Raspberry Pi running 64-bit Raspberry Pi OS. If the Pi will also run the server, copy `sync-server-linux-aarch64` into the same directory. Verify the files before extracting the client.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -16,9 +16,11 @@ cd local-client-cli
 
 The archive includes a Linux ARM64 Node runtime and the CLI with its built-in HTTP health probe. Use `./node` for both commands. For other platforms, build the client from source.
 
+If the runtime reports a missing `libatomic.so.1` on Raspberry Pi OS, install it with `sudo apt install libatomic1`.
+
 ## Build the client
 
-Install Node.js 25 and [get the source](./server-setup#start-with-docker). Run these commands from the repository root.
+Install Node.js 26 and [get the source](./server-setup#start-with-docker). Run these commands from the repository root.
 
 ```sh
 cd frontend

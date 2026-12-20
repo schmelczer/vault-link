@@ -7,7 +7,7 @@ export function createClientId(): string {
             : __CURRENT_VERSION__;
     const platform =
         typeof navigator !== "undefined"
-            ? navigator.platform // eslint-disable-line @typescript-eslint/no-deprecated
+            ? navigator.platform
             : typeof process !== "undefined"
               ? process.platform
               : "unknown";

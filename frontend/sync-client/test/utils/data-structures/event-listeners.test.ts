@@ -1,13 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
+import { setImmediate, setTimeout } from "node:timers/promises";
 import { EventListeners } from "../../../src/utils/data-structures/event-listeners";
 
 describe("EventListeners", () => {
     it("isolates throwing and rejecting observers and still notifies later listeners", async () => {
         const failures: unknown[] = [];
-        const listeners = new EventListeners<[]>((error) =>
-            failures.push(error)
-        );
+        const listeners = new EventListeners<[]>((error) => {
+            failures.push(error);
+        });
         const syncError = new Error("sync observer");
         const asyncError = new Error("async observer");
         let called = 0;
@@ -28,7 +29,7 @@ describe("EventListeners", () => {
             listeners.trigger();
         });
 
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await setImmediate();
 
         assert.equal(called, 1);
         assert.deepEqual(failures, [syncError, asyncError]);
@@ -149,7 +150,7 @@ describe("EventListeners", () => {
         const results: string[] = [];
 
         listeners.add(async (value) => {
-            await new Promise((resolve) => setTimeout(resolve, 10));
+            await setTimeout(10);
             results.push(`async1-${value}`);
         });
 
@@ -158,7 +159,7 @@ describe("EventListeners", () => {
         });
 
         listeners.add(async (value) => {
-            await new Promise((resolve) => setTimeout(resolve, 5));
+            await setTimeout(5);
             results.push(`async2-${value}`);
         });
 

@@ -8,7 +8,10 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import type { DataAdapter, Editor, EditorSelection } from "obsidian";
 import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
-import { ObsidianFileSystemOperations } from "./obsidian-file-system";
+import {
+    ObsidianFileSystemOperations,
+    type OpenNote
+} from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -33,7 +36,7 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         { anchor: { line: 0, ch: 2 }, head: { line: 1, ch: 3 } }
     ];
 
-    const editor = {
+    const editor: OpenNote["editor"] = {
         getValue: () => value,
         listSelections: () => selections,
         setValue: (next: string) => {
@@ -42,7 +45,7 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         setSelections: (next: EditorSelection[]) => {
             selections = next;
         }
-    } as Editor;
+    };
 
     let openPath = "note.md";
 
@@ -229,7 +232,7 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
     let loadedText = "a\r\nb";
     const end = { line: 1, ch: 1 };
 
-    const note = {
+    const note: OpenNote = {
         get loadedText(): string {
             return loadedText;
         },
@@ -243,7 +246,7 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
             setSelections: (positions: EditorSelection[]) => {
                 assert.deepEqual(positions, [{ anchor: end, head: end }]);
             }
-        } as unknown as Editor,
+        },
         save: async (): Promise<void> => {
             loadedText = value;
             await disk.write("note.md", { content: bytes(value) });

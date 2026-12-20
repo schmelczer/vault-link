@@ -1,9 +1,4 @@
-import type {
-    Editor,
-    MarkdownFileInfo,
-    TAbstractFile,
-    WorkspaceLeaf
-} from "obsidian";
+import type { Editor, MarkdownFileInfo, TAbstractFile } from "obsidian";
 import {
     Notice,
     Plugin,
@@ -56,7 +51,7 @@ export default class VaultLinkPlugin extends Plugin {
     private syncClient: SyncClient | undefined;
     private settingsTab: SyncSettingsTab | undefined;
 
-    public async onload(): Promise<void> {
+    public override async onload(): Promise<void> {
         const lifetime = new AbortController();
 
         this.register(() => {
@@ -72,7 +67,7 @@ export default class VaultLinkPlugin extends Plugin {
         );
     }
 
-    public onUserEnable(): void {
+    public override onUserEnable(): void {
         new Notice(
             "VaultLink has been enabled, check out the docs for tips on getting started!"
         );
@@ -108,14 +103,11 @@ export default class VaultLinkPlugin extends Plugin {
     public async activateView(type: string): Promise<void> {
         const { workspace } = this.app;
 
-        let leaf: WorkspaceLeaf | null = null;
-        const leaves = workspace.getLeavesOfType(type);
+        const [existing] = workspace.getLeavesOfType(type);
+        const leaf = existing ?? workspace.getRightLeaf(false);
 
-        if (leaves.length > 0) {
-            [leaf] = leaves;
-        } else {
-            leaf = workspace.getRightLeaf(false);
-            await leaf?.setViewState({ type: type, active: true });
+        if (!existing) {
+            await leaf?.setViewState({ type, active: true });
         }
 
         if (leaf) {

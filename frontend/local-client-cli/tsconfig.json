@@ -1,18 +1,9 @@
 {
+    "extends": "../tsconfig.base.json",
     "compilerOptions": {
         "target": "ESNext",
-        "module": "ESNext",
-        "lib": [
-            "DOM", // to get `fetch` & `WebSocket`
-            "ES2024"
-        ],
+        "rootDir": "..",
         "outDir": "./dist",
-        "strict": true,
-        "esModuleInterop": true,
-        "skipLibCheck": true,
-        "forceConsistentCasingInFileNames": true,
-        "moduleResolution": "node",
-        "resolveJsonModule": true,
         "sourceMap": true
     },
     "exclude": ["dist"]

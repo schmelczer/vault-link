@@ -16,9 +16,9 @@ const { reconcile } = requireClient(
 ) as typeof import("reconcile-text");
 
 interface Change {
-    owner?: string;
+    owner: string | undefined;
     path: string;
-    value?: Buffer;
+    value: Buffer | undefined;
     size: number;
     mergeBase?: Buffer;
     confirmed: boolean;
@@ -145,8 +145,8 @@ export class Expectations {
         path: string,
         value: Buffer | undefined,
         options: {
-            local?: Buffer;
-            seen?: Buffer;
+            local?: Buffer | undefined;
+            seen?: Buffer | undefined;
             overwrite?: boolean;
         } = {}
     ) {
@@ -375,7 +375,9 @@ function allowRecoveryFiles(
         const index = needed.findIndex((v) => v.equals(value));
 
         if (index >= 0) {
-            tree.write(candidate, needed.splice(index, 1)[0]);
+            const [match] = needed.splice(index, 1);
+            assert(match);
+            tree.write(candidate, match);
 
             if (candidate !== path) {
                 siblings.add(candidate);

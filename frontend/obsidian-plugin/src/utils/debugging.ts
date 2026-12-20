@@ -2,7 +2,9 @@ import type { LogLine, SyncClient, Logger } from "sync-client";
 import { LogLevel } from "sync-client";
 
 const sleep = async (ms: number): Promise<void> =>
-    new Promise((resolve) => setTimeout(resolve, ms));
+    new Promise((resolve) => {
+        setTimeout(resolve, ms);
+    });
 
 export function logToConsole(client: SyncClient): void {
     client.logger.onLogEmitted.add((logLine: LogLine) => {
@@ -57,19 +59,20 @@ export function slowWebSocketFactory(
         }
     };
 
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
     return class FlakyWebSocket extends WebSocket {
         private receiving: Promise<unknown> = Promise.resolve();
         private sending: Promise<unknown> = Promise.resolve();
 
-        public set onopen(callback: ((event: Event) => void) | null) {
+        public override set onopen(callback: ((event: Event) => void) | null) {
             super.onopen = async (event: Event): Promise<void> => {
                 await delay();
                 callback?.(event);
             };
         }
 
-        public set onmessage(callback: ((event: MessageEvent) => void) | null) {
+        public override set onmessage(
+            callback: ((event: MessageEvent) => void) | null
+        ) {
             super.onmessage = (event: MessageEvent): void => {
                 this.receiving = this.receiving
                     .then(async () => {
@@ -80,23 +83,23 @@ export function slowWebSocketFactory(
             };
         }
 
-        public set onclose(callback: ((event: CloseEvent) => void) | null) {
+        public override set onclose(
+            callback: ((event: CloseEvent) => void) | null
+        ) {
             super.onclose = async (event: CloseEvent): Promise<void> => {
                 await delay();
                 callback?.(event);
             };
         }
 
-        public set onerror(callback: ((event: Event) => void) | null) {
+        public override set onerror(callback: ((event: Event) => void) | null) {
             super.onerror = async (event: Event): Promise<void> => {
                 await delay();
                 callback?.(event);
             };
         }
 
-        public send(
-            data: string | ArrayBufferLike | Blob | ArrayBufferView
-        ): void {
+        public override send(data: Parameters<WebSocket["send"]>[0]): void {
             this.sending = this.sending
                 .then(async () => {
                     await delay();
@@ -106,5 +109,5 @@ export function slowWebSocketFactory(
                     logger.error(`Error sending WebSocket message: ${error}`);
                 });
         }
-    } as unknown as typeof WebSocket;
+    };
 }

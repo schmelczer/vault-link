@@ -2,7 +2,7 @@ import "./settings-tab.scss";
 
 import type { App } from "obsidian";
 import { Notice, PluginSettingTab, Setting } from "obsidian";
-import type VaultLinkPlugin from "src/vault-link-plugin";
+import type VaultLinkPlugin from "../../vault-link-plugin";
 import type { SyncClient, SyncSettings } from "sync-client";
 import { HistoryView } from "../history/history-view";
 import { LogsView } from "../logs/logs-view";
@@ -93,7 +93,7 @@ export class SyncSettingsTab extends PluginSettingTab {
         this.renderMiscSettings(containerEl);
     }
 
-    public hide(): void {
+    public override hide(): void {
         super.hide();
         this.setStatusDescriptionSubscription();
     }
@@ -154,11 +154,12 @@ export class SyncSettingsTab extends PluginSettingTab {
                     {
                         text: "Show history"
                     },
-                    (button) =>
-                        (button.onclick = async (): Promise<void> => {
+                    (button) => {
+                        button.onclick = async (): Promise<void> => {
                             this.plugin.closeSettings();
                             await this.plugin.activateView(HistoryView.TYPE);
-                        })
+                        };
+                    }
                 );
 
                 buttonContainer.createEl(
@@ -166,11 +167,12 @@ export class SyncSettingsTab extends PluginSettingTab {
                     {
                         text: "Show logs"
                     },
-                    (button) =>
-                        (button.onclick = async (): Promise<void> => {
+                    (button) => {
+                        button.onclick = async (): Promise<void> => {
                             this.plugin.closeSettings();
                             await this.plugin.activateView(LogsView.TYPE);
-                        })
+                        };
+                    }
                 );
             }
         );

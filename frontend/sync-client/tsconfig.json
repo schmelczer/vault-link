@@ -1,26 +1,6 @@
 {
+    "extends": "../tsconfig.base.json",
     "compilerOptions": {
-        "module": "ESNext",
-        "target": "ES2024",
-        "strict": true,
-        "exactOptionalPropertyTypes": true,
-        "noImplicitOverride": true,
-        "noImplicitReturns": true,
-        "noUnusedLocals": true,
-        "noUnusedParameters": true,
-        "noFallthroughCasesInSwitch": true,
-        // reconcile-text 0.13.2 exposes private WASM declarations with invalid self-imports.
-        "skipLibCheck": true,
-        "noUncheckedIndexedAccess": true,
-        "verbatimModuleSyntax": true,
-        "isolatedModules": true,
-        "noUncheckedSideEffectImports": true,
-        "resolveJsonModule": true,
-        "moduleResolution": "bundler",
-        "lib": [
-            "DOM", // to get `fetch` & `WebSocket`
-            "ES2024"
-        ],
         "noEmit": true
     },
     "include": [

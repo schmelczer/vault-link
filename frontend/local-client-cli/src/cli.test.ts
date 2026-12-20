@@ -53,11 +53,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
     const health = portOf(healthReservation);
 
-    await new Promise<void>((resolve) =>
-        healthReservation.close(() => {
-            resolve();
-        })
-    );
+    await healthReservation[Symbol.asyncDispose]();
 
     let online = false;
     let configs = 0;
@@ -211,8 +207,12 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     const exited = once(child, "exit");
     let output = "";
 
-    child.stdout.on("data", (chunk) => (output += chunk));
-    child.stderr.on("data", (chunk) => (output += chunk));
+    child.stdout.on("data", (chunk) => {
+        output += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+        output += chunk;
+    });
     t.after(async () => {
         if (child.exitCode === null && child.signalCode === null) {
             child.kill("SIGKILL");
@@ -227,11 +227,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         sockets.close();
         server.closeAllConnections();
 
-        await new Promise<void>((resolve) =>
-            server.close(() => {
-                resolve();
-            })
-        );
+        await server[Symbol.asyncDispose]();
 
         await fs.rm(base, { recursive: true, force: true });
     });
@@ -309,7 +305,9 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
     const restarted = start();
     const ended = once(restarted, "exit");
-    restarted.stderr.on("data", (chunk) => (output += chunk));
+    restarted.stderr.on("data", (chunk) => {
+        output += chunk;
+    });
 
     try {
         await until(async () => {

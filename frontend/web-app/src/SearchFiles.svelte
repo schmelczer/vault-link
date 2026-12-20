@@ -18,7 +18,7 @@
         vault: Vault;
         recent: Entry[];
         folders: string[];
-        openFolder?: (path: string) => void;
+        openFolder: ((path: string) => void) | undefined;
         row: Snippet<[Entry, string, (id: string) => void]>;
         open: (id: string) => void;
         placeholder?: string;
@@ -173,7 +173,7 @@
                 return;
             }
             const first = names[0] ?? snippets[0]?.file;
-            if (directories.length) {
+            if (directories[0] !== undefined) {
                 openFolder?.(directories[0]);
             } else if (first) {
                 open(first.id);

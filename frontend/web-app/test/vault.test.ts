@@ -57,6 +57,25 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
     assert.equal(await reopened.snapshot(file.id), undefined);
 });
 
+test("closing a writer drains queued edits and rejects late writes", async () => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    const note = await vault.create("Note.md", encoder.encode("original"));
+
+    const saved = vault.edit(note.id, note.revision, "committed");
+    await vault.close();
+    const entry = await saved;
+    const next = await Vault.open(name);
+
+    assert.equal((await next.snapshot(note.id))?.text, "committed");
+    await assert.rejects(
+        vault.edit(note.id, entry.revision, "late"),
+        /another tab/u
+    );
+    await assert.rejects(vault.persistence.save({}));
+    assert.equal((await next.snapshot(note.id))?.text, "committed");
+});
+
 test("a stale editor preserves the remote update and reports a recoverable conflict", async () => {
     const vault = await Vault.open(crypto.randomUUID());
     const file = await vault.create("Memo.md", encoder.encode("base"));
@@ -591,8 +610,8 @@ test("moving a folder preserves mixed files, local identities, empty subfolders 
     await vault.moveFolder("Trip", "Archive/Trip");
 
     assert.deepEqual(
-        changed.mock.calls[0].arguments[0]
-            .map((c: { path: string }) => c.path)
+        present(changed.mock.calls[0])
+            .arguments[0].map((c: { path: string }) => c.path)
             .sort(),
         ["Archive/Trip/Log.md", "Archive/Trip/Media/pic.png", "Home.md"]
     );
@@ -954,7 +973,7 @@ test("batch moves are atomic and undo restores exact links without losing later 
         changed.text + " more text"
     );
 
-    await actions[0]();
+    await present(actions[0])();
 
     assert.equal((await db.snapshot(link.id))?.text, "[A](A.md) [[B]]");
     assert.match((await db.snapshot(later.id))?.text ?? "", /more text$/u);
@@ -963,7 +982,7 @@ test("batch moves are atomic and undo restores exact links without losing later 
     await db.moveSelection([a, b], "Shelf");
     await db.edit(b.id, b.revision, "revised");
 
-    await assert.rejects(actions[1](), /changed/u);
+    await assert.rejects(present(actions[1])(), /changed/u);
     assert.equal(db.entry(a.id)?.path, "Shelf/A.md");
     assert.equal((await db.snapshot(b.id))?.text, "revised");
 });
@@ -981,20 +1000,20 @@ test("undo restores deleted folder trees, bytes and stars and rejects occupied p
     const file = await db.create("A/Doc.md", new Blob(["Original"]));
     await db.star(file.path);
     await db.deleteFolder("A");
-    await actions[2]();
+    await present(actions[2])();
 
     assert.ok(db.folders.includes("A/Empty"));
     assert.equal(db.entry(file.id)?.starred, true);
     assert.equal((await db.snapshot(file.id))?.text, "Original");
 
     await db.moveFolder("A", "B");
-    await actions[3]();
+    await present(actions[3])();
 
     assert.equal(db.entry(file.id)?.path, "A/Doc.md");
 
     await db.deleteSelection([file]);
     const replacement = await db.create(file.path, new Blob(["Replacement"]));
 
-    await assert.rejects(actions[4](), /conflict/u);
+    await assert.rejects(present(actions[4])(), /conflict/u);
     assert.equal((await db.snapshot(replacement.id))?.text, "Replacement");
 });

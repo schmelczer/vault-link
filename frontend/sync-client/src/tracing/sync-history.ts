@@ -80,7 +80,6 @@ export class SyncHistory {
             );
 
             if (existingIndex !== -1) {
-                // eslint-disable-next-line no-restricted-syntax -- Replacing an existing recent update entry in place.
                 this._entries.splice(existingIndex, 1);
             }
         }

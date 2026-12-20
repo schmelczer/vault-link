@@ -25,7 +25,13 @@ export function cells(row: SyntaxNode, columns: number): Cell[] {
         const { from } = child;
         const to = content?.to ?? from;
 
-        parts.push({ content, from, to, prefix: "", suffix: "" });
+        parts.push({
+            ...(content && { content }),
+            from,
+            to,
+            prefix: "",
+            suffix: ""
+        });
 
         if (content) {
             child = content.nextSibling;
@@ -52,15 +58,15 @@ export function cells(row: SyntaxNode, columns: number): Cell[] {
 
 function editableContent(cell: Cell): Cell {
     const single = cell.content?.firstChild;
-    if (!single || single.from !== cell.from || single.to !== cell.to) {
+    if (single?.from !== cell.from || single.to !== cell.to) {
         return cell;
     }
 
     // Keep a wrapping emphasis, code span or link while editing its visible label.
     if (single.name === "Link") {
-        const marks = single.getChildren("LinkMark");
-        if (marks.length >= 2) {
-            return { ...cell, from: marks[0].to, to: marks[1].from };
+        const [open, close] = single.getChildren("LinkMark");
+        if (open && close) {
+            return { ...cell, from: open.to, to: close.from };
         }
     }
 

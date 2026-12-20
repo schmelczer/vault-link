@@ -31,7 +31,7 @@ export interface Filter {
 
 export interface TableView {
     name: string;
-    folder?: string;
+    folder: string | undefined;
     recursive: boolean;
     extensions: string[];
     order?: string[];
@@ -314,24 +314,25 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
     }
 
     const condition = value.trim();
-    const folder = /^file\.inFolder\((.+)\)$/u.exec(condition);
+    const folder = /^file\.inFolder\((.+)\)$/u.exec(condition)?.[1];
     const equal = /^file\.(folder|ext)\s*==\s*(.+)$/u.exec(condition);
+    const operand = folder ?? equal?.[2];
 
-    if (folder || equal) {
+    if (operand !== undefined) {
         if (equal?.[1] === "ext") {
-            view.extensions = [literal(equal[2])];
-        } else {
-            if (view.folder !== undefined) {
-                throw new Error("Multiple folder constraints are unsupported.");
-            }
-
-            view.folder = folder
-                ? literal(folder[1])
-                : equal?.[2] === "this.file.folder"
-                  ? parent
-                  : literal(equal?.[2] ?? "");
-            view.recursive = !!folder;
+            view.extensions = [literal(operand)];
+            return;
         }
+
+        if (view.folder !== undefined) {
+            throw new Error("Multiple folder constraints are unsupported.");
+        }
+
+        view.recursive = folder !== undefined;
+        view.folder =
+            !view.recursive && operand === "this.file.folder"
+                ? parent
+                : literal(operand);
 
         return;
     }
@@ -341,7 +342,7 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
             condition
         );
 
-    if (!match) {
+    if (match?.[1] === undefined) {
         throw new Error("Unsupported filter: " + condition);
     }
 
@@ -355,7 +356,7 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
               ? "contains"
               : match[2];
 
-    if (!isOperator(op)) {
+    if (op === undefined || !isOperator(op)) {
         throw new Error("Unsupported comparison.");
     }
 
@@ -365,7 +366,7 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
         value:
             op === "empty"
                 ? ""
-                : literal(op === "contains" ? match[5] : match[3])
+                : literal((op === "contains" ? match[5] : match[3]) ?? "")
     });
 }
 
@@ -388,7 +389,10 @@ function readColumn(item: unknown): Column {
 }
 
 // Parse a small, declarative Bases subset. Never execute expressions from a vault.
-export function readBase(text: string, parent: string): TableView[] {
+export function readBase(
+    text: string,
+    parent: string
+): [TableView, ...TableView[]] {
     const data: unknown = parse(text, { maxAliasCount: 0, logLevel: "error" });
     if (!object(data) || !Array.isArray(data.views)) {
         throw new Error("Expected a .base file with table views.");
@@ -447,9 +451,10 @@ export function readBase(text: string, parent: string): TableView[] {
         views.push(view);
     }
 
-    if (!views.length) {
+    const [first, ...rest] = views;
+    if (!first) {
         throw new Error("No supported table views in this file.");
     }
 
-    return views;
+    return [first, ...rest];
 }

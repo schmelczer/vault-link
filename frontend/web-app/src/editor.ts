@@ -131,7 +131,7 @@ class SectionToggle extends WidgetType {
         super();
     }
 
-    public eq(other: SectionToggle): boolean {
+    public override eq(other: SectionToggle): boolean {
         return this.collapsed === other.collapsed;
     }
 
@@ -169,7 +169,7 @@ class Checkbox extends WidgetType {
         super();
     }
 
-    public eq(other: Checkbox): boolean {
+    public override eq(other: Checkbox): boolean {
         return this.checked === other.checked;
     }
 
@@ -347,6 +347,8 @@ function decorate(view: EditorView): DecorationSet {
                         }).range(node.from, node.to)
                     );
                 }
+
+                return true;
             }
         });
     }

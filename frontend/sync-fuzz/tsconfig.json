@@ -1,15 +1,8 @@
 {
+    "extends": "../tsconfig.base.json",
     "compilerOptions": {
-        "target": "ES2024",
-        "module": "ESNext",
-        "moduleResolution": "Bundler",
-        "strict": true,
         "noEmit": true,
         "allowImportingTsExtensions": true,
-        "verbatimModuleSyntax": true,
-        "skipLibCheck": true,
-        "types": ["node"],
-        "typeRoots": ["../node_modules/@types"],
         "paths": {
             "sync-client": ["../sync-client"],
             "reconcile-text": [

@@ -75,6 +75,8 @@ export function noteLinks(
                 const { blob } = snapshot;
                 return blob.slice(0, blob.size, mimeFor(snapshot.entry.path));
             }
+
+            return undefined;
         }
     });
 }
@@ -102,7 +104,7 @@ class WikiLink extends WidgetType {
         super();
     }
 
-    public eq(other: WikiLink): boolean {
+    public override eq(other: WikiLink): boolean {
         return this.raw === other.raw && this.links === other.links;
     }
 
@@ -164,7 +166,7 @@ function tableLink(raw: string, links: Links): HTMLElement {
         return external;
     }
 
-    const id = links.resolve(href.split(/[?#]/u, 1)[0], false);
+    const id = links.resolve(href.replace(/[?#].*$/su, ""), false);
 
     return id !== undefined
         ? internalLink(links, id)
@@ -181,15 +183,15 @@ function inline(
     let { from, to } = node;
 
     if (node.name === "Link" || node.name === "Image") {
-        const marks = node.getChildren("LinkMark");
+        const [open, close] = node.getChildren("LinkMark");
         const url = node.getChild("URL");
 
-        if (url && marks.length >= 2) {
+        if (url && open && close) {
             const anchor = tableLink(doc.sliceString(url.from, url.to), links);
             parent.append(anchor);
             parent = anchor;
-            from = marks[0].to;
-            to = marks[1].from;
+            from = open.to;
+            to = close.from;
         }
     }
 
@@ -263,7 +265,7 @@ class WebLink extends WidgetType {
         super();
     }
 
-    public eq(other: WebLink): boolean {
+    public override eq(other: WebLink): boolean {
         return this.href === other.href && this.label === other.label;
     }
 
@@ -285,7 +287,7 @@ class WebLink extends WidgetType {
 }
 
 class Rule extends WidgetType {
-    public eq(): boolean {
+    public override eq(): boolean {
         return true;
     }
 
@@ -312,7 +314,7 @@ class InlineImage extends WidgetType {
         super();
     }
 
-    public eq(other: InlineImage): boolean {
+    public override eq(other: InlineImage): boolean {
         return (
             this.href === other.href &&
             this.raw === other.raw &&
@@ -482,7 +484,7 @@ class InlineImage extends WidgetType {
         return wrap;
     }
 
-    public destroy(dom: HTMLElement): void {
+    public override destroy(dom: HTMLElement): void {
         if (dom.dataset.src !== undefined) {
             URL.revokeObjectURL(dom.dataset.src);
         }
@@ -517,15 +519,14 @@ function linkWidget(
     }
 
     const href = doc.sliceString(url.from, url.to).replace(/^<|>$/gu, "");
-    const marks = node.getChildren("LinkMark");
-    const label =
-        marks.length >= 2 ? doc.sliceString(marks[0].to, marks[1].from) : href;
+    const [open, close] = node.getChildren("LinkMark");
+    const label = open && close ? doc.sliceString(open.to, close.from) : href;
 
     if (node.name === "Image") {
         const remote = /^https:\/\//iu.test(href);
         const id = remote
             ? undefined
-            : links.resolve(href.split(/[?#]/u, 1)[0], false);
+            : links.resolve(href.replace(/[?#].*$/su, ""), false);
 
         return remote || id !== undefined
             ? new InlineImage(href, label, raw, id, links)
@@ -547,7 +548,7 @@ class Table extends WidgetType {
         super();
     }
 
-    public eq(other: Table): boolean {
+    public override eq(other: Table): boolean {
         return (
             this.links === other.links &&
             this.index === other.index &&
@@ -571,7 +572,7 @@ class Table extends WidgetType {
         return container;
     }
 
-    public updateDOM(
+    public override updateDOM(
         container: HTMLElement,
         view: EditorView,
         previous: this
@@ -619,7 +620,10 @@ class Table extends WidgetType {
 
             const tr =
                 table.rows.item(index++) ??
-                (header ? table.createTHead() : table.tBodies[0]).insertRow();
+                (header
+                    ? table.createTHead()
+                    : (table.tBodies[0] ?? table.createTBody())
+                ).insertRow();
             const parts = cells(row, alignment.length);
 
             for (const [column, part] of parts.entries()) {
@@ -630,7 +634,7 @@ class Table extends WidgetType {
                     tr.append(cell);
                 }
 
-                cell.style.textAlign = alignment[column];
+                cell.style.textAlign = alignment[column] ?? "left";
                 const label = cell.querySelector("span");
 
                 if (label) {
@@ -736,6 +740,8 @@ function previews(state: EditorState, links: Links): DecorationSet {
 
                 return false;
             }
+
+            return true;
         }
     });
 
@@ -743,7 +749,7 @@ function previews(state: EditorState, links: Links): DecorationSet {
 }
 
 interface PreviewState {
-    links?: Links;
+    links: Links | undefined;
     focused: boolean;
     all: DecorationSet;
     visible: DecorationSet;
@@ -751,6 +757,7 @@ interface PreviewState {
 
 const field = StateField.define<PreviewState>({
     create: () => ({
+        links: undefined,
         focused: false,
         all: Decoration.none,
         visible: Decoration.none

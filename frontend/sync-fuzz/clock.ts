@@ -12,7 +12,7 @@ export class LogicalClock implements SyncClock {
         { due: number; repeat: number; run: () => void }
     >();
     private ticking = false;
-    private readonly gate?: TimerGate;
+    private readonly gate: TimerGate | undefined;
 
     constructor(gate?: TimerGate) {
         this.gate = gate;

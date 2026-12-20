@@ -32,7 +32,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
 
     // Each split receives its own CodeMirror transactions for the same file.
     private positions = new Map<RemoteCursor, CursorSpan>();
-    private path?: string;
+    private path: string | undefined;
 
     public static setCursors(
         clients: MaybeOutdatedClientCursors[],

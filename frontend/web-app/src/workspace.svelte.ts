@@ -1,4 +1,3 @@
-import type DocumentView from "./Document.svelte";
 import { DocumentSession } from "./document-session.svelte";
 import { folderOf } from "./files";
 import { Vault, type Entry } from "./storage";
@@ -6,7 +5,6 @@ import { VaultSync } from "./sync.svelte";
 
 export class Workspace {
     public current = $state.raw<DocumentSession>();
-    public Document = $state.raw<typeof DocumentView>();
     public focusBody = $state(false);
 
     public folder = $state("");
@@ -14,7 +12,7 @@ export class Workspace {
     public rowOrigin = $state.raw<{ folder: string; base?: string }>();
 
     public generation = 0;
-    public readonly sync: VaultSync;
+    public sync: VaultSync;
 
     // The vault owns the index. Content edits leave the sidebar tree intact.
     public treeFiles = $derived.by((): Pick<Entry, "path" | "id">[] => {
@@ -33,7 +31,7 @@ export class Workspace {
     });
 
     public recent = $derived(
-        [...this.files].sort(
+        this.files.toSorted(
             (a, b) => b.modified - a.modified || a.path.localeCompare(b.path)
         )
     );
@@ -47,9 +45,10 @@ export class Workspace {
 
     public constructor(
         private readonly report: (error: unknown) => void,
-        private readonly dismiss: () => void
+        private readonly dismiss: () => void,
+        private readonly loadDocument: () => Promise<void>
     ) {
-        this.sync = new VaultSync(this, report);
+        this.sync = $state.raw(new VaultSync(this, report));
     }
 
     public get ready(): boolean {
@@ -90,6 +89,16 @@ export class Workspace {
 
     public async open(): Promise<void> {
         const db = await Vault.open();
+
+        if (this.vault) {
+            // Keep the mounted editor and its selection, but never reuse a
+            // session or sync metadata from the previous lock lifetime.
+            const snapshot =
+                this.current && (await db.snapshot(this.current.id));
+            this.current = snapshot && new DocumentSession(db, snapshot);
+            this.sync = new VaultSync(this, this.report);
+        }
+
         this.vault = db;
 
         db.onChange = (changes, origin): void => {
@@ -131,6 +140,16 @@ export class Workspace {
         await this.sync.start(db);
     }
 
+    public async close(): Promise<void> {
+        this.generation++;
+
+        try {
+            await this.sync.destroy();
+        } finally {
+            await this.db.close();
+        }
+    }
+
     public async moveFolder(from: string, to: string): Promise<void> {
         await this.current?.flush();
 
@@ -155,7 +174,7 @@ export class Workspace {
     public openRow = async (id: string): Promise<void> =>
         this.transition(id, false, true, "", false, {
             folder: this.folder,
-            base: this.current?.id
+            ...(this.current && { base: this.current.id })
         });
 
     public openFile = async (
@@ -242,7 +261,7 @@ export class Workspace {
             let destination = this.current;
 
             if (id !== undefined && id !== this.current?.id) {
-                this.Document ??= (await import("./Document.svelte")).default;
+                await this.loadDocument();
 
                 const snapshot = await this.db.snapshot(id);
 

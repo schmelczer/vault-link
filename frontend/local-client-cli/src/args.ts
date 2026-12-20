@@ -19,7 +19,7 @@ interface Options {
     ignorePattern: string[];
     quiet: boolean;
     logLevel: LogLevel;
-    healthPort?: number;
+    healthPort: number | undefined;
     configPath?: string;
 }
 

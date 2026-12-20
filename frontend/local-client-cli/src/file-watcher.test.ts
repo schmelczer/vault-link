@@ -26,14 +26,18 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
             syncLocallyUpdatedFile: async () => undefined
         },
         [],
-        (ready) => status.push(ready)
+        (ready) => {
+            status.push(ready);
+        }
     );
     t.after(stop);
 
+    assert.ok(watchers[0]);
     watchers[0].emit("ready");
     watchers[0].emit("error", Error("watch limit"));
     t.mock.timers.tick(3000);
 
+    assert.ok(watchers[1]);
     watchers[1].emit("ready");
     watchers[1].emit("error", Error("watch limit"));
 

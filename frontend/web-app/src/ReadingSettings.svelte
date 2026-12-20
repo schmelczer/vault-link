@@ -1,8 +1,5 @@
 <script lang="ts">
-    import { reading, applyReading, defaults } from "./theme";
-
-    const minWidth = 560;
-    const maxWidth = 1500;
+    import { reading, applyReading, defaults, minWidth, maxWidth } from "./theme";
 
     let values = $state({ ...reading });
 
@@ -18,7 +15,7 @@
     <summary>Editor layout</summary>
     <label>Font size <input type="range" min="13" max="24" bind:value={values.size}/><span>{values.size}px</span></label>
     <label>Line spacing <input type="range" min="1.2" max="2.2" step=".1" bind:value={values.leading}/><span>{values.leading}</span></label>
-    <label>Content width <input type="range" min={minWidth} max={maxWidth} step="10" bind:value={values.width}/><span>{values.width}px</span></label>
+    <label>Line width <input type="range" min={minWidth} max={maxWidth} bind:value={values.width}/><span>{values.width}ch</span></label>
 
     <div class="preview-header">
         Preview
@@ -38,9 +35,6 @@
 </details>
 
 <style>
-    details { margin-bottom: 14px; font-size: 13px; color:var(--ink); }
-    summary { cursor:pointer; padding-block:5px; font-weight: 600; }
-
     label { display:grid; grid-template-columns: 7em minmax(0, 1fr) 4em; gap:8px; align-items:center; padding:6px 0; }
     span { text-align:right; color:var(--dim); font-variant-numeric:tabular-nums; }
     input { min-width:0; width: 100%; accent-color:var(--accent); }

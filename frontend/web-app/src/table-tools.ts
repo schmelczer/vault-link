@@ -16,7 +16,8 @@ function encode(value: string): string {
 
 // Spreadsheet clipboards use quoted TSV, including escaped quotes inside cells.
 function spreadsheet(text: string): string[][] {
-    const result: string[][] = [[]];
+    let row: string[] = [];
+    const result = [row];
     let value = "",
         quoted = false;
     const source = text.replaceAll(/\r\n?/gu, "\n").replace(/\n$/u, "");
@@ -32,18 +33,19 @@ function spreadsheet(text: string): string[][] {
                 quoted = !quoted;
             }
         } else if (!quoted && (ch === "\t" || ch === "\n")) {
-            result[result.length - 1].push(encode(value));
+            row.push(encode(value));
             value = "";
 
             if (ch === "\n") {
-                result.push([]);
+                row = [];
+                result.push(row);
             }
         } else {
             value += ch;
         }
     }
 
-    result[result.length - 1].push(encode(value));
+    row.push(encode(value));
     return result;
 }
 
@@ -52,7 +54,7 @@ function markdown(rows: string[][], align: Alignment[]): string {
         "| " + align.map((_, i) => values[i] ?? "").join(" | ") + " |";
 
     return [
-        line(rows[0]),
+        line(rows[0] ?? []),
         line(align.map((a) => markers[a])),
         ...rows.slice(1).map(line)
     ].join("\n");
@@ -72,26 +74,27 @@ export function sheetAsTable(text: string): string | undefined {
     }
 
     const rows = spreadsheet(text);
+    const [header] = rows;
 
     if (
         rows.length < 2 ||
-        rows[0].length < 2 ||
-        rows.some((row) => row.length !== rows[0].length)
+        !header ||
+        header.length < 2 ||
+        rows.some((row) => row.length !== header.length)
     ) {
         return;
     }
 
     return markdown(
         rows,
-        rows[0].map(() => "left")
+        header.map(() => "left")
     );
 }
 
 // Remove by position. Adjacent rows or alignments can have identical values.
 function removeAt(values: unknown[], index: number): void {
     if (index >= 0 && index < values.length) {
-        values.copyWithin(index, index + 1);
-        values.pop();
+        values.splice(index, 1);
     }
 }
 
@@ -101,7 +104,7 @@ function sizeColumns(table: HTMLTableElement, widths: number[]): void {
         ? widths.reduce((a, b) => a + b, 0) + "px"
         : "";
 
-    for (const cell of Array.from(table.rows[0].cells)) {
+    for (const cell of Array.from(table.rows.item(0)?.cells ?? [])) {
         cell.style.width = widths.length ? widths[cell.cellIndex] + "px" : "";
     }
 }
@@ -137,7 +140,7 @@ function resizeColumns(
     key: string,
     widths: number[]
 ): void {
-    const headers = Array.from(table.rows[0].cells);
+    const headers = Array.from(table.rows.item(0)?.cells ?? []);
     sizeColumns(table, widths);
 
     headers.forEach((cell, index) => {
@@ -161,7 +164,14 @@ function resizeColumns(
                 );
             }
 
-            widths[index] = Math.min(1600, Math.max(72, widths[index] + delta));
+            widths[index] = Math.min(
+                1600,
+                Math.max(
+                    72,
+                    (widths[index] ?? cell.getBoundingClientRect().width) +
+                        delta
+                )
+            );
             sizeColumns(table, widths);
         };
 
@@ -415,10 +425,6 @@ export function tableTools(
 
         apply((rows) => {
             spreadsheet(text).forEach((line, index) => {
-                while (rows.length <= row + index) {
-                    rows.push([]);
-                }
-
                 while (align.length < col + line.length) {
                     align.push("left");
 
@@ -427,8 +433,10 @@ export function tableTools(
                     }
                 }
 
+                const target = (rows[row + index] ??= []);
+
                 line.forEach((value, i) => {
-                    rows[row + index][col + i] = value;
+                    target[col + i] = value;
                 });
             });
         });

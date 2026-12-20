@@ -4,11 +4,11 @@ A scenario is a TypeScript module exporting a typed sequence of user actions and
 
 ## Run
 
-Use Node 25 and a Linux Docker engine with cgroup v2. On macOS with Colima, set `DOCKER_CONTEXT=colima` for the runner if needed. From the repository root:
+Use Node 26 and a Linux Docker engine with cgroup v2. On macOS with Colima, set `DOCKER_CONTEXT=colima` for the runner if needed. From the repository root:
 
 ```sh
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
-frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
+npm --prefix frontend run check:fuzz
 node --test frontend/sync-fuzz/*.test.ts
 bash frontend/sync-fuzz/test-media.sh
 node frontend/sync-fuzz/run.ts --corpus --cases 4 --seed 42

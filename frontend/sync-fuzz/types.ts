@@ -98,7 +98,7 @@ export type WorkerCommand =
           metadata: string,
           base: string,
           token: string,
-          latency?: "wan"
+          latency?: "wan" | undefined
       ]
     | ["arm", tag: string, pattern: string, effect: Fault, nth: number]
     | ["freeze"]

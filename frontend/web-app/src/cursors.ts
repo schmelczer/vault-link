@@ -15,7 +15,7 @@ class RemoteCaret extends WidgetType {
         super();
     }
 
-    public eq(other: RemoteCaret): boolean {
+    public override eq(other: RemoteCaret): boolean {
         return this.label === other.label && this.color === other.color;
     }
 

@@ -1,8 +1,8 @@
-FROM --platform=$BUILDPLATFORM node:25-slim AS website
+FROM --platform=$BUILDPLATFORM node:26-slim AS website
 
 WORKDIR /build/frontend
 
-COPY frontend/package.json frontend/package-lock.json ./
+COPY frontend/package.json frontend/package-lock.json frontend/tsconfig.base.json ./
 COPY frontend/sync-client/package.json ./sync-client/
 COPY frontend/web-app/package.json ./web-app/
 RUN npm ci -w sync-client -w vaultlink-web

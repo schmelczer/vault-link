@@ -33,7 +33,10 @@
     }
 
     function commit(change: Partial<SearchQuery>) {
-        view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ ...query, ...change })) });
+        const { test, ...options } = { ...query, ...change };
+        const next = new SearchQuery({ ...options, ...(test && { test }) });
+
+        view.dispatch({ effects: setSearchQuery.of(next) });
     }
 
     export function keydown(event: KeyboardEvent) {

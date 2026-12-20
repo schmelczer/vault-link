@@ -6,6 +6,7 @@
 !sync-server/src/
 !frontend/package.json
 !frontend/package-lock.json
+!frontend/tsconfig.base.json
 !frontend/sync-client/
 !frontend/web-app/
 **/node_modules

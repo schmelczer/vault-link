@@ -56,8 +56,8 @@
     }: {
         session: DocumentSession;
         entry: Entry;
-        client?: SyncClient;
-        lastEditor?: string;
+        client: SyncClient | undefined;
+        lastEditor: string | undefined;
         remoteCursors: MaybeOutdatedClientCursors[];
         queued: boolean;
         onmissing: () => void;
