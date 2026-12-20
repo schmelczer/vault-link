@@ -21,11 +21,13 @@
 
     const pageSize = 20;
     const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
     let versions = $state.raw<DocumentVersionWithoutContent[]>([]);
     let loading = $state(true);
     let nextVersion = $state.raw<DocumentVersionWithoutContent>();
     let expanded = $state<number>();
     let error = $state("");
+
     let restoreError = $state("");
     let restored = $state<number>();
     let restoring = $state<number>();
@@ -34,17 +36,22 @@
     async function loadPage(head: number, before?: number) {
         loading = true;
         error = "";
+
         if (before === undefined) {
             versions = [];
         }
+
         try {
             const page = await client.getDocumentHistory(documentId, pageSize + 1, before);
+
             if (contentVersion !== head) {
                 return;
             }
+
             // The lookahead is also the predecessor of the last visible edit.
             nextVersion = page[pageSize];
             versions = [...versions, ...page.slice(0, pageSize)];
+
             if (versions.length && versions[0].vaultUpdateId !== contentVersion) {
                 client.requestSync();
             }
@@ -58,9 +65,11 @@
             }
         }
     }
+
     $effect(() => {
         void loadPage(contentVersion);
     });
+
     function loadMore() {
         return loadPage(contentVersion, versions.at(-1)?.vaultUpdateId);
     }
@@ -69,10 +78,12 @@
         if (busy || !readyToRestore) {
             return;
         }
+
         busy = true;
         restoreError = "";
         restored = undefined;
         restoring = version.vaultUpdateId;
+
         try {
             await client.restoreDocumentVersion(version, contentVersion);
             restored = version.vaultUpdateId;
@@ -127,6 +138,7 @@
         {/each}
     </ol>
 {/if}
+
 {#if error}
     <p class="notice" role="alert">Couldn’t load file history. {error}</p>
     <button class="secondary" onclick={loadMore}>Retry</button>
@@ -143,11 +155,13 @@
         margin: 0 0 12px;
         overflow-wrap: anywhere;
     }
+
     ol {
         list-style: none;
         margin: 0;
         padding: 0;
     }
+
     li {
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
@@ -156,11 +170,13 @@
         padding: 12px 0;
         border-top: 1px solid var(--line);
     }
+
     li div {
         display: grid;
         gap: 3px;
         overflow-wrap: anywhere;
     }
+
     li strong { font-size: 14px; }
     li time, li span { color: var(--dim); font-size: 12px; }
     .current { font-weight: 600; }

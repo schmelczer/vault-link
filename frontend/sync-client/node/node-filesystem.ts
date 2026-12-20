@@ -47,14 +47,17 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     public async stat(relative: string): Promise<FileStat | undefined> {
         const { absolute } = await this.resolve(relative);
         const entry = await entryAt(absolute);
+
         return entry && describe(entry);
     }
 
     public async read(relative: string): Promise<FileSnapshot | undefined> {
         const { absolute } = await this.resolve(relative);
+
         await using handle = await fs
             .open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW)
             .catch(ifMissing);
+
         if (!handle) {
             return undefined;
         }
@@ -73,8 +76,10 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         observe?: (path: string, stat?: FileStat) => void
     ): Promise<string[]> {
         await this.resolve(root);
+
         const files: string[] = [];
         const directories = [root];
+
         for (;;) {
             const parent = directories.pop();
             if (parent === undefined) {
@@ -93,6 +98,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
                 }
 
                 validatedParts(relative);
+
                 const entry = await entryAt(path.join(directory, name));
                 if (!entry) {
                     throw new LocalChangesDuringReconciliation(relative);
@@ -119,9 +125,12 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     public async createDirectory(relative: string): Promise<void> {
         const parts = validatedParts(relative);
         this.verifyRoot();
+
         let current = this.root;
+
         for (const part of parts) {
             const next = path.join(current, part);
+
             try {
                 await fs.mkdir(next);
                 flush(current, true);
@@ -141,7 +150,9 @@ export class NodeFileSystemOperations implements FileSystemOperations {
 
     public async removeEmptyDirectory(relative: string): Promise<boolean> {
         assert(relative, "Cannot remove root");
+
         const { absolute } = await this.resolve(relative);
+
         try {
             await fs.rmdir(absolute);
             return true;
@@ -164,6 +175,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         condition?: WriteCondition
     ): Promise<void> {
         await this.createDirectory(parentOf(relative));
+
         const file = await this.resolve(relative);
         await replaceFile(file, snapshot.content, this.probes, condition);
     }
@@ -182,6 +194,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     ): Promise<string> {
         const file = await this.resolve(relative);
         const snapshot = await this.read(relative);
+
         if (!snapshot) {
             throw new LocalChangesDuringReconciliation(relative);
         }
@@ -191,6 +204,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
             expected
         );
         this.probes.checkpoint?.(`native:text-read:${relative}`);
+
         const result = updater({ text, cursors: [] });
         if (text !== result.text) {
             await replaceFile(file, result.text, this.probes, { expected });
@@ -205,6 +219,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     ): Promise<void> {
         const { absolute } = await this.resolve(relative);
         const before = entryAtSync(absolute);
+
         if (!before) {
             return;
         }
@@ -214,6 +229,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         }
 
         this.probes.checkpoint?.(`native:before-unlink:${relative}`);
+
         if (typeof expected === "string") {
             if (hashFile(absolute) !== expected) {
                 throw new LocalChangesDuringReconciliation(relative);
@@ -252,8 +268,10 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     public async rename(from: string, to: string): Promise<void> {
         const ticket = randomUUID();
         await this.createDirectory(parentOf(to));
+
         const moved = await this.recoverableRename(from, to, ticket, false);
         await this.finishRename(to, ticket);
+
         if (!moved) {
             throw new LocalChangesDuringReconciliation(to);
         }
@@ -267,6 +285,7 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     ): Promise<boolean> {
         const source = await this.resolve(from);
         const destination = await this.resolve(to);
+
         return moveFile(
             source,
             destination,
@@ -285,10 +304,13 @@ export class NodeFileSystemOperations implements FileSystemOperations {
     protected async resolve(relative: string): Promise<VaultPath> {
         const parts = validatedParts(relative);
         this.verifyRoot();
+
         let current = this.root;
         const absolute = path.join(current, relative);
+
         for (const part of parts) {
             current = path.join(current, part);
+
             const entry = await entryAt(current);
             if (!entry) {
                 break;
@@ -310,6 +332,7 @@ function parentOf(relative: string): string {
 
 function validatedParts(relative: string): string[] {
     const parts = relative ? relative.split("/") : [];
+
     for (const part of parts) {
         if (
             !part ||
@@ -331,6 +354,7 @@ function unsupportedEntry(name: string): Error {
 
 function describe(entry: BigIntStats): FileStat {
     const size = Number(entry.size);
+
     if (entry.isDirectory()) {
         return { kind: FileKind.Directory, size };
     }

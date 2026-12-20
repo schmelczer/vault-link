@@ -86,6 +86,7 @@ export class SyncClient {
             },
             clock
         );
+
         this.cursorTracker = new CursorTracker(
             store,
             webSocketManager,
@@ -96,6 +97,7 @@ export class SyncClient {
         webSocketManager.onWebSocketStatusChanged.add(() => {
             this.requestSync();
         });
+
         webSocketManager.onRemoteVaultUpdateReceived.add((headEventId) => {
             this.syncer.remoteVaultChanged(headEventId);
         });
@@ -163,6 +165,7 @@ export class SyncClient {
             clock,
             transport
         );
+
         const websocket = new WebSocketManager(
             deviceId,
             logger,
@@ -190,6 +193,7 @@ export class SyncClient {
     public async start(): Promise<void> {
         await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
+
             if (this.phase !== ClientPhase.CREATED) {
                 throw new Error("SyncClient has already been started");
             }
@@ -204,8 +208,10 @@ export class SyncClient {
         await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
             await this.pause();
+
             this.service.resetConfig();
             this.cursorTracker.reset();
+
             await this.resume();
         });
     }
@@ -215,11 +221,14 @@ export class SyncClient {
         { waitForSync = true } = {}
     ): Promise<void> {
         const update = structuredClone(change);
+
         const notification = await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
+
             let saved:
                 | { current: SyncSettings; previous: SyncSettings }
                 | undefined = undefined;
+
             try {
                 if (
                     this.phase === ClientPhase.STARTED &&
@@ -231,18 +240,22 @@ export class SyncClient {
                 saved = await this.store.saveSettings(update);
             } catch (error) {
                 this.service.resetConfig();
+
                 await this.resume().catch((resumeError: unknown) => {
                     this.logger.error(
                         `Settings recovery could not resume sync: ${String(resumeError)}`
                     );
                 });
+
                 throw error;
             }
 
             this.service.resetConfig();
             await this.resume(waitForSync);
+
             return [saved.current, saved.previous] as const;
         });
+
         await this.onSettingsChanged.triggerAsync(...notification);
     }
 
@@ -255,6 +268,7 @@ export class SyncClient {
 
     public async checkConnection(): Promise<NetworkConnectionStatus> {
         const result = await this.service.checkConnection();
+
         return {
             isSuccessful: result.isSuccessful,
             serverMessage: result.message,
@@ -291,6 +305,7 @@ export class SyncClient {
         localId: string
     ): (RemoteDocMeta & { documentId: DocumentId }) | undefined {
         const id = this.store.findDocumentId(path);
+
         if (
             id === undefined ||
             this.store.state.docs[id]?.localId !== localId
@@ -328,6 +343,7 @@ export class SyncClient {
         const { documentId } = version;
         const remote = state.remoteDocs[documentId];
         const baseStateTag = state.pendingStateTag ?? state.stateTag;
+
         if (
             remote === undefined ||
             baseStateTag === undefined ||
@@ -352,6 +368,7 @@ export class SyncClient {
                 },
                 bytes
             );
+
             if (result.type !== "Accepted") {
                 throw new Error(
                     "The file changed before this version could be restored. Review its latest history and try again."
@@ -376,6 +393,7 @@ export class SyncClient {
         this.phase = ClientPhase.DESTROYED;
         const stopped = this.syncer.pause();
         this.service.pause();
+
         this.destroying = this.lifecycle.withLock(async () => {
             try {
                 this.webSocketManager.stop();
@@ -384,6 +402,7 @@ export class SyncClient {
                 this.cursorTracker.reset();
             }
         });
+
         return this.destroying;
     }
 
@@ -411,6 +430,7 @@ export class SyncClient {
         const stopped = this.syncer.pause();
         this.service.pause();
         this.webSocketManager.stop();
+
         await stopped;
     }
 }

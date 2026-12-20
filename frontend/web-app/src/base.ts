@@ -22,11 +22,13 @@ export const operators = {
     "<": "is less than",
     empty: "is empty"
 };
+
 export interface Filter {
     key: string;
     op: keyof typeof operators;
     value: string;
 }
+
 export interface TableView {
     name: string;
     folder?: string;
@@ -54,6 +56,7 @@ export function folderView(folder: string): TableView {
 
 export function inView(view: TableView, path: string): boolean {
     const { folder, recursive, extensions } = view;
+
     return (
         isMarkdown(path) &&
         extensions.includes(
@@ -67,9 +70,11 @@ export function inView(view: TableView, path: string): boolean {
 
 export function columnsFor(rows: Row[], configured: Column[]): Column[] {
     const columns = new Map<string, Column>();
+
     for (const { fields } of rows) {
         for (const { name, type, options, value } of fields) {
             const prior = columns.get(name);
+
             if (
                 !prior ||
                 (prior.type === "text" && value !== null && type !== "text")
@@ -80,9 +85,11 @@ export function columnsFor(rows: Row[], configured: Column[]): Column[] {
             }
         }
     }
+
     for (const column of configured) {
         columns.set(column.name, column);
     }
+
     return [...columns.values()];
 }
 
@@ -96,6 +103,7 @@ const collator = new Intl.Collator(undefined, {
     numeric: true,
     sensitivity: "base"
 });
+
 function compare(a: Value, b: Value): number {
     return typeof a === "number" && typeof b === "number"
         ? a - b
@@ -104,29 +112,36 @@ function compare(a: Value, b: Value): number {
 
 function matches(row: Row, { key, op, value }: Filter): boolean {
     const item = fieldValue(row, key);
+
     if (op === "empty") {
         return display(item) === "";
     }
+
     if (op === "contains") {
         return Array.isArray(item)
             ? item.includes(value)
             : display(item).includes(value);
     }
+
     if (op === "==" || op === "!=") {
         return (display(item) === value) === (op === "==");
     }
+
     if (item === null) {
         return false;
     }
+
     const delta = compare(
         item,
         typeof item === "number" ? Number(value) : value
     );
+
     return op === ">" ? delta > 0 : delta < 0;
 }
 
 export function query(rows: Row[], view: TableView, search = ""): Row[] {
     const term = search.trim().toLowerCase();
+
     return rows
         .filter(
             (row) =>
@@ -143,6 +158,7 @@ export function query(rows: Row[], view: TableView, search = ""): Row[] {
             if ((left === null) !== (right === null)) {
                 return left === null ? 1 : -1;
             }
+
             return (
                 compare(left, right) * (view.descending ? -1 : 1) ||
                 a.entry.path.localeCompare(b.entry.path)
@@ -153,18 +169,22 @@ export function query(rows: Row[], view: TableView, search = ""): Row[] {
 function property(key: string): string {
     return key ? "note." + key : "file.name";
 }
+
 function expression(filter: Filter, columns: Column[]): string {
     const { key, op, value } = filter;
     const ref =
         key && !/^[a-zA-Z_]\w*$/u.test(key)
             ? "note[" + JSON.stringify(key) + "]"
             : property(key);
+
     if (op === "empty") {
         return ref + ".isEmpty()";
     }
+
     if (op === "contains") {
         return ref + ".contains(" + JSON.stringify(value) + ")";
     }
+
     const type = columns.find((c) => c.name === key)?.type;
     const encoded =
         type === "number" && value.trim() && Number.isFinite(Number(value))
@@ -172,6 +192,7 @@ function expression(filter: Filter, columns: Column[]): string {
             : type === "checkbox" && ["true", "false"].includes(value)
               ? value
               : JSON.stringify(value);
+
     return ref + " " + op + " " + encoded;
 }
 
@@ -179,6 +200,7 @@ function expression(filter: Filter, columns: Column[]): string {
 // Only the optional column hints are VaultLink-specific.
 export function serializeBase(view: TableView, parent: string): string {
     const and: unknown[] = [];
+
     if (view.folder !== undefined) {
         and.push(
             view.recursive
@@ -189,10 +211,12 @@ export function serializeBase(view: TableView, parent: string): string {
                           : JSON.stringify(view.folder))
         );
     }
+
     const extensions = view.extensions.map(
         (ext) => "file.ext == " + JSON.stringify(ext)
     );
     and.push(extensions.length === 1 ? extensions[0] : { or: extensions });
+
     return stringify(
         {
             filters: { and },
@@ -233,19 +257,24 @@ export function serializeBase(view: TableView, parent: string): string {
 function object(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === "object" && !Array.isArray(value);
 }
+
 function keyOf(value: string): string {
     if (value === "file.name") {
         return "";
     }
+
     if (/^(?:file|formula)\./u.test(value)) {
         throw new Error(
             "This view uses unsupported file or formula properties."
         );
     }
+
     return value.replace(/^note\./u, "");
 }
+
 function literal(raw: string): string {
     const value: unknown = JSON.parse(raw);
+
     if (
         typeof value === "number" ||
         typeof value === "string" ||
@@ -253,18 +282,23 @@ function literal(raw: string): string {
     ) {
         return String(value);
     }
+
     throw new Error("Unsupported filter value.");
 }
+
 function isOperator(value: string): value is Filter["op"] {
     return Object.hasOwn(operators, value);
 }
+
 function readFilter(value: unknown, view: TableView, parent: string): void {
     if (object(value) && Array.isArray(value.and)) {
         for (const item of value.and) {
             readFilter(item, view, parent);
         }
+
         return;
     }
+
     if (
         object(value) &&
         isOptions(value.or) &&
@@ -274,12 +308,15 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
     ) {
         return;
     }
+
     if (typeof value !== "string") {
         throw new Error("This view uses an unsupported filter.");
     }
+
     const condition = value.trim();
     const folder = /^file\.inFolder\((.+)\)$/u.exec(condition);
     const equal = /^file\.(folder|ext)\s*==\s*(.+)$/u.exec(condition);
+
     if (folder || equal) {
         if (equal?.[1] === "ext") {
             view.extensions = [literal(equal[2])];
@@ -287,6 +324,7 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
             if (view.folder !== undefined) {
                 throw new Error("Multiple folder constraints are unsupported.");
             }
+
             view.folder = folder
                 ? literal(folder[1])
                 : equal?.[2] === "this.file.folder"
@@ -294,15 +332,19 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
                   : literal(equal?.[2] ?? "");
             view.recursive = !!folder;
         }
+
         return;
     }
+
     const match =
         /^(note\["(?:[^"\\]|\\.)*"\]|(?:note\.)?\w+|file\.name)(?:\s*(==|!=|>|<)\s*(.+)|\.(contains|isEmpty)\((.*)\))$/u.exec(
             condition
         );
+
     if (!match) {
         throw new Error("Unsupported filter: " + condition);
     }
+
     const key = match[1].startsWith("note[")
         ? literal(match[1].slice(5, -1))
         : keyOf(match[1]);
@@ -312,9 +354,11 @@ function readFilter(value: unknown, view: TableView, parent: string): void {
             : match[4] === "contains"
               ? "contains"
               : match[2];
+
     if (!isOperator(op)) {
         throw new Error("Unsupported comparison.");
     }
+
     view.filters.push({
         key,
         op,
@@ -335,6 +379,7 @@ function readColumn(item: unknown): Column {
     ) {
         throw new Error("Invalid column definition.");
     }
+
     return {
         name: item.name,
         type: item.type,
@@ -348,33 +393,43 @@ export function readBase(text: string, parent: string): TableView[] {
     if (!object(data) || !Array.isArray(data.views)) {
         throw new Error("Expected a .base file with table views.");
     }
+
     const views: TableView[] = [];
+
     for (const item of data.views) {
         if (!object(item) || item.type !== "table") {
             continue;
         }
+
         const view = folderView(parent);
         view.folder = undefined;
+
         if (typeof item.name === "string") {
             view.name = item.name;
         }
+
         if (item.limit !== undefined || item.groupBy !== undefined) {
             throw new Error(
                 "This table uses grouping or a row limit, which is unsupported."
             );
         }
+
         if (data.filters !== undefined) {
             readFilter(data.filters, view, parent);
         }
+
         if (item.filters !== undefined) {
             readFilter(item.filters, view, parent);
         }
+
         if (isOptions(item.order)) {
             view.order = [...new Set(item.order.map(keyOf).filter(Boolean))];
         }
+
         if (Array.isArray(item.vaultlinkColumns)) {
             view.columns = item.vaultlinkColumns.map(readColumn);
         }
+
         if (item.sort !== undefined) {
             if (
                 !Array.isArray(item.sort) ||
@@ -384,13 +439,17 @@ export function readBase(text: string, parent: string): TableView[] {
             ) {
                 throw new Error("This table uses an unsupported sort.");
             }
+
             view.sort = keyOf(item.sort[0].property);
             view.descending = item.sort[0].direction === "DESC";
         }
+
         views.push(view);
     }
+
     if (!views.length) {
         throw new Error("No supported table views in this file.");
     }
+
     return views;
 }

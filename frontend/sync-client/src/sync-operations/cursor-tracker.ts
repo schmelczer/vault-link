@@ -50,6 +50,7 @@ export class CursorTracker {
             }
 
             this.resetSession();
+
             if (this.hasLocalCursors()) {
                 this.startHeartbeat();
                 this.publishLocalCursors(true);
@@ -72,6 +73,7 @@ export class CursorTracker {
         documentToCursors: Record<RelativePath, CursorSpan[]>
     ): void {
         this.localCursors = structuredClone(documentToCursors);
+
         if (this.hasLocalCursors()) {
             if (
                 this.webSocketManager.isWebSocketConnected &&
@@ -131,6 +133,7 @@ export class CursorTracker {
 
     private publishLocalCursors(force: boolean): void {
         const documentsWithCursors: DocumentWithCursors[] = [];
+
         for (const [path, cursors] of Object.entries(this.localCursors)) {
             const id = this.store.findDocumentId(path);
             if (id === undefined) {
@@ -140,6 +143,7 @@ export class CursorTracker {
             const doc = this.store.state.docs[id];
             const relativePath = doc?.path;
             const base = doc?.baseContent;
+
             if (relativePath === undefined || base === undefined) {
                 continue;
             }
@@ -168,9 +172,11 @@ export class CursorTracker {
 
     private emitVisibleRemoteCursors(): void {
         const visible: MaybeOutdatedClientCursors[] = [];
+
         for (const client of this.latestRemoteCursors) {
             let isAhead = false;
             let isOutdated = false;
+
             for (const document of client.documentsWithCursors) {
                 if (document.vaultUpdateId === null) {
                     isOutdated = true;
@@ -179,6 +185,7 @@ export class CursorTracker {
 
                 const doc = this.store.state.docs[document.documentId];
                 const version = doc?.baseContent?.version ?? 0;
+
                 if (
                     doc?.path === undefined ||
                     version < document.vaultUpdateId
@@ -224,6 +231,7 @@ export class CursorTracker {
         version: VaultUpdateId
     ): boolean {
         const doc = this.store.state.docs[documentId];
+
         return (
             doc?.path !== undefined &&
             doc.baseContent?.version === version &&

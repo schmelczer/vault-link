@@ -8,6 +8,7 @@ export async function awaitAll<const T extends readonly unknown[]>(
 ): Promise<ResolvedTuple<T>> {
     // eslint-disable-next-line no-restricted-properties
     const result = await Promise.allSettled(promises);
+
     // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Array.map preserves tuple order and length.
     return result.map((res) => {
         if (res.status === "rejected") {

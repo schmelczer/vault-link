@@ -25,12 +25,18 @@ jobs:
 
       - name: Install and build sync client
         working-directory: frontend
+        shell: bash
         run: |
+          set -euo pipefail
+
           npm ci --workspace sync-client --workspace local-client-cli
           npm run build --workspace sync-client
 
       - name: Check scenario runner
+        shell: bash
         run: |
+          set -euo pipefail
+
           frontend/node_modules/.bin/tsc -p frontend/sync-fuzz
           node --test frontend/sync-fuzz/*.test.ts
           bash frontend/sync-fuzz/test-media.sh

@@ -42,12 +42,14 @@ impl Principal {
                 "User `{}` is authenticated and authorised to access vault `{vault}`",
                 self.name
             );
+
             Ok(&self.name)
         } else {
             info!(
                 "User `{}` is authenticated but is not authorised to access vault `{vault}`",
                 self.name
             );
+
             Err(AccessError::PermissionDenied(vault.clone()))
         }
     }
@@ -79,6 +81,7 @@ impl AccessControl {
                 )
             })
             .collect();
+
         Self { users }
     }
 
@@ -87,13 +90,16 @@ impl AccessControl {
         if token.is_empty() {
             return Err(AccessError::InvalidToken);
         }
+
         let candidate: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let mut matched = None;
+
         for (hash, principal) in &self.users {
             if constant_time_eq(&candidate, hash) {
                 matched = Some(principal);
             }
         }
+
         matched.ok_or(AccessError::InvalidToken)
     }
 
@@ -104,9 +110,11 @@ impl AccessControl {
 
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
     let mut diff = 0u8;
+
     for (&a, &b) in left.iter().zip(right.iter()) {
         diff |= std::hint::black_box(a ^ b);
     }
+
     std::hint::black_box(diff) == 0
 }
 
@@ -123,16 +131,19 @@ mod tests {
             token: "secret".to_owned(),
             allowed_vaults: Some(vec![allowed.clone()]),
         }]);
+
         assert_eq!(
             access.check("  secret  ", &allowed).unwrap().as_ref(),
             "alice"
         );
+
         for invalid in ["wrong", "   "] {
             assert!(matches!(
                 access.check(invalid, &allowed),
                 Err(AccessError::InvalidToken)
             ));
         }
+
         assert!(
             matches!(access.check("secret", &other), Err(AccessError::PermissionDenied(vault)) if vault == other)
         );

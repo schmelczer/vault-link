@@ -11,15 +11,18 @@ export function pendingTransfers(
     const uploads = new Set<string>();
     const downloads = new Set<string>();
     const untracked = new Map(files.map((f) => [f.id, f]));
+
     if (dirty !== undefined) {
         uploads.add(dirty);
     }
+
     if (state) {
         const ids = new Set([
             ...Object.keys(state.docs),
             ...Object.keys(state.remoteDocs),
             ...Object.keys(state.inFlight ?? {})
         ]);
+
         for (const id of ids) {
             const doc = Object.hasOwn(state.docs, id)
                 ? state.docs[id]
@@ -32,11 +35,14 @@ export function pendingTransfers(
                 doc?.localId !== undefined
                     ? untracked.get(doc.localId)
                     : undefined;
+
             if (file) {
                 untracked.delete(file.id);
             }
+
             const path =
                 file?.path ?? doc?.path ?? doc?.basePath ?? remote?.path;
+
             if (operation?.kind === "upload") {
                 const target = operation.path ?? path;
                 if (target !== undefined) {
@@ -48,6 +54,7 @@ export function pendingTransfers(
                     downloads.add(target);
                 }
             }
+
             if (
                 file &&
                 doc &&
@@ -65,8 +72,10 @@ export function pendingTransfers(
             }
         }
     }
+
     for (const entry of untracked.values()) {
         uploads.add(entry.path);
     }
+
     return { uploads: [...uploads], downloads: [...downloads] };
 }

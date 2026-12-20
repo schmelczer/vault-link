@@ -8,16 +8,19 @@ function restartTwice(first: string, recovery: string): Scenario {
             ["start", "A"],
             ["start", "B"],
             ["settle"],
+
             ["arm", "A", "published", first, "hold"],
             ["move", "B", "old.md", "new.md"],
             ["notify", "B", "new.md", "old.md"],
             ["hit", "published"],
             ["kill", "A"],
+
             // Restart with the persisted ticket and interrupt its recovery.
             ["arm", "A", "recovering", recovery, "hold"],
             ["start", "A"],
             ["hit", "recovering"],
             ["kill", "A"],
+
             ["start", "A"],
             ["start", "Fresh"],
             ["settle"],
@@ -30,6 +33,7 @@ function restartTwice(first: string, recovery: string): Scenario {
 export function* recoveryCuts() {
     for (const phase of ["move-staged", "copied", "unlinked"]) {
         const first = "native:" + phase + ":old.md->new.md";
+
         for (const boundary of ["before", "after"]) {
             yield restartTwice(
                 first,

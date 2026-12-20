@@ -22,6 +22,7 @@ export function meetsLogLevel(level: LogLevel, minimum: LogLevel): boolean {
 
 export class LogLine {
     public timestamp = new Date();
+
     public constructor(
         public level: LogLevel,
         public message: string
@@ -68,8 +69,10 @@ export class Logger {
         }
 
         const logLine = new LogLine(level, message);
+
         if (this.limit > 0) {
             this.messages.push(logLine);
+
             if (this.messages.length > this.limit) {
                 this.messages.shift();
             }

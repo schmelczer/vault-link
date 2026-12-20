@@ -6,14 +6,17 @@ export default {
         ["write", "A", "note.md", "committed"],
         ["start", "A"],
         ["settle"],
+
         ["arm", "server", "dirty", "before wal sync", "hold"],
         ["write", "A", "note.md", "pending"],
         ["notify", "A", "note.md"],
         ["hit", "dirty"],
+
         ["kill", "A"],
         ["powerloss", "server"],
         ["server", "start"],
         ["events", 1],
+
         ["start", "A"],
         ["start", "Fresh"],
         ["settle"],

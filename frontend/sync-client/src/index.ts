@@ -6,6 +6,7 @@ export {
     type SyncDetails
 } from "./tracing/sync-history";
 export { Logger, LogLevel, LogLine } from "./tracing/logger";
+
 export {
     CLIENT_DATA_FILENAME,
     DEFAULT_SETTINGS,
@@ -15,6 +16,7 @@ export {
     type StoredClient,
     type SyncSettings
 } from "./persistence/store";
+
 export {
     FileKind,
     type FileStat,
@@ -26,6 +28,7 @@ export type { ClientCursors } from "./services/types/ClientCursors";
 export type { UserId } from "./services/types/UserId";
 export type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 export type { MaybeOutdatedClientCursors } from "./sync-operations/cursor-tracker";
+
 export {
     DocumentSyncStatus,
     SyncAttemptStatus,
@@ -34,18 +37,21 @@ export {
 } from "./sync-client";
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
+
 export {
     normalizePath,
     pathsConflict,
     appendSuffix,
     isPortableSegment
 } from "./utils/portable-path";
+
 export {
     AuthenticationError,
     PermanentSyncError,
     ServerVersionMismatchError,
     LocalChangesDuringReconciliation
 } from "./errors/errors";
+
 export type {
     FileStreams,
     UploadSource,

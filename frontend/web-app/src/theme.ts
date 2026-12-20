@@ -10,6 +10,7 @@ function readTheme(): string {
     } catch {
         // Storage may be unavailable in a private browser session.
     }
+
     return "system";
 }
 
@@ -26,6 +27,7 @@ function apply(): void {
 export function setTheme(value: string): void {
     theme = value;
     apply();
+
     try {
         localStorage.setItem(key, theme);
     } catch {
@@ -37,7 +39,9 @@ apply();
 system.addEventListener("change", apply);
 
 export const defaults = { size: 16, leading: 1.7, width: 930 };
+
 const preference = "vaultlink-reading";
+
 export const reading = { ...defaults };
 
 export function applyReading(value: typeof defaults): void {
@@ -46,6 +50,7 @@ export function applyReading(value: typeof defaults): void {
     style.setProperty("--editor-size", reading.size + "px");
     style.setProperty("--editor-leading", String(reading.leading));
     style.setProperty("--editor-width", reading.width + "px");
+
     try {
         localStorage.setItem(preference, JSON.stringify(reading));
     } catch {
@@ -57,6 +62,7 @@ try {
     const saved: unknown = JSON.parse(
         localStorage.getItem(preference) ?? "null"
     );
+
     if (
         saved !== null &&
         typeof saved === "object" &&

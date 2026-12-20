@@ -73,6 +73,7 @@ fn main() -> ExitCode {
             .context("Failed to start async runtime")
             .and_then(|runtime| runtime.block_on(run(args)))
     };
+
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -98,6 +99,7 @@ async fn run(args: Args) -> Result<()> {
         "Starting VaultLink server version {}",
         env!("CARGO_PKG_VERSION")
     );
+
     create_server(config)
         .await
         .context("Failed to start server")

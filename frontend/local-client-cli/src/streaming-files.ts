@@ -33,18 +33,22 @@ export class StreamingFiles extends NodeFileSystemOperations {
             }
 
             const digest = createHash("sha256");
+
             await source.pump(async (chunk) => {
                 digest.update(chunk);
             });
+
             return { ...source, hash: digest.digest("hex") };
         },
         stage: async (download, size, currentPath) =>
             this.stage(download, size, currentPath),
         digest: async (download) => {
             const hash = createHash("sha256");
+
             await download((chunk) => {
                 hash.update(chunk);
             });
+
             return hash.digest("hex");
         },
         delete: async (path, hash) => this.deleteFile(path, hash)
@@ -66,10 +70,12 @@ export class StreamingFiles extends NodeFileSystemOperations {
 
         const content = Buffer.alloc(source.size);
         let offset = 0;
+
         await source.pump(async (chunk) => {
             content.set(chunk, offset);
             offset += chunk.length;
         });
+
         return { content };
     }
 
@@ -80,14 +86,19 @@ export class StreamingFiles extends NodeFileSystemOperations {
         if (!before) {
             return undefined;
         }
+
         if (!isIndependentFile(before)) {
             throw new LocalChangesDuringReconciliation(file.relative);
         }
+
         const size = Number(before.size);
+
         const pump: UploadSource["pump"] = async (write) => {
             this.verifyRoot();
             await this.resolve(file.relative);
+
             const fd = fs.openSync(file.absolute, flags);
+
             try {
                 const check = (): void => {
                     if (
@@ -102,8 +113,10 @@ export class StreamingFiles extends NodeFileSystemOperations {
                         );
                     }
                 };
+
                 check();
                 const buffer = Buffer.allocUnsafe(Math.min(CHUNK, size));
+
                 for (let offset = 0; offset < size; ) {
                     const n = fs.readSync(
                         fd,
@@ -112,22 +125,27 @@ export class StreamingFiles extends NodeFileSystemOperations {
                         Math.min(buffer.length, size - offset),
                         null
                     );
+
                     if (!n) {
                         throw new LocalChangesDuringReconciliation(
                             file.relative
                         );
                     }
+
                     offset += n;
                     await write(buffer.subarray(0, n));
+
                     if (offset % (8 * 1024 * 1024) === 0) {
                         await setImmediate();
                     }
                 }
+
                 check();
             } finally {
                 fs.closeSync(fd);
             }
         };
+
         return { size, pump };
     }
 
@@ -137,12 +155,14 @@ export class StreamingFiles extends NodeFileSystemOperations {
         currentPath?: string
     ): Promise<StagedFile> {
         this.verifyRoot();
+
         const directory =
             currentPath === undefined
                 ? this.root
                 : dirname((await this.resolve(currentPath)).absolute);
         const name = join(directory, `.vaultlink-write-${randomUUID()}.tmp`);
         const fd = fs.openSync(name, "wx+", 0o600);
+
         const dispose = (): void => {
             try {
                 if (
@@ -157,21 +177,28 @@ export class StreamingFiles extends NodeFileSystemOperations {
                 fs.closeSync(fd);
             }
         };
+
         try {
             const digest = createHash("sha256");
             let length = 0;
+
             await download((chunk) => {
                 length += chunk.length;
+
                 if (length > size) {
                     throw Error("Download exceeded advertised length");
                 }
+
                 digest.update(chunk);
                 fs.writeFileSync(fd, chunk);
             });
+
             if (length !== size) {
                 throw Error("Incomplete download");
             }
+
             const hash = digest.digest("hex");
+
             return {
                 hash,
                 size,

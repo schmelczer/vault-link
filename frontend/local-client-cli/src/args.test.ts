@@ -7,6 +7,7 @@ import { parseArgs } from "./args";
 import { LogLevel } from "sync-client";
 
 const original = { ...process.env };
+
 test.beforeEach(() => {
     for (const key of Object.keys(process.env)) {
         if (key.startsWith("VAULTLINK_")) {
@@ -14,12 +15,14 @@ test.beforeEach(() => {
         }
     }
 });
+
 test.after(() => {
     for (const key of Object.keys(process.env)) {
         if (key.startsWith("VAULTLINK_")) {
             Reflect.deleteProperty(process.env, key);
         }
     }
+
     for (const [key, value] of Object.entries(original)) {
         if (key.startsWith("VAULTLINK_")) {
             process.env[key] = value;
@@ -42,10 +45,12 @@ const required = [
 
 test("required flags, canonical identity and defaults", () => {
     const opts = parseArgs(required);
+
     assert.equal(opts.remoteUri, "https://example.test");
     assert.equal(opts.vaultName, "notes");
     assert.equal(opts.logLevel, LogLevel.INFO);
     assert.equal(opts.quiet, false);
+
     for (let i = 2; i < required.length; i += 2) {
         assert.throws(
             () => parseArgs(required.filter((_, j) => j !== i && j !== i + 1)),
@@ -53,6 +58,7 @@ test("required flags, canonical identity and defaults", () => {
         );
         assert.throws(() => parseArgs([...required, required[i], " "]));
     }
+
     for (const uri of [
         "http://",
         "http:///notes",
@@ -63,6 +69,7 @@ test("required flags, canonical identity and defaults", () => {
     ]) {
         assert.throws(() => parseArgs([...required, "-r", uri]), /remote-uri/);
     }
+
     for (const name of ["..", "x/y", "x\\y", "n\nx"]) {
         assert.throws(() => parseArgs([...required, "-v", name]), /vault-name/);
     }
@@ -71,11 +78,15 @@ test("required flags, canonical identity and defaults", () => {
 test("environment lists, booleans and CLI overrides", () => {
     process.env.VAULTLINK_IGNORE_PATTERNS = '["private notes/**","**/*.tmp"]';
     process.env.VAULTLINK_QUIET = "false";
+
     const result = parseArgs(required);
+
     assert.equal(result.quiet, false);
     assert.deepEqual(result.ignorePattern, ["private notes/**", "**/*.tmp"]);
+
     process.env.VAULTLINK_QUIET = "true";
     assert.equal(parseArgs(required).quiet, true);
+
     process.env.VAULTLINK_IGNORE_PATTERNS = "broken";
     assert.throws(() => parseArgs(required), /JSON array/);
     assert.deepEqual(
@@ -102,12 +113,14 @@ test("numeric limits", () => {
         ]).maxFileSizeMb,
         0.5
     );
+
     for (const value of ["-1", "Infinity", "1e100"]) {
         assert.throws(
             () => parseArgs([...required, "--max-file-size-mb", value]),
             /max-file-size/
         );
     }
+
     for (const value of ["0", "1.5", "2147483648", "12ms"]) {
         assert.throws(
             () =>
@@ -126,8 +139,10 @@ function configFile(t: TestContext, contents: string): string {
     t.after(() => {
         rmSync(directory, { recursive: true, force: true });
     });
+
     const file = join(directory, "client.yaml");
     writeFileSync(file, contents);
+
     return file;
 }
 
@@ -145,6 +160,7 @@ quiet: true`;
 test("YAML config accepts all client settings and resolves paths beside the file", (t) => {
     const file = configFile(t, yamlSettings);
     const args = parseArgs(["node", "cli.js", "--config", file]);
+
     assert.deepEqual(args, {
         configPath: file,
         localPath: join(dirname(file), "files"),
@@ -169,6 +185,7 @@ test("flags override environment, environment overrides YAML, and override paths
         VAULTLINK_MAX_FILE_SIZE_MB: "2"
     };
     const saved = { ...process.env };
+
     Object.assign(process.env, env);
     t.after(() => {
         for (const key of Object.keys(env)) {
@@ -179,6 +196,7 @@ test("flags override environment, environment overrides YAML, and override paths
             }
         }
     });
+
     const args = parseArgs([
         "node",
         "cli.js",
@@ -189,13 +207,16 @@ test("flags override environment, environment overrides YAML, and override paths
         "--ignore-pattern",
         "*.log"
     ]);
+
     assert.equal(args.localPath, "cli-files");
     assert.equal(args.healthPort, 8351);
     assert.equal(args.token, "env-token");
     assert.equal(args.maxFileSizeMb, 0);
     assert.deepEqual(args.ignorePattern, ["*.log"]);
+
     const override = configFile(t, "quiet: false\nignore_patterns: []");
     const partial = parseArgs([...required, "--config", override]);
+
     assert.equal(partial.token, "token");
     assert.equal(partial.quiet, false);
     assert.deepEqual(partial.ignorePattern, []);
@@ -203,10 +224,12 @@ test("flags override environment, environment overrides YAML, and override paths
 
 test("config fails early for missing files, malformed YAML, unknown keys, and invalid values", (t) => {
     const file = configFile(t, "");
+
     assert.throws(
         () => parseArgs([...required, "--config", file + ".missing"]),
         /ENOENT/u
     );
+
     for (const [yaml, expected] of [
         ["token: [private-token", /Invalid YAML/u],
         ["vault_name: one\nvault_name: two", /Invalid YAML/u],
@@ -221,6 +244,7 @@ test("config fails early for missing files, malformed YAML, unknown keys, and in
         ["websocket_retry_interval_ms: 1.5", /websocket-retry-interval-ms/u]
     ] as const) {
         writeFileSync(file, yaml);
+
         assert.throws(
             () => parseArgs([...required, "--config", file]),
             expected

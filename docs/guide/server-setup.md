@@ -2,11 +2,9 @@
 
 One server can host several vaults. It creates a private `config.yml` with a random access token on first start and stores each vault in its own SQLite database.
 
-Use matching client and server builds and a fresh database directory. Earlier builds also report API v6 but use a different upload format. Back up existing vaults before switching. There is no migration for older document history. Configure reverse proxies to allow the largest raw file and forward the `VaultLink-Metadata` and `VaultLink-SHA256` headers.
-
 ## Start with Docker
 
-Use the server and clients from the same API v6 revision. On the published site, **Source** opens the revision for this guide. Download and unpack its source archive, or use your existing checkout. Run these commands from its root.
+Open **Source** to download and unpack the source archive, or use your existing checkout. Run these commands from the repository root.
 
 ```sh
 docker build -f sync-server/Dockerfile -t vaultlink-server .
@@ -29,6 +27,8 @@ To use a different config file in the image, mount it and set `VAULT_LINK_CONFIG
 
 On the server computer, use `http://127.0.0.1:3000` as the server address. To connect a phone or another computer, put an HTTPS reverse proxy on the server host and forward HTTP and WebSocket traffic to `127.0.0.1:3000`. Give those devices the public HTTPS address.
 
+Configure the proxy to allow uploads as large as your largest file and forward the `VaultLink-Metadata` and `VaultLink-SHA256` headers.
+
 With Caddy on the same host, point your domain at the server, allow inbound traffic on ports 80 and 443, and use this Caddyfile with your own hostname.
 
 ```text
@@ -37,11 +37,11 @@ sync.example.com {
 }
 ```
 
-[Connect Obsidian](./obsidian-plugin) or [sync a folder with the CLI](./cli-client).
+[Connect Obsidian](./obsidian-plugin), [use the web app](./web-app) or [sync a folder with the CLI](./cli-client).
 
 ## Run a native binary
 
-Use the executable from a matching API v6 build, or build it from the repository root with Node.js 25 and rustup.
+To build the server yourself, install Node.js 25 and rustup and run these commands from the repository root.
 
 ```sh
 cd frontend

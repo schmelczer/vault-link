@@ -33,6 +33,7 @@ export class RemoteCursorWidget extends WidgetType {
                 span.createEl("div", {
                     cls: "dot"
                 });
+
                 span.createEl("div", {
                     cls: "info",
                     text: this.name

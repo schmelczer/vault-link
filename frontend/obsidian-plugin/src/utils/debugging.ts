@@ -12,12 +12,15 @@ export function logToConsole(client: SyncClient): void {
             case LogLevel.ERROR:
                 console.error(formatted);
                 break;
+
             case LogLevel.WARNING:
                 console.warn(formatted);
                 break;
+
             case LogLevel.INFO:
                 console.info(formatted);
                 break;
+
             case LogLevel.DEBUG:
                 console.debug(formatted);
                 break;

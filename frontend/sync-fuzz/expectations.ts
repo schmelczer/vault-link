@@ -24,11 +24,13 @@ interface Change {
     confirmed: boolean;
     offered: boolean;
 }
+
 interface Retention {
     path: string;
     value: Buffer;
     competing?: [Change, Change];
 }
+
 export class ReplicaModel {
     local = new Tree();
     hasSynced = false;
@@ -39,21 +41,25 @@ export class ReplicaModel {
 
     configure(settings: Settings) {
         Object.assign(this.settings, settings);
+
         if (settings.ignorePatterns) {
             this.ignores = settings.ignorePatterns.map(
                 (glob) => new Minimatch(glob, { dot: true })
             );
         }
     }
+
     get connected() {
         return (
             this.started && this.online && this.settings.isSyncEnabled !== false
         );
     }
+
     excludes(path: string, size: number) {
         if (size > (this.settings.maxFileSizeMB ?? 10) * 1024 * 1024) {
             return true;
         }
+
         if (
             /^(?:\.vault-link-sync|\.vaultlink)(?:\/|$)|(?:^|\/)plugins\/vault-link\/data\.json(?:[./]|$)/iu.test(
                 path
@@ -61,6 +67,7 @@ export class ReplicaModel {
         ) {
             return true;
         }
+
         for (let part = path; part !== "."; part = posix.dirname(part)) {
             if (
                 this.ignores.some(
@@ -70,8 +77,10 @@ export class ReplicaModel {
                 return true;
             }
         }
+
         return false;
     }
+
     protects(path: string, shared: Tree) {
         return this.excludes(
             path,
@@ -81,18 +90,22 @@ export class ReplicaModel {
             )
         );
     }
+
     project(shared: Tree) {
         const disk = new Tree();
+
         for (const [path, value] of shared.files) {
             if (!this.protects(path, shared)) {
                 disk.write(path, value);
             }
         }
+
         for (const [path, value] of this.local.files) {
             if (this.protects(path, shared)) {
                 disk.write(path, value);
             }
         }
+
         return disk;
     }
 }
@@ -103,14 +116,18 @@ export class Expectations {
     private readonly changes: Change[] = [];
     private readonly latest = new Map<string, Change>();
     private readonly retained: Retention[] = [];
+
     replica(owner: string) {
         if (!this.replicas.has(owner)) {
             this.replicas.set(owner, new ReplicaModel());
         }
+
         return this.replicas.get(owner)!;
     }
+
     offer(owner: string) {
         const r = this.replica(owner);
+
         if (r.connected) {
             for (const change of this.changes) {
                 if (
@@ -122,6 +139,7 @@ export class Expectations {
             }
         }
     }
+
     change(
         owner: string | undefined,
         path: string,
@@ -140,6 +158,7 @@ export class Expectations {
             r?.local.files.get(path)?.length ??
             previous?.size ??
             0;
+
         const change: Change = {
             owner,
             path,
@@ -148,6 +167,7 @@ export class Expectations {
             confirmed: !r,
             offered: !r || (r.connected && !r.excludes(path, size))
         };
+
         if (
             options.overwrite &&
             previous &&
@@ -162,6 +182,7 @@ export class Expectations {
                 (!r?.hasSynced && previous.confirmed
                     ? Buffer.alloc(0)
                     : undefined);
+
             if (
                 base &&
                 value &&
@@ -177,8 +198,10 @@ export class Expectations {
                 });
             }
         }
+
         this.changes.push(change);
         this.latest.set(path, change);
+
         if (value) {
             this.authored.write(
                 path,
@@ -190,6 +213,7 @@ export class Expectations {
             r?.local.files.delete(path);
         }
     }
+
     moveObligations(from: string, to: string) {
         for (const hold of this.retained) {
             if (hold.path === from) {
@@ -197,57 +221,47 @@ export class Expectations {
             }
         }
     }
-    retain(value: Buffer, path?: string) {
-        if (path === undefined) {
-            const matches = new Set(
-                this.retained
-                    .filter((r) => r.value.equals(value))
-                    .map((r) => r.path)
-            );
-            if (!matches.size) {
-                for (const c of this.changes) {
-                    if (c.value?.equals(value)) {
-                        matches.add(c.path);
-                    }
-                }
-            }
-            assert.equal(
-                matches.size,
-                1,
-                "retain requires a source path for ambiguous or unknown bytes"
-            );
-            path = [...matches][0];
-        }
+
+    retain(path: string, value: Buffer) {
         this.retained.push({ path, value });
     }
+
     shared(names: readonly string[], actual: Tree) {
         const selected = new Set(names);
         const tree = new Tree();
         const included = new Set<Change>();
+
         for (const c of this.changes) {
             const value =
                 c.value &&
                 expectedContent(c.value, tree.files.get(c.path), c.mergeBase);
             const r = c.owner === undefined ? undefined : this.replica(c.owner);
+
             if (!c.confirmed && r) {
                 const participating =
                     selected.has(c.owner!) && !r.excludes(c.path, c.size);
+
                 // An omitted worker may already have published its own allowed edit.
                 const visible = actual.files.get(c.path);
                 const published =
                     c.offered && (value ? visible?.equals(value) : !visible);
+
                 if (!participating && !published) {
                     continue;
                 }
             }
+
             included.add(c);
+
             if (value) {
                 tree.write(c.path, value);
             } else {
                 tree.files.delete(c.path);
             }
         }
+
         const required = new Map<string, Buffer[]>();
+
         for (const hold of this.retained) {
             if (
                 hold.competing &&
@@ -255,6 +269,7 @@ export class Expectations {
             ) {
                 continue;
             }
+
             if (
                 !hold.competing &&
                 selected.size !== this.replicas.size &&
@@ -264,19 +279,24 @@ export class Expectations {
             ) {
                 continue;
             }
+
             const values = required.get(hold.path) ?? [];
             if (!values.some((v) => v.equals(hold.value))) {
                 values.push(hold.value);
             }
+
             required.set(hold.path, values);
         }
+
         const recoveryPaths = new Map<string, Set<string>>();
+
         for (const [path, values] of required) {
             recoveryPaths.set(
                 path,
                 allowRecoveryFiles(tree, actual, path, values, this.authored)
             );
         }
+
         return {
             tree,
             recoveryPaths,
@@ -284,6 +304,7 @@ export class Expectations {
                 for (const c of included) {
                     c.confirmed = true;
                 }
+
                 for (const name of names) {
                     this.replica(name).hasSynced = true;
                 }
@@ -300,6 +321,7 @@ function expectedContent(
     if (!base || !current) {
         return value;
     }
+
     return Buffer.from(
         reconcile(base.toString(), value.toString(), current.toString()).text
     );
@@ -317,12 +339,15 @@ function allowRecoveryFiles(
     const siblings = new Set<string>();
     const primary = tree.files.get(path);
     const needed = retained.filter((v) => !primary?.equals(v));
+
     if (primary) {
         needed.push(primary);
     }
+
     const ext = posix.extname(path);
     const stem = ext ? path.slice(0, -ext.length) : path;
     const prefix = stem + " (conflict ";
+
     for (const [candidate, value] of actual.files) {
         if (candidate !== path) {
             if (
@@ -332,10 +357,12 @@ function allowRecoveryFiles(
             ) {
                 continue;
             }
+
             const suffix = candidate.slice(
                 prefix.length,
                 ext ? -ext.length : undefined
             );
+
             if (
                 !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)(?: \([0-9]+\))?$/iu.test(
                     suffix
@@ -344,17 +371,22 @@ function allowRecoveryFiles(
                 continue;
             }
         }
+
         const index = needed.findIndex((v) => v.equals(value));
+
         if (index >= 0) {
             tree.write(candidate, needed.splice(index, 1)[0]);
+
             if (candidate !== path) {
                 siblings.add(candidate);
             }
         }
     }
+
     assert(
         !needed.length,
         "retained edit absent from " + path + " and its recovery files"
     );
+
     return siblings;
 }

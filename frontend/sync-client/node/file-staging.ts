@@ -31,6 +31,7 @@ export async function readDirectoryAfterRecovery(
     directory: string
 ): Promise<string[]> {
     const names = await fs.promises.readdir(directory);
+
     const pending = names.flatMap((name) => {
         const match = stagingName.exec(name);
         if (!match) {
@@ -39,22 +40,28 @@ export async function readDirectoryAfterRecovery(
 
         const [, operation, id] = match;
         assert(operation !== undefined && id !== undefined);
+
         const kind = operation.toLowerCase();
         const staged = path.join(directory, name);
+
         // Check moves before removing the write markers that prove publication.
         return [{ staged, kind, id, order: kind === "move" ? 0 : 1 }];
     });
+
     if (!pending.length) {
         return names;
     }
 
     pending.sort((a, b) => a.order - b.order);
+
     for (const { staged, kind, id } of pending) {
         const entry = entryAtSync(staged);
+
         assert(
             entry && isIndependentFile(entry),
             `Unexpected staging entry: ${staged}`
         );
+
         if (kind === "move" && publishedName(directory, id) === undefined) {
             await restoreMove(staged, id);
             continue;
@@ -80,10 +87,12 @@ export async function replaceFile(
     const parent = path.dirname(file.absolute);
     const staged = temporary(parent, "write", randomUUID());
     const fd = fs.openSync(staged, "wx", 0o600);
+
     try {
         try {
             probes.checkpoint?.(`native:staging:${file.relative}`);
             (probes.write ?? fs.writeFileSync)(fd, content);
+
             if (before) {
                 fs.fchmodSync(fd, Number(before.mode & 0o777n));
             }
@@ -97,6 +106,7 @@ export async function replaceFile(
             condition?.expected === undefined
                 ? undefined
                 : createHash("sha256").update(condition.expected).digest("hex");
+
         await publish(file, staged, before, expected);
         probes.checkpoint?.(`native:published:${file.relative}`);
     } finally {
@@ -114,6 +124,7 @@ export async function publishDownload(
 ): Promise<void> {
     const before = checkDestination(file, expected !== undefined);
     const original = fs.fstatSync(fd, { bigint: true });
+
     if (
         !isIndependentFile(original) ||
         !sameVersion(original, entryAtSync(staged)) ||
@@ -139,12 +150,15 @@ export async function moveFile(
     probes: NativeFileProbes
 ): Promise<boolean> {
     assert.match(ticket, uuid);
+
     const parent = path.dirname(target.absolute);
     const receipt = temporary(parent, "move", ticket);
+
     const checkpoint = (phase: string): void =>
         probes.checkpoint?.(
             `native:${phase}:${source.relative}->${target.relative}`
         );
+
     if (!recovering) {
         if (entryAtSync(target.absolute) || entryAtSync(receipt)) {
             throw new LocalChangesDuringReconciliation(target.relative);
@@ -160,9 +174,12 @@ export async function moveFile(
     }
 
     assert(isIndependentFile(saved), `Invalid move receipt: ${receipt}`);
+
     const marker = temporary(parent, "write", ticket);
+
     if (!entryAtSync(marker) && !entryAtSync(source.absolute)) {
         const created = await copyIfVacant(receipt, target.absolute);
+
         if (created) {
             flush(parent, true);
             fs.writeFileSync(
@@ -174,6 +191,7 @@ export async function moveFile(
                     flush: true
                 }
             );
+
             flush(parent, true);
             checkpoint("copied");
         }
@@ -189,6 +207,7 @@ export async function moveFile(
 
 export function finishMove(parent: string, ticket: string): void {
     assert.match(ticket, uuid);
+
     for (const kind of ["move", "write"]) {
         fs.rmSync(temporary(parent, kind, ticket), { force: true });
     }
@@ -201,10 +220,13 @@ export function hashFile(absolute: string): string {
         absolute,
         fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
     );
+
     try {
         assert(isIndependentFile(fs.fstatSync(fd, { bigint: true })));
+
         const hash = createHash("sha256");
         const buffer = Buffer.allocUnsafe(64 * 1024);
+
         for (;;) {
             const size = fs.readSync(fd, buffer);
             if (!size) {
@@ -224,12 +246,14 @@ function checkDestination(
 ): fs.BigIntStats | undefined {
     const { absolute, relative } = file;
     const before = entryAtSync(absolute);
+
     if (exists !== undefined && Boolean(before) !== exists) {
         throw new LocalChangesDuringReconciliation(relative);
     }
 
     if (before) {
         assert(isIndependentFile(before), `Unsupported file: ${relative}`);
+
         fs.closeSync(
             fs.openSync(
                 absolute,
@@ -248,6 +272,7 @@ async function publish(
     expected: string | undefined
 ): Promise<void> {
     const { absolute, relative } = file;
+
     if (before) {
         if (
             (expected !== undefined && hashFile(absolute) !== expected) ||
@@ -277,8 +302,10 @@ async function copyIfVacant(
         saved,
         fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
     );
+
     const source = await input.stat({ bigint: true });
     assert(isIndependentFile(source), `Unsupported staging entry: ${saved}`);
+
     await using output = await fs.promises
         .open(target, "wx", 0o600)
         .catch((error: unknown) => {
@@ -288,14 +315,17 @@ async function copyIfVacant(
 
             return undefined;
         });
+
     if (!output) {
         return undefined;
     }
 
     try {
         const buffer = Buffer.allocUnsafe(64 * 1024);
+
         for (;;) {
             const { bytesRead } = await input.read(buffer);
+
             if (!bytesRead) {
                 break;
             }
@@ -305,6 +335,7 @@ async function copyIfVacant(
 
         await output.chmod(Number(source.mode & 0o777n));
         await output.sync();
+
         return await output.stat({ bigint: true });
     } catch (error) {
         if (
@@ -326,6 +357,7 @@ async function restoreMove(
     const extension = path.extname(destination).slice(0, 32);
     const target = path.join(parent, `recovered-${ticket}${extension}`);
     const saved = entryAtSync(receipt);
+
     assert(
         saved && isIndependentFile(saved),
         `Invalid move receipt: ${receipt}`
@@ -333,6 +365,7 @@ async function restoreMove(
 
     // A previous attempt may have copied the bytes but not removed the receipt.
     let copy = entryAtSync(target);
+
     if (!copy) {
         copy = await copyIfVacant(receipt, target);
     } else if (
@@ -345,6 +378,7 @@ async function restoreMove(
     }
 
     flush(parent, true);
+
     if (
         !copy ||
         !sameVersion(copy, entryAtSync(target)) ||
@@ -365,11 +399,13 @@ function publishedName(parent: string, ticket: string): string | undefined {
     // A write temporary named with the ticket records the published file's identity and basename.
     const marker = temporary(parent, "write", ticket);
     const stat = entryAtSync(marker);
+
     if (!stat || !isIndependentFile(stat) || stat.size > 4096n) {
         return undefined;
     }
 
     const [id, name] = fs.readFileSync(marker, "utf8").split("\0");
+
     if (
         name === undefined ||
         name.length === 0 ||
@@ -390,22 +426,26 @@ async function stageMove(
 ): Promise<void> {
     const parent = path.dirname(receipt);
     const before = entryAtSync(source.absolute);
+
     if (!before || !isIndependentFile(before)) {
         throw new LocalChangesDuringReconciliation(source.relative);
     }
 
     const partial = temporary(parent, "write", randomUUID());
+
     await fs.promises.copyFile(
         source.absolute,
         partial,
         fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE
     );
+
     try {
         flush(partial);
         checkpoint("move-staged");
         verifyRoot();
         fs.renameSync(partial, receipt);
         flush(parent, true);
+
         if (!sameVersion(before, entryAtSync(source.absolute))) {
             throw new LocalChangesDuringReconciliation(source.relative);
         }

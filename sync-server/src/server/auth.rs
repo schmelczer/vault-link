@@ -26,6 +26,7 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
         .to_str()
         .ok()?;
     let (scheme, token) = value.split_once(' ')?;
+
     scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
@@ -39,10 +40,12 @@ impl FromRequestParts<Arc<AppState>> for VaultContext {
         let token = extract_bearer_token(&parts.headers).ok_or_else(|| {
             ErrorKind::Unauthenticated.error(anyhow!("Missing or invalid Authorization header"))
         })?;
+
         // Even a malformed vault name must return 401 without credentials.
         let user = state.access.authenticate(token)?;
         let vault_id = VaultId::from_request_parts(parts, state).await?;
         let user_id = user.authorize(&vault_id)?.clone();
+
         Ok(Self { vault_id, user_id })
     }
 }

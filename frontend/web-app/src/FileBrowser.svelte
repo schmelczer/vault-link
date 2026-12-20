@@ -57,11 +57,15 @@
         showMenu: (event: MouseEvent, item: BrowserItem) => void;
         sort?: string;
     } = $props();
+
     let filter = $state("");
     let query = $derived(filter.trim().toLowerCase());
+
     const matches = (item: string) =>
         folderOf(item) === path && basename(item).toLowerCase().includes(query);
+
     let children = $derived(folders.filter(matches));
+
     let contents = $derived(
         files
             .filter((file) => matches(file.path))
@@ -71,44 +75,57 @@
                     a.path.localeCompare(b.path)
             )
     );
+
     let limit = $state(100);
+
     const selected = new SvelteSet<string>();
     let selectedFiles = $derived(contents.filter(file => selected.has(file.id)));
     let allStarred = $derived(selectedFiles.every(item => item.starred));
     let anchor = $state("");
+
     let confirm: HTMLDialogElement;
     let action = $state<"move" | "delete">("move");
     let batch = $state.raw<Entry[]>([]);
     let destination = $state("");
     const form = new Submission();
     let working = $state(false);
+
     export function ordered() { return contents; }
+
     export function activeId() { return selectedFiles.find(f => f.id === anchor)?.id ?? selectedFiles[0]?.id; }
+
     function clear() {
         selected.clear();
         anchor = "";
     }
+
     function toggle(file: Entry, shift: boolean) {
         const start = contents.findIndex(f => f.id === anchor);
+
         if (shift && start >= 0) {
             const end = contents.indexOf(file);
+
             for (const entry of contents.slice(Math.min(start, end), Math.max(start, end) + 1)) {
                 selected.add(entry.id);
             }
         } else {
             if (selected.has(file.id)) { selected.delete(file.id); }
             else { selected.add(file.id); }
+
             anchor = file.id;
         }
     }
+
     function activate(e: MouseEvent, file: Entry) {
         if (e.metaKey || e.ctrlKey || e.shiftKey || selectedFiles.length) {
             toggle(file, e.shiftKey);
         } else { openFile(file.id); }
     }
+
     function selectAll() {
         for (const file of contents) { selected.add(file.id); }
     }
+
     function promptBatch(next: "move" | "delete") {
         action = next;
         form.error = "";
@@ -116,17 +133,21 @@
         destination = path ? "" : folders[0] ?? "";
         confirm.showModal();
     }
+
     function applyBatch() {
         void form.run(async () => {
             if (action === "move") { await db.moveSelection(batch, destination); }
             else { await db.deleteSelection(batch); }
+
             confirm.close();
             clear();
         });
     }
+
     async function run(kind: "star" | "download") {
         const items = selectedFiles;
         working = true;
+
         try {
             if (kind === "star") {
                 await db.starSelection(items, !allStarred);
@@ -138,9 +159,11 @@
         } catch (e) { report(e); }
         finally { working = false; }
     }
+
     function keyboard(e: KeyboardEvent) {
         if (e.defaultPrevented || document.querySelector("dialog[open], .item-menu") ||
             !(e.target instanceof HTMLElement) || e.target.closest("input, select, textarea, [contenteditable], aside")) { return; }
+
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a" && contents.length) {
             e.preventDefault();
             selectAll();
@@ -157,6 +180,7 @@
         <Ellipsis size={17} />
     </button>
 {/snippet}
+
 <section class="canvas folders">
     <div class="folder-actions">
         <button class="primary" onclick={create}><Plus size={16} />New note</button>
@@ -173,6 +197,7 @@
             </div>
         {/if}
     </div>
+
     <div class="list-tools">
         <div class="inline-search">
             <Search size={16} /><input
@@ -187,6 +212,7 @@
             <option value="recent">Recently modified</option>
         </select>
     </div>
+
     {#if selectedFiles.length}
         <div class="selection" role="group" aria-label="Selected files">
             <strong>{selectedFiles.length} selected</strong>
@@ -204,6 +230,7 @@
             <button class="icon" aria-label="Clear selection" title="Clear selection" onclick={clear}><X size={17}/></button>
         </div>
     {/if}
+
     {#if children.length || contents.length}
         <div class="file-list">
             {#each children.slice(0, limit) as folder (folder)}
@@ -267,10 +294,12 @@
         </div>
     </form>
 </dialog>
+
 <style>
     dialog select { display: block; margin-top: 8px; width: 100%; max-width: none; }
     ul { padding: 0; margin: 14px 0; font-size: 13px; color: var(--dim); }
     .pick { flex: none; cursor: pointer; width: 15px; height: 15px; margin: 0 5px 0 9px; accent-color: var(--accent); }
+
     .selection {
         position: sticky; top: 6px; z-index: 1;
         display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
@@ -278,11 +307,15 @@
         padding: 5px 8px; border-radius: 9px; font-size: 13px;
         box-shadow: 0 2px 8px #2119120d;
     }
+
     .selection strong { margin-inline: 6px; }
     .chosen { background: var(--light-coral); }
+
     .browser-row:has(.ochre) { padding-left: 29px; }
     .browser-row :global(.file-row) { min-width: 0; }
+
     @media(max-width: 530px) { .selection .flex-space {flex-basis: 100%;} }
+
     .folder-actions {
         display: flex;
         align-items: center;
@@ -290,11 +323,13 @@
         gap: 8px;
         margin-bottom: 18px;
     }
+
     .browser-row {
         display: flex;
         align-items: center;
         border-bottom: 1px solid var(--line);
     }
+
     .browser-row :global(.file-row) { flex: 1; border: none; }
     .more { margin-right: 4px; }
     .heading-actions { margin-left: auto; }

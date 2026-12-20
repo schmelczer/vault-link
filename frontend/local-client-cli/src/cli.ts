@@ -30,6 +30,7 @@ const heapDefaults = [
             (arg) => arg.split("=")[0] === flag.split("=")[0]
         )
 );
+
 if (heapDefaults.length && process.execve) {
     process.execve(
         process.execPath,
@@ -55,29 +56,37 @@ async function run(): Promise<void> {
             )
             .parse(process.argv.slice(3), { from: "user" })
             .opts<{ config?: string }>();
+
         return checkHealth(
             config === undefined
                 ? undefined
                 : loadClientConfig(config).healthPort
         );
     }
+
     const args = parseArgs(process.argv);
     const port = args.healthPort;
     const root = path.resolve(args.localPath);
     const logger = new Logger(0, args.logLevel);
+
     logger.onLogEmitted.add(printLog);
+
     if (!args.quiet) {
         logger.info(
             `VaultLink ${packageJson.version}: ${root} ↔ ${args.remoteUri} (${args.vaultName})`
         );
     }
+
     await mkdir(root, { recursive: true });
+
     const disk = new StreamingFiles(root, {
         unsupported: (name): void => {
             logger.warn(`Skipping unsupported file: ${name}`);
         }
     });
+
     await disk.createDirectory(".vaultlink");
+
     const settings = {
         ...DEFAULT_SETTINGS,
         vaultName: args.vaultName,
@@ -94,6 +103,7 @@ async function run(): Promise<void> {
             "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**"
         ]
     };
+
     const { VaultState } = await import(
         /* webpackMode: "eager" */ "./vault-state"
     );
@@ -104,6 +114,7 @@ async function run(): Promise<void> {
                   await realpath(args.configPath)
               )
             : "";
+
     const vaultConfig =
         config &&
         !path.isAbsolute(config) &&
@@ -111,6 +122,7 @@ async function run(): Promise<void> {
         !config.startsWith(".." + path.sep)
             ? config.split(path.sep).join("/")
             : undefined;
+
     const state = VaultState.open(
         path.join(root, ".vaultlink"),
         settings,
@@ -118,19 +130,25 @@ async function run(): Promise<void> {
         vaultConfig
     );
     const cleanup = new AsyncDisposableStack();
+
     cleanup.defer(() => {
         state.close();
     });
+
     const stopped = Promise.withResolvers<undefined>();
+
     const stop = (): void => {
         stopped.resolve(undefined);
     };
+
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
+
     cleanup.defer(() => {
         process.off("SIGINT", stop);
         process.off("SIGTERM", stop);
     });
+
     try {
         const client = await SyncClient.create({
             fs: disk,
@@ -139,53 +157,67 @@ async function run(): Promise<void> {
             logger,
             historyLimit: 0
         });
+
         cleanup.defer(async () => client.destroy());
         let watching = false;
         let lastSuccess: number | undefined = undefined;
+
         const status = (): string => {
             if (!watching) {
                 return "watcher unavailable";
             }
+
             if (!client.isWebSocketConnected) {
                 return "server disconnected";
             }
+
             try {
                 state.verifyLocation();
             } catch {
                 return "vault unavailable";
             }
+
             if (lastSuccess === undefined) {
                 return "awaiting successful reconciliation";
             }
+
             if (
                 performance.now() - lastSuccess >
                 2 * settings.syncIntervalMs + settings.requestTimeoutMs
             ) {
                 return "last successful reconciliation is overdue";
             }
+
             return "healthy";
         };
+
         client.onSyncAttemptStatusChanged.add((current) => {
             if (current === SyncAttemptStatus.IDLE) {
                 lastSuccess = performance.now();
             }
+
             if (current === SyncAttemptStatus.FAILED) {
                 lastSuccess = undefined;
             }
+
             logger.debug(`Sync status: ${current}`);
         });
+
         client.onWebSocketStatusChanged.add(() => {
             lastSuccess = undefined;
         });
+
         if (port !== undefined) {
             cleanup.defer(await serveHealth(port, status));
         }
+
         cleanup.defer(
             watchVault(root, client, settings.ignorePatterns, (ready) => {
                 watching = ready;
                 lastSuccess = undefined;
             })
         );
+
         void client.start().catch((error: unknown) => {
             if (
                 error instanceof AuthenticationError ||
@@ -196,6 +228,7 @@ async function run(): Promise<void> {
             }
             // The sync engine schedules retries for transient failures.
         });
+
         await stopped.promise;
     } finally {
         await cleanup.disposeAsync();
@@ -207,6 +240,7 @@ void run().catch((error: unknown) => {
         process.exitCode = error.exitCode;
         return;
     }
+
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
 });

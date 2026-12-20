@@ -38,7 +38,9 @@ pub async fn vault_snapshot(
         .map_err(anyhow::Error::from)?;
     let unchanged = if_none_match_matches(&headers, &etag);
     let mut response_headers = HeaderMap::new();
+
     response_headers.typed_insert(etag);
+
     if unchanged {
         return Ok((StatusCode::NOT_MODIFIED, response_headers).into_response());
     }
@@ -49,11 +51,13 @@ pub async fn vault_snapshot(
         ),
         None => None,
     };
+
     let snapshot = tx
         .queries()
         .get_vault_snapshot_with_head(head, history_reset)
         .await?;
     drop(tx);
+
     Ok((response_headers, Json(snapshot)).into_response())
 }
 
@@ -62,6 +66,7 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &ETag) -> bool {
         if value.to_str().is_ok_and(|text| text.trim() == "*") {
             return true;
         }
+
         IfNoneMatch::decode(&mut std::iter::once(value))
             .is_ok_and(|condition| !condition.precondition_passes(etag))
     })
@@ -74,6 +79,7 @@ mod tests {
     #[test]
     fn if_none_match_respects_quotes_and_rejects_unquoted_tags() {
         let etag = "\"0:empty\"".parse::<ETag>().unwrap();
+
         for matching in [
             "*",
             " * ",
@@ -85,6 +91,7 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::IF_NONE_MATCH, matching.parse().unwrap());
+
             assert!(
                 if_none_match_matches(&headers, &etag),
                 "should match: {matching}"
@@ -94,6 +101,7 @@ mod tests {
         let mut repeated = HeaderMap::new();
         repeated.append(header::IF_NONE_MATCH, "invalid".parse().unwrap());
         repeated.append(header::IF_NONE_MATCH, "W/\"0:empty\"".parse().unwrap());
+
         assert!(if_none_match_matches(&repeated, &etag));
 
         for non_matching in [
@@ -107,6 +115,7 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert(header::IF_NONE_MATCH, non_matching.parse().unwrap());
+
             assert!(
                 !if_none_match_matches(&headers, &etag),
                 "should not match: {non_matching}"

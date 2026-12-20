@@ -1,3 +1,41 @@
+
+
+Docs
+- [ ] support auth through a middleware through a trusted auth header which tells you the username
+- [ ] don't say  Earlier builds also report API v6 but use a different upload format. , we haven't released any of the binaries yet ever. also don't say Back up existing vaults before switching.
+- [ ]
+- [ ] stop repeating Use the server and clients from the same API v6 revision.
+- [ ] let's publish the dockerimage through forgejo and then add instructions for that instead of building docker locally
+- [ ] Use notes as the vault name on each client.  -> choose a name
+- [ ] instead of cd frontend
+npm ci -w sync-client -w vaultlink-web
+npm run build -w vaultlink-web
+cd ../sync-server
+cargo build --release --locked just show them a downlaod link, ensure it's always the latest
+- [ ] Get main.js, manifest.json and styles.css from whoever runs your server. - lmao
+- [ ] The default limit is 10 MB - make the default unlimited
+- [ ] Sync a folder with the CLI - let's publish the cli and use npm commands
+- [ ] read -rs VAULTLINK_TOKEN
+export VAULTLINK_TOKEN - no
+- [ ] remove - read -rs VAULTLINK_TOKEN
+export VAULTLINK_TOKEN
+- [ ] remove smol references
+- [ ] Back up the server -> or use btrfs
+- [ ] How a rename reaches another device - it's very good, let's do the same for conflicting content updates extending the existing table with a diagram, and cursors.
+- [ ] delete Table columns and keys
+- [ ] explain the state tag in the architecture section
+
+Sync alg:
+- [ ]  why do we need first_content_after?
+
+UI:
+- [ ] the settings are editable in the web-app but they're not actually editable
+- [ ] the pause button takes a long time to actually succeed, what could we do to fix it?
+- [ ] ![alt text](image-2.png) and ![alt text](image-3.png) have different style, fix it
+- [ ] do we need a custom merge algorithm for yaml files?
+- [ ] show the modification time for folders (as the max of the children) and also show the latest editor in the Files view
+
+
 # VaultLink self-hosted Obsidian plugin for file syncing
 
 [![Check](https://git.schmelczer.dev/andras/vault-link/badges/workflows/check.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=check.yml)
@@ -57,6 +95,8 @@ npm run dev
 
 ### Scripts
 
+The frontend checks, docs build and release build share `scripts/utils/check-node.sh`. It checks that the Node.js major version matches `.nvmrc`.
+
 #### Before pushing
 
 Run `scripts/check.sh` for the same server, frontend and browser checks as CI. Pass `server`, `frontend` or `browser` to run one suite. Use `--fix` before the suite name to apply available lint and formatting fixes.
@@ -71,10 +111,26 @@ scripts/check.sh --fix
 scripts/update-api-types.sh
 ```
 
-#### Publish new version
+#### Build and test a release
+
+On Linux, install the cross-compilers and QEMU packages listed in the [release workflow](./.forgejo/workflows/publish-plugin.yml). Then run the same build and smoke test as CI.
 
 ```sh
-scripts/bump-version.sh patch
+npm ci --prefix frontend
+scripts/release/build.sh
+scripts/release/smoke-test.sh
+```
+
+The build writes the Obsidian plugin, server binaries with the embedded web app, Linux ARM64 CLI with Node.js, and `SHA256SUMS` to `release/`. Pass Rust target triples to `build.sh` to limit which servers it builds.
+
+The smoke test verifies the checksums and needs both Raspberry Pi targets. It starts the ARMv7 and ARM64 servers under QEMU, checks the API and embedded web files, then uses the packaged ARM64 CLI to upload a note.
+
+#### Publish a new version
+
+From a clean checkout, choose `patch`, `minor` or `major`. This command commits and pushes the version changes and tag. The tag triggers the draft release workflow.
+
+```sh
+scripts/release/bump-version.sh patch
 ```
 
 #### Fuzz sync and crash recovery

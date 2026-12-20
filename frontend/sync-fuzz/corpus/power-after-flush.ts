@@ -9,9 +9,11 @@ export default {
         if (step[0] === "arm") {
             return ["arm", "server", "dirty", "after wal sync", "hold"];
         }
+
         if (step[0] === "events") {
             return ["events", 2];
         }
+
         return step;
     })
 } satisfies Scenario;

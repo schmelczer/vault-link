@@ -102,11 +102,13 @@ test("function ordering is enabled only for handwritten sync-client files", asyn
     const client = await eslint.calculateConfigForFile(
         "sync-client/src/utils/portable-path.ts"
     );
+
     assert.equal(client.rules["local/exported-functions-first"][0], 2);
 
     const cli = await eslint.calculateConfigForFile(
         "local-client-cli/src/cli.ts"
     );
+
     assert.equal(cli.rules["local/exported-functions-first"], undefined);
     assert.deepEqual(cli.rules["@typescript-eslint/no-use-before-define"], [2]);
     assert.equal(
@@ -121,6 +123,7 @@ test("later helpers are allowed while early variable initialization is rejected"
     const client = await eslint.calculateConfigForFile(
         "sync-client/src/utils/portable-path.ts"
     );
+
     const config = {
         languageOptions: { parser: tseslint.parser },
         plugins: {
@@ -135,6 +138,7 @@ test("later helpers are allowed while early variable initialization is rejected"
         }
     };
     const linter = new Linter();
+
     assert.deepEqual(
         linter.verify(
             "export function api() { return helper() + arrow(); } function helper() { return 1; } const arrow = () => 2;",
@@ -142,10 +146,12 @@ test("later helpers are allowed while early variable initialization is rejected"
         ),
         []
     );
+
     const errors = linter.verify(
         "const value = helper(); const helper = () => 1;",
         config
     );
+
     assert.equal(errors.length, 1);
     assert.equal(errors[0].ruleId, "@typescript-eslint/no-use-before-define");
 });

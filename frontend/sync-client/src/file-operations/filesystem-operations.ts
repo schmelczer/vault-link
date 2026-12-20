@@ -11,8 +11,10 @@ export enum FileKind {
 export interface FileStat {
     kind: FileKind;
     size: number;
+
     // Optional change token (e.g. ino:size:mtime:ctime) to skip re-reading unchanged files.
     fingerprint?: string;
+
     // Stable adapter identity across edits and moves, unique within this vault.
     localId?: string;
 }
@@ -23,6 +25,7 @@ export interface FileStat {
  */
 export interface FileSystemOperations {
     readonly streams?: FileStreams;
+
     listFilesRecursively: (
         root?: RelativePath,
         skip?: (path: RelativePath) => boolean,
@@ -52,6 +55,7 @@ export interface FileSystemOperations {
         expected: Uint8Array | undefined,
         replacement: FileSnapshot
     ) => Promise<void>;
+
     deleteIfUnchanged?: (
         path: RelativePath,
         expected: Uint8Array

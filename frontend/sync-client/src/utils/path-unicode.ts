@@ -19,9 +19,11 @@ export function normalizePath(path: string): string {
     const output: string[] = [];
     let starter = -1;
     let previousClass = 0;
+
     for (const character of decompose(path)) {
         const order = classes[character] ?? 0;
         const base = output[starter];
+
         if (
             base !== undefined &&
             (previousClass === 0 || previousClass < order)
@@ -30,6 +32,7 @@ export function normalizePath(path: string): string {
             const composite = jamo.test(character)
                 ? pair.normalize("NFC")
                 : compositions[pair];
+
             if (composite !== undefined && composite !== pair) {
                 output[starter] = composite;
                 continue;
@@ -64,9 +67,11 @@ export function getPathKey(path: string): string {
 function decompose(path: string): string[] {
     const result: string[] = [];
     const marks: string[] = [];
+
     function flushMarks(): void {
         if (marks.length > 0) {
             marks.sort((a, b) => (classes[a] ?? 0) - (classes[b] ?? 0));
+
             for (const mark of marks) {
                 result.push(mark);
             }
@@ -79,6 +84,7 @@ function decompose(path: string): string[] {
         const expanded = syllable.test(c)
             ? c.normalize("NFD")
             : (decompositions[c] ?? c);
+
         for (const character of expanded) {
             if (classes[character] === undefined) {
                 flushMarks();

@@ -87,15 +87,18 @@ pub async fn first_content_after(
     if query.after < 0 {
         return Err(ErrorKind::ClientError.error(anyhow!("after must be nonnegative")));
     }
+
     let mut tx = state
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
     let mut read = tx.queries();
+
     let head = read
         .resolve_state_tag(&query.base_state_tag, 0)
         .await?
         .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
+
     Ok(Json(
         read.first_content_after(&document_id, query.after, head)
             .await?,

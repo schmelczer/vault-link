@@ -66,6 +66,7 @@ function mockConnection(
     readonly socket: MockWebSocket;
 } {
     const sockets: MockWebSocket[] = [];
+
     class CapturedSocket extends Socket {
         public constructor(url: string | URL) {
             super(url);
@@ -80,19 +81,23 @@ function mockConnection(
         webSocketRetryIntervalMs: 1000,
         ...settings
     };
+
     const manager = new WebSocketManager(
         "device",
         logger,
         () => resolved,
         CapturedSocket
     );
+
     return {
         manager,
         logger,
         sockets,
+
         get socket(): MockWebSocket {
             const socket = sockets.at(-1);
             assert.ok(socket);
+
             return socket;
         }
     };
@@ -100,11 +105,13 @@ function mockConnection(
 
 it("preserves the configured URL prefix and encodes the vault", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
+
     const connection = mockConnection({
         remoteUri: "https://example.com/sync/",
         vaultName: "team/a ?"
     });
     connection.manager.start();
+
     try {
         assert.equal(
             String(connection.socket.url),
@@ -120,11 +127,14 @@ it(
     { timeout: 5_000 },
     async () => {
         const server = createServer();
+
         await new Promise<void>((resolve) =>
             server.listen(0, "127.0.0.1", resolve)
         );
+
         const address = server.address();
         assert(address !== null && typeof address !== "string");
+
         await new Promise<void>((resolve, reject) =>
             server.close((error) => {
                 if (error !== undefined) {
@@ -134,6 +144,7 @@ it(
                 }
             })
         );
+
         const logger = new Logger();
         const settings: SyncSettings = {
             ...DEFAULT_SETTINGS,
@@ -143,14 +154,17 @@ it(
         const manager = new WebSocketManager("test", logger, () => settings);
         let closes = 0;
         const disconnected = Promise.withResolvers<undefined>();
+
         manager.onWebSocketStatusChanged.add((connected) => {
             if (!connected && ++closes >= 2) {
                 disconnected.resolve(undefined);
             }
         });
+
         try {
             manager.start();
             manager.start();
+
             await disconnected.promise;
             assert.equal(manager.isWebSocketConnected, false);
         } finally {
@@ -162,7 +176,9 @@ it(
 for (const failedAttempt of [1, 2]) {
     it(`recovers from a WebSocket constructor failure on attempt ${failedAttempt}`, (context) => {
         context.mock.timers.enable({ apis: ["setTimeout"] });
+
         let attempts = 0;
+
         class FailingSocket extends MockWebSocket {
             public constructor(url: string) {
                 if (++attempts === failedAttempt) {
@@ -172,13 +188,17 @@ for (const failedAttempt of [1, 2]) {
                 super(url);
             }
         }
+
         const connection = mockConnection({}, FailingSocket);
         const { manager } = connection;
+
         try {
             assert.doesNotThrow(() => {
                 manager.start();
             });
+
             context.mock.timers.tick(0);
+
             if (failedAttempt === 2) {
                 connection.socket.close();
             }
@@ -186,7 +206,9 @@ for (const failedAttempt of [1, 2]) {
             assert.doesNotThrow(() => {
                 context.mock.timers.tick(1000);
             });
+
             context.mock.timers.tick(1000);
+
             assert.equal(attempts, failedAttempt + 1);
             assert.equal(manager.isWebSocketConnected, true);
         } finally {
@@ -198,6 +220,7 @@ for (const failedAttempt of [1, 2]) {
 for (const closeBehavior of ["throws", "stays open"]) {
     it(`stop retires a socket even when close ${closeBehavior}`, (context) => {
         context.mock.timers.enable({ apis: ["setTimeout"] });
+
         class BrokenCloseSocket extends MockWebSocket {
             public override close(): void {
                 if (closeBehavior === "throws") {
@@ -205,27 +228,35 @@ for (const closeBehavior of ["throws", "stays open"]) {
                 }
             }
         }
+
         const connection = mockConnection({}, BrokenCloseSocket);
         const { manager } = connection;
         let connected = false,
             delivered = 0;
+
         manager.onWebSocketStatusChanged.add((status) => {
             connected = status;
         });
+
         manager.onRemoteVaultUpdateReceived.add(() => {
             delivered++;
         });
+
         manager.start();
         context.mock.timers.tick(0);
+
         const { socket } = connection;
         const delayedMessage = socket.onmessage;
         manager.stop();
+
         assert.equal(manager.isWebSocketConnected, false);
         assert.equal(connected, false);
+
         socket.simulateMessage({
             type: "vaultChanged",
             headEventId: 1
         });
+
         delayedMessage?.(
             new MessageEvent("message", {
                 data: JSON.stringify({
@@ -234,54 +265,70 @@ for (const closeBehavior of ["throws", "stays open"]) {
                 })
             })
         );
+
         assert.equal(delivered, 0);
     });
 }
 
 it("sends handshake and dispatches vault and cursor messages", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
+
     const connection = mockConnection({ token: "test-token" });
     const { manager } = connection;
     context.after(() => {
         manager.stop();
     });
+
     manager.start();
     context.mock.timers.tick(0);
+
     const { socket } = connection;
+
     assert.deepEqual(JSON.parse(socket.sentMessages[0] ?? ""), {
         type: "handshake",
         token: "test-token",
         deviceId: "device"
     });
+
     const heads: number[] = [];
     let receivedCursors = false;
+
     manager.onRemoteVaultUpdateReceived.add((head) => {
         heads.push(head);
     });
+
     manager.onRemoteCursorsUpdateReceived.add(() => {
         receivedCursors = true;
     });
+
     socket.simulateMessage({ type: "vaultChanged", headEventId: 1 });
     socket.simulateMessage({ type: "cursorPositions", clients: [] });
+
     assert.deepEqual(heads, [1]);
     assert.equal(receivedCursors, true);
+
     manager.stop();
+
     assert.equal(manager.isWebSocketConnected, false);
     assert.equal(socket.onmessage, null);
 });
 
 it("a handshake send failure retires the connection without escaping the open callback", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
+
     class BrokenSendSocket extends MockWebSocket {
         public override send(): void {
             throw new Error("transport closed during open");
         }
     }
+
     const { manager, logger } = mockConnection({}, BrokenSendSocket);
     const statuses: boolean[] = [];
     manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
+
     try {
         manager.start();
+
         assert.doesNotThrow(() => {
             context.mock.timers.tick(0);
         });
@@ -305,25 +352,32 @@ it("a handshake send failure retires the connection without escaping the open ca
 
 it("reconnects a connection that stops delivering messages", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
+
     const connection = mockConnection();
     const { manager, sockets } = connection;
     const statuses: boolean[] = [];
+
     manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
+
     try {
         manager.start();
         context.mock.timers.tick(0);
+
         assert.equal(manager.isWebSocketConnected, true);
         assert.equal(sockets.length, 1);
 
         const silentSocket = connection.socket;
         context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS);
+
         assert.equal(manager.isWebSocketConnected, false);
         assert.equal(statuses.at(-1), false);
         assert.equal(silentSocket.onmessage, null);
 
         context.mock.timers.tick(1000);
         context.mock.timers.tick(0);
+
         assert.equal(sockets.length, 2);
+
         silentSocket.close();
         assert.equal(manager.isWebSocketConnected, true);
     } finally {
@@ -333,17 +387,21 @@ it("reconnects a connection that stops delivering messages", (context) => {
 
 it("does not reconnect while messages keep arriving before the deadline", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
+
     const connection = mockConnection();
     const { manager, sockets } = connection;
     let disconnected = 0;
+
     manager.onWebSocketStatusChanged.add((status) => {
         if (!status) {
             disconnected++;
         }
     });
+
     try {
         manager.start();
         context.mock.timers.tick(0);
+
         const { socket } = connection;
         assert.equal(sockets.length, 1);
 
@@ -352,6 +410,7 @@ it("does not reconnect while messages keep arriving before the deadline", (conte
         context.mock.timers.tick(10_000);
         socket.simulateMessage({ type: "pong" });
         context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS - 20_000);
+
         assert.equal(manager.isWebSocketConnected, true);
         assert.equal(disconnected, 0);
         assert.equal(sockets.length, 1);
@@ -362,14 +421,19 @@ it("does not reconnect while messages keep arriving before the deadline", (conte
 
 it("sends periodic ping keepalives independent of cursor updates", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+
     const connection = mockConnection();
     const { manager } = connection;
+
     try {
         manager.start();
         context.mock.timers.tick(0);
+
         const { socket } = connection;
         assert.equal(socket.sentMessages.length, 1);
+
         context.mock.timers.tick(WEBSOCKET_PING_INTERVAL_MS);
+
         assert.equal(socket.sentMessages.length, 2);
         assert.deepEqual(JSON.parse(socket.sentMessages[1] ?? ""), {
             type: "ping"

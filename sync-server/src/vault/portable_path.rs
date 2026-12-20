@@ -19,8 +19,10 @@ fn get_path_key(path: &str) -> String {
 /// Validate a single standalone path without checking inter-path conflicts.
 pub fn validate_path(path: &str) -> Result<()> {
     ensure!(is_nfc(path), "Paths must be NFC normalized");
+
     for (index, part) in path.split('/').enumerate() {
         validate_component(part)?;
+
         if index == 0 {
             ensure!(
                 get_path_key(part) != INTERNAL_DIRECTORY_KEY,
@@ -28,6 +30,7 @@ pub fn validate_path(path: &str) -> Result<()> {
             );
         }
     }
+
     Ok(())
 }
 
@@ -45,6 +48,7 @@ pub fn paths_conflict(path: &str, other: &str) -> bool {
             return get_path_key(a) == get_path_key(b);
         }
     }
+
     true // Identical paths or a file at a directory prefix.
 }
 
@@ -52,6 +56,7 @@ pub fn paths_conflict(path: &str, other: &str) -> bool {
 fn validate_component(part: &str) -> Result<()> {
     ensure!(!part.is_empty(), "Invalid path component");
     ensure!(part.len() <= 255, "Path component exceeds 255 UTF-8 bytes");
+
     // Also rejects "." and "..".
     ensure!(!part.ends_with(['.', ' ']), "Trailing dot or space in path");
     ensure!(
@@ -70,6 +75,7 @@ fn validate_component(part: &str) -> Result<()> {
         !is_reserved_windows_name(&get_path_key(stem)),
         "Reserved filename"
     );
+
     Ok(())
 }
 
@@ -89,12 +95,15 @@ mod tests {
     fn validate_file_paths(paths: &[&str]) -> anyhow::Result<()> {
         let mut sorted: Vec<_> = paths.to_vec();
         sorted.sort_by_cached_key(|path| path_sort_key(path));
+
         for path in &sorted {
             validate_path(path)?;
         }
+
         for pair in sorted.windows(2) {
             anyhow::ensure!(!paths_conflict(pair[0], pair[1]), "Conflicting paths");
         }
+
         Ok(())
     }
 
@@ -133,6 +142,7 @@ mod tests {
     fn does_not_impose_a_cross_platform_total_path_limit() {
         let path = format!("{}/{}", "a".repeat(255), "é".repeat(127));
         validate_file_paths(&[&path]).unwrap();
+
         for part in ["a".repeat(256), "é".repeat(128)] {
             assert!(validate_file_paths(&[&part]).is_err());
         }
@@ -159,6 +169,7 @@ mod tests {
 
         for character in ['\\', '<', '>', ':', '"', '|', '?', '*', '\0', '\u{85}'] {
             let path = format!("notes/a{character}b.md");
+
             assert!(
                 validate_file_paths(&[&path]).is_err(),
                 "accepted non-portable character in path: {path:?}"

@@ -9,23 +9,29 @@ export const types = {
     multi: "Multi-select"
 };
 export type Kind = keyof typeof types;
+
 export function isKind(value: unknown): value is Kind {
     return typeof value === "string" && Object.hasOwn(types, value);
 }
+
 export type Value = string | number | boolean | string[] | null;
+
 export interface Column {
     name: string;
     type: Kind;
     options: string[];
 }
+
 export interface Property extends Column {
     value: Value;
 }
+
 export interface Properties {
     fields: Property[];
     unsupported: string[];
     error?: string;
 }
+
 interface Location {
     start: number;
     key: number;
@@ -34,6 +40,7 @@ interface Location {
     to: number;
     end: number;
 }
+
 const marker = "# vaultlink: ";
 const isoDate = /^\d{4}-\d\d-\d\d$/u;
 
@@ -41,12 +48,15 @@ export function infer(value: Value): Kind {
     if (Array.isArray(value)) {
         return "multi";
     }
+
     if (typeof value === "boolean") {
         return "checkbox";
     }
+
     if (typeof value === "number") {
         return "number";
     }
+
     return value !== null &&
         isoDate.test(value) &&
         Number.isFinite(Date.parse(value)) &&
@@ -71,6 +81,7 @@ export function emptyValue(type: Kind): Value {
     if (type === "multi") {
         return [];
     }
+
     return type === "checkbox" ? false : null;
 }
 
@@ -84,8 +95,10 @@ function hint(line: string): Pick<Column, "type" | "options"> | undefined {
     if (!line.startsWith(marker)) {
         return;
     }
+
     try {
         const data: unknown = JSON.parse(line.slice(marker.length));
+
         if (
             data !== null &&
             typeof data === "object" &&
@@ -111,15 +124,19 @@ function parseHeader(
         prettyErrors: false,
         logLevel: "error"
     });
+
     if (doc.errors.length || doc.warnings.length) {
         throw new Error(doc.errors[0]?.message ?? doc.warnings[0].message);
     }
+
     if (!doc.contents) {
         return { fields, unsupported };
     }
+
     if (!isMap(doc.contents) || doc.contents.flow === true) {
         throw new Error("Use a YAML mapping with one property per line.");
     }
+
     for (const { key, value } of doc.contents.items) {
         if (
             !isScalar(key) ||
@@ -129,6 +146,7 @@ function parseHeader(
         ) {
             throw new Error("Property names must be single-line text.");
         }
+
         const name = key.value;
         const [keyStart, keyEnd] = key.range;
         const previous = header
@@ -136,6 +154,7 @@ function parseHeader(
             .trimEnd();
         const meta = hint(previous);
         let data: unknown = undefined;
+
         if (isScalar(value)) {
             data = value.value;
         } else if (isSeq(value)) {
@@ -143,6 +162,7 @@ function parseHeader(
                 isScalar(item) ? item.value : null
             );
         }
+
         if (
             !(isScalar(value) || isSeq(value)) ||
             (keyStart && header[keyStart - 1] !== "\n") ||
@@ -167,10 +187,12 @@ function parseHeader(
             unsupported.push(name);
             continue;
         }
+
         const [from, rawEnd] = value.range;
         const to = header.slice(0, rawEnd).trimEnd().length;
         const end = header.indexOf("\n", Math.max(from, to));
         const start = meta ? header.lastIndexOf(previous, keyStart) : keyStart;
+
         locations?.set(name, {
             start,
             key: keyStart,
@@ -179,6 +201,7 @@ function parseHeader(
             to: Math.max(to, from),
             end: end < 0 ? header.length : end + 1
         });
+
         fields.push({
             name,
             value: data,
@@ -186,6 +209,7 @@ function parseHeader(
             options: meta?.options ?? []
         });
     }
+
     return { fields, unsupported };
 }
 
@@ -197,8 +221,10 @@ function split(text: string): {
     eol: string;
 } {
     const open = /^\uFEFF?---[ \t]*(\r?\n)/u.exec(text);
+
     if (!open) {
         const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+
         return {
             prefix: bom,
             header: "",
@@ -207,15 +233,19 @@ function split(text: string): {
             eol: text.includes("\r\n") ? "\r\n" : "\n"
         };
     }
+
     const rest = text.slice(open[0].length);
     const close = /^---[ \t]*(?:\r?\n|$)/mu.exec(rest);
+
     if (!close) {
         throw new Error("Missing closing --- in frontmatter.");
     }
+
     const prefix = text.slice(
         0,
         open[0].length + close.index + close[0].length
     );
+
     return {
         prefix,
         header: rest.slice(0, close.index),
@@ -228,6 +258,7 @@ function split(text: string): {
 export function readNote(text: string): Properties & { prefix: string } {
     try {
         const { prefix, header } = split(text);
+
         return {
             prefix,
             ...(header ? parseHeader(header) : { fields: [], unsupported: [] })
@@ -246,6 +277,7 @@ function encode(value: Value): string {
     if (Array.isArray(value)) {
         return JSON.stringify(value);
     }
+
     return stringify(value, { lineWidth: 0 }).trimEnd();
 }
 
@@ -260,17 +292,22 @@ export function patchProperty(
     const positions = new Map<string, Location>();
     const { fields, unsupported } = parseHeader(header, positions);
     const position = positions.get(name);
+
     const body = text.slice(prefix.length);
     const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
     let result = "";
+
     if (unsupported.includes(name)) {
-        throw new Error("Edit this property in Markdown source.");
+        throw new Error("Use an external editor to change this property.");
     }
+
     if (!next) {
         if (!position) {
             return text;
         }
+
         result = header.slice(0, position.start) + header.slice(position.end);
+
         if (!result.trim()) {
             return bom + body;
         }
@@ -283,9 +320,11 @@ export function patchProperty(
         ) {
             throw new Error("Choose a unique property name.");
         }
+
         if (!compatible(next.type, next.value)) {
             throw new Error("Choose a value of the correct type.");
         }
+
         const { type, options } = next;
         const metadata =
             type !== infer(next.value) || options.length
@@ -293,6 +332,7 @@ export function patchProperty(
                 : "";
         const key = encode(next.name);
         const value = encode(next.value);
+
         if (position) {
             const { start, key: offset, keyEnd, from, to } = position;
             const original = fields.find((field) => field.name === name);
@@ -302,6 +342,7 @@ export function patchProperty(
                 header[from - 1] === ":" || header[from - 1] === "\n"
                     ? " "
                     : "";
+
             result =
                 header.slice(0, start) +
                 metadata +
@@ -315,9 +356,11 @@ export function patchProperty(
             result = header + metadata + key + ": " + value + eol;
         }
     }
+
     const output =
         (open || bom + "---" + eol) + result + (close || "---" + eol) + body;
     const checked = readNote(output);
+
     if (
         checked.error !== undefined ||
         (next &&
@@ -329,8 +372,9 @@ export function patchProperty(
             ))
     ) {
         throw new Error(
-            "Could not change this property safely. Edit the Markdown source."
+            "Could not change this property safely. Use an external editor."
         );
     }
+
     return output;
 }

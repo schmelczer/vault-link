@@ -9,10 +9,12 @@ export default {
         ["settle"],
         ["start", "B"],
         ["settle"],
+
         ["kill", "A"],
         ["write", "B", "to.bin", "unseen replacement"],
         ["notify", "B", "to.bin"],
         ["settle", ["B"]],
+
         ["move", "A", "from.bin", "to.bin", "replace"],
         ["start", "A"],
         ["settle"],

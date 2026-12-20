@@ -33,6 +33,7 @@ export class FileJournal {
             // A placeholder may still reserve a name that the new snapshot
             // vacates. Never take a path from a materialized document.
             const other = this.store.findDocumentId(operation.path);
+
             if (other !== undefined) {
                 const doc = next.docs[other];
                 if (doc?.observedHash !== undefined) {
@@ -59,6 +60,7 @@ export class FileJournal {
         doc: DocState | undefined
     ): Promise<void> {
         const next = this.progress();
+
         if (doc) {
             next.docs[id] = { ...doc };
         } else {
@@ -72,6 +74,7 @@ export class FileJournal {
     private progress(): SyncState {
         if (!this.draft) {
             this.draft = this.store.cloneSync();
+
             if (
                 this.checkpoint !== undefined &&
                 this.checkpoint !== this.draft.stateTag
@@ -89,6 +92,7 @@ export async function recoverFileMoves(
     store: ClientStore
 ): Promise<void> {
     const journal = new FileJournal(store, undefined);
+
     for (const [id, op] of Object.entries(store.state.inFlight ?? {})) {
         if (op.kind !== "move") {
             continue;
@@ -96,6 +100,7 @@ export async function recoverFileMoves(
 
         const doc = store.state.docs[id];
         let published = false;
+
         if (op.recoverable) {
             if (!fs.recoverableRename) {
                 throw new Error(
@@ -111,6 +116,7 @@ export async function recoverFileMoves(
             );
         } else {
             const dest = await fs.stat(op.path);
+
             if (dest && doc?.localId !== undefined) {
                 published = dest.localId === doc.localId;
             } else if (dest && !(await fs.stat(op.from))) {
@@ -126,6 +132,7 @@ export async function recoverFileMoves(
         }
 
         await journal.finish(id, recovered);
+
         if (op.recoverable) {
             await fs.finishRename?.(op.path, op.requestId);
         }

@@ -8,17 +8,23 @@ import { parseOptions, runCommand } from "./e2e-runner.mjs";
 
 test("the clean-install lockfile includes every workspace and its declared dependencies", () => {
     const frontend = new URL("../frontend/", import.meta.url);
+
     const readJson = (path) =>
         JSON.parse(readFileSync(new URL(path, frontend), "utf8"));
+
     const root = readJson("package.json");
     const lock = readJson("package-lock.json");
+
     assert.deepEqual(lock.packages[""].workspaces, root.workspaces);
+
     for (const workspace of ["", ...root.workspaces]) {
         const manifest = workspace
             ? readJson(`${workspace}/package.json`)
             : root;
         const locked = lock.packages[workspace];
+
         assert(locked, `Missing workspace from lockfile: ${workspace}`);
+
         for (const field of [
             "dependencies",
             "devDependencies",
@@ -30,6 +36,7 @@ test("the clean-install lockfile includes every workspace and its declared depen
                 manifest[field] ?? {},
                 `Stale ${workspace || "root"} ${field}; regenerate the lockfile before CI`,
             );
+
         if (workspace) {
             assert.equal(locked.version, manifest.version);
             assert.deepEqual(lock.packages[`node_modules/${manifest.name}`], {
@@ -45,6 +52,7 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
         new URL("../.forgejo/workflows/e2e.yml", import.meta.url),
         "utf8",
     );
+
     // Guard the workflow/runner contract without requiring a CI service or
     // installing dependencies just to run the runner's own tests.
     const steps = workflow.split(/^      - /m);
@@ -54,11 +62,14 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
     const e2e = steps.findIndex((step) =>
         /run: scripts\/e2e\.sh\s*$/m.test(step),
     );
+
     assert(install > 0 && install < e2e, "npm ci must precede the E2E build");
     assert.match(steps[install], /working-directory: frontend\s*$/m);
     assert.match(workflow, /^  E2E_ARTIFACTS: logs\/e2e\s*$/m);
     assert.match(workflow, /^  E2E_WORKERS: 8\s*$/m);
+
     const upload = steps.find((step) => step.includes("/upload-artifact@"));
+
     assert(upload, "CI must collect diagnostics");
     assert.match(upload, /if: always\(\)/);
     assert.match(upload, /path: \$\{\{ env\.E2E_ARTIFACTS \}\}/);
@@ -71,39 +82,48 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
 
 test("e2e observes exit codes, spawn errors, logs and bounded timeout", async () => {
     const directory = mkdtempSync(join(tmpdir(), "vault-link-runner-test-"));
+
     try {
         const options = {
             cwd: directory,
             logPath: join(directory, "run.log"),
             timeout: 5_000,
         };
+
         const failed = await runCommand(
             process.execPath,
             ["-e", "console.log('last line'); process.exitCode = 7"],
             options,
         );
+
         assert.equal(failed.code, 7);
         assert.equal(failed.success, false);
         assert.equal(readFileSync(options.logPath, "utf8").trim(), "last line");
+
         const missing = await runCommand(
             join(directory, "missing-command"),
             [],
             options,
         );
+
         assert.equal(missing.success, false);
         assert(missing.error);
+
         const badLog = await runCommand(
             process.execPath,
             ["-e", "setInterval(() => {}, 1000)"],
             { ...options, logPath: directory },
         );
+
         assert(!badLog.success);
         assert(badLog.error);
+
         const timedOut = await runCommand(
             process.execPath,
             ["-e", "setInterval(() => {}, 1000)"],
             { ...options, timeout: 40 },
         );
+
         assert(timedOut.timedOut);
         assert(!timedOut.success);
         assert(
@@ -123,7 +143,9 @@ test("e2e observes exit codes, spawn errors, logs and bounded timeout", async ()
 test("campaigns support replayable explicit seeds and fresh default seeds", () => {
     const explicit = parseOptions({ E2E_SEED: "42", E2E_WORKERS: "8" });
     assert.equal(explicit.seed, 42);
+
     const fresh = parseOptions({ E2E_WORKERS: "8" });
+
     assert(
         Number.isInteger(fresh.seed) &&
             fresh.seed >= 0 &&
@@ -138,11 +160,13 @@ test("campaigns support replayable explicit seeds and fresh default seeds", () =
         () => parseOptions({ E2E_ITERATIONS: "10001" }),
         /at most 10000/,
     );
+
     const workflow = readFileSync(
         new URL("../.forgejo/workflows/e2e.yml", import.meta.url),
         "utf8",
     );
     const scheduledIterations = /E2E_ITERATIONS=(\d+)/.exec(workflow);
+
     assert(
         scheduledIterations,
         "Scheduled campaigns must configure an iteration count",
@@ -152,13 +176,16 @@ test("campaigns support replayable explicit seeds and fresh default seeds", () =
 
 test("invoking the runner through a symlink propagates startup failures", () => {
     const directory = mkdtempSync(join(tmpdir(), "vault-link-launch-"));
+
     try {
         const entry = join(directory, "runner.mjs");
         symlinkSync(new URL("./e2e-runner.mjs", import.meta.url), entry);
+
         const result = spawnSync(process.execPath, [entry], {
             env: { ...process.env, E2E_WORKERS: "0" },
             encoding: "utf8",
         });
+
         assert.equal(result.status, 1);
         assert.match(result.stderr, /E2E_WORKERS must be a positive integer/);
     } finally {

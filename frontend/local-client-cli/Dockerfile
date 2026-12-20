@@ -27,6 +27,7 @@ HEALTHCHECK --interval=10s --timeout=5s --start-period=60s --retries=1 \
 WORKDIR /vault
 
 RUN chown node:node /vault
+
 VOLUME ["/vault"]
 ENV VAULTLINK_LOCAL_PATH=/vault VAULTLINK_HEALTH_PORT=8374
 USER node

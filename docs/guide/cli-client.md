@@ -4,7 +4,7 @@ Run the CLI on a machine where you want a local copy of the vault. It watches th
 
 ## Install the Linux ARM64 release
 
-On 64-bit Raspberry Pi OS, download `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from the same VaultLink release as the server. If this host will run both services, also download `sync-server-linux-aarch64` into the same directory. Verify the downloaded files before extracting the client into its service directory.
+On 64-bit Raspberry Pi OS, download `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from the VaultLink release. If this host will run both services, also download `sync-server-linux-aarch64` into the same directory. Verify the downloaded files before extracting the client into its service directory.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
@@ -18,7 +18,7 @@ The archive includes a Linux ARM64 Node runtime and the CLI with its built-in HT
 
 ## Build the client
 
-Use Node.js 25 and the same VaultLink checkout as the server. From the repository root, run these commands. [Get the matching source](./server-setup#start-with-docker)
+Install Node.js 25 and [get the source](./server-setup#start-with-docker). Run these commands from the repository root.
 
 ```sh
 cd frontend
@@ -102,7 +102,7 @@ local-client-cli:
 
 ## Choose what to sync
 
-The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. An old JSON checkpoint requires a new local folder. Preserve any unsynced edits in the old folder. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MiB file limit, or `--help` to see all options.
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MiB file limit, or `--help` to see all options.
 
 ## Run the CLI with Docker
 

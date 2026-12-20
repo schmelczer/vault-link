@@ -21,14 +21,17 @@
         close: () => void;
         form: Submission;
     } = $props();
+
     let parent = $state(untrack(() => (kind === "new-folder" ? source : folderOf(source))));
     let name = $state(untrack(() => (kind === "new-folder" ? "" : basename(source))));
     let field = $state<HTMLInputElement>();
+
     let choices = $derived(
         folders.filter(
             (p) => kind !== "edit-folder" || (p !== source && !p.startsWith(source + "/"))
         )
     );
+
     onMount(() => {
         field?.focus();
         field?.select();
@@ -36,6 +39,7 @@
 
     function submit(event: SubmitEvent) {
         event.preventDefault();
+
         return form.run(async () => {
             if (kind === "delete-folder") {
                 await save(source);
@@ -44,8 +48,10 @@
                 if (!leaf) {
                     throw new Error("Enter a folder name.");
                 }
+
                 await save(inFolder(parent, leaf));
             }
+
             close();
         });
     }
@@ -100,6 +106,7 @@
         max-width: none;
         font-size: 16px;
     }
+
     strong {
         overflow-wrap: anywhere;
     }

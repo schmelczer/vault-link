@@ -97,6 +97,7 @@ export class SyncService {
 
                     throw error;
                 });
+
             this.cachedConfig = pending;
         }
 
@@ -112,6 +113,7 @@ export class SyncService {
                 sessionBound: false
             });
             validateServerConfig(result);
+
             return {
                 isSuccessful: true,
                 message: `Successfully connected to server (version: ${result.serverVersion}) and authenticated`
@@ -132,6 +134,7 @@ export class SyncService {
             baseStateTag === undefined
                 ? ""
                 : `?baseStateTag=${encodeURIComponent(baseStateTag)}`;
+
         return this.request<VaultSnapshot>(`/vault-snapshot${query}`, {
             headers:
                 ifNoneMatch === undefined
@@ -148,6 +151,7 @@ export class SyncService {
     ): Promise<DocumentUpdateResponse> {
         const digest =
             content instanceof Uint8Array ? await hash(content) : content?.hash;
+
         return this.request(`/documents/${id}`, {
             body:
                 content instanceof Uint8Array
@@ -169,6 +173,7 @@ export class SyncService {
         before?: VaultUpdateId
     ): Promise<DocumentVersionWithoutContent[]> {
         const query = new URLSearchParams({ page_size: String(pageSize) });
+
         if (before !== undefined) {
             query.set("before", String(before));
         }
@@ -187,6 +192,7 @@ export class SyncService {
             after: String(after),
             baseStateTag
         });
+
         return this.request(
             `/documents/${documentId}/history/first?${query.toString()}`
         );
@@ -212,6 +218,7 @@ export class SyncService {
         if (limit !== undefined) {
             const bytes = new Uint8Array(limit);
             let size = 0;
+
             await this.streamDocument(
                 version,
                 (chunk) => {
@@ -224,6 +231,7 @@ export class SyncService {
                 },
                 signal
             );
+
             return bytes.subarray(0, size);
         }
 
@@ -238,6 +246,7 @@ export class SyncService {
         path: string,
         options: RequestOptions<T> & { allowNotModified: true }
     ): Promise<T | undefined>;
+
     private request<T>(path: string, options?: RequestOptions<T>): Promise<T>;
     private async request<T>(
         path: string,
@@ -262,6 +271,7 @@ export class SyncService {
                 : requestTimeoutMs
         );
         const signals = [timeout];
+
         if (sessionBound) {
             signals.push(this.session.signal);
         }
@@ -273,6 +283,7 @@ export class SyncService {
         const signal = AbortSignal.any(signals);
 
         signal.throwIfAborted();
+
         try {
             const response = await this.transport(url, {
                 headers: {
@@ -284,7 +295,9 @@ export class SyncService {
                 body,
                 consume
             });
+
             signal.throwIfAborted();
+
             if (allowNotModified && response.status === 304) {
                 return undefined;
             }
@@ -292,6 +305,7 @@ export class SyncService {
             if (!response.ok) {
                 const text = await response.text().catch(() => "");
                 const message = `HTTP ${response.status}: ${text}`;
+
                 if (response.status === 401 || response.status === 403) {
                     throw new AuthenticationError(message);
                 }
@@ -335,11 +349,14 @@ function browserTransport(fetch: typeof globalThis.fetch): HttpTransport {
             signal,
             headers
         });
+
         if (response.ok && consume && response.body) {
             const reader = response.body.getReader();
+
             try {
                 for (;;) {
                     const { value, done } = await reader.read();
+
                     if (done) {
                         break;
                     }

@@ -14,10 +14,12 @@
         open: (id: string) => void;
         current?: DocumentSession;
     } = $props();
+
     let dialog: HTMLDialogElement;
     let items = $state.raw<Entry[]>([]);
     let index = $state(0);
     let file = $derived(items.at(index));
+
     let data = $state.raw<VaultSnapshot>();
     let error = $state("");
     let url = $state("");
@@ -28,11 +30,14 @@
         full = false;
         index = list.findIndex(item => item.id === id);
         items = list;
+
         if (index >= 0) { void tick().then(() => dialog.showModal()); }
     }
+
     function note(parent:HTMLElement, snapshot:VaultSnapshot) {
         let active = true;
         let editor: {destroy:()=>void} | undefined;
+
         void import("./editor").then(({previewNote}) => {
             if (active) {
                 editor = previewNote(parent,snapshot.text ?? "",snapshot.entry,db,id => {
@@ -41,37 +46,51 @@
                 });
             }
         }).catch(e => {if(active){error = message(e);}});
+
         return {destroy:()=>{active=false; editor?.destroy();}};
     }
+
     function step(delta: number) {
         if (items.length) { index = (index + delta + items.length) % items.length; }
     }
+
     function key(event: KeyboardEvent) {
         if (!dialog.open || event.defaultPrevented) { return; }
+
         if (event.key === "ArrowLeft" || event.key === "ArrowUp") { step(-1); }
         else if (event.key === "ArrowRight" || event.key === "ArrowDown") { step(1); }
         else if (event.key === " ") { dialog.close(); }
         else { return; }
+
         event.preventDefault();
     }
+
     $effect(() => {
         const item = file;
         data = undefined;
         error = "";
+
         if (!item) { return; }
+
         let active = true;
         const draft = current?.id === item.id && current.dirty ? current.text : undefined;
+
         void db.snapshot(item.id).then(value => {
             if (!active) { return; }
             if (!value) { throw new Error("This file is no longer available."); }
+
             data = draft === undefined ? value : {...value, text: draft};
         }).catch(e => { if (active) { error = message(e); } });
+
         return () => { active = false; };
     });
+
     $effect(() => {
         if (!data || data.text !== undefined) { return; }
+
         const src = URL.createObjectURL(data.blob.slice(0, data.blob.size, type));
         url = src;
+
         return () => { URL.revokeObjectURL(src); url = ""; };
     });
 </script>
@@ -108,17 +127,23 @@
         {/key}
     {/if}
 </dialog>
+
 <style>
     dialog { padding: 0; width: min(1080px, 94vw); height: 85dvh; overflow: hidden; }
     dialog[open] { display: flex; flex-direction: column; }
     .full { width: 100vw; height: 100dvh; max-width: none; max-height: none; border-radius: 0; }
+
     header { display: flex; gap: 5px; align-items: center; padding: 9px; border-bottom: 1px solid var(--line); }
     strong { flex: 1; margin: 0 4px; font-size: 13px; }
+
     .stage { display: grid; flex: 1; min-height: 0; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; background: var(--panel); }
     iframe, img, pre { width: 100%; height: 100%; object-fit: contain; border: 0; }
+
     .note { overflow:auto; width:100%; height:100%; background:var(--paper); padding:8px clamp(22px, 5vw, 56px); }
     .note :global(.cm-editor) { max-width:780px; margin:auto; }
     .note :global(.md-table), .note :global(.md-image) { cursor:default; }
+
     pre { padding: clamp(16px, 5vw, 56px); background: var(--paper); font: var(--editor-size, 16px)/var(--editor-leading, 1.7) "DM Sans", sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; }
+
     @media (max-width: 540px) { .muted {display: none;} header {gap: 0;} }
 </style>

@@ -7,15 +7,19 @@ import { MemoryDisk, MemoryPersistence } from "../test-helpers";
 
 it("redacts tokens while loading and updating settings", async () => {
     const logger = new Logger();
+
     const store = await ClientStore.load(
         new MemoryPersistence({ settings: { token: "loaded-secret" } }),
         logger
     );
+
     await store.saveSettings({ token: "updated-secret" });
+
     const messages = logger
         .getMessages(LogLevel.DEBUG)
         .map((entry) => entry.message)
         .join("\n");
+
     assert.doesNotMatch(messages, /loaded-secret|updated-secret/u);
     assert.match(messages, /\[REDACTED\]/u);
 });
@@ -30,15 +34,18 @@ it("applies saved file eligibility rules, including hidden files", async () => {
         }),
         new Logger()
     );
+
     assert(store.isIgnored(".git/objects/.object"));
     assert(store.isIgnored(".vault-link-sync/state.json"));
     assert(!store.isIgnored("notes/object.md"));
     assert(!store.isOversized(1024 * 1024));
     assert(store.isOversized(1024 * 1024 + 1));
+
     await store.saveSettings({
         ignorePatterns: ["notes/**"],
         maxFileSizeMB: 2
     });
+
     assert(!store.isIgnored(".git/objects/.object"));
     assert(store.isIgnored("notes/.hidden.md"));
     assert(!store.isOversized(1024 * 1024 + 1));
@@ -48,16 +55,19 @@ it("publishes saved settings and allows listeners to update them again", async (
     const persistence = new MemoryPersistence({
         settings: { maxFileSizeMB: 7 }
     });
+
     const client = await SyncClient.create({
         fs: new MemoryDisk(),
         persistence
     });
     const original = ["private/**"];
     const notifications: number[] = [];
+
     client.onSettingsChanged.add(async (next, old) => {
         notifications.push(next.maxFileSizeMB);
         old.ignorePatterns.push("listener mutation");
         next.ignorePatterns.push("listener mutation");
+
         if (old.maxFileSizeMB === 7) {
             await client.setSetting("maxFileSizeMB", 10);
         }
@@ -74,16 +84,20 @@ it("publishes saved settings and allows listeners to update them again", async (
     assert.deepEqual(notifications, []);
 
     persistence.boundary = (): void => undefined;
+
     const saved = client.setSettings({
         maxFileSizeMB: 9,
         ignorePatterns: original
     });
     original.push("caller mutation");
+
     await saved;
+
     assert.deepEqual(notifications, [9, 10]);
     assert.equal(client.settings.maxFileSizeMB, 10);
     assert.deepEqual(client.settings.ignorePatterns, ["private/**"]);
     assert.deepEqual(persistence.snapshot().settings, client.settings);
+
     await client.destroy();
 });
 
@@ -92,7 +106,9 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
         vaultRelativePath: ".custom/plugins/development-build/data.json"
     });
     const store = await ClientStore.load(persistence);
+
     await store.saveSettings({ ignorePatterns: [] });
+
     for (const current of [store, await ClientStore.load(persistence)]) {
         for (const path of [
             ".vaultlink",

@@ -1,0 +1,19 @@
+:root {
+    --vp-c-brand-1: #ae482c;
+    --vp-c-brand-2: #873c28;
+    --vp-c-brand-3: #ee6445;
+    --vp-c-brand-soft: color-mix(in srgb, var(--vp-c-brand-3) 14%, transparent);
+
+    --vp-home-hero-name-color: var(--vp-c-brand-3);
+    --vp-button-brand-text: #2a2538;
+    --vp-button-brand-hover-text: var(--vp-button-brand-text);
+    --vp-button-brand-active-text: var(--vp-button-brand-text);
+    --vp-button-brand-hover-bg: color-mix(in srgb, var(--vp-c-brand-3) 85%, white);
+    --vp-button-brand-active-bg: var(--vp-c-brand-3);
+}
+
+.dark {
+    --vp-c-brand-1: #ff805d;
+    --vp-c-brand-2: #ff9e7d;
+    --vp-c-brand-3: var(--vp-c-brand-1);
+}

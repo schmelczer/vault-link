@@ -12,6 +12,7 @@ import type { DownloadPlan } from "../../src/sync-operations/content";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
 const defaultKey = getVaultKey(undefined);
 
 describe("applyFilePlan", () => {
@@ -29,10 +30,12 @@ describe("applyFilePlan", () => {
         const merged = await toHashedSnapshot({
             content: bytes("LOCAL\nmiddle\nREMOTE\n")
         });
+
         await disk.userWrite("note.md", local.content);
 
         const initial = createEmptySyncState(defaultKey);
         initial.headEventId = 1;
+
         initial.docs.a = {
             path: "note.md",
             basePath: "note.md",
@@ -40,10 +43,12 @@ describe("applyFilePlan", () => {
             observedHash: local.hash,
             baseContent: { version: 1, hash: base.hash }
         };
+
         const persistence = new MemoryPersistence({ sync: initial });
         const store = await ClientStore.load(persistence);
 
         const savedPendingMerges: boolean[] = [];
+
         persistence.boundary = (label): void => {
             if (label === "durable:save") {
                 savedPendingMerges.push(
@@ -55,6 +60,7 @@ describe("applyFilePlan", () => {
         const target = store.cloneSync();
         target.headEventId = 2;
         assert.ok(target.docs.a);
+
         target.docs.a.baseVersion = 2;
         target.docs.a.baseContent = { version: 2, hash: remote.hash };
 
@@ -63,6 +69,7 @@ describe("applyFilePlan", () => {
             content: local.content,
             cursors: [{ id: 10, position: local.content.length }]
         });
+
         await applyFilePlan(
             disk,
             store,
@@ -104,13 +111,17 @@ describe("applyFilePlan", () => {
         const remote = await toHashedSnapshot({
             content: bytes("hello\nremote\n")
         });
+
         await disk.userWrite("note.md", base.content);
+
         const initial = createEmptySyncState(defaultKey);
+
         initial.docs.a = {
             path: "note.md",
             observedHash: base.hash,
             baseContent: { version: 1, hash: base.hash }
         };
+
         const persistence = new MemoryPersistence({ sync: initial });
         const store = await ClientStore.load(persistence);
 
@@ -127,7 +138,9 @@ describe("applyFilePlan", () => {
 
         const target = store.cloneSync();
         assert.ok(target.docs.a);
+
         target.docs.a.baseContent = { version: 2, hash: remote.hash };
+
         const apply = async (): Promise<ReadonlySet<string>> =>
             applyFilePlan(
                 minimalFs,
@@ -151,13 +164,16 @@ describe("applyFilePlan", () => {
             );
 
         await disk.userWrite("note.md", bytes("new local edit"));
+
         await assert.rejects(apply(), LocalChangesDuringReconciliation);
         assert.deepEqual(
             disk.userFiles().get("note.md"),
             bytes("new local edit")
         );
+
         await disk.userWrite("note.md", base.content);
         await apply();
+
         assert.equal(
             new TextDecoder().decode(disk.userFiles().get("note.md")),
             "hello\nremote\n"
@@ -171,10 +187,13 @@ describe("applyFilePlan", () => {
         const remoteNote = await toHashedSnapshot({
             content: bytes("remote")
         });
+
         await disk.userWrite("delete-me.md", gone.content);
         await disk.userWrite("note.md", oldNote.content);
+
         const initial = createEmptySyncState(defaultKey);
         initial.headEventId = 1;
+
         initial.docs = {
             del: {
                 path: "delete-me.md",
@@ -188,6 +207,7 @@ describe("applyFilePlan", () => {
                 baseContent: { version: 1, hash: oldNote.hash }
             }
         };
+
         const persistence = new MemoryPersistence({ sync: initial });
         const store = await ClientStore.load(persistence);
 
@@ -200,6 +220,7 @@ describe("applyFilePlan", () => {
         const target = store.cloneSync();
         target.headEventId = 2;
         Reflect.deleteProperty(target.docs, "del");
+
         await assert.rejects(
             applyFilePlan(
                 disk,

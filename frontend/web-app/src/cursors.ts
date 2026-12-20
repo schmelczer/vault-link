@@ -27,6 +27,7 @@ class RemoteCaret extends WidgetType {
         caret.title = this.label;
         caret.setAttribute("role", "img");
         caret.setAttribute("aria-label", this.label);
+
         return caret;
     }
 }
@@ -44,15 +45,19 @@ function decorationsFor(
     const label =
         userName + " · " + (device ? device[2] + " " + device[1] : deviceId);
     let hash = 0;
+
     for (const ch of deviceId) {
         hash = (Math.imul(hash, 31) + ch.charCodeAt(0)) | 0;
     }
+
     const color = `hsl(${(hash >>> 0) % 360} 62% 36%)`;
     const caret = new RemoteCaret(label, color);
     const ranges: Range<Decoration>[] = [];
+
     for (const { start, end } of spans) {
         const from = Math.min(start, end, length);
         const to = Math.min(Math.max(start, end), length);
+
         if (from < to) {
             ranges.push(
                 Decoration.mark({
@@ -61,8 +66,10 @@ function decorationsFor(
                 }).range(from, to)
             );
         }
+
         ranges.push(Decoration.widget({ widget: caret, side: 1 }).range(to));
     }
+
     return Decoration.set(ranges, true);
 }
 
@@ -75,24 +82,30 @@ export const setRemoteCursors = StateEffect.define<{
 
 export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
     create: () => new Map(),
+
     update(previous, tr) {
         if (tr.docChanged) {
             previous = new Map(
                 Array.from(previous, ([id, set]) => [id, set.map(tr.changes)])
             );
         }
+
         for (const effect of tr.effects) {
             if (!effect.is(setRemoteCursors)) {
                 continue;
             }
+
             const next = new Map<string, DecorationSet>();
+
             for (const client of effect.value.clients) {
                 const doc = client.documentsWithCursors.find(
                     (candidate) => candidate.relativePath === effect.value.path
                 );
+
                 if (!doc || doc.cursors.length === 0) {
                     continue;
                 }
+
                 // While versions diverge, retain the positions mapped through local edits.
                 const mapped = previous.get(client.deviceId);
                 const { offset } = effect.value;
@@ -102,6 +115,7 @@ export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
                         start: Math.max(0, start - offset),
                         end: Math.max(0, end - offset)
                     }));
+
                 next.set(
                     client.deviceId,
                     (client.isOutdated || effect.value.localEdits) &&
@@ -111,10 +125,13 @@ export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
                         : decorationsFor(client, spans, tr.newDoc.length)
                 );
             }
+
             previous = next;
         }
+
         return previous;
     },
+
     provide: (field) =>
         EditorView.decorations.computeN([field], (state) =>
             Array.from(state.field(field).values())

@@ -2,6 +2,7 @@ import type { Scenario } from "../types.ts";
 
 const original = "a".repeat(1024);
 const edited = "b".repeat(1024);
+
 export default {
     version: 1,
     powerProfile: "sector-prefix",
@@ -10,14 +11,17 @@ export default {
         ["write", "A", "replace.md", original],
         ["start", "A"],
         ["settle"],
+
         ["kill", "A"],
         ["flush", "A"],
         ["start", "A"],
         ["settle"],
+
         ["pause", "A"],
         ["write", "A", "note.md", edited],
         ["atomic", "A", "replace.md", edited],
         ["powerloss", "A"],
+
         [
             "disk",
             "A",
@@ -26,6 +30,7 @@ export default {
                 "replace.md": original
             }
         ],
+
         // The user resaves the complete edit after observing the tear.
         ["write", "A", "note.md", edited],
         ["atomic", "A", "replace.md", edited],

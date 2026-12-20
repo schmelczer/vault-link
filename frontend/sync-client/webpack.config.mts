@@ -6,6 +6,7 @@ import packageJson from "./package.json" with { type: "json" };
 
 const common = {
     entry: "./src/index.ts",
+
     module: {
         rules: [
             {
@@ -29,15 +30,18 @@ const common = {
             }
         ]
     },
+
     plugins: [
         new webpack.DefinePlugin({
             __CURRENT_VERSION__: JSON.stringify(packageJson.version)
         })
     ],
+
     optimization: {
         // the consuming project should take care of minification
         minimize: false
     },
+
     resolve: {
         extensions: [".ts", ".js"],
         alias: {
@@ -45,6 +49,7 @@ const common = {
             src: path.resolve(import.meta.dirname, "src")
         }
     },
+
     performance: {
         hints: false // it's a library, no need to warn about its size
     }
@@ -68,6 +73,7 @@ export default [
             }
         }
     }),
+
     merge<Configuration>(common, {
         target: "node",
         output: {

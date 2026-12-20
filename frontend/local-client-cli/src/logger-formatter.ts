@@ -6,6 +6,7 @@ export function formatLogLine(line: LogLine, color = false): string {
     const level = color
         ? `\x1b[${colors[line.level]}m${line.level}\x1b[0m`
         : line.level;
+
     return `${line.timestamp.toISOString()} ${level} ${line.message}`;
 }
 
@@ -14,6 +15,7 @@ export function printLog(line: LogLine): void {
         line.level === LogLevel.ERROR || line.level === LogLevel.WARNING
             ? process.stderr
             : process.stdout;
+
     stream.write(
         formatLogLine(line, stream.isTTY && !(process.env.NO_COLOR ?? "")) +
             "\n"

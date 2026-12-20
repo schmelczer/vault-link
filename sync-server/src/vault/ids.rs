@@ -17,6 +17,7 @@ pub struct VaultId(String);
 impl VaultId {
     pub fn parse(raw: &str) -> Result<Self> {
         let normalized = raw.trim().to_lowercase();
+
         ensure!(
             !normalized.is_empty()
                 && normalized != "."
@@ -26,6 +27,7 @@ impl VaultId {
                     .any(|c| c.is_control() || matches!(c, '/' | '\\')),
             "Vault names must be nonempty names without path separators, traversal components, or control characters"
         );
+
         Ok(Self(normalized))
     }
 
@@ -76,8 +78,10 @@ pub fn deserialize_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uu
     let value = String::deserialize(deserializer)?;
     let expected = "Expected a lowercase hyphenated UUID";
     let id = Uuid::try_parse(&value).map_err(|_| D::Error::custom(expected))?;
+
     if id.hyphenated().encode_lower(&mut Uuid::encode_buffer()) != value.as_str() {
         return Err(D::Error::custom(expected));
     }
+
     Ok(id)
 }

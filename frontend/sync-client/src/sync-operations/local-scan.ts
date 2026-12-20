@@ -41,12 +41,14 @@ export async function scanLocal(
     const next: SyncState = structuredClone(baseState);
     const observedStats = new Map<string, FileStat>();
     const blocked = new Set<string>();
+
     const isBlocked = (path: string): boolean => {
         if (!blocked.size) {
             return false;
         }
 
         let prefix = getPathKey(path);
+
         for (;;) {
             if (blocked.has(prefix)) {
                 return true;
@@ -65,6 +67,7 @@ export async function scanLocal(
         policy.isIgnored(path) || isBlocked(path);
 
     const knownByPath = new Map<RelativePath, FileObservation>();
+
     for (const [id, doc] of Object.entries(next.docs)) {
         if (
             doc.path !== undefined &&
@@ -79,6 +82,7 @@ export async function scanLocal(
     }
 
     const ignoredFiles = new Set<RelativePath>();
+
     const reportedFiles = await fs.listFilesRecursively(
         "",
         (path) => {
@@ -102,6 +106,7 @@ export async function scanLocal(
             }
         }
     );
+
     const present = new Set<RelativePath>();
     const files = new Map<RelativePath, FileObservation>();
     const pathsById = new Map<string, RelativePath>();
@@ -113,6 +118,7 @@ export async function scanLocal(
         }
 
         present.add(path);
+
         if (isIgnored(path)) {
             ignoredFiles.add(path);
             continue;
@@ -135,6 +141,7 @@ export async function scanLocal(
         }
 
         const known = knownByPath.get(path);
+
         if (
             !(dirtyPaths?.has(path) ?? false) &&
             info.fingerprint !== undefined &&
@@ -163,9 +170,11 @@ export async function scanLocal(
 
     // Place known files first. This also handles swaps and re-use of a vacated name.
     const claimed = new Set<RelativePath>();
+
     for (const doc of Object.values(next.docs)) {
         const path =
             doc.localId === undefined ? undefined : pathsById.get(doc.localId);
+
         if (
             path !== undefined &&
             doc.observedHash !== undefined &&
@@ -201,6 +210,7 @@ export async function scanLocal(
     for (const [id, doc] of Object.entries(next.docs)) {
         const operation = next.inFlight?.[id];
         const { path } = doc;
+
         if (operation?.kind === "delete" || operation?.kind === "write") {
             if (
                 path === undefined ||
@@ -220,9 +230,11 @@ export async function scanLocal(
         }
 
         const { hash: digest, fingerprint } = file;
+
         if (operation?.kind === "write" && operation.resultHash === digest) {
             doc.baseContent = operation.base;
             doc.baseVersion = operation.baseVersion;
+
             if (operation.basePath !== undefined) {
                 doc.basePath = operation.basePath;
             }
@@ -236,6 +248,7 @@ export async function scanLocal(
         }
 
         doc.observedHash = digest;
+
         if (fingerprint !== undefined) {
             doc.fingerprint = fingerprint;
         } else {
@@ -271,18 +284,21 @@ function assignFileIdentities(
         }
 
         unknown.delete(doc.path);
+
         if (
             doc.observedHash !== undefined &&
             !isIgnored(doc.path) &&
             !present.has(doc.path)
         ) {
             missing.set(id, doc);
+
             if (doc.localId !== undefined) {
                 continue;
             }
 
             // More than one missing document makes this hash ambiguous.
             const digest = doc.observedHash;
+
             missingByHash.set(
                 digest,
                 missingByHash.has(digest) ? undefined : id
@@ -291,6 +307,7 @@ function assignFileIdentities(
     }
 
     const unknownHashCount = new Map<string, number>();
+
     for (const { hash: digest } of unknown.values()) {
         unknownHashCount.set(digest, (unknownHashCount.get(digest) ?? 0) + 1);
     }
@@ -298,6 +315,7 @@ function assignFileIdentities(
     for (const [path, { hash: digest }] of unknown) {
         const match = missingByHash.get(digest);
         let id: DocumentId | undefined = undefined;
+
         if (
             digest !== EMPTY_HASH &&
             match !== undefined &&
@@ -307,6 +325,7 @@ function assignFileIdentities(
             missing.delete(id);
         } else {
             const initialId = initialByPath.get(getPathKey(path));
+
             if (
                 initialId !== undefined &&
                 next.docs[initialId]?.path === undefined

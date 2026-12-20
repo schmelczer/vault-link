@@ -77,12 +77,15 @@ impl CursorPositionFromClient {
     pub fn validate(&self) -> Result<()> {
         const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
         let documents = &self.documents_with_cursors;
+
         anyhow::ensure!(
             documents.len() <= MAX_CURSOR_DOCUMENTS
                 && documents.iter().map(|d| d.cursors.len()).sum::<usize>() <= MAX_CURSOR_SPANS,
             "Cursor update exceeds the presence limit"
         );
+
         let mut total_path_bytes = 0usize;
+
         for document in documents {
             anyhow::ensure!(
                 !document.relative_path.is_empty()
@@ -91,10 +94,12 @@ impl CursorPositionFromClient {
                 "Cursor relativePath must be a nonempty path within the length limit"
             );
             total_path_bytes = total_path_bytes.saturating_add(document.relative_path.len());
+
             anyhow::ensure!(
                 total_path_bytes <= MAX_CURSOR_TOTAL_PATH_BYTES,
                 "Cursor update exceeds the path size limit"
             );
+
             anyhow::ensure!(
                 document
                     .vault_update_id
@@ -106,6 +111,7 @@ impl CursorPositionFromClient {
                 "Cursor versions and offsets must be nonnegative JavaScript safe integers"
             );
         }
+
         Ok(())
     }
 }
@@ -144,6 +150,7 @@ mod tests {
     #[test]
     fn cursor_numbers_must_survive_a_javascript_round_trip() {
         let max = (1_i64 << 53) - 1;
+
         for (version, start, end, valid) in [
             (None, max, 0, true),
             (Some(max), 0, max, true),
@@ -159,6 +166,7 @@ mod tests {
                 }]
             }))
             .unwrap();
+
             assert_eq!(update.validate().is_ok(), valid);
         }
     }
@@ -170,6 +178,7 @@ mod tests {
             device_id: "desktop".to_owned(),
         };
         let debug_output = format!("{handshake:?}");
+
         assert!(!debug_output.contains("ws-secret-token"));
         assert!(debug_output.contains("[REDACTED]"));
 
@@ -177,6 +186,7 @@ mod tests {
             parse_client_message(r#"{"type":"ping"}"#).unwrap(),
             WebSocketClientMessage::Ping {}
         ));
+
         for invalid_message in [
             r#"{"type":"handshake","token":"t","deviceId":"d","extra":1}"#,
             r#"{"type":"ping","extra":1}"#,
@@ -199,6 +209,7 @@ mod tests {
                 })
                 .collect(),
         };
+
         assert!(make_update(vec![String::new()]).validate().is_err());
         assert!(
             make_update(vec!["bad\npath.md".to_owned()])
@@ -233,6 +244,7 @@ mod tests {
         };
 
         let serialized = serde_json::to_value(&document).unwrap();
+
         assert_eq!(
             serialized,
             serde_json::json!({
@@ -252,6 +264,7 @@ mod tests {
             "relative_path": "note.md",
             "cursors": [],
         });
+
         assert!(serde_json::from_value::<DocumentWithCursors>(snake_case).is_err());
 
         let extra_doc_field = serde_json::json!({
@@ -261,6 +274,7 @@ mod tests {
             "cursors": [],
             "extra": true,
         });
+
         assert!(serde_json::from_value::<DocumentWithCursors>(extra_doc_field).is_err());
 
         let extra_span_field = serde_json::json!({
@@ -269,6 +283,7 @@ mod tests {
             "relativePath": "note.md",
             "cursors": [{ "start": 1, "end": 2, "extra": 3 }],
         });
+
         assert!(serde_json::from_value::<DocumentWithCursors>(extra_span_field).is_err());
     }
 }

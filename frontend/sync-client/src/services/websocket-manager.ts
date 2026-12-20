@@ -82,6 +82,7 @@ export class WebSocketManager {
             this.logger.warn(
                 "WebSocket is not connected, cannot send cursor positions"
             );
+
             return;
         }
 
@@ -106,6 +107,7 @@ export class WebSocketManager {
 
     private resetReceiveDeadline(socket: ClientSocket): void {
         this.cancelReceiveTimeout?.();
+
         this.cancelReceiveTimeout = this.clock.after(
             WEBSOCKET_RECEIVE_TIMEOUT_MS,
             () => {
@@ -120,6 +122,7 @@ export class WebSocketManager {
 
     private startPing(socket: ClientSocket): void {
         this.cancelPing?.();
+
         this.cancelPing = this.clock.every(
             WEBSOCKET_PING_INTERVAL_MS,
             () => {
@@ -157,11 +160,13 @@ export class WebSocketManager {
         socket.onopen = null;
         socket.onclose = null;
         socket.onmessage = null;
+
         socket.onerror = (): void => {
             /* Retired transports may still emit errors. */
         };
 
         this.onWebSocketStatusChanged.trigger(false);
+
         try {
             socket.close(1000, "WebSocket retired");
         } catch (error) {
@@ -184,6 +189,7 @@ export class WebSocketManager {
         }
 
         this.cancelReconnect?.();
+
         this.cancelReconnect = this.clock.after(
             this.getSettings().webSocketRetryIntervalMs,
             () => {
@@ -201,6 +207,7 @@ export class WebSocketManager {
         this.closeSocket();
 
         let socket: ClientSocket | undefined = undefined;
+
         try {
             const { remoteUri, vaultName } = this.getSettings();
             const wsUri = new URL(remoteUri);
@@ -215,6 +222,7 @@ export class WebSocketManager {
             this.logger.warn(`Cannot initialize WebSocket: ${String(error)}`);
             this.onWebSocketStatusChanged.trigger(false);
             this.scheduleReconnect();
+
             return;
         }
 
@@ -240,6 +248,7 @@ export class WebSocketManager {
                 this.startPing(socket);
                 this.logger.info("WebSocket connection opened");
                 this.onWebSocketStatusChanged.trigger(true);
+
                 if (this.webSocket !== socket) {
                     this.onWebSocketStatusChanged.trigger(false);
                 }
@@ -286,6 +295,7 @@ export class WebSocketManager {
                 this.resetReceiveDeadline(socket);
                 this.onRemoteVaultUpdateReceived.trigger(message.headEventId);
                 break;
+
             case "cursorPositions":
                 this.resetReceiveDeadline(socket);
                 this.logger.debug(
@@ -293,6 +303,7 @@ export class WebSocketManager {
                 );
                 this.onRemoteCursorsUpdateReceived.trigger(message.clients);
                 break;
+
             case "pong":
                 this.resetReceiveDeadline(socket);
                 break;

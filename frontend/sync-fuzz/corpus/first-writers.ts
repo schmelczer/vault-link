@@ -14,8 +14,10 @@ export default {
             ]
         ],
         ["settle"],
+
         ...raceSteps("create-create", "A", "B", "new.md", "first"),
         ["events", 2],
+
         ["start", "Fresh"],
         ["quiet"]
     ]

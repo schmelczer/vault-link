@@ -27,9 +27,11 @@ async function statIfPresent(path: string) {
         ) {
             return;
         }
+
         throw error;
     }
 }
+
 async function copyIfPresent(source: string, target: string) {
     if (await statIfPresent(source)) {
         await cp(source, target, { recursive: true });
@@ -41,20 +43,24 @@ const fileId = (stat: { dev: bigint; ino: bigint; birthtimeNs: bigint }) =>
 
 async function rememberFiles(device: Device) {
     const ids = new Map<string, string>();
+
     async function visit(relative: string) {
         const stat = await statIfPresent(join(device.root, relative));
         if (stat?.isFile()) {
             ids.set(relative, fileId(stat));
         }
+
         if (stat?.isDirectory()) {
             for (const name of await readdir(join(device.root, relative))) {
                 await visit(join(relative, name));
             }
         }
     }
+
     await visit("");
     device.mediaIds = ids;
 }
+
 export async function flushDevice(
     device: Device,
     image: string,
@@ -65,6 +71,7 @@ export async function flushDevice(
     await mkdir(image, { recursive: true });
     await copyIfPresent(device.root, join(image, "files"));
     await copyIfPresent(device.metadata, join(image, "metadata"));
+
     if (profile === "sector-prefix") {
         await rememberFiles(device);
     }
@@ -72,6 +79,7 @@ export async function flushDevice(
 
 async function persistSector(stable: string, live: string, id: string) {
     const current = await statIfPresent(live);
+
     // Atomic replacement installs another inode. Its bytes must never be
     // combined with the original inode's bytes in a recovered directory entry.
     if (
@@ -81,6 +89,7 @@ async function persistSector(stable: string, live: string, id: string) {
     ) {
         return;
     }
+
     const [oldBytes, newBytes] = await Promise.all([
         readFile(stable),
         readFile(live)
@@ -88,14 +97,18 @@ async function persistSector(stable: string, live: string, id: string) {
     const changed = newBytes.findIndex(
         (byte, index) => byte !== oldBytes[index]
     );
+
     if (changed < 0) {
         return;
     }
+
     const offset = changed - (changed % 512);
     const file = await open(stable, "r+");
+
     try {
         const sector = newBytes.subarray(offset, offset + 512);
         let written = 0;
+
         while (written < sector.length) {
             const result = await file.write(
                 sector,
@@ -103,9 +116,11 @@ async function persistSector(stable: string, live: string, id: string) {
                 sector.length - written,
                 offset + written
             );
+
             if (!result.bytesWritten) {
                 throw Error("short write to client device image");
             }
+
             written += result.bytesWritten;
         }
     } finally {
@@ -119,16 +134,19 @@ export async function recoverDevice(
     profile: PowerProfile
 ) {
     const files = join(image, "files");
+
     if (profile === "sector-prefix" && device.mediaIds) {
         for (const [path, id] of device.mediaIds) {
             await persistSector(join(files, path), join(device.root, path), id);
         }
     }
+
     await rm(device.root, { recursive: true, force: true });
     await rm(device.metadata, { force: true });
     await mkdir(device.root, { recursive: true });
     await copyIfPresent(files, device.root);
     await copyIfPresent(join(image, "metadata"), device.metadata);
+
     if (profile === "sector-prefix") {
         await rememberFiles(device);
     }

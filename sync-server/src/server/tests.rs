@@ -29,6 +29,7 @@ async fn app_state(directory: &tempfile::TempDir) -> Arc<AppState> {
         ]
     }))
     .unwrap();
+
     config.database.databases_directory_path = directory.path().join("databases");
     AppState::try_new(config).await.unwrap()
 }
@@ -53,9 +54,12 @@ async fn request_with_device(
     } else {
         builder.body(Body::empty()).unwrap()
     };
+
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
+
     let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+
     (
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
@@ -70,21 +74,26 @@ async fn assert_json_error(
 ) {
     let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), expected_status);
+
     let body: Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+
     assert_eq!(body["errorType"], expected_type);
 }
 
 // Fixtures specify raw text. Only metadata goes in the header.
 fn put(mut builder: http::request::Builder, mut metadata: Value) -> Request {
     use sha2::{Digest as _, Sha256};
+
     let mut body = Body::empty();
+
     if metadata["content"].is_string() {
         let content = metadata.as_object_mut().unwrap().remove("content").unwrap();
         let bytes = content.as_str().unwrap().as_bytes();
         builder = builder.header("VaultLink-SHA256", hex::encode(Sha256::digest(bytes)));
         body = Body::from(bytes.to_vec());
     }
+
     builder
         .method(Method::PUT)
         .header(http::header::CONTENT_TYPE, "application/octet-stream")
@@ -95,5 +104,6 @@ fn put(mut builder: http::request::Builder, mut metadata: Value) -> Request {
 
 fn encode_metadata(metadata: &Value) -> String {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+
     STANDARD.encode(metadata.to_string())
 }

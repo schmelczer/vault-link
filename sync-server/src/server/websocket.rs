@@ -52,6 +52,7 @@ impl SocketClose {
 
     fn from_recv_error(error: axum::Error) -> Self {
         use tungstenite::error::{Error, ProtocolError};
+
         let inner = error.into_inner();
         let frame = match inner.downcast_ref::<Error>() {
             Some(Error::Capacity(_)) => Some((close_code::SIZE, "Message too large")),
@@ -61,6 +62,7 @@ impl SocketClose {
             Some(Error::AttackAttempt) => Some((close_code::POLICY, "Policy violation")),
             _ => None,
         };
+
         Self {
             frame,
             detail: anyhow::Error::from_boxed(inner),
@@ -84,6 +86,7 @@ impl CursorRateLimiter {
         if self.next_ready.saturating_duration_since(now) > horizon {
             return false;
         }
+
         self.next_ready = self.next_ready.max(now) + CURSOR_RATE_LIMIT_INTERVAL;
         true
     }
@@ -152,6 +155,7 @@ impl SocketIo {
         let serialized = serde_json::to_string(&update)
             .context("Failed to serialize update")
             .map_err(SocketClose::silent)?;
+
         self.send_raw(Message::Text(serialized.into())).await
     }
 
@@ -164,6 +168,7 @@ impl SocketIo {
             code,
             reason: reason.into(),
         };
+
         let _ = tokio::time::timeout(
             self.close_timeout,
             self.socket.send(Message::Close(Some(frame))),
@@ -204,10 +209,12 @@ pub async fn serve_connection(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut io = SocketIo::new(socket, state.config.websocket_send_timeout);
+
     if let Err(close) = run_connection(&state, &mut io, vault, connection, &mut shutdown).await {
         if let Some((code, reason)) = close.frame {
             io.close_with_frame(code, reason).await;
         }
+
         debug!("WebSocket disconnected: {}", close.detail);
     }
 }
@@ -271,6 +278,7 @@ async fn authenticate_handshake(
             ))??
         }
     };
+
     let Some(text) = text else { return Ok(None) };
 
     let message = parse_client_message(&text)
@@ -286,8 +294,10 @@ async fn authenticate_handshake(
                         AccessError::PermissionDenied(_) => "Permission denied",
                         AccessError::InvalidToken => "Authentication failed",
                     };
+
                     SocketClose::policy(reason, err)
                 })?;
+
             Ok(Some((handshake, user_name.clone())))
         }
         WebSocketClientMessage::CursorPositions(_) | WebSocketClientMessage::Ping {} => {
@@ -325,6 +335,7 @@ impl SocketSession<'_> {
                 head_event_id: initial_head,
             })
             .await?;
+
         // Initial presence and later changes share a single send path.
         cursors.mark_changed();
         let mut last_peers = CursorPositionFromServer::default();
@@ -336,6 +347,7 @@ impl SocketSession<'_> {
             Instant::now() + ping_interval_duration,
             ping_interval_duration,
         );
+
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut awaiting_pong = false;
 
@@ -401,8 +413,10 @@ impl SocketSession<'_> {
                 ));
             }
         };
+
         let message = parse_client_message(&text)
             .map_err(|error| SocketClose::policy("Invalid client message", error))?;
+
         match message {
             WebSocketClientMessage::Ping {} => {
                 self.io.send_json(WebSocketServerMessage::Pong).await
@@ -426,11 +440,14 @@ impl SocketSession<'_> {
             .clients
             .iter()
             .filter(|client| client.device_id != self.connection.device_id());
+
         // The hub keeps clients in stable device order.
         if peers.clone().eq(&last_peers.clients) {
             return Ok(());
         }
+
         last_peers.clients = peers.cloned().collect();
+
         self.io
             .send_json(WebSocketServerMessage::CursorPositions(last_peers.clone()))
             .await
@@ -443,12 +460,14 @@ impl SocketSession<'_> {
                 anyhow!("Cursor update rate limit exceeded"),
             ));
         }
+
         positions
             .validate()
             .map_err(|error| SocketClose::policy("Invalid cursor update", error))?;
         self.connection
             .update_cursors(self.user_name.clone(), positions.documents_with_cursors);
         self.cursor_deadline = Some(Instant::now() + self.config.cursor_timeout);
+
         Ok(())
     }
 }
@@ -473,9 +492,11 @@ mod tests {
     fn cursor_rate_limit_recovers_after_the_burst() {
         let start = Instant::now();
         let mut limiter = CursorRateLimiter::new(start);
+
         for _ in 0..CURSOR_RATE_LIMIT_BURST {
             assert!(limiter.allow(start));
         }
+
         assert!(!limiter.allow(start));
         assert!(limiter.allow(start + CURSOR_RATE_LIMIT_INTERVAL));
     }

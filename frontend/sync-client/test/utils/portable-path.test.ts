@@ -21,9 +21,12 @@ test("validation and allocation agree with server PUTs in both orders", () => {
             [right, left]
         ] as const) {
             assert.equal(pathsConflict(first, second), conflict);
+
             const allocated = allocatePortablePath(second, "id", [first]);
             assert.equal(allocated !== second, conflict);
+
             validatePortablePaths([first, allocated]);
+
             if (conflict) {
                 assert.throws(() => {
                     validatePortablePaths([first, second]);
@@ -64,6 +67,7 @@ test("a small deeply nested manifest fits within a bounded validation heap", () 
         ],
         { encoding: "utf8", timeout: 10000 }
     );
+
     assert.equal(result.status, 0, result.stderr || String(result.error));
 });
 
@@ -105,13 +109,16 @@ test("conflict allocation renames the first colliding component deterministicall
             expected: "Maẞe (conflict new).md"
         }
     ];
+
     for (const { wanted, occupied, expected } of cases) {
         const actual = allocatePortablePath(wanted, "new", occupied);
+
         assert.equal(actual, expected);
         assert.equal(
             allocatePortablePath(wanted, "new", occupied.toReversed()),
             actual
         );
+
         validatePortablePaths([...occupied, actual]);
     }
 });
@@ -125,6 +132,7 @@ test("allocation accounts for canonically reordered disk spellings", () => {
 
 test("shared directories remain distinct from aliases and file ancestors", () => {
     validatePortablePaths(["Notes/one.md", "Notes/two.md", "Other/one.md"]);
+
     for (const paths of [
         ["Notes/one.md", "notes/two.md"],
         ["Straße/one.md", "STRASSE/two.md"],
@@ -161,8 +169,10 @@ test("only the top-level internal directory is reserved, including aliases", () 
         assert.throws(() => {
             validatePortablePaths([path]);
         }, /Invalid portable path/u);
+
         const allocated = allocatePortablePath(path, "id", []);
         assert.equal(allocated, "_" + path);
+
         validatePortablePaths([allocated]);
     }
 
@@ -171,6 +181,7 @@ test("only the top-level internal directory is reserved, including aliases", () 
         ".vault-link-sync-other/a.md"
     ]) {
         assert.equal(isInternalPath(path), false);
+
         validatePortablePaths([path]);
     }
 });
@@ -189,12 +200,14 @@ test("invalid components are rejected and sanitized", () => {
         ["a/../b.md", "a/_/b.md"],
         ["cafe\u0301.md", "café.md"]
     ];
+
     for (const [wanted, expected] of cases) {
         assert.ok(wanted !== undefined && expected !== undefined);
         assert.throws(() => {
             validatePortablePaths([wanted]);
         }, /Invalid portable path/u);
         assert.equal(allocatePortablePath(wanted, "id", []), expected);
+
         validatePortablePaths([expected]);
     }
 });
@@ -202,8 +215,11 @@ test("invalid components are rejected and sanitized", () => {
 test("allocation resolves both ancestor and leaf collisions without changing siblings", () => {
     const occupied = ["notes/other.md", "Notes (conflict id)/FILE.md"];
     const path = allocatePortablePath("Notes/file.md", "id", occupied);
+
     assert.equal(path, "Notes (conflict id)/file (conflict id) (1).md");
+
     validatePortablePaths([...occupied, path]);
+
     assert.equal(
         allocatePortablePath("notebook.md", "id", ["note"]),
         "notebook.md"

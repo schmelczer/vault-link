@@ -7,13 +7,16 @@ export default {
         ["start", "A"],
         ["start", "B"],
         ["settle"],
+
         ["arm", "A", "write", "before fs writeIfUnchanged note.bin", "defer"],
         ["write", "B", "note.bin", "server edit"],
         ["notify", "B", "note.bin"],
         ["hit", "write"],
+
         ["write", "A", "note.bin", "local edit"],
         ["release", "write"],
         ["settle"],
+
         ["start", "Fresh"],
         ["quiet"]
     ]

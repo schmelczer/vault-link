@@ -8,24 +8,30 @@ export class Workspace {
     public current = $state.raw<DocumentSession>();
     public Document = $state.raw<typeof DocumentView>();
     public focusBody = $state(false);
+
     public folder = $state("");
     public table = $state(false);
     public rowOrigin = $state.raw<{ folder: string; base?: string }>();
+
     public generation = 0;
     public readonly sync: VaultSync;
+
     // The vault owns the index. Content edits leave the sidebar tree intact.
     public treeFiles = $derived.by((): Pick<Entry, "path" | "id">[] => {
         void this.structure;
         return this.vault?.files ?? [];
     });
+
     public folders = $derived.by(() => {
         void this.structure;
         return this.vault?.folders ?? [];
     });
+
     public files = $derived.by(() => {
         void this.content;
         return this.vault?.files ?? [];
     });
+
     public recent = $derived(
         [...this.files].sort(
             (a, b) => b.modified - a.modified || a.path.localeCompare(b.path)
@@ -34,6 +40,7 @@ export class Workspace {
     public starred = $derived(this.recent.filter((entry) => entry.starred));
     public recentFive = $derived(this.recent.slice(0, 5));
     public currentFile = $derived(this.current && this.file(this.current.id));
+
     private vault = $state.raw<Vault>();
     private structure = $state(0);
     private content = $state(0);
@@ -53,6 +60,7 @@ export class Workspace {
         if (!this.vault) {
             throw new Error("The workspace has not opened yet.");
         }
+
         return this.vault;
     }
 
@@ -63,6 +71,7 @@ export class Workspace {
 
     private get canGoBack(): boolean {
         const state: unknown = history.state;
+
         return (
             typeof state === "object" &&
             state !== null &&
@@ -82,27 +91,34 @@ export class Workspace {
     public async open(): Promise<void> {
         const db = await Vault.open();
         this.vault = db;
+
         db.onChange = (changes, origin): void => {
             this.content++;
+
             if (!changes.length || changes.some((change) => !change.content)) {
                 this.structure++;
             }
+
             if (origin === "local") {
                 this.sync.queue(changes);
             }
+
             if (!this.current) {
                 if (this.folder && !this.folders.includes(this.folder)) {
                     this.folder = this.existingFolder(this.folder);
                     this.recordRoute(false);
                 }
+
                 return;
             }
+
             if (this.currentFile) {
                 this.folder = folderOf(this.currentFile.path);
             } else if (!this.current.dirty) {
                 void this.openFolder(this.folder, false);
                 return;
             }
+
             if (
                 origin === "engine" ||
                 changes.some((change) => change.oldPath !== undefined)
@@ -110,14 +126,17 @@ export class Workspace {
                 void this.current.refresh().catch(this.report);
             }
         };
+
         await this.restoreRoute();
         await this.sync.start(db);
     }
 
     public async moveFolder(from: string, to: string): Promise<void> {
         await this.current?.flush();
+
         const { folder, generation } = this;
         await this.db.moveFolder(from, to);
+
         if (
             !this.current &&
             generation === this.generation &&
@@ -129,13 +148,16 @@ export class Workspace {
 
     public openFolder = async (path: string, push = true): Promise<void> =>
         this.transition(undefined, false, push, path);
+
     public openTable = async (path: string, push = true): Promise<void> =>
         this.transition(undefined, false, push, path, true);
+
     public openRow = async (id: string): Promise<void> =>
         this.transition(id, false, true, "", false, {
             folder: this.folder,
             base: this.current?.id
         });
+
     public openFile = async (
         id: string,
         focus = false,
@@ -146,10 +168,13 @@ export class Workspace {
         if (!this.ready) {
             return;
         }
+
         const params = new URLSearchParams(location.hash.slice(1));
         const id = params.get("file");
         const request = this.generation + 1;
+
         this.dismiss();
+
         if (id !== null && this.db.entry(id)) {
             await this.openFile(id, false, false);
         } else if (params.has("table")) {
@@ -157,6 +182,7 @@ export class Workspace {
         } else {
             await this.openFolder(params.get("folder") ?? "", false);
         }
+
         // A failed save can veto navigation after the browser moved back.
         if (this.generation === request) {
             this.recordRoute(false);
@@ -179,11 +205,14 @@ export class Workspace {
               : this.folder
                 ? "#folder=" + encodeURIComponent(this.folder)
                 : "";
+
         if (location.hash === hash) {
             return;
         }
+
         const url = location.pathname + location.search + hash;
         const state = { vaultlink: { back: push || this.canGoBack } };
+
         if (push) {
             history.pushState(state, "", url);
         } else {
@@ -195,6 +224,7 @@ export class Workspace {
         while (path && !this.folders.includes(path)) {
             path = folderOf(path);
         }
+
         return path;
     }
 
@@ -207,32 +237,43 @@ export class Workspace {
         rowOrigin?: { folder: string; base?: string }
     ): Promise<void> {
         const request = ++this.generation;
+
         try {
             let destination = this.current;
+
             if (id !== undefined && id !== this.current?.id) {
                 this.Document ??= (await import("./Document.svelte")).default;
+
                 const snapshot = await this.db.snapshot(id);
+
                 if (request !== this.generation) {
                     return;
                 }
+
                 if (!snapshot) {
                     throw new Error("This file has moved or was deleted.");
                 }
+
                 destination = new DocumentSession(this.db, snapshot);
             }
+
             // The final clean check and editor handoff must be synchronous.
             while (this.current?.dirty === true) {
                 await this.current.flush();
+
                 if (request !== this.generation) {
                     return;
                 }
             }
+
             if (request !== this.generation) {
                 return;
             }
+
             if (id !== undefined && !this.db.entry(id)) {
                 throw new Error("This file was deleted.");
             }
+
             this.current = id !== undefined ? destination : undefined;
             this.table = table;
             this.rowOrigin = rowOrigin;
@@ -240,6 +281,7 @@ export class Workspace {
                 ? folderOf(this.currentFile.path)
                 : this.existingFolder(nextFolder);
             this.focusBody = focus;
+
             this.recordRoute(push);
             this.dismiss();
             void this.current?.refresh().catch(this.report);

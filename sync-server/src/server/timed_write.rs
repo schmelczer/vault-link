@@ -72,8 +72,10 @@ impl<S: Unpin> TimedWriteStream<S> {
                 let deadline = self
                     .write_deadline
                     .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+
                 if deadline.as_mut().poll(cx).is_ready() {
                     self.write_deadline = None;
+
                     Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "Socket write timed out",
@@ -135,6 +137,7 @@ mod tests {
     async fn stalled_write_times_out() {
         let (_reader, writer) = tokio::io::duplex(64);
         let mut timed = TimedWriteStream::new(writer, Duration::from_millis(40));
+
         let err = timed.write_all(&[b'x'; 256]).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }

@@ -23,26 +23,33 @@ export class PropertyIndex {
         signal: AbortSignal
     ): Promise<Row[]> {
         const active = new Set(files.map((f) => f.id));
+
         for (const id of this.cache.keys()) {
             if (!active.has(id)) {
                 this.cache.delete(id);
             }
         }
+
         const rows: Row[] = [];
+
         for (const entry of files) {
             if (signal.aborted) {
                 return [];
             }
+
             if (!inView(view, entry.path)) {
                 continue;
             }
+
             const { id, revision } = entry;
             let cached = this.cache.get(id);
+
             if (cached?.revision !== revision) {
                 const snapshot = await vault.snapshot(id);
                 if (snapshot?.entry.revision !== revision) {
                     continue;
                 }
+
                 const { fields, unsupported, error } =
                     snapshot.text === undefined
                         ? {
@@ -51,11 +58,14 @@ export class PropertyIndex {
                               error: "Invalid UTF-8 or binary note."
                           }
                         : readNote(snapshot.text);
+
                 cached = { revision, data: { fields, unsupported, error } };
                 this.cache.set(id, cached);
             }
+
             rows.push({ entry, ...cached.data });
         }
+
         return rows;
     }
 }
@@ -66,6 +76,7 @@ export async function editCell(
     field: Property
 ): Promise<void> {
     const snapshot = await vault.snapshot(entry.id);
+
     if (
         snapshot?.entry.revision !== entry.revision ||
         snapshot.entry.path !== entry.path ||
@@ -76,6 +87,7 @@ export async function editCell(
             "This note changed. Check the latest value before editing again."
         );
     }
+
     const next = patchProperty(snapshot.text, field.name, field);
     if (next !== snapshot.text) {
         await vault.edit(entry.id, entry.revision, next);

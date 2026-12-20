@@ -183,6 +183,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             "Server address",
             "remoteUri"
         );
+
         new Setting(containerEl)
             .setName(title)
             .setDesc(
@@ -203,6 +204,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             "Access token",
             "token"
         );
+
         new Setting(containerEl)
             .setName(tokenTitle)
             .setClass("sync-settings-access-token")
@@ -222,6 +224,7 @@ export class SyncSettingsTab extends PluginSettingTab {
 
         const [vaultNameTitle, updateVaultNameTitle] =
             this.unsavedAwareSettingName("Vault name", "vaultName");
+
         new Setting(containerEl)
             .setName(vaultNameTitle)
             .setDesc(
@@ -254,6 +257,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                             new Notice("Applying changes to the server...");
 
                             this.isApplyingChanges = true;
+
                             try {
                                 await this.syncClient.setSettings({
                                     vaultName: this.editedVaultName,
@@ -265,11 +269,13 @@ export class SyncSettingsTab extends PluginSettingTab {
                             }
 
                             new Notice("Checking connection to the server...");
+
                             new Notice(
                                 (
                                     await this.syncClient.checkConnection()
                                 ).serverMessage
                             );
+
                             await this.statusDescription.updateConnectionState();
                         } else {
                             new Notice("No changes to apply");
@@ -315,6 +321,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                             void (async (): Promise<void> => {
                                 this.syncEnabledOverride = value;
                                 this.isApplyingChanges = true;
+
                                 try {
                                     await this.syncClient.setSetting(
                                         "isSyncEnabled",
@@ -344,6 +351,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                             .split("\n")
                             .map((pattern) => pattern.trim())
                             .filter((pattern) => pattern.length > 0);
+
                         return this.syncClient.setSetting(
                             "ignorePatterns",
                             patterns
@@ -363,6 +371,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         if (value === "") {
                             return;
                         }
+
                         let parsedValue = Number.parseFloat(value);
                         if (Number.isNaN(parsedValue) || parsedValue < 0) {
                             parsedValue =
@@ -401,6 +410,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         () =>
                             void (async (): Promise<void> => {
                                 this.isApplyingChanges = true;
+
                                 try {
                                     await this.syncClient.reset();
                                     new Notice("Sync restarted");
@@ -433,7 +443,9 @@ export class SyncSettingsTab extends PluginSettingTab {
                         if (value === "") {
                             return;
                         }
+
                         let parsedValue = Number(value);
+
                         if (
                             !Number.isSafeInteger(parsedValue) ||
                             parsedValue <= 0
@@ -467,6 +479,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         if (value === "") {
                             return;
                         }
+
                         let parsedValue = Number.parseInt(value, 10);
                         if (Number.isNaN(parsedValue) || parsedValue < 0) {
                             parsedValue =
@@ -505,6 +518,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                         }
 
                         const parsedValue = Number(value);
+
                         if (
                             !Number.isSafeInteger(parsedValue) ||
                             parsedValue <= 0
@@ -513,6 +527,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                                 this.syncClient.settings.syncIntervalMs?.toString() ??
                                     ""
                             );
+
                             return;
                         }
 
@@ -532,7 +547,9 @@ export class SyncSettingsTab extends PluginSettingTab {
                 this.statusDescriptionSubscription
             );
         }
+
         this.statusDescriptionSubscription = newSubscription;
+
         if (this.statusDescriptionSubscription) {
             this.statusDescriptionSubscription();
             this.statusDescription.addStatusChangeListener(

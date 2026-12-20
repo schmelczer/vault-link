@@ -31,10 +31,12 @@ export class MemoryDisk implements FileSystemOperations {
     private readonly entries = new Map<string, Entry>([["", null]]);
     private readonly revs = new Map<string, number>();
     private nextRev = 1;
+
     public boundary: Boundary = (): void => undefined;
 
     public async stat(path: string): Promise<FileStat | undefined> {
         await this.boundary(`read:stat:${path}`);
+
         const entry = this.entries.get(path);
         if (entry === undefined) {
             return undefined;
@@ -53,14 +55,18 @@ export class MemoryDisk implements FileSystemOperations {
 
     public async read(path: string): Promise<FileSnapshot | undefined> {
         await this.boundary(`read:snapshot:${path}`);
+
         const entry = this.entries.get(path);
         assert(entry !== null, `Cannot read directory: ${path}`);
+
         return entry ? structuredClone(entry) : undefined;
     }
 
     public async listFilesRecursively(root = ""): Promise<string[]> {
         await this.boundary(`read:list:${root}`);
+
         const files: string[] = [];
+
         for (const [path, entry] of this.entries) {
             if (path === "" || (root !== "" && !path.startsWith(`${root}/`))) {
                 continue;
@@ -76,13 +82,17 @@ export class MemoryDisk implements FileSystemOperations {
 
     public async createDirectory(path: string): Promise<void> {
         await this.boundary(`before:mkdir:${path}`);
+
         const parts = path.split("/");
+
         for (let i = 1; i <= parts.length; i++) {
             const prefix = parts.slice(0, i).join("/");
+
             assert(
                 !this.entries.has(prefix) || this.entries.get(prefix) === null,
                 `File blocks directory: ${prefix}`
             );
+
             this.entries.set(prefix, null);
         }
 
@@ -91,12 +101,15 @@ export class MemoryDisk implements FileSystemOperations {
 
     public async write(path: string, snapshot: FileSnapshot): Promise<void> {
         await this.boundary(`before:write:${path}`);
+
         assert(
             this.entries.get(path) !== null,
             `Cannot overwrite directory: ${path}`
         );
+
         this.entries.set(path, structuredClone(snapshot));
         this.revs.set(path, this.nextRev++);
+
         await this.boundary(`visible:write:${path}`);
         await this.boundary(`durable:write:${path}`);
     }
@@ -106,11 +119,14 @@ export class MemoryDisk implements FileSystemOperations {
         updater: (current: TextWithCursors) => TextWithCursors
     ): Promise<string> {
         await this.boundary(`before:write:${path}`);
+
         const existing = this.entries.get(path);
+
         assert(
             existing !== undefined && existing !== null,
             `Missing file: ${path}`
         );
+
         const updated = updater({
             text: new TextDecoder("utf-8", {
                 fatal: true,
@@ -118,40 +134,50 @@ export class MemoryDisk implements FileSystemOperations {
             }).decode(existing.content),
             cursors: existing.cursors ?? []
         });
+
         this.entries.set(path, {
             content: new TextEncoder().encode(updated.text),
             cursors: updated.cursors
         });
         this.revs.set(path, this.nextRev++);
+
         await this.boundary(`visible:write:${path}`);
         await this.boundary(`durable:write:${path}`);
+
         return updated.text;
     }
 
     public async rename(from: string, to: string): Promise<void> {
         await this.boundary(`before:rename:${from}->${to}`);
+
         const source = this.entries.get(from);
+
         assert(
             source !== undefined && source !== null,
             `Missing source: ${from}`
         );
         assert(!this.entries.has(to), `Destination exists: ${to}`);
+
         this.entries.set(to, source);
         this.entries.delete(from);
         this.revs.delete(from);
         this.revs.set(to, this.nextRev++);
+
         await this.boundary(`visible:rename:${from}->${to}`);
         await this.boundary(`durable:rename:${from}->${to}`);
     }
 
     public async deleteFile(path: string): Promise<void> {
         await this.boundary(`before:unlink:${path}`);
+
         assert(
             this.entries.get(path) !== null,
             `Cannot delete directory: ${path}`
         );
+
         this.entries.delete(path);
         this.revs.delete(path);
+
         await this.boundary(`visible:unlink:${path}`);
         await this.boundary(`durable:unlink:${path}`);
     }
@@ -162,6 +188,7 @@ export class MemoryDisk implements FileSystemOperations {
         }
 
         const prefix = `${path}/`;
+
         for (const key of this.entries.keys()) {
             if (key.startsWith(prefix)) {
                 return false;
@@ -170,14 +197,17 @@ export class MemoryDisk implements FileSystemOperations {
 
         await this.boundary(`before:rmdir:${path}`);
         this.entries.delete(path);
+
         await this.boundary(`durable:rmdir:${path}`);
         return true;
     }
 
     public async userWrite(path: string, content: Uint8Array): Promise<void> {
         const parent = parentOf(path);
+
         if (parent !== "") {
             const parts = parent.split("/");
+
             for (let i = 1; i <= parts.length; i++) {
                 const prefix = parts.slice(0, i).join("/");
                 this.entries.set(prefix, null);
@@ -186,18 +216,23 @@ export class MemoryDisk implements FileSystemOperations {
 
         this.entries.set(path, { content: content.slice() });
         this.revs.set(path, this.nextRev++);
+
         await Promise.resolve();
     }
 
     public async userRename(from: string, to: string): Promise<void> {
         const source = this.entries.get(from);
+
         assert(
             source !== undefined && source !== null,
             `Missing source: ${from}`
         );
+
         const parent = parentOf(to);
+
         if (parent !== "") {
             const parts = parent.split("/");
+
             for (let i = 1; i <= parts.length; i++) {
                 const prefix = parts.slice(0, i).join("/");
                 this.entries.set(prefix, null);
@@ -208,17 +243,20 @@ export class MemoryDisk implements FileSystemOperations {
         this.entries.delete(from);
         this.revs.delete(from);
         this.revs.set(to, this.nextRev++);
+
         await Promise.resolve();
     }
 
     public async userDelete(path: string): Promise<void> {
         this.entries.delete(path);
         this.revs.delete(path);
+
         await Promise.resolve();
     }
 
     public userFiles(): Map<string, Uint8Array> {
         const result = new Map<string, Uint8Array>();
+
         for (const [path, entry] of this.entries) {
             if (entry !== null && !isInternalPath(path)) {
                 result.set(path, entry.content.slice());
@@ -231,6 +269,7 @@ export class MemoryDisk implements FileSystemOperations {
 
 export class MemoryPersistence implements MetadataPersistenceProvider {
     private data: StoredClient | undefined;
+
     public constructor(initial?: StoredClient) {
         this.data = initial ? structuredClone(initial) : undefined;
     }
@@ -249,6 +288,7 @@ export class MemoryPersistence implements MetadataPersistenceProvider {
     public async save(data: StoredClient): Promise<void> {
         await this.boundary("before:save");
         this.data = structuredClone(data);
+
         await this.boundary("durable:save");
     }
 }
@@ -258,11 +298,13 @@ export interface FakeServerHandlers {
         ifNoneMatch: string | null,
         baseStateTag: string | null
     ) => Promise<VaultSnapshot | Response | undefined>;
+
     getDocumentVersionContent?: (params: {
         documentId: string;
         vaultUpdateId: number;
         baseStateTag: string | null;
     }) => Promise<Uint8Array | Response>;
+
     putDocument?: (
         id: string,
         request: PutDocument & { content?: Uint8Array }
@@ -308,12 +350,16 @@ export async function createClientFixture(
         isSyncEnabled: true
     };
     const initial = createEmptySyncState(getVaultKey(initialSettings));
+
     initial.headEventId = 0;
     initial.stateTag = "0:empty";
+
     for (const [path, text] of Object.entries(initialFiles)) {
         const raw = bytes(text);
         await disk.userWrite(path, raw);
+
         const id = path.replace(/\.[^.]+$/u, "");
+
         initial.docs[id] = {
             path,
             observedHash: await hash(raw)
@@ -330,6 +376,7 @@ export async function createClientFixture(
     let lastEventId = initial.headEventId ?? 0;
     let currentStateTag = initial.stateTag ?? "0:empty";
     const serverDocs = new Map<string, VaultDocument>();
+
     for (const [id, meta] of Object.entries(initial.remoteDocs)) {
         serverDocs.set(id, {
             documentId: id,
@@ -352,12 +399,15 @@ export async function createClientFixture(
         public onclose: ((e: CloseEvent) => void) | null = null;
         public onmessage: ((e: MessageEvent<string>) => void) | null = null;
         public onerror: ((e: Event) => void) | null = null;
+
         public constructor() {
             sockets.active = this;
         }
+
         public send(): void {
             /* The fixture receives server notifications only. */
         }
+
         public close(): void {
             this.readyState = 3;
         }
@@ -379,11 +429,13 @@ export async function createClientFixture(
 
         if (suffix === "/vault-snapshot") {
             const ifNoneMatch = headers.get("If-None-Match");
+
             if (handlers.getVaultSnapshot) {
                 const result = await handlers.getVaultSnapshot(
                     ifNoneMatch,
                     url.searchParams.get("baseStateTag")
                 );
+
                 if (result instanceof Response) {
                     return result;
                 }
@@ -409,6 +461,7 @@ export async function createClientFixture(
                 stateTag: currentStateTag,
                 documents: [...serverDocs.values()]
             };
+
             return Response.json(snapshot, {
                 headers: { ETag: `"${currentStateTag}"` }
             });
@@ -424,6 +477,7 @@ export async function createClientFixture(
 
         const contentMatch =
             /^\/documents\/([^/]+)\/versions\/(\d+)\/content$/u.exec(suffix);
+
         if (contentMatch) {
             const data = handlers.getDocumentVersionContent
                 ? await handlers.getDocumentVersionContent({
@@ -432,17 +486,21 @@ export async function createClientFixture(
                       baseStateTag: url.searchParams.get("baseStateTag")
                   })
                 : new Uint8Array();
+
             return data instanceof Response
                 ? data
                 : new Response(new Uint8Array(data));
         }
 
         const putMatch = /^\/documents\/([^/]+)$/u.exec(suffix);
+
         if (putMatch) {
             const documentId = putMatch[1] ?? "";
             assert.ok(init?.body instanceof Uint8Array);
+
             const metadata = headers.get("VaultLink-Metadata");
             assert.ok(metadata !== null);
+
             // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The fixture handles requests serialized by SyncService.
             const request = JSON.parse(
                 Buffer.from(metadata, "base64").toString("utf8")
@@ -451,8 +509,10 @@ export async function createClientFixture(
                 ...request,
                 ...(headers.has("VaultLink-SHA256") && { content: init.body })
             };
+
             if (handlers.putDocument) {
                 const reply = await handlers.putDocument(documentId, body);
+
                 if (reply.type === "Accepted") {
                     serverDocs.set(documentId, reply.document);
                     lastEventId = reply.document.version;
@@ -468,8 +528,10 @@ export async function createClientFixture(
 
             lastEventId++;
             currentStateTag = `${lastEventId}:h`;
+
             if (body.path === null) {
                 serverDocs.delete(documentId);
+
                 return Response.json({
                     type: "Deleted",
                     documentId,
@@ -492,7 +554,9 @@ export async function createClientFixture(
                 userId: "u",
                 deviceId: "d"
             };
+
             serverDocs.set(documentId, doc);
+
             return Response.json({
                 type: "Accepted",
                 document: doc,
@@ -527,6 +591,7 @@ export async function createClientFixture(
             return fixture.client;
         }
     };
+
     return fixture;
 }
 

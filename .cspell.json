@@ -2,9 +2,16 @@
     "version": "0.2",
     "language": "en-GB",
     "dictionaries": ["en-gb"],
-    "ignorePaths": ["node_modules", ".vitepress/dist", ".vitepress/cache", "package-lock.json"],
+    "ignorePaths": [
+        "**/node_modules/**",
+        "**/package-lock.json",
+        "docs/.vitepress/dist/**",
+        "docs/.vitepress/cache/**"
+    ],
     "words": [
         "VaultLink",
+        "Renamer",
+        "Syncer",
         "armv",
         "Obsidian",
         "WebSocket",
@@ -42,6 +49,7 @@
         "TCP",
         "VPS",
         "Docker",
+        "Forgejo",
         "Github",
         "Dockerfile",
         "dockerignore",
@@ -65,6 +73,7 @@
         "stdout",
         "stderr",
         "chmod",
+        "execve",
         "mkdir",
         "rclone",
         "uuidgen",

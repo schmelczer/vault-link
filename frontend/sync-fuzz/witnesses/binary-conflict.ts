@@ -7,6 +7,7 @@ export default {
         ["start", "A"],
         ["start", "B"],
         ["settle"],
+
         ["kill", "B"],
         ["write", "B", "note.bin", "B unsent bytes"],
         ["write", "A", "note.bin", "A accepted bytes"],
@@ -18,9 +19,11 @@ export default {
                 ["A", "after http PUT documents/* 200"]
             ]
         ],
+
         ["notify", "A", "note.bin"],
         ["drain"],
         ["settle", ["A"]],
+
         ["retain", "note.bin", "B unsent bytes"],
         ["start", "B"],
         ["settle"]

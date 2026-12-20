@@ -11,24 +11,32 @@ describe("EventListeners", () => {
         const syncError = new Error("sync observer");
         const asyncError = new Error("async observer");
         let called = 0;
+
         listeners.add(() => {
             throw syncError;
         });
+
         listeners.add(async () => {
             throw asyncError;
         });
+
         listeners.add(() => {
             called++;
         });
+
         assert.doesNotThrow(() => {
             listeners.trigger();
         });
+
         await new Promise<void>((resolve) => setImmediate(resolve));
+
         assert.equal(called, 1);
         assert.deepEqual(failures, [syncError, asyncError]);
     });
+
     it("should add & remove listeners", () => {
         const listeners = new EventListeners<[]>();
+
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -37,12 +45,14 @@ describe("EventListeners", () => {
         assert.strictEqual(listeners.count, 1);
 
         const removed = listeners.remove(listener);
+
         assert.strictEqual(removed, true);
         assert.strictEqual(listeners.count, 0);
     });
 
     it("should remove listeners using unsubscribe function", () => {
         const listeners = new EventListeners<[]>();
+
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -54,6 +64,7 @@ describe("EventListeners", () => {
 
     it("should return false when removing non-existent listener", () => {
         const listeners = new EventListeners<[]>();
+
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener = (): void => {};
 
@@ -64,6 +75,7 @@ describe("EventListeners", () => {
 
     it("should handle multiple listeners", () => {
         const listeners = new EventListeners<[]>();
+
         // eslint-disable-next-line @typescript-eslint/no-empty-function
         const listener1 = (): void => {};
 
@@ -122,6 +134,7 @@ describe("EventListeners", () => {
         };
 
         listeners.add(listener1);
+
         const unsubscribe = listeners.add(listener2);
 
         unsubscribe();
@@ -163,34 +176,43 @@ describe("EventListeners", () => {
         const error = new Error("observer failed");
         let completed = false;
         let laterListenerCalled = false;
+
         listeners.add(async () => {
             await release.promise;
             completed = true;
         });
+
         listeners.add(() => {
             throw error;
         });
+
         listeners.add(() => {
             laterListenerCalled = true;
         });
 
         let settled = false;
+
         const result = assert
             .rejects(listeners.triggerAsync(), error)
             .then(() => {
                 settled = true;
             });
+
         await Promise.resolve();
+
         assert(laterListenerCalled);
         assert(!settled);
+
         release.resolve(undefined);
         await result;
+
         assert(completed);
     });
 
     it("should not trigger cleared listeners", () => {
         const listeners = new EventListeners<[]>();
         let called = false;
+
         const listener = (): void => {
             called = true;
         };
@@ -199,6 +221,7 @@ describe("EventListeners", () => {
         listeners.clear();
 
         assert.strictEqual(listeners.count, 0);
+
         listeners.trigger();
 
         assert.strictEqual(called, false);

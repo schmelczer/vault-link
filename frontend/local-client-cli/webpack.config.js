@@ -7,9 +7,11 @@ module.exports = {
     },
     target: "node",
     mode: "production",
+
     optimization: {
         minimize: false
     },
+
     module: {
         rules: [
             {
@@ -18,14 +20,17 @@ module.exports = {
             }
         ]
     },
+
     resolve: {
         extensions: [".ts", ".js"]
     },
+
     output: {
         clean: true,
         filename: "[name].js",
         path: path.resolve(__dirname, "dist")
     },
+
     plugins: [
         new webpack.BannerPlugin({ banner: "#!/usr/bin/env node", raw: true })
     ]

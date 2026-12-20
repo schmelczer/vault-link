@@ -21,6 +21,7 @@ impl Serialize for CorsAllowedOrigins {
                     .iter()
                     .map(|origin| origin.to_str().map_err(serde::ser::Error::custom))
                     .collect::<Result<Vec<_>, _>>()?;
+
                 strings.serialize(serializer)
             }
         }
@@ -54,6 +55,7 @@ impl CorsAllowedOrigins {
             Self::Any => AllowOrigin::any(),
             Self::List(list) => AllowOrigin::list(list.clone()),
         };
+
         CorsLayer::new()
             .allow_origin(allow_origin)
             .allow_methods([Method::GET, Method::PUT])
@@ -70,12 +72,15 @@ impl CorsAllowedOrigins {
 
     pub fn allows_websocket_origin(&self, headers: &HeaderMap, uri: &Uri) -> bool {
         let mut origins = headers.get_all(header::ORIGIN).iter();
+
         let Some(origin) = origins.next() else {
             return true; // Native clients need no browser origin.
         };
+
         if origins.next().is_some() {
             return false;
         }
+
         match self {
             Self::Any => return true,
             Self::List(allowed)
@@ -90,6 +95,7 @@ impl CorsAllowedOrigins {
 
         // Same-origin browsers may connect even when cross-origin access is disabled.
         let scheme = uri.scheme_str().unwrap_or("http");
+
         let Some(authority) = uri
             .authority()
             .map(axum::http::uri::Authority::as_str)
@@ -97,12 +103,15 @@ impl CorsAllowedOrigins {
         else {
             return false;
         };
+
         let default_port = if scheme.eq_ignore_ascii_case("https") {
             ":443"
         } else {
             ":80"
         };
+
         let authority = authority.strip_suffix(default_port).unwrap_or(authority);
+
         origin
             .as_bytes()
             .eq_ignore_ascii_case(format!("{scheme}://{authority}").as_bytes())
@@ -121,6 +130,7 @@ fn parse_origin(origin: &str) -> Result<HeaderValue> {
         .scheme_str()
         .context("Expected an origin with a scheme")?;
     let authority = uri.authority().context("Expected an origin with a host")?;
+
     ensure!(
         !authority.as_str().contains(['@', '*'])
             && !authority.host().is_empty()
@@ -138,6 +148,7 @@ fn parse_origin(origin: &str) -> Result<HeaderValue> {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
     };
+
     Ok(normalized.parse()?)
 }
 
@@ -179,6 +190,7 @@ mod tests {
             "users": []
         }))
         .unwrap();
+
         assert_eq!(
             normalized.server.cors_allowed_origins,
             CorsAllowedOrigins::List(vec![
@@ -189,8 +201,10 @@ mod tests {
                 HeaderValue::from_static("null"),
             ])
         );
+
         let serialized = yaml_serde::to_string(&normalized).unwrap();
         let reparsed = yaml_serde::from_str::<Config>(&serialized).unwrap();
+
         assert_eq!(
             reparsed.server.cors_allowed_origins,
             normalized.server.cors_allowed_origins
@@ -203,16 +217,23 @@ mod tests {
         let allowed = CorsAllowedOrigins::List(vec!["https://notes.example".parse().unwrap()]);
         let none = CorsAllowedOrigins::List(vec![]);
         let mut headers = HeaderMap::new();
+
         headers.insert(header::HOST, "example:80".parse().unwrap());
         assert!(none.allows_websocket_origin(&headers, &uri));
+
         headers.insert(header::ORIGIN, "http://example".parse().unwrap());
         assert!(none.allows_websocket_origin(&headers, &uri));
+
         headers.insert(header::ORIGIN, "https://notes.example".parse().unwrap());
+
         assert!(allowed.allows_websocket_origin(&headers, &uri));
         assert!(!none.allows_websocket_origin(&headers, &uri));
+
         headers.insert(header::ORIGIN, "https://other.example".parse().unwrap());
         assert!(!allowed.allows_websocket_origin(&headers, &uri));
+
         headers.insert(header::ORIGIN, "HTTPS://NOTES.EXAMPLE".parse().unwrap());
+
         assert!(allowed.allows_websocket_origin(&headers, &uri));
         assert!(CorsAllowedOrigins::Any.allows_websocket_origin(&headers, &uri));
     }

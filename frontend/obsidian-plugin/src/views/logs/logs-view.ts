@@ -21,6 +21,7 @@ export class LogsView extends ItemView {
     ) {
         super(leaf);
         this.icon = LogsView.ICON;
+
         this.client.logger.onLogEmitted.add(() => {
             this.updateView();
         });
@@ -87,6 +88,7 @@ export class LogsView extends ItemView {
                     cls: "clickable-icon"
                 });
                 setIcon(copyButton, "clipboard-copy");
+
                 copyButton.addEventListener("click", () => {
                     this.copyLogsToClipboard();
                 });
@@ -127,6 +129,7 @@ export class LogsView extends ItemView {
             .map((logLine) => {
                 const timestamp = logLine.timestamp.toLocaleString();
                 const level = logLine.level.toUpperCase();
+
                 return `[${timestamp}] ${level}: ${logLine.message}`;
             })
             .join("\n");
@@ -175,6 +178,7 @@ export class LogsView extends ItemView {
         });
 
         const newLines = new Set(logs);
+
         for (const [logLine, element] of this.logLineToElement) {
             if (!newLines.has(logLine)) {
                 element.remove();

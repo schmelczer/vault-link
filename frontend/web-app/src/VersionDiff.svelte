@@ -16,16 +16,20 @@
     function load() {
         controller?.abort();
         controller = new AbortController();
+
         const { signal } = controller;
         const before = previous ? client.getDocumentVersionContent(previous, signal) : new Uint8Array();
+
         preview = Promise.all([before, client.getDocumentVersionContent(version, signal)])
             .then(([oldBytes, newBytes]) => {
                 signal.throwIfAborted();
                 return compactDiff(oldBytes, newBytes);
             });
     }
+
     onMount(() => {
         load();
+
         return () => controller.abort();
     });
 </script>
@@ -57,6 +61,7 @@
 <style>
     section { min-width: 0; grid-column: 1 / -1; }
     .hint { margin: 4px 0 8px; }
+
     pre {
         margin: 0 0 6px;
         max-height: 20rem;
@@ -67,6 +72,7 @@
         font: 12px/1.55 ui-monospace, monospace;
         tab-size: 4;
     }
+
     code { display: block; min-width: 100%; width: max-content; }
     code span { display: block; padding: 0 8px; }
     .added { color: light-dark(#185633, #b7e6ba); background: light-dark(#e9f4e9, #293b2d); }

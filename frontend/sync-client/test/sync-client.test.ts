@@ -8,6 +8,7 @@ import { awaitAll } from "../src/utils/await-all";
 test("destroy cancels startup's stalled configuration request", async () => {
     const entered = Promise.withResolvers<AbortSignal>();
     const response = Promise.withResolvers<Response>();
+
     const client = await SyncClient.create({
         fs: new MemoryDisk(),
         persistence: {
@@ -19,7 +20,9 @@ test("destroy cancels startup's stalled configuration request", async () => {
         fetch: async (_, init) => {
             const signal = init?.signal;
             assert.ok(signal);
+
             entered.resolve(signal);
+
             return new Promise<Response>((resolve, reject) => {
                 signal.addEventListener(
                     "abort",
@@ -32,15 +35,19 @@ test("destroy cancels startup's stalled configuration request", async () => {
                     },
                     { once: true }
                 );
+
                 void response.promise.then(resolve, reject);
             });
         }
     });
+
     const starting = client.start();
     const signal = await entered.promise;
     const destroying = client.destroy();
+
     try {
         assert.equal(signal.aborted, true);
+
         await awaitAll([starting, destroying]);
     } finally {
         response.resolve(
@@ -50,6 +57,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
                 mergeableFileExtensions: []
             })
         );
+
         await awaitAll([starting, destroying]);
     }
 });
@@ -57,6 +65,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
 test("destroy during startup metadata work cannot restart the client", async () => {
     const saving = Promise.withResolvers<undefined>();
     const release = Promise.withResolvers<undefined>();
+
     const client = await SyncClient.create({
         fs: new MemoryDisk(),
         persistence: {
@@ -77,10 +86,13 @@ test("destroy during startup metadata work cannot restart the client", async () 
     });
 
     const updating = client.setSetting("vaultName", "other");
+
     await saving.promise;
+
     const starting = client.start();
     const destroying = client.destroy();
     release.resolve(undefined);
+
     await awaitAll([updating, starting.catch(() => undefined), destroying]);
 
     await assert.rejects(client.start(), /destroyed/u);

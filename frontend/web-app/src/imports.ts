@@ -6,9 +6,11 @@ import type { Entry } from "./storage";
 import type { Workspace } from "./workspace.svelte";
 
 let requestedPersistence = false;
+
 export function requestPersistence(): void {
     if (!requestedPersistence) {
         requestedPersistence = true;
+
         if ("storage" in navigator && "persist" in navigator.storage) {
             void navigator.storage.persist().catch(() => false);
         }
@@ -21,6 +23,7 @@ export class Imports {
     >();
     public picker?: HTMLInputElement;
     public folderPicker?: HTMLInputElement;
+
     private pending = 0;
     private attachTo?: string;
 
@@ -32,6 +35,7 @@ export class Imports {
 
     public pick(kind: "files" | "folder" | "attach" = "files"): void {
         const input = kind === "folder" ? this.folderPicker : this.picker;
+
         if (input) {
             this.attachTo =
                 kind === "attach" ? this.workspace.currentFile?.id : undefined;
@@ -44,6 +48,7 @@ export class Imports {
         if (event.currentTarget instanceof HTMLInputElement) {
             void this.importFiles(event.currentTarget.files, this.attachTo);
         }
+
         this.attachTo = undefined;
     };
 
@@ -52,11 +57,14 @@ export class Imports {
         if (data?.types.includes("Files") !== true) {
             return;
         }
+
         event.preventDefault();
         event.stopPropagation();
+
         if (event.type !== "drop" || !this.workspace.ready || blocked) {
             return;
         }
+
         if (
             Array.from(data.items).some(
                 (item) =>
@@ -64,12 +72,13 @@ export class Imports {
                     item.webkitGetAsEntry()?.isDirectory === true
             )
         ) {
-            this.report(
-                "Use Import folder in Files to keep the folder structure."
-            );
+            this.report("Use Import folder to keep the folder structure.");
+
             return;
         }
+
         const note = this.workspace.current;
+
         void this.importFiles(
             data.files,
             note?.snapshot.text === undefined ? undefined : note.id
@@ -79,6 +88,7 @@ export class Imports {
     public paste(event: ClipboardEvent, blocked: boolean): void {
         const { current, currentFile } = this.workspace;
         const files = event.clipboardData?.files;
+
         if (
             blocked ||
             !currentFile ||
@@ -89,6 +99,7 @@ export class Imports {
         ) {
             return;
         }
+
         event.preventDefault();
         event.stopPropagation();
         void this.importFiles(files, current.id);
@@ -107,18 +118,23 @@ export class Imports {
             ),
             blob
         }));
+
         if (!files.length) {
             return;
         }
+
         requestPersistence();
         this.pending++;
+
         this.progress.update((previous) => ({
             done: previous?.done ?? 0,
             total: (previous?.total ?? 0) + files.length
         }));
+
         try {
             const saved: Entry[] = [];
             await this.save(files, target, failures, saved);
+
             if (target === undefined && saved.length) {
                 this.workspace.db.onUndo?.({
                     message:
@@ -131,10 +147,12 @@ export class Imports {
             }
         } finally {
             this.pending--;
+
             if (this.pending === 0) {
                 this.progress.set(undefined);
             }
         }
+
         if (
             target === undefined &&
             this.workspace.current &&
@@ -142,6 +160,7 @@ export class Imports {
         ) {
             await this.workspace.openFolder(folder);
         }
+
         if (failures.length) {
             this.report(
                 failures.length > 5
@@ -171,6 +190,7 @@ export class Imports {
         saved: Entry[]
     ): Promise<void> {
         const { db } = this.workspace;
+
         const attach = (path: string): void => {
             if (
                 target !== undefined &&
@@ -182,9 +202,11 @@ export class Imports {
 
         // Bound both request count and memory on browsers that store byte arrays.
         let i = 0;
+
         while (i < files.length) {
             const start = i;
             let { size } = files[i++].blob;
+
             while (
                 i < files.length &&
                 i - start < 100 &&
@@ -192,20 +214,26 @@ export class Imports {
             ) {
                 size += files[i++].blob.size;
             }
+
             const batch = files.slice(start, i);
+
             // Retry individually on failure so one duplicate doesn't block a batch.
             const imported =
                 batch.length > 1
                     ? await db.createBatch(batch).catch(() => undefined)
                     : undefined;
+
             if (imported) {
                 saved.push(...imported);
+
                 for (const { path } of imported) {
                     attach(path);
                 }
+
                 this.advance(batch.length);
                 continue;
             }
+
             for (const { path, blob } of batch) {
                 try {
                     saved.push(await db.create(path, blob));
@@ -213,6 +241,7 @@ export class Imports {
                 } catch (error) {
                     failures.push(blob.name + " — " + message(error));
                 }
+
                 this.advance(1);
             }
         }

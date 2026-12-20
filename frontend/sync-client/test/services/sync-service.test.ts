@@ -40,30 +40,37 @@ const emptySnapshot = {
 
 test("uploads distinguish empty bytes from a rename without content", async () => {
     const bodies: unknown[] = [];
+
     const service = new SyncService(
         "device",
         getSettings,
         async (_, options) => {
             assert.equal(options?.method, "PUT");
+
             const headers = new Headers(options.headers);
+
             assert.equal(
                 headers.get("content-type"),
                 "application/octet-stream"
             );
+
             bodies.push([headers.has("vaultlink-sha256"), options.body]);
             return Response.json({ type: "Conflict", headEventId: 1 });
         }
     );
+
     const request = {
         requestId: "id",
         baseStateTag: "1:checkpoint",
         parentVersionId: 1,
         path: "new.bin"
     };
+
     service.resume();
     await service.putDocument("doc", request, new Uint8Array());
     await service.putDocument("doc", request, new Uint8Array([0, 255, 13, 10]));
     await service.putDocument("doc", request);
+
     assert.deepEqual(bodies, [
         [true, new Uint8Array()],
         [true, new Uint8Array([0, 255, 13, 10])],
@@ -73,21 +80,26 @@ test("uploads distinguish empty bytes from a rename without content", async () =
 
 test("paused sync sends no requests, while connection checks still work", async (): Promise<void> => {
     let requests = 0;
+
     const service = new SyncService("device", getSettings, async () => {
         requests++;
         return Response.json(requests === 1 ? validConfig : emptySnapshot);
     });
+
     await assert.rejects(service.getVaultSnapshot(), SyncResetError);
     assert.equal(requests, 0);
     assert.equal((await service.checkConnection()).isSuccessful, true);
     assert.equal(requests, 1);
+
     service.resume();
+
     assert.equal((await service.getVaultSnapshot())?.headEventId, 0);
     assert.equal(requests, 2);
 });
 
 test("configuration shares one validated request, retries failures, and fences reset", async () => {
     let calls = 0;
+
     const service = new SyncService("device", getSettings, async () => {
         if (++calls === 1) {
             throw new Error("offline");
@@ -95,11 +107,15 @@ test("configuration shares one validated request, retries failures, and fences r
 
         return Response.json(validConfig);
     });
+
     service.resume();
     await assert.rejects(service.getConfig(), /offline/);
+
     const [a, b] = await awaitAll([service.getConfig(), service.getConfig()]);
+
     assert.equal(a, b);
     assert.equal(calls, 2);
+
     await service.getConfig();
     assert.equal(calls, 2);
 });
@@ -110,19 +126,25 @@ test("connection checks are independent and validate authentication and version"
         Response.json(response)
     );
     service.resume();
+
     const cached = await service.getConfig();
     response = { ...validConfig, isAuthenticated: false };
     assert.equal((await service.checkConnection()).isSuccessful, false);
+
     response = {
         ...validConfig,
         supportedApiVersion: SUPPORTED_API_VERSION + 1
     };
+
     assert.equal((await service.checkConnection()).isSuccessful, false);
     assert.equal(await service.getConfig(), cached);
+
     service.resetConfig();
+
     await assert.rejects(service.getConfig(), {
         message: `Unsupported API version. The server uses v${response.supportedApiVersion} and this client requires v${SUPPORTED_API_VERSION}. Use matching builds.`
     });
+
     response = validConfig;
     assert.deepEqual(await service.getConfig(), validConfig);
 });
@@ -134,10 +156,14 @@ for (const fail of [false, true]) {
         const service = new SyncService("device", getSettings, async () =>
             ++calls === 1 ? first.promise : Response.json(validConfig)
         );
+
         service.resume();
+
         const old = service.getConfig();
         service.resetConfig();
+
         const current = await service.getConfig();
+
         if (fail) {
             first.reject(new Error("old request"));
             await assert.rejects(old, /old request/);
@@ -148,6 +174,7 @@ for (const fail of [false, true]) {
                     mergeableFileExtensions: ["txt"]
                 })
             );
+
             await old;
         }
 
@@ -158,13 +185,16 @@ for (const fail of [false, true]) {
 
 test("pause aborts requests via AbortSignal and resumes cleanly", async (): Promise<void> => {
     const signals: AbortSignal[] = [];
+
     const service = new SyncService(
         "device",
         getSettings,
         async (_input, init) => {
             const signal = init?.signal;
             assert.ok(signal);
+
             signals.push(signal);
+
             if (signals.length === 1) {
                 return new Promise<Response>((_, reject) => {
                     signal.addEventListener(
@@ -184,31 +214,41 @@ test("pause aborts requests via AbortSignal and resumes cleanly", async (): Prom
             return Response.json(emptySnapshot);
         }
     );
+
     service.resume();
+
     const first = service.getVaultSnapshot();
     service.pause();
+
     await assert.rejects(first, SyncResetError);
     assert.equal(signals[0]?.aborted, true);
+
     service.resume();
+
     const second = await service.getVaultSnapshot();
+
     assert.equal(second?.headEventId, 0);
     assert.equal(signals[1]?.aborted, false);
 });
 
 test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modified", async (): Promise<void> => {
     const seenHeaders: (string | null)[] = [];
+
     const service = new SyncService(
         "device",
         getSettings,
         async (input, init) => {
             const header = new Headers(init?.headers).get("If-None-Match");
             const url = new URL(input instanceof Request ? input.url : input);
+
             assert.equal(url.pathname, "/vaults/test/vault-snapshot");
             assert.equal(
                 url.searchParams.get("baseStateTag"),
                 header === null ? null : "2:tag"
             );
+
             seenHeaders.push(header);
+
             if (header === '"2:tag"') {
                 return new Response(null, {
                     status: 304,
@@ -223,10 +263,14 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
             });
         }
     );
+
     service.resume();
+
     const full = await service.getVaultSnapshot();
     assert.equal(full?.stateTag, "2:tag");
+
     const unchanged = await service.getVaultSnapshot("2:tag");
+
     assert.equal(unchanged, undefined);
     assert.deepEqual(seenHeaders, [null, '"2:tag"']);
 });
@@ -237,16 +281,21 @@ test("content reads use the original checkpoint and retry after history reset", 
         vaultUpdateId: 2,
         stateTag: "4:original"
     };
+
     const service = new SyncService("device", getSettings, async (input) => {
         const url = new URL(input instanceof Request ? input.url : input);
+
         assert.equal(
             url.pathname,
             "/vaults/test/documents/doc/versions/2/content"
         );
         assert.equal(url.searchParams.get("baseStateTag"), version.stateTag);
+
         return Response.json({ errorType: "HistoryReset" }, { status: 409 });
     });
+
     service.resume();
+
     await assert.rejects(
         service.getDocumentVersionContent(version),
         (err: unknown) =>
@@ -259,6 +308,7 @@ test("content reads use the original checkpoint and retry after history reset", 
 test("permanent errors retain their cause without an HTTP response", () => {
     const cause = new Error("disk");
     const error = new PermanentSyncError("save failed", { cause });
+
     assert.equal(error.cause, cause);
     assert.equal(error.status, undefined);
 });
@@ -270,19 +320,25 @@ test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or ret
         getSettings,
         async () => new Response("nope", { status })
     );
+
     service.resume();
 
     status = 401;
     await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
+
     status = 403;
     await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
+
     status = 400;
     await assert.rejects(service.getVaultSnapshot(), PermanentSyncError);
+
     status = 503;
+
     await assert.rejects(service.getVaultSnapshot(), (err: unknown) => {
         assert.ok(err instanceof Error);
         assert.equal(err instanceof PermanentSyncError, false);
         assert.equal(err instanceof AuthenticationError, false);
+
         return true;
     });
 });
@@ -295,9 +351,11 @@ test("connection checks use GET /config even when paused", async () => {
             assert.equal(input, "http://test/vaults/test/config");
             assert.equal(init?.method, "GET");
             assert.equal(init.body, undefined);
+
             return Response.json(validConfig);
         }
     );
+
     assert.equal((await service.checkConnection()).isSuccessful, true);
 });
 
@@ -306,6 +364,7 @@ test("browser fetch uses its global receiver", async (t) => {
         assert.equal(this, globalThis);
         return Promise.resolve(Response.json(validConfig));
     });
+
     const service = new SyncService("device", getSettings);
     assert.equal((await service.checkConnection()).isSuccessful, true);
 });
@@ -322,9 +381,11 @@ test("headers, body, deadline and session pause resolve in every legal order", a
         [429, "rate limited", Error],
         [503, "unavailable", Error]
     ] as const;
+
     // Insert both independent cancellation events into the three positions
     // before headers, between headers and body, or after the body completes.
     const orders: string[][] = [];
+
     for (const [first, second] of [
         ["timeout", "pause"],
         ["pause", "timeout"]
@@ -340,6 +401,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
     }
 
     assert.equal(new Set(orders.map((order) => order.join(" "))).size, 12);
+
     for (const [status, raw, errorClass] of outcomes) {
         for (const order of orders) {
             const label = JSON.stringify({ status, raw, order });
@@ -357,6 +419,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
                 }),
                 { status }
             );
+
             const service = new SyncService(
                 "device",
                 getSettings,
@@ -366,10 +429,13 @@ test("headers, body, deadline and session pause resolve in every legal order", a
                     timeoutSignal: (): AbortSignal => timeout.signal
                 }
             );
+
             service.resume();
+
             const result = service
                 .getVaultSnapshot()
                 .catch((error: unknown) => error);
+
             for (const event of order) {
                 if (event === "pause") {
                     service.pause();
@@ -394,6 +460,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
 
             const completed = await result;
             const firstTerminal = order.find((event) => event !== "headers");
+
             if (firstTerminal === "pause") {
                 assert.ok(completed instanceof SyncResetError, label);
             } else if (firstTerminal === "timeout") {
@@ -401,6 +468,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             } else if (errorClass) {
                 assert.ok(completed instanceof Error, label);
                 assert.equal(completed.constructor, errorClass, label);
+
                 if (completed instanceof PermanentSyncError) {
                     assert.equal(completed.status, status, label);
                 }
@@ -427,16 +495,20 @@ test("a large snapshot uses binary HTTP with separate UTF-8 metadata and digest"
         baseStateTag: "0:empty",
         parentVersionId: null
     };
+
     const client = new SyncService(
         "device",
         getSettings,
         async (_, options) => {
             const headers = new Headers(options?.headers);
+
             assert.equal(
                 headers.get("content-type"),
                 "application/octet-stream"
             );
+
             const metadata = headers.get("vaultlink-metadata");
+
             assert.ok(metadata !== null);
             assert.deepEqual(
                 JSON.parse(Buffer.from(metadata, "base64").toString("utf8")),
@@ -449,9 +521,11 @@ test("a large snapshot uses binary HTTP with separate UTF-8 metadata and digest"
                     await crypto.subtle.digest("SHA-256", bytes)
                 ).toString("hex")
             );
+
             return Response.json({ type: "Conflict", headEventId: 1 });
         }
     );
+
     client.resume();
     await client.putDocument("doc", request, bytes);
 });
@@ -467,13 +541,16 @@ test("stops a historical merge download at the byte limit without requiring Cont
                     pull(controller): void {
                         controller.enqueue(new Uint8Array(8192));
                     },
+
                     cancel(): void {
                         cancelled = true;
                     }
                 })
             )
     );
+
     service.resume();
+
     await assert.rejects(
         service.getDocumentVersionContent(
             { documentId: "id", vaultUpdateId: 1, stateTag: "1:test" },

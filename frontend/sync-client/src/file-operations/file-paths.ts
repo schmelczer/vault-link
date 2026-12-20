@@ -11,6 +11,7 @@ export async function allocateFreePath(
     parking = false
 ): Promise<RelativePath> {
     const occupied = new PathIndex();
+
     for (const [other, doc] of Object.entries(target.docs)) {
         if ((parking || other !== id) && doc.path !== undefined) {
             occupied.reserve(doc.path);
@@ -20,6 +21,7 @@ export async function allocateFreePath(
     for (;;) {
         const candidate = occupied.allocate(wanted, id);
         const collision = await findCollision(fs, candidate);
+
         if (collision === undefined || collision === "") {
             return candidate;
         }
@@ -43,6 +45,7 @@ export async function removeEmptyParents(
     path: RelativePath
 ): Promise<void> {
     let parent = posix.dirname(path);
+
     while (parent !== "." && !isInternalPath(parent)) {
         if (!(await fs.removeEmptyDirectory(parent))) {
             break;
@@ -72,9 +75,11 @@ async function findCollision(
     }
 
     const parts = path.split("/");
+
     for (let i = 0; i < parts.length; i++) {
         const prefix = parts.slice(0, i + 1).join("/");
         const info = await fs.stat(prefix);
+
         if (info && (info.kind === FileKind.File || i === parts.length - 1)) {
             return prefix;
         }

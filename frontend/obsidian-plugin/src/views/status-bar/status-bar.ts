@@ -17,6 +17,7 @@ export class StatusBar {
         private readonly syncClient: SyncClient
     ) {
         this.statusBarItem = plugin.addStatusBarItem();
+
         this.syncClient.history.onHistoryUpdated.add((status) => {
             this.lastHistoryStats = status;
             this.updateStatus();
@@ -29,11 +30,13 @@ export class StatusBar {
         this.syncClient.onSettingsChanged.add(() => {
             this.updateStatus();
         });
+
         this.updateStatus();
     }
 
     private updateStatus(): void {
         this.statusBarItem.empty();
+
         const container = this.statusBarItem.createDiv({
             cls: ["sync-status"]
         });
@@ -51,6 +54,7 @@ export class StatusBar {
         let hasShownMessage = false;
 
         const status = this.syncClient.syncAttemptStatus;
+
         if (status !== SyncAttemptStatus.IDLE) {
             hasShownMessage = true;
             container.createSpan({

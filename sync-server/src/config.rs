@@ -53,18 +53,22 @@ impl TryFrom<ConfigFile> for Config {
             database.max_connections_per_vault > 0,
             "database.max_connections_per_vault must be at least 1"
         );
+
         ensure!(
             server.max_body_size_mb > 0,
             "server.max_body_size_mb must be at least 1"
         );
+
         ensure!(
             server.max_clients_per_vault > 0,
             "server.max_clients_per_vault must be at least 1"
         );
+
         ensure!(
             (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&server.max_concurrent_transfers),
             "server.max_concurrent_transfers is out of range"
         );
+
         for (key, duration) in [
             ("server.cursor_timeout", server.cursor_timeout),
             ("server.response_timeout", server.response_timeout),
@@ -243,6 +247,7 @@ impl Config {
         let mut file = NamedTempFile::new_in(directory).with_context(|| {
             format!("Cannot create temporary config in {}", directory.display())
         })?;
+
         yaml_serde::to_writer(&mut file, &config)?;
         file.as_file().sync_all()?;
 
@@ -264,6 +269,7 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
 
     let mut names = HashSet::with_capacity(users.len());
     let mut tokens = HashMap::with_capacity(users.len());
+
     for user in &users {
         let name = user.name.as_ref();
         if name.trim().is_empty() || name.chars().any(char::is_control) {
@@ -271,24 +277,28 @@ fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<User
                 "User name must not be blank or contain control characters",
             ));
         }
+
         if user.token.trim().is_empty() {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` must not be blank",
                 user.name
             )));
         }
+
         if user.token != user.token.trim() {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` has surrounding whitespace",
                 user.name
             )));
         }
+
         if !user.token.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
             return Err(D::Error::custom(format!(
                 "Token for user `{}` must use printable ASCII for HTTP authentication",
                 user.name
             )));
         }
+
         if let Some(existing_name) = tokens.insert(user.token.as_str(), &user.name) {
             return Err(D::Error::custom(format!(
                 "Duplicate user token found for users `{existing_name}` and `{}`. User tokens must be unique.",
@@ -320,16 +330,20 @@ mod tests {
     fn existing_credentials_are_explicit_and_yaml_is_preserved() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yml");
+
         for text in ["{}", "users: {}", "# keep this comment\nusers: []\n"] {
             fs::write(&path, text).unwrap();
             let result = Config::load_or_create(&path);
+
             if text.contains("users: []") {
                 let (config, created) = result.unwrap();
+
                 assert!(!created);
                 assert!(config.users.is_empty());
             } else {
                 assert!(result.is_err());
             }
+
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
         }
     }
@@ -338,19 +352,25 @@ mod tests {
     fn concurrent_first_runs_use_the_persisted_private_credentials() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yml");
+
         let (left, right) = std::thread::scope(|scope| {
             let first = scope.spawn(|| Config::load_or_create(&path));
             let second = scope.spawn(|| Config::load_or_create(&path));
+
             (first.join().unwrap(), second.join().unwrap())
         });
+
         let (stored, created) = Config::load_or_create(&path).unwrap();
         assert!(!created);
+
         for (config, _) in [left.unwrap(), right.unwrap()] {
             assert_eq!(config.users[0].token, stored.users[0].token);
         }
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+
             assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o077, 0);
         }
     }
@@ -360,12 +380,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yml");
         let (fresh, created) = Config::load_or_create(&path).unwrap();
+
         assert!(created);
+
         let (reread, created) = Config::load_or_create(&path).unwrap();
         assert!(!created);
+
         let omitted = Config::parse("users: []").unwrap();
         let explicit = Config::parse("database: {}\nserver: {}\nusers: []").unwrap();
         let defaults = ServerConfig::default();
+
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 2);
             assert_eq!(config.server.max_concurrent_transfers, 1);
@@ -399,6 +423,7 @@ mod tests {
                 defaults.mergeable_file_extensions
             );
         }
+
         assert!(Config::parse("users: []\nunknown_key: true").is_err());
         assert!(Config::parse("server: { unknown: 1 }\nusers: []").is_err());
     }
@@ -412,6 +437,7 @@ mod tests {
              users: []",
         )
         .unwrap();
+
         assert_eq!(config.database.max_connections_per_vault, 3);
         assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
@@ -476,7 +502,9 @@ mod tests {
             ]
         }))
         .unwrap();
+
         let debug_output = format!("{config:?}");
+
         assert!(!debug_output.contains("super-secret-token-1"));
         assert!(!debug_output.contains("super-secret-token-2"));
         assert!(debug_output.contains("[REDACTED]"));
@@ -490,6 +518,7 @@ mod tests {
             "allowed_vaults": [" MyVault ", "CAFÉ", "CAFE\u{301}"]
         }))
         .unwrap();
+
         let names: Vec<&str> = user
             .allowed_vaults
             .as_ref()
@@ -497,6 +526,7 @@ mod tests {
             .iter()
             .map(VaultId::as_str)
             .collect();
+
         assert_eq!(names, ["myvault", "café", "cafe\u{301}"]);
 
         for bad in ["", " ", ".", "..", "../escaped", "a/b", "a\\b", "a\0b"] {
@@ -518,6 +548,7 @@ mod tests {
                 "users": [{ "name": "alice", "token": token }]
             }))
             .unwrap_err();
+
             assert!(error.to_string().contains("must not be blank"));
         }
     }
@@ -526,6 +557,7 @@ mod tests {
     fn rejects_padded_credentials_before_lookup() {
         for token in [" key", "key ", "\u{2003}key"] {
             let config = json!({"users": [{"name": "one", "token": "key"}, {"name": "two", "token": token}]});
+
             assert!(
                 serde_json::from_value::<Config>(config)
                     .unwrap_err()
@@ -543,6 +575,7 @@ mod tests {
             }))
             .unwrap_err()
             .to_string();
+
             assert!(error.contains("printable ASCII"));
             assert!(!error.contains(token));
         }
@@ -556,6 +589,7 @@ mod tests {
                 { "name": "bob", "token": "token2" }
             ]
         }));
+
         assert!(ok.is_ok());
 
         let dup_name = serde_json::from_value::<Config>(json!({
@@ -566,6 +600,7 @@ mod tests {
         }))
         .unwrap_err()
         .to_string();
+
         assert!(dup_name.contains("Duplicate user name found"));
 
         let dup_token = serde_json::from_value::<Config>(json!({
@@ -576,6 +611,7 @@ mod tests {
         }))
         .unwrap_err()
         .to_string();
+
         assert!(dup_token.contains("Duplicate user token found"));
         assert!(!dup_token.contains("token1"));
     }

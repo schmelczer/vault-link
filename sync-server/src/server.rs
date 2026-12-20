@@ -62,6 +62,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         )
         .route("/config", get(endpoints::server_config::get_server_config))
         .route("/ws", get(endpoints::websocket::websocket_handler));
+
     website_routes()
         .nest("/vaults/{vault_id}", vault_routes)
         .fallback(|| async { ErrorKind::NotFound.error(anyhow!("Page not found")) })
@@ -87,6 +88,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
                     header::VARY,
                     HeaderValue::from_static("authorization, if-none-match"),
                 );
+
                 response
             },
         ))
@@ -102,6 +104,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
 
 fn website_routes() -> Router<Arc<AppState>> {
     const FILES: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/website.rs"));
+
     FILES
         .iter()
         .fold(Router::new(), |router, &(path, content_type, body)| {
@@ -114,6 +117,7 @@ fn website_routes() -> Router<Arc<AppState>> {
 
 async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
     let config = &app_state.config;
+
     let listener = tokio::net::TcpListener::bind((config.bind_host(), config.port))
         .await
         .with_context(|| {
@@ -138,6 +142,7 @@ async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {
         }),
         config.response_timeout,
     );
+
     serve_with_shutdown(
         listener,
         app,
@@ -160,6 +165,7 @@ where
     L::Addr: fmt::Debug,
 {
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
     let mut server = std::pin::pin!(
         axum::serve(listener, app)
             .with_graceful_shutdown(async move {

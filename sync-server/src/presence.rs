@@ -53,6 +53,7 @@ impl VaultHub {
     fn new() -> Self {
         let (updates, _) = watch::channel(0);
         let (cursors, _) = watch::channel(Arc::default());
+
         Self {
             updates,
             cursors,
@@ -99,6 +100,7 @@ impl VaultConnection {
                 // Publish while holding `state` so broadcasts follow mutation order.
                 hub.cursors.send_replace(state.snapshot());
             }
+
             (hub.updates.subscribe(), hub.cursors.subscribe())
         };
 
@@ -153,6 +155,7 @@ impl AuthenticatedConnection {
         // Only the most recently authenticated session owns presence.
         let hub = &self.admission.hub;
         let mut state = hub.lock_state();
+
         if let Some(presence) = state.devices.get_mut(&self.device_id)
             && presence.session == self.session
             && presence.cursors.as_deref() != next.as_ref()
@@ -201,11 +204,13 @@ impl VaultHubs {
         let hub = {
             let mut hubs = self.lock_hubs();
             hubs.retain(|_, weak| weak.strong_count() > 0);
+
             if let Some(existing) = hubs.get(vault).and_then(Weak::upgrade) {
                 existing
             } else {
                 let hub = Arc::new(VaultHub::new());
                 hubs.insert(vault.clone(), Arc::downgrade(&hub));
+
                 hub
             }
         };
@@ -214,6 +219,7 @@ impl VaultHubs {
         if state.active_connections >= self.max_clients_per_vault {
             return None;
         }
+
         state.active_connections += 1;
         drop(state);
 
@@ -223,9 +229,11 @@ impl VaultHubs {
     pub fn notify_about_vault_update(&self, vault: &VaultId, head_event_id: VaultUpdateId) {
         let hub = {
             let mut hubs = self.lock_hubs();
+
             let Some(weak) = hubs.get(vault) else {
                 return;
             };
+
             if let Some(hub) = weak.upgrade() {
                 hub
             } else {
@@ -263,6 +271,7 @@ mod tests {
 
         let first = hubs.try_admit(&active).unwrap();
         let second = hubs.try_admit(&active).unwrap();
+
         assert!(hubs.try_admit(&active).is_none());
         assert!(Arc::ptr_eq(&first.hub, &second.hub));
 
@@ -272,10 +281,12 @@ mod tests {
 
         hubs.notify_about_vault_update(&active, 7);
         updates.changed().await.unwrap();
+
         assert_eq!(*updates.borrow_and_update(), 7);
 
         drop(first);
         assert!(hubs.try_admit(&active).is_some());
+
         drop(second);
         assert!(updates.changed().await.is_err());
 
@@ -304,17 +315,22 @@ mod tests {
 
         one.update_cursors(UserId::from("user"), vec![]);
         two.update_cursors(UserId::from("user"), vec![]);
+
         let _ = rx.borrow_and_update();
 
         drop(one);
         assert!(rx.has_changed().unwrap());
+
         let update = rx.borrow_and_update().clone();
+
         assert_eq!(update.clients.len(), 1);
         assert_eq!(update.clients[0].device_id, "two");
 
         drop(two);
         assert!(rx.has_changed().unwrap());
+
         let update = rx.borrow_and_update().clone();
+
         assert_eq!(update.clients, []);
         assert!(!other_rx.has_changed().unwrap());
     }
@@ -335,12 +351,14 @@ mod tests {
             .unwrap()
             .authenticate("observer".to_owned());
         let initial = auth.cursors.borrow().clone();
+
         assert_eq!(initial.clients.len(), 1);
         assert_eq!(initial.clients[0].device_id, "active");
         assert!(!auth.cursors.has_changed().unwrap());
 
         // Identical heartbeat does not trigger redundant peer broadcasts.
         active.update_cursors(UserId::from("alice"), vec![]);
+
         assert!(Arc::ptr_eq(&auth.cursors.borrow(), &initial));
         assert!(!auth.cursors.has_changed().unwrap());
     }
@@ -356,11 +374,14 @@ mod tests {
 
         one.update_cursors(UserId::from("alice"), vec![]);
         two.update_cursors(UserId::from("bob"), vec![]);
+
         let _ = rx.borrow_and_update();
 
         one.expire_cursors();
         assert!(rx.has_changed().unwrap());
+
         let update = rx.borrow_and_update().clone();
+
         assert_eq!(update.clients.len(), 1);
         assert_eq!(update.clients[0].device_id, "two");
 
@@ -370,6 +391,7 @@ mod tests {
 
         two.expire_cursors();
         assert!(rx.has_changed().unwrap());
+
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.clients, []);
     }
@@ -395,6 +417,7 @@ mod tests {
             .unwrap()
             .authenticate("observer".to_owned());
         let mut rx = observer_subs.cursors;
+
         new.update_cursors(UserId::from("new"), vec![]);
 
         let update = rx.borrow_and_update().clone();
@@ -404,6 +427,7 @@ mod tests {
         old.update_cursors(UserId::from("late old update"), vec![]);
         old.expire_cursors();
         drop(old);
+
         assert!(!rx.has_changed().unwrap());
         assert_eq!(
             new.admission.hub.state.lock().unwrap().devices["device"]
@@ -416,6 +440,7 @@ mod tests {
 
         drop(new);
         assert!(rx.has_changed().unwrap());
+
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.clients, []);
     }
@@ -428,11 +453,13 @@ mod tests {
         let mut updates = subs.updates;
 
         hubs.notify_about_vault_update(&v, 5);
+
         assert!(updates.has_changed().unwrap());
         assert_eq!(*updates.borrow_and_update(), 5);
 
         hubs.notify_about_vault_update(&v, 5);
         hubs.notify_about_vault_update(&v, 3);
+
         assert!(!updates.has_changed().unwrap());
     }
 }

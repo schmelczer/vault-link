@@ -14,10 +14,12 @@
     import X from "@lucide/svelte/icons/x";
 
     let { view }: { view: EditorView } = $props();
+
     let query = $state.raw(untrack(() => getSearchQuery(view.state)));
     let doc = $state.raw(untrack(() => view.state.doc));
     let selection = $state.raw(untrack(() => view.state.selection.main));
     let replacing = $state(false);
+
     const options = [
         ["caseSensitive", "Match case", CaseSensitive],
         ["wholeWord", "Whole word", WholeWord],
@@ -29,17 +31,21 @@
         selection = state.selection.main;
         doc = state.doc;
     }
+
     function commit(change: Partial<SearchQuery>) {
         view.dispatch({ effects: setSearchQuery.of(new SearchQuery({ ...query, ...change })) });
     }
+
     export function keydown(event: KeyboardEvent) {
         if (event.isComposing) {
             return;
         }
+
         if (runScopeHandlers(view, event, "search-panel")) {
             event.preventDefault();
         } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
             event.preventDefault();
+
             if (query.valid) {
                 (event.target.name === "replace" ? replaceNext : event.shiftKey ? findPrevious : findNext)(view);
             }
@@ -49,14 +55,18 @@
     // Bound counting in long notes. Navigation still searches the entire document.
     let matches = $derived.by(() => {
         const result = [];
+
         if (query.valid) {
             const cursor = query.getCursor(doc);
+
             for (let match = cursor.next(); !match.done && result.length <= 1000; match = cursor.next()) {
                 result.push(match.value);
             }
         }
+
         return result;
     });
+
     let active = $derived(matches.findIndex(m => m.from === selection.from && m.to === selection.to));
     let count = $derived(
         !query.search ? "" : !query.valid ? "Invalid pattern" : !matches.length ? "No results" :
@@ -112,14 +122,17 @@
         font: 12px/1.4 "DM Sans", sans-serif;
         cursor: default;
     }
+
     .line, .options, .field {
         display: flex;
         align-items: center;
         gap: 3px;
     }
+
     .line {
         flex-wrap: wrap;
     }
+
     .field {
         flex: 1;
         min-width: 0;
@@ -129,10 +142,12 @@
         border: 1px solid var(--line);
         margin-right: 4px;
     }
+
     .field:focus-within {
         border-color: var(--coral);
         box-shadow: 0 0 0 2px var(--light-coral);
     }
+
     input {
         flex: 1;
         min-width: 0;
@@ -144,45 +159,55 @@
         color: var(--ink);
         font-size: 13px;
     }
+
     .count {
         color: var(--dim);
         font-size: 11px;
         font-variant-numeric: tabular-nums;
     }
+
     button:disabled {
         opacity: 0.38;
         cursor: default;
     }
+
     .icon[aria-pressed="true"] {
         color: var(--coral);
         background: var(--light-coral);
     }
+
     .all {
         color: var(--coral);
         font-weight: 600;
         padding: 8px;
     }
+
     .replace {
         margin: 7px 0 0 35px;
         gap: 6px;
     }
+
     .secondary {
         font-size: 12px;
         padding: 7px 10px;
         min-height: 32px;
     }
+
     @container (max-width: 570px) {
         .options {
             order: 1;
             width: 100%;
             margin-left: 35px;
         }
+
         input {
             font-size: 16px;
         }
+
         .replace {
             margin-left: 0;
         }
+
         .secondary {
             padding: 7px 6px;
         }

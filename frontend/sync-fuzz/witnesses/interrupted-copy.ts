@@ -7,11 +7,13 @@ export default {
         ["start", "A"],
         ["start", "B"],
         ["settle"],
+
         ["arm", "A", "copied", "native:copied:old.md->*", "hold"],
         ["move", "B", "old.md", "new.md"],
         ["notify", "B", "new.md", "old.md"],
         ["hit", "copied"],
         ["disk", "A", { "new.md": "unchanged content" }],
+
         ["kill", "A"],
         ["start", "A"],
         ["settle"]

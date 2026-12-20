@@ -12,6 +12,7 @@ import {
 import { reconcile } from "reconcile-text";
 
 const extensions = ["md"];
+
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
     toHashedSnapshot({ content: new TextEncoder().encode(text) });
 
@@ -21,15 +22,19 @@ describe("content reconciliation without file timestamps", () => {
             content: new Uint8Array([0, 255, 13, 10]),
             cursors: []
         };
+
         const snapshot = await toHashedSnapshot(original);
+
         assert.deepEqual(snapshot.content, original.content);
         assert.equal("cursors" in snapshot, false);
+
         original.content.fill(1);
         assert.deepEqual(snapshot.content, new Uint8Array([0, 255, 13, 10]));
     });
 
     it("hashes only the selected bytes of a shared backing buffer", async () => {
         const bytes = new Uint8Array([1, 2, 3, 4]);
+
         assert.equal(
             await hash(bytes.subarray(1, 3)),
             await hash(new Uint8Array([2, 3]))
@@ -46,6 +51,7 @@ describe("content reconciliation without file timestamps", () => {
             base,
             extensions
         );
+
         assert.equal(merged, undefined);
     });
 
@@ -59,6 +65,7 @@ describe("content reconciliation without file timestamps", () => {
             remote,
             extensions
         );
+
         assert.deepEqual(merged?.replacement.content, remote.content);
     });
 
@@ -78,6 +85,7 @@ describe("content reconciliation without file timestamps", () => {
                 remote,
                 extensions
             );
+
             assert.equal(merged?.preserveLocal, true, path);
             assert.deepEqual(merged.expected?.content, local.content, path);
             assert.deepEqual(merged.replacement.content, remote.content, path);
@@ -94,6 +102,7 @@ describe("content reconciliation without file timestamps", () => {
             remote,
             extensions
         );
+
         assert.equal(merged?.preserveLocal, true);
         assert.deepEqual(merged.expected?.content, local.content);
         assert.deepEqual(merged.replacement.content, remote.content);
@@ -103,6 +112,7 @@ describe("content reconciliation without file timestamps", () => {
         const local = await createSnapshot("local");
         const remote = await createSnapshot("remote");
         let loads = 0;
+
         const readBase = async (): Promise<HashedSnapshot> => {
             loads++;
             return createSnapshot("\0binary");
@@ -111,6 +121,7 @@ describe("content reconciliation without file timestamps", () => {
         await planContentWrite("a.md", readBase, undefined, remote, extensions);
         await planContentWrite("a.md", readBase, remote, remote, extensions);
         await planContentWrite("a.bin", readBase, local, remote, extensions);
+
         await planContentWrite(
             "a.md",
             readBase,
@@ -118,7 +129,9 @@ describe("content reconciliation without file timestamps", () => {
             remote,
             extensions
         );
+
         assert.equal(loads, 0);
+
         const result = await planContentWrite(
             "a.md",
             readBase,
@@ -126,6 +139,7 @@ describe("content reconciliation without file timestamps", () => {
             remote,
             extensions
         );
+
         assert.equal(loads, 1);
         assert.equal(result?.preserveLocal, true);
         assert.equal(result.mergeableText, false);
@@ -143,6 +157,7 @@ describe("content reconciliation without file timestamps", () => {
             ),
             extensions
         );
+
         assert.equal(
             new TextDecoder().decode(merged?.replacement.content),
             "Updated first paragraph.\n\nUpdated last paragraph.\n"
@@ -152,6 +167,7 @@ describe("content reconciliation without file timestamps", () => {
     it("merges competing deadlines in one note with or without a common base", async () => {
         const friday = await createSnapshot("Due Friday");
         const tuesday = await createSnapshot("Due Tuesday");
+
         for (const base of [await createSnapshot("Due Monday"), undefined]) {
             for (const [local, remote] of [
                 [tuesday, friday],
@@ -164,6 +180,7 @@ describe("content reconciliation without file timestamps", () => {
                     remote,
                     extensions
                 );
+
                 assert.equal(
                     new TextDecoder().decode(result?.replacement.content),
                     "Due Friday Tuesday"
@@ -176,13 +193,16 @@ describe("content reconciliation without file timestamps", () => {
     it("automatically reconciles every pair of replacement ranges on a three-scalar Unicode base", async () => {
         const scalars = Array.from("a🌍b");
         const base = await createSnapshot(scalars.join(""));
+
         const ranges = scalars.flatMap((_, start) =>
             Array.from({ length: scalars.length - start + 1 }, (_value, n) => ({
                 start,
                 end: start + n
             }))
         );
+
         ranges.push({ start: scalars.length, end: scalars.length });
+
         const replace = (
             range: { start: number; end: number },
             text: string
@@ -192,6 +212,7 @@ describe("content reconciliation without file timestamps", () => {
                 text,
                 ...scalars.slice(range.end)
             ].join("");
+
         const edits = ranges.flatMap((range) =>
             ["", "χ", "🧭λ"].map((insert) => ({
                 ...range,
@@ -199,8 +220,10 @@ describe("content reconciliation without file timestamps", () => {
                 text: replace(range, insert)
             }))
         );
+
         const text = (content: Uint8Array): string =>
             new TextDecoder().decode(content);
+
         for (const left of edits) {
             for (const right of edits) {
                 const local = await createSnapshot(left.text);
@@ -212,8 +235,10 @@ describe("content reconciliation without file timestamps", () => {
                     remote,
                     extensions
                 );
+
                 const actual = result?.replacement.content ?? local.content;
                 const label = JSON.stringify({ left, right });
+
                 assert.equal(
                     text(actual),
                     reconcile(scalars.join(""), left.text, right.text).text,
@@ -229,6 +254,7 @@ it("preserves concurrent edits if any text merge input exceeds the budget", asyn
     const big = await createSnapshot("é".repeat(MERGE_LIMIT / 2) + "a");
     const small = await createSnapshot("a");
     const other = await createSnapshot("b");
+
     const noFetch = async (): Promise<never> => {
         throw Error("oversized inputs must not fetch history");
     };
@@ -246,11 +272,13 @@ it("preserves concurrent edits if any text merge input exceeds the budget", asyn
             remote,
             extensions
         );
+
         assert.equal(plan?.preserveLocal, true);
         assert.equal(plan.expected?.hash, local.hash);
     }
 
     const clean = await planContentWrite("a.md", small, small, big, extensions);
+
     assert.equal(clean?.replacement.hash, big.hash);
     assert.equal(clean.mergeableText, false);
 });

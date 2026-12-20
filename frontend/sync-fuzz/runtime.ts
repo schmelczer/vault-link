@@ -16,6 +16,7 @@ const project = fileURLToPath(new URL("../../", import.meta.url));
 const client = "frontend/sync-client/dist/sync-client.node.js";
 const cli = "frontend/local-client-cli";
 const adapters = ["node-filesystem", "client-persistence"];
+
 // Replay scripts and manifest hashes use this path inside runtime archives.
 const driver = "scripts/sync-fuzz";
 const matcher = "frontend/sync-client/node_modules/minimatch/index.cjs";
@@ -31,8 +32,10 @@ export function snapshotRuntime(artifacts: string, source = project) {
     const manifest: Manifest | undefined = existsSync(file)
         ? JSON.parse(readFileSync(file, "utf8"))
         : undefined;
+
     // The repository's plugin manifest has no runtime hashes.
     const archived = manifest?.hashes;
+
     if (archived) {
         assert.equal(
             manifest.node,
@@ -40,10 +43,13 @@ export function snapshotRuntime(artifacts: string, source = project) {
             "replay requires the recorded Node version"
         );
     }
+
     const directory = mkdtempSync(join(artifacts, "runtime-"));
     const hashes: Record<string, string> = {};
+
     function save(name: string, data: Buffer | Uint8Array | string) {
         hashes[name] = createHash("sha256").update(data).digest("hex");
+
         if (archived) {
             assert.equal(
                 hashes[name],
@@ -51,12 +57,15 @@ export function snapshotRuntime(artifacts: string, source = project) {
                 "runtime hash mismatch: " + name
             );
         }
+
         const target = join(directory, name);
         mkdirSync(dirname(target), { recursive: true });
         writeFileSync(target, data);
     }
+
     const copy = (name: string) => save(name, readFileSync(join(source, name)));
     const adapterDir = "frontend/sync-client/node";
+
     for (const name of [
         client,
         "frontend/sync-client/package.json",
@@ -72,11 +81,13 @@ export function snapshotRuntime(artifacts: string, source = project) {
     // Keep the oracle, scheduler, generator, fault probe and replay entry point
     // alongside the worker. A later checkout can replay the archived driver.
     const driverRoot = join(source, archived ? driver : "frontend/sync-fuzz");
+
     for (const folder of ["", "/corpus", "/witnesses"]) {
         for (const entry of readdirSync(join(driverRoot, folder))) {
             if (!/\.(?:ts|c|json)$/.test(entry) || entry.endsWith(".test.ts")) {
                 continue;
             }
+
             const name = driver + folder + "/" + entry;
             save(name, readFileSync(join(driverRoot, folder, entry)));
         }
@@ -86,6 +97,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
     const matcherPackage =
         "frontend/sync-client/node_modules/minimatch/package.json";
     const clientModule = "frontend/node_modules/sync-client/index.js";
+
     if (archived) {
         for (const name of [
             reconciler,
@@ -104,12 +116,15 @@ export function snapshotRuntime(artifacts: string, source = project) {
         const requireClient = createRequire(
             join(source, "frontend/sync-client/package.json")
         );
+
         save(reconciler, readFileSync(requireClient.resolve("reconcile-text")));
         save(matcherPackage, JSON.stringify({ main: "index.cjs" }));
+
         save(
             clientModule,
             'module.exports = require("../../sync-client/dist/sync-client.node.js");\n'
         );
+
         function bundle(entry: string, target: string) {
             const built = esbuild.buildSync({
                 entryPoints: [entry],
@@ -120,9 +135,12 @@ export function snapshotRuntime(artifacts: string, source = project) {
                 target: "node25",
                 external: ["sync-client"]
             });
+
             save(target, built.outputFiles[0].contents);
         }
+
         bundle(requireClient.resolve("minimatch"), matcher);
+
         for (const name of adapters) {
             bundle(
                 join(source, adapterDir, name + ".ts"),
@@ -130,6 +148,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
             );
         }
     }
+
     for (const [name, hash] of Object.entries(archived ?? {})) {
         assert.equal(
             hashes[name],
@@ -137,10 +156,12 @@ export function snapshotRuntime(artifacts: string, source = project) {
             "missing or changed archived file: " + name
         );
     }
+
     writeFileSync(
         join(directory, "manifest.json"),
         JSON.stringify({ node: process.version, hashes }, null, 2)
     );
+
     return {
         directory,
         worker: pathToFileURL(join(directory, driver, "worker.ts")),

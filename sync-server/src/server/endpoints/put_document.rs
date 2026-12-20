@@ -20,9 +20,11 @@ pub async fn put_document(
     upload: DocumentUpload,
 ) -> Result<Json<DocumentUpdateResponse>, SyncServerError> {
     let upload = upload.into_upload(document_id, ctx.user_id)?;
+
     let response = state
         .document_writer()
         .apply_document_update(ctx.vault_id, upload)
         .await?;
+
     Ok(Json(response))
 }

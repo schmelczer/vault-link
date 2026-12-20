@@ -5,6 +5,7 @@ import type { PutDocument } from "../../frontend/sync-client/src/services/types/
 import type { VaultSnapshot } from "../../frontend/sync-client/src/services/types/VaultSnapshot.ts";
 
 export type FileBytes = string | { base64: string };
+
 export type Fault =
     | "hold"
     | "defer"
@@ -12,9 +13,11 @@ export type Fault =
     | "drop"
     | { error: string }
     | { status: number; headers?: Record<string, string>; body?: string };
+
 export type Settings = Partial<Omit<SyncSettings, "remoteUri" | "token">> & {
     credential?: "valid" | "invalid";
 };
+
 type Cursors = Record<string, CursorSpan[]>;
 
 export type ClientAction =
@@ -33,6 +36,7 @@ export type SchedulePoint = [
     boundary: string,
     observed?: string
 ];
+
 export type PowerProfile = "discard" | "sector-prefix";
 
 export type Step =
@@ -75,7 +79,6 @@ export type Step =
     | ["begin", tag: string, action: ClientAction]
     | ["end", tag: string, errorSubstring?: string]
     | ["parallel", actions: ClientAction[]]
-    | ["retain", data: FileBytes]
     | ["retain", path: string, data: FileBytes]
     | ["disk", actor: string, tree: Record<string, FileBytes | null>]
     | ["expect", path: string, data: FileBytes];
@@ -118,15 +121,19 @@ export interface AcceptedWrite {
     request: CapturedWrite;
     ack: Exclude<DocumentUpdateResponse, { type: "Conflict" }>;
 }
+
 export const eventId = ({ ack }: AcceptedWrite): number =>
     ack.type === "Accepted" ? ack.document.version : ack.vaultUpdateId;
+
 export interface RejectedWrite {
     documentId: string;
     request: CapturedWrite;
     status: number;
     conflictHead?: number;
 }
+
 type Delay = { channel: Channel; ordinal: number; ms: number };
+
 export type WorkerEvent =
     | { delay: Delay }
     | RejectedWrite
@@ -134,18 +141,22 @@ export type WorkerEvent =
     | { hit: string; label: string; observed?: string; requestId?: string }
     | { delivered: string }
     | { violation: string };
+
 export interface Diagnostics {
     failures: string[];
     counts: Record<string, number>;
 }
+
 export type WorkerReply =
     | WorkerEvent
     | { id: number; result?: Diagnostics | void; error?: string };
+
 export interface Ledger {
     acks: Map<string, AcceptedWrite>;
     snapshot?: VaultSnapshot;
     renameConflicts?: { id: string; head: number }[];
 }
+
 export type Observation =
     | { actor: string; delay: Delay }
     | { step: number; cmd: Step }

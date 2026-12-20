@@ -23,10 +23,12 @@ export class ClientPersistence implements MetadataPersistenceProvider {
         }
 
         const verify = pinPath(this.file, false, entry);
+
         await using handle = await fs.open(
             this.file,
             constants.O_RDONLY | constants.O_NOFOLLOW
         );
+
         try {
             const opened = await handle.stat({ bigint: true });
             if (!isIndependentFile(opened) || !sameFile(entry, opened)) {
@@ -50,6 +52,7 @@ export class ClientPersistence implements MetadataPersistenceProvider {
     public async save(data: StoredClient): Promise<void> {
         const directory = path.dirname(this.file);
         await fs.mkdir(directory, { recursive: true });
+
         const existing = await entryAt(this.file);
         if (existing && !isIndependentFile(existing)) {
             throw Error(`Unsupported metadata file: ${this.file}`);
@@ -57,6 +60,7 @@ export class ClientPersistence implements MetadataPersistenceProvider {
 
         const temporary = `${this.file}.${randomUUID()}.tmp`;
         const temporaryFile = await fs.open(temporary, "wx", 0o600);
+
         try {
             {
                 await using handle = temporaryFile;

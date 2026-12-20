@@ -12,7 +12,9 @@ export async function serveHealth(
             response.writeHead(404).end();
             return;
         }
+
         const message = status();
+
         response
             .writeHead(message === "healthy" ? 200 : 503, {
                 "content-type": "text/plain",
@@ -20,12 +22,15 @@ export async function serveHealth(
             })
             .end(message);
     });
+
     server.listen(port, "127.0.0.1");
     await once(server, "listening");
+
     return async () => {
         const closed = once(server, "close");
         server.close();
         server.closeAllConnections();
+
         await closed;
     };
 }
@@ -37,12 +42,15 @@ export async function checkHealth(configPort?: number): Promise<void> {
             "Set health_port in the YAML config or VAULTLINK_HEALTH_PORT to enable the health probe"
         );
     }
+
     const result = await fetch(`http://127.0.0.1:${port}/health`, {
         signal: AbortSignal.timeout(4000)
     });
     const message = await result.text();
+
     if (!result.ok || message !== "healthy") {
         throw Error(`Unhealthy: ${message}`);
     }
+
     console.log(message);
 }

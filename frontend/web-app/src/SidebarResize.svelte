@@ -6,8 +6,11 @@
     let maximum = $state(480);
     let preferred = $state<number>();
     let fallback = $state(248);
+
     let { width = $bindable(248) }: { width?: number } = $props();
+
     $effect(() => { width = Math.min(maximum, preferred ?? fallback); });
+
     let moving = $state(false);
     let offset = 0;
 
@@ -16,16 +19,21 @@
             maximum = Math.max(min, Math.min(480, Math.floor(window.innerWidth * 0.45)));
             fallback = window.innerWidth < 1001 ? 210 : window.innerWidth >= 1500 ? 270 : 248;
         }
+
         resize();
+
         try {
             const saved = Number(localStorage.getItem(key));
             if (saved >= min && saved <= 480) {
                 preferred = saved;
             }
         } catch { /* Storage can be disabled. */ }
+
         window.addEventListener("resize", resize);
+
         return () => window.removeEventListener("resize", resize);
     });
+
     function save() {
         try {
             if (preferred === undefined) {
@@ -35,9 +43,11 @@
             }
         } catch { /* Resizing still works for this visit. */ }
     }
+
     function adjust(next: number) {
         preferred = Math.round(Math.min(maximum, Math.max(min, next)));
     }
+
     function keydown(event: KeyboardEvent) {
         switch (event.key) {
             case "ArrowLeft": adjust(width - 16); break;
@@ -47,6 +57,7 @@
             case "Enter": preferred = undefined; break;
             default: return;
         }
+
         event.preventDefault();
         save();
     }
@@ -69,6 +80,7 @@
         if (e.button !== 0) {
             return;
         }
+
         e.currentTarget.setPointerCapture(e.pointerId);
         offset = e.clientX - width;
         moving = true;
@@ -94,6 +106,7 @@
         cursor: col-resize;
         outline: none;
     }
+
     .divider:is(:hover, :focus-visible, .moving)::before {
         content: "";
         display: block;
@@ -102,6 +115,7 @@
         height: 100%;
         background: var(--coral);
     }
+
     @media (max-width: 760px) {
         .divider { display: none; }
     }

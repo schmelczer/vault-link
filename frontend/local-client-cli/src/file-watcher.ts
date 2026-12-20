@@ -12,10 +12,13 @@ export function watchVault(
     status: (ready: boolean) => void
 ): () => void {
     const ignore = createIgnoreMatcher(patterns);
+
     const relative = (name: string): string =>
         path.relative(root, name).split(path.sep).join("/");
+
     let watcher: Watcher | undefined = undefined;
     let retry: NodeJS.Timeout | undefined = undefined;
+
     function start(): void {
         const active = new Watcher(root, {
             recursive: true,
@@ -24,14 +27,18 @@ export function watchVault(
             ignoreInitial: true,
             ignore: (name): boolean => ignore(relative(name))
         });
+
         watcher = active;
+
         active.on("ready", () => {
             if (watcher !== active) {
                 return;
             }
+
             status(true);
             client.requestSync();
         });
+
         active.on("all", (_event: string, name: string) => {
             if (watcher === active) {
                 void client
@@ -41,10 +48,12 @@ export function watchVault(
                     });
             }
         });
+
         active.on("error", (error: Error) => {
             if (watcher !== active) {
                 return;
             }
+
             watcher = undefined;
             active.close();
             status(false);
@@ -54,7 +63,9 @@ export function watchVault(
             retry = setTimeout(start, 3000);
         });
     }
+
     start();
+
     return () => {
         clearTimeout(retry);
         const active = watcher;

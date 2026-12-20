@@ -17,11 +17,9 @@ jobs:
         with:
           node-version-file: .nvmrc
 
-      - name: Build plugin and CLI
+      - name: Install frontend dependencies
         working-directory: frontend
-        run: |
-          npm ci
-          npm run build -w sync-client -w vault-link-obsidian-plugin -w local-client-cli
+        run: npm ci
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -30,6 +28,8 @@ jobs:
       - name: Install cross-compilation and smoke-test tools
         shell: bash
         run: |
+          set -euo pipefail
+
           apt=(apt-get)
           if (( EUID != 0 )); then apt=(sudo apt-get); fi
           "${apt[@]}" update
@@ -38,21 +38,11 @@ jobs:
             gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
             musl-tools gcc-mingw-w64-x86-64 qemu-user curl jq
 
-      - name: Embed web app and build server binaries
-        run: scripts/build-sync-server-binaries.sh
+      - name: Build plugin, server binaries and Linux ARM64 CLI
+        run: scripts/release/build.sh
 
-      - name: Package Linux ARM64 client
-        run: scripts/package-linux-arm64-cli.sh release
-
-      - name: Check Raspberry Pi release binaries
-        run: scripts/check-pi-release.sh release/local-client-cli-linux-aarch64.tar.gz
-
-      - name: Assemble release assets
-        shell: bash
-        run: |
-          cp frontend/obsidian-plugin/dist/{main.js,manifest.json,styles.css} release/
-          cp sync-server/artifacts/sync-server-* release/
-          (cd release && sha256sum sync-server-* local-client-cli-linux-aarch64.tar.gz > SHA256SUMS)
+      - name: Smoke-test Raspberry Pi servers and CLI
+        run: scripts/release/smoke-test.sh
 
       - name: Create draft release and upload assets
         env:
@@ -60,6 +50,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           releases="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/releases"
           auth="Authorization: token $GITHUB_TOKEN"
           payload=$(jq -n --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, name: $tag, draft: true}')

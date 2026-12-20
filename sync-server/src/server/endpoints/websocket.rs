@@ -45,6 +45,7 @@ pub async fn websocket_handler(
     };
 
     let shutdown = state.shutdown.subscribe();
+
     Ok(ws
         .max_frame_size(MAX_SOCKET_MESSAGE_BYTES)
         .max_message_size(MAX_SOCKET_MESSAGE_BYTES)

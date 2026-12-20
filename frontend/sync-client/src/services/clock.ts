@@ -14,6 +14,7 @@ function unrefTimer(timer: NodeJS.Timeout | number): void {
 export const systemClock: SyncClock = {
     after(ms, callback, unref) {
         const timer = setTimeout(callback, ms);
+
         if (unref ?? false) {
             unrefTimer(timer);
         }
@@ -22,8 +23,10 @@ export const systemClock: SyncClock = {
             clearTimeout(timer);
         };
     },
+
     every(ms, callback, unref) {
         const timer = setInterval(callback, ms);
+
         if (unref ?? false) {
             unrefTimer(timer);
         }
@@ -32,5 +35,6 @@ export const systemClock: SyncClock = {
             clearInterval(timer);
         };
     },
+
     timeoutSignal: (ms) => AbortSignal.timeout(ms)
 };

@@ -31,11 +31,13 @@ export async function recoverUploads(
 
         const remote = remoteDocs[id];
         const parent = receipt.parentVersion ?? 0;
+
         if (remote?.version === parent) {
             continue;
         }
 
         const doc = state.docs[id];
+
         if (doc && receipt.path !== null && receipt.hash !== undefined) {
             const candidate = await firstWrite(
                 service,
@@ -45,6 +47,7 @@ export async function recoverUploads(
                 stateTag,
                 streams
             );
+
             const missingCreate = !remote && receipt.parentVersion === null;
             if (!candidate && missingCreate) {
                 // The create never reached the server. Keep its request ID.
@@ -63,6 +66,7 @@ export async function recoverUploads(
         } else if (doc && remote && remote.path === receipt.path) {
             // Includes temporary renames used to break cycles.
             doc.basePath = remote.path;
+
             if (doc.baseContent?.version === remote.contentVersion) {
                 doc.baseVersion = remote.version;
             }
@@ -91,12 +95,14 @@ async function firstWrite(
         remote?.contentVersion === parent + 1
             ? remote.contentVersion
             : await service.firstContentAfter(documentId, parent, stateTag);
+
     if (version === null) {
         return undefined;
     }
 
     if (streams && service.streamDocument) {
         const download = service.streamDocument.bind(service);
+
         return {
             version,
             hash: await streams.digest(async (consume) =>
@@ -113,5 +119,6 @@ async function firstWrite(
         vaultUpdateId: version,
         stateTag
     });
+
     return { version, hash: await hash(bytes) };
 }

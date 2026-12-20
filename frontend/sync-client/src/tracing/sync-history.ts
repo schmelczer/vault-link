@@ -78,6 +78,7 @@ export class SyncHistory {
                                 1000 >
                             historyEntry.timestamp.getTime())
             );
+
             if (existingIndex !== -1) {
                 // eslint-disable-next-line no-restricted-syntax -- Replacing an existing recent update entry in place.
                 this._entries.splice(existingIndex, 1);
@@ -93,6 +94,7 @@ export class SyncHistory {
         }
 
         const label = `${historyEntry.details.relativePath} - ${historyEntry.message} (${historyEntry.details.type.toLocaleLowerCase()})`;
+
         if (historyEntry.status === SyncStatus.SUCCESS) {
             this.stats.success++;
             this.logger.info(`History entry: ${label}`);
@@ -116,6 +118,7 @@ export class SyncHistory {
         ])) {
             const from = before[id];
             const to = after[id];
+
             if (from === to && !written.has(id)) {
                 continue;
             }
@@ -126,6 +129,7 @@ export class SyncHistory {
                     : from !== undefined
                       ? { type: SyncType.DELETE, relativePath: from }
                       : undefined;
+
             if (details) {
                 this.addHistoryEntry({
                     status: SyncStatus.SUCCESS,

@@ -45,6 +45,7 @@ export async function inspectFile(
     }
 
     const file = await fs.read(path);
+
     return (
         file && { ...(await toHashedSnapshot(file)), size: file.content.length }
     );

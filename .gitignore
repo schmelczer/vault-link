@@ -13,7 +13,6 @@ frontend/*/dist
 
 # Rust build folders
 sync-server/target
-sync-server/artifacts
 
 # build folders
 sync-server/db.sqlite3*

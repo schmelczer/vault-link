@@ -12,6 +12,7 @@ use tower::ServiceExt as _;
 async fn http_rejects_encoded_traversal_with_json_error_and_accepts_normalized_allowlists() {
     let directory = tempfile::tempdir().unwrap();
     let app = app(&directory).await;
+
     for vault in [
         "..%2Fescaped",
         "%2Fabsolute",
@@ -29,10 +30,13 @@ async fn http_rejects_encoded_traversal_with_json_error_and_accepts_normalized_a
             None,
         )
         .await;
+
         assert_eq!(status, StatusCode::BAD_REQUEST, "vault: {vault}");
         assert_eq!(body["errorType"], "ClientError", "vault: {vault}");
     }
+
     assert!(!directory.path().join("escaped.sqlite").exists());
+
     for vault in ["MyVault", "myvault", "%20MYVAULT%20"] {
         let (status, _) = request(
             app.clone(),
@@ -41,8 +45,10 @@ async fn http_rejects_encoded_traversal_with_json_error_and_accepts_normalized_a
             None,
         )
         .await;
+
         assert_eq!(status, StatusCode::OK, "vault: {vault}");
     }
+
     assert_eq!(
         request(app, "/vaults/other/vault-snapshot", "mixed", None)
             .await
@@ -65,11 +71,14 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         "path": "hello.md",
         "content": "hello"
     });
+
     let (status, accepted) = request(router, &composed, "composed", Some(push)).await;
     assert_eq!(status, StatusCode::OK);
+
     let version_id = accepted["document"]["contentVersion"].as_i64().unwrap();
 
     let reopened = app(&directory).await;
+
     assert_eq!(
         request(
             reopened.clone(),
@@ -92,6 +101,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         .0,
         StatusCode::NOT_FOUND
     );
+
     let (status, history) = request(
         reopened.clone(),
         &format!("{composed}/history"),
@@ -99,6 +109,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         None,
     )
     .await;
+
     assert_eq!(status, StatusCode::OK);
     assert_eq!(history[0]["vaultUpdateId"], version_id);
     assert_eq!(history[0]["contentSize"], 5);
@@ -116,8 +127,10 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
         )
         .await
         .unwrap();
+
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+
     let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
     assert_eq!(bytes.as_ref(), b"hello");
 }
@@ -125,12 +138,15 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
 #[tokio::test]
 async fn configured_cors_controls_preflight_and_response_headers() {
     let directory = tempfile::tempdir().unwrap();
+
     for allowed_origins in [vec!["app://obsidian.md"], vec![]] {
         let mut config = Config::default();
         config.database.databases_directory_path = directory.path().join("databases");
         config.server.cors_allowed_origins =
             serde_json::from_value(json!(allowed_origins)).unwrap();
+
         let router = build_router(AppState::try_new(config).await.unwrap());
+
         for origin in ["app://obsidian.md", "https://other.example"] {
             let send = |method| {
                 router.clone().oneshot(
@@ -143,15 +159,19 @@ async fn configured_cors_controls_preflight_and_response_headers() {
                         .unwrap(),
                 )
             };
+
             let preflight = send(Method::OPTIONS).await.unwrap();
             let headers = preflight.headers();
+
             assert_eq!(
                 headers
                     .get("access-control-allow-origin")
                     .map(|value| value.to_str().unwrap()),
                 allowed_origins.contains(&origin).then_some(origin)
             );
+
             let response = send(Method::GET).await.unwrap();
+
             assert!(
                 response.headers()["access-control-expose-headers"]
                     .to_str()
@@ -169,6 +189,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
     let doc = uuid::Uuid::new_v4();
     let path = format!("/vaults/test/documents/{doc}");
     let origin = "https://client.example";
+
     let response = router
         .clone()
         .oneshot(
@@ -186,8 +207,11 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         )
         .await
         .unwrap();
+
     assert!(response.status().is_success());
+
     let headers = response.headers();
+
     assert_eq!(headers["access-control-allow-origin"], "*");
     assert!(
         headers["access-control-allow-methods"]
@@ -196,6 +220,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
             .split(',')
             .any(|s| s.trim() == "PUT")
     );
+
     for header_name in [
         "authorization",
         "content-type",
@@ -212,6 +237,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
                 .any(|s| s.trim() == header_name)
         );
     }
+
     let body = json!({
         "requestId": uuid::Uuid::new_v4(),
         "baseStateTag": "0:empty",
@@ -219,6 +245,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         "path": "a.md",
         "content": ""
     });
+
     let response = router
         .oneshot(super::put(
             Request::builder()
@@ -230,6 +257,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         ))
         .await
         .unwrap();
+
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["access-control-allow-origin"], "*");
     assert!(
@@ -238,8 +266,10 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
             .unwrap()
             .contains("etag")
     );
+
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+
     assert_eq!(body["type"], "Accepted");
     assert_eq!(body["document"]["version"], 1);
 }
@@ -261,9 +291,12 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
         )
         .await
         .unwrap();
+
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+
     assert_eq!(body["errorType"], "MethodNotAllowed");
 
     let response = router
@@ -277,6 +310,7 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
         )
         .await
         .unwrap();
+
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     assert!(
@@ -286,8 +320,10 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
             .iter()
             .any(|v| v.to_str().unwrap().contains("authorization"))
     );
+
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+
     assert_eq!(body["isAuthenticated"], json!(true));
     assert_eq!(
         body["supportedApiVersion"],
@@ -310,26 +346,34 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         )
         .await
         .unwrap();
+
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
     let body: Value =
         serde_json::from_slice(&to_bytes(unauth.into_body(), 1024).await.unwrap()).unwrap();
+
     assert_eq!(body["errorType"], "Unauthenticated");
 
     // Unauthenticated request with invalid vault_id still returns 401 JSON.
     for auth_header in [None, Some("Bearer wrong-token")] {
         let mut builder = Request::builder().uri("/vaults/..%2Fescaped/vault-snapshot");
+
         if let Some(header) = auth_header {
             builder = builder.header(http::header::AUTHORIZATION, header);
         }
+
         let unauth_bad_vault = router
             .clone()
             .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap();
+
         assert_eq!(unauth_bad_vault.status(), StatusCode::UNAUTHORIZED);
+
         let body: Value =
             serde_json::from_slice(&to_bytes(unauth_bad_vault.into_body(), 1024).await.unwrap())
                 .unwrap();
+
         assert_eq!(body["errorType"], "Unauthenticated");
     }
 
@@ -340,6 +384,7 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         "path": "a.md",
         "content": ""
     });
+
     let missing_device = router
         .oneshot(super::put(
             Request::builder()
@@ -349,9 +394,12 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         ))
         .await
         .unwrap();
+
     assert_eq!(missing_device.status(), StatusCode::BAD_REQUEST);
+
     let body: Value =
         serde_json::from_slice(&to_bytes(missing_device.into_body(), 1024).await.unwrap()).unwrap();
+
     assert_eq!(body["errorType"], "ClientError");
 }
 
@@ -374,6 +422,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
         })),
     )
     .await;
+
     assert_eq!(
         (status, body["errorType"].as_str()),
         (StatusCode::BAD_REQUEST, Some("ClientError"))
@@ -414,11 +463,13 @@ async fn configured_cors_normalizes_case_and_default_ports() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.database.databases_directory_path = directory.path().join("databases");
+
     config.server.cors_allowed_origins = serde_json::from_value(json!([
         "HTTPS://Notes.Example.ORG:443",
         "HTTP://Local.Test:80"
     ]))
     .unwrap();
+
     let router = build_router(AppState::try_new(config).await.unwrap());
 
     for origin in ["https://notes.example.org", "http://local.test"] {
@@ -435,6 +486,7 @@ async fn configured_cors_normalizes_case_and_default_ports() {
             )
             .await
             .unwrap();
+
         assert_eq!(response.headers()["access-control-allow-origin"], origin);
     }
 }
@@ -443,6 +495,7 @@ async fn configured_cors_normalizes_case_and_default_ports() {
 async fn every_protected_route_authenticates_before_validating_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
+
     for (method, path) in [
         (Method::GET, "vault-snapshot?bad=1"),
         (Method::GET, "documents/invalid/history?limit=bad"),

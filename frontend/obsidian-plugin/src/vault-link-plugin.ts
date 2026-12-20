@@ -58,9 +58,11 @@ export default class VaultLinkPlugin extends Plugin {
 
     public async onload(): Promise<void> {
         const lifetime = new AbortController();
+
         this.register(() => {
             lifetime.abort();
         });
+
         this.app.workspace.onLayoutReady(async () =>
             this.startSyncClient(lifetime.signal).catch((error: unknown) => {
                 if (!lifetime.signal.aborted) {
@@ -74,22 +76,26 @@ export default class VaultLinkPlugin extends Plugin {
         new Notice(
             "VaultLink has been enabled, check out the docs for tips on getting started!"
         );
+
         void this.activateView(HistoryView.TYPE).catch((e: unknown) => {
             this.syncClient?.logger.error(
                 `Failed to open history view on enable: ${e}`
             );
         });
+
         void this.activateView(LogsView.TYPE).catch((e: unknown) => {
             this.syncClient?.logger.error(
                 `Failed to open logs view on enable: ${e}`
             );
         });
+
         this.openSettings();
     }
 
     public openSettings(): void {
         // eslint-disable-next-line
         (this.app as any).setting.open(); // this is undocumented
+
         // eslint-disable-next-line
         (this.app as any).setting.openTab(this.settingsTab); // this is undocumented
     }
@@ -121,12 +127,14 @@ export default class VaultLinkPlugin extends Plugin {
         if (signal.aborted) {
             return;
         }
+
         // eslint-disable-next-line
         if ((globalThis as any).VAULT_LINK_RUNNING_INSTANCE) {
             throw new Error(
                 "Another instance of VaultLink is already running. Please disable the duplicate instance."
             );
         }
+
         // eslint-disable-next-line
         (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = this;
 
@@ -134,21 +142,27 @@ export default class VaultLinkPlugin extends Plugin {
             // eslint-disable-next-line
             (globalThis as any).VAULT_LINK_RUNNING_INSTANCE = null;
         });
+
         const client = await this.createSyncClient();
+
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Unload can abort while creation is pending.
         if (signal.aborted) {
             await client.destroy();
             return;
         }
+
         this.syncClient = client;
+
         this.register(async () => {
             this.syncClient = undefined;
             this.rateLimitedUpdatesPerFile.clear();
+
             await client.destroy();
         });
 
         this.registerObsidianExtensions(client);
         this.registerEditorEvents(client);
+
         await client.start();
     }
 
@@ -158,7 +172,9 @@ export default class VaultLinkPlugin extends Plugin {
             this.manifest.dir ??
             `${vault.configDir}/plugins/${this.manifest.id}`;
         const metadataPath = `${pluginDir}/${CLIENT_DATA_FILENAME}`;
+
         const { disk, persistence } = await this.storageAdapters(metadataPath);
+
         const client = await SyncClient.create({
             fs: new ObsidianFileSystemOperations(disk, (path) =>
                 this.findOpenNote(path)
@@ -167,6 +183,7 @@ export default class VaultLinkPlugin extends Plugin {
                 vaultRelativePath: metadataPath,
                 load: async () => {
                     const stored = await persistence.load();
+
                     return {
                         ...stored,
                         settings: {
@@ -205,6 +222,7 @@ export default class VaultLinkPlugin extends Plugin {
         persistence: MetadataPersistenceProvider;
     }> {
         const { vault } = this.app;
+
         if (vault.adapter instanceof FileSystemAdapter) {
             // Keep Node modules unevaluated on mobile.
             const { NodeFileSystemOperations } = await import(
@@ -214,11 +232,13 @@ export default class VaultLinkPlugin extends Plugin {
                 /* webpackMode: "eager" */ "../../sync-client/node/client-persistence"
             );
             const root = vault.adapter.getBasePath();
+
             return {
                 disk: new NodeFileSystemOperations(root),
                 persistence: new ClientPersistence(`${root}/${metadataPath}`)
             };
         }
+
         return {
             disk: new MobileFileSystemOperations(vault.adapter),
             persistence: {
@@ -244,14 +264,18 @@ export default class VaultLinkPlugin extends Plugin {
                               candidate.getMode() === "source"
                       );
         const file = view?.file;
+
         if (!view || !file) {
             return undefined;
         }
+
         return {
             editor: view.editor,
+
             get loadedText(): string {
                 return view.data;
             },
+
             save: async (): Promise<void> => {
                 if (view.file === file) {
                     await view.save();
@@ -261,6 +285,7 @@ export default class VaultLinkPlugin extends Plugin {
                 if (file.path !== path || vault.getFileByPath(path) !== file) {
                     throw new Error(`File moved before rename: ${path}`);
                 }
+
                 await vault.rename(file, to);
             }
         };
@@ -282,6 +307,7 @@ export default class VaultLinkPlugin extends Plugin {
         this.registerView(HistoryView.TYPE, (leaf) => {
             const view = new HistoryView(client, leaf);
             this.register(async () => view.onClose());
+
             return view;
         });
 
@@ -298,6 +324,7 @@ export default class VaultLinkPlugin extends Plugin {
             client,
             this.app.workspace
         );
+
         this.register(() => {
             cursorListener.dispose();
         });
@@ -311,6 +338,7 @@ export default class VaultLinkPlugin extends Plugin {
             this.app.workspace,
             client
         );
+
         this.register(() => {
             editorStatusDisplayManager.dispose();
         });
@@ -339,6 +367,7 @@ export default class VaultLinkPlugin extends Plugin {
                     info: MarkdownView | MarkdownFileInfo
                 ) => {
                     const { file } = info;
+
                     if (file) {
                         await this.rateLimitedUpdate(file.path, client);
                     }
@@ -381,12 +410,14 @@ export default class VaultLinkPlugin extends Plugin {
                     if (this.syncClient !== client) {
                         return;
                     }
+
                     await client.syncLocallyUpdatedFile({
                         relativePath: path
                     });
                 }, MIN_WAIT_BETWEEN_UPDATES_IN_MS)
             );
         }
+
         await this.rateLimitedUpdatesPerFile.get(path)?.();
     }
 }

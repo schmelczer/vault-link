@@ -5,18 +5,22 @@ import { join } from "node:path";
 // Use the production builder's libc and architecture; the release image itself
 // and ordinary fuzz runs contain no hooks. Cache once per runner invocation.
 let library: Buffer | undefined;
+
 export function installProbe(container: string, dir: string) {
     if (!library && process.env.SYNC_FUZZ_PROBE) {
         library = readFileSync(process.env.SYNC_FUZZ_PROBE);
     }
+
     if (!library) {
         const from = readFileSync(
             new URL("../../sync-server/Dockerfile", import.meta.url),
             "utf8"
         ).match(/^FROM (\S+) AS builder$/im);
+
         if (!from) {
             throw Error("cannot identify sync-server builder image");
         }
+
         library = execFileSync(
             "docker",
             [
@@ -38,6 +42,7 @@ export function installProbe(container: string, dir: string) {
             }
         );
     }
+
     const file = join(dir, "sqlite-probe.so");
     writeFileSync(file, library);
     execFileSync("docker", ["cp", file, container + ":/tmp/probe.so"]);

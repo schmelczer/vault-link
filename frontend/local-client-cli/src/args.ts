@@ -27,7 +27,9 @@ function baseUrl(value: string): string {
     if (!URL.canParse(value)) {
         throw Error("Invalid --remote-uri");
     }
+
     const url = new URL(value);
+
     if (
         !/^https?:\/\/[^/\s]/iu.test(value) ||
         !["http:", "https:"].includes(url.protocol) ||
@@ -40,6 +42,7 @@ function baseUrl(value: string): string {
             "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
     }
+
     return url.href.replace(/\/+$/u, "");
 }
 
@@ -48,6 +51,7 @@ function vaultName(value: string): string {
     if (!name || name === "." || name === ".." || /[/\\\p{Cc}]/u.test(value)) {
         throw Error("Invalid --vault-name");
     }
+
     return name;
 }
 
@@ -55,6 +59,7 @@ function required(value: string | undefined, flag: string): string {
     if (value === undefined || value.trim().length === 0) {
         throw new Error(`required option '${flag}' not specified`);
     }
+
     return value;
 }
 
@@ -68,6 +73,7 @@ export function parseArgs(argv: string[]): Options {
             "\nUse vaultlink healthcheck to probe a running client."
         )
         .exitOverride();
+
     function option(
         flags: string,
         description: string,
@@ -77,11 +83,14 @@ export function parseArgs(argv: string[]): Options {
         const setting = new Option(flags, description).env(
             "VAULTLINK_" + variable
         );
+
         if (parse) {
             setting.argParser(parse);
         }
+
         program.addOption(setting);
     }
+
     option(
         "--config <path>",
         "YAML settings file (flags override environment, then YAML)",
@@ -91,12 +100,14 @@ export function parseArgs(argv: string[]): Options {
     option("-r, --remote-uri <url>", "HTTP or HTTPS server URL", "REMOTE_URI");
     option("-v, --vault-name <name>", "Server vault name", "VAULT_NAME");
     option("-t, --token <token>", "Authentication token", "TOKEN");
+
     option(
         "--max-file-size-mb <size>",
         "Maximum file size in MB",
         "MAX_FILE_SIZE_MB",
         parseFileSize
     );
+
     option(
         "--websocket-retry-interval-ms <ms>",
         "WebSocket retry interval",
@@ -104,6 +115,7 @@ export function parseArgs(argv: string[]): Options {
         parseRetryInterval
     );
     option("--log-level <level>", "Minimum log severity", "LOG_LEVEL");
+
     program
         .option(
             "--ignore-pattern <glob...>",
@@ -114,17 +126,21 @@ export function parseArgs(argv: string[]): Options {
             "Suppress startup banner (VAULTLINK_QUIET=true or false)"
         );
     program.parse(argv);
+
     const overrides = program.opts<ClientOptions & { config?: string }>();
+
     if (
         overrides.ignorePattern === undefined &&
         process.env.VAULTLINK_IGNORE_PATTERNS !== undefined
     ) {
         let globs: unknown = undefined;
+
         try {
             globs = JSON.parse(process.env.VAULTLINK_IGNORE_PATTERNS);
         } catch {
             /* validated below */
         }
+
         if (
             !Array.isArray(globs) ||
             !globs.every(
@@ -136,8 +152,10 @@ export function parseArgs(argv: string[]): Options {
                 "VAULTLINK_IGNORE_PATTERNS requires a JSON array of glob strings"
             );
         }
+
         overrides.ignorePattern = globs;
     }
+
     if (
         overrides.quiet === undefined &&
         process.env.VAULTLINK_QUIET !== undefined
@@ -146,22 +164,27 @@ export function parseArgs(argv: string[]): Options {
         if (value !== "true" && value !== "false") {
             throw Error("VAULTLINK_QUIET must be true or false");
         }
+
         overrides.quiet = value === "true";
     }
+
     const options = {
         ...(overrides.config === undefined
             ? {}
             : loadClientConfig(overrides.config)),
         ...overrides
     };
+
     const logLevel = Object.values(LogLevel).find(
         (level) =>
             level.toUpperCase() ===
             (options.logLevel ?? LogLevel.INFO).toUpperCase()
     );
+
     if (logLevel === undefined) {
         throw Error("Invalid --log-level");
     }
+
     return {
         ...((overrides.config ?? "") && { configPath: overrides.config }),
         localPath: required(options.localPath, "--local-path"),

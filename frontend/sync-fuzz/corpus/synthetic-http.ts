@@ -6,6 +6,7 @@ export default {
         ["freeze", "A"],
         ["start", "A"],
         ["settle"],
+
         [
             "arm",
             "A",
@@ -16,6 +17,7 @@ export default {
         ["notify", "A", "absent"],
         ["hit", "conditional"],
         ["idle", "A"],
+
         [
             "arm",
             "A",
@@ -26,9 +28,11 @@ export default {
         ["write", "A", "note.md", "retry once"],
         ["notify", "A", "note.md"],
         ["hit", "busy"],
+
         ["begin", "failed", ["idle", "A"]],
         ["end", "failed", "HTTP 503: busy"],
         ["events", 0],
+
         ["tick", "A", 120],
         ["settle"],
         ["events", 1],

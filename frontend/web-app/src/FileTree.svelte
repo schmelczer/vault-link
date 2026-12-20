@@ -37,57 +37,70 @@
     } = $props();
 
     type Item = BrowserItem;
-    const root = { path: "" };
-    const expanded = new SvelteSet([""]);
+
+    const expanded = new SvelteSet<string>();
     let focusedPath = $state("");
     let tree: HTMLDivElement;
 
     // Vault folders include the parents of every file, as well as empty folders.
     let children = $derived.by(() => {
         const byParent = new Map<string, Item[]>([["", []]]);
+
         for (const path of folders) {
             byParent.set(path, []);
         }
+
         for (const path of folders) {
             byParent.get(folderOf(path))!.push({ path });
         }
+
         for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
             byParent.get(folderOf(file.path))!.push(file);
         }
+
         return byParent;
     });
+
     let rows = $derived.by(() => {
         const result: { item: Item; level: number; position: number; siblings: number }[] = [];
+
         function visit(items: Item[], level: number) {
             for (const [index, item] of items.entries()) {
                 result.push({ item, level, position: index + 1, siblings: items.length });
+
                 if (!item.id && expanded.has(item.path)) {
                     visit(children.get(item.path)!, level + 1);
                 }
             }
         }
-        visit([root], 1);
+
+        visit(children.get("")!, 1);
         return result;
     });
+
     const pageSize = 100;
     let limit = $state(pageSize);
     let selectedIndex = $derived(rows.findIndex(({ item }) => item.path === selectedPath));
     let visible = $derived(rows.slice(0, Math.max(limit, selectedIndex + 1)));
-    let tabPath = $derived(visible.some(({ item }) => item.path === focusedPath) ? focusedPath : "");
+    let tabPath = $derived(
+        visible.some(({ item }) => item.path === focusedPath) ? focusedPath : visible[0]?.item.path
+    );
 
     $effect(() => {
         // Reveal a selection made in the main pane, search, history or another shortcut.
         const ancestors = folderChain(folder);
         focusedPath = selectedPath;
+
         untrack(() => {
-            expanded.add("");
             for (const ancestor of ancestors) {
                 expanded.add(ancestor);
             }
         });
     });
+
     $effect(() => {
         const directories = children;
+
         untrack(() => {
             for (const path of expanded) {
                 if (!directories.has(path)) {
@@ -98,7 +111,7 @@
     });
 
     function expandAll() {
-        for (const path of children.keys()) {
+        for (const path of folders) {
             expanded.add(path);
         }
     }
@@ -108,6 +121,7 @@
             expanded.add(path);
         }
     }
+
     function activate(event: MouseEvent, item: Item) {
         if (item.id) {
             openFile(item.id);
@@ -122,32 +136,41 @@
             openFolder(item.path);
         }
     }
+
     async function focusRow(index: number) {
         if (index >= visible.length) {
             limit = Math.max(visible.length + pageSize, index + 1);
             await tick();
         }
+
         (tree.children[index] as HTMLButtonElement | undefined)?.focus();
     }
+
     function keydown(event: KeyboardEvent, index: number) {
         if (event.altKey || event.ctrlKey || event.metaKey) {
             return;
         }
-        const { item } = rows[index];
+
+        const { item, level } = rows[index];
         let next = index;
+
         switch (event.key) {
             case "ArrowDown":
                 next = Math.min(index + 1, rows.length - 1);
                 break;
+
             case "ArrowUp":
                 next = Math.max(index - 1, 0);
                 break;
+
             case "Home":
                 next = 0;
                 break;
+
             case "End":
                 next = rows.length - 1;
                 break;
+
             case "ArrowRight":
                 if (children.get(item.path)?.length) {
                     if (!expanded.has(item.path)) {
@@ -157,15 +180,21 @@
                     }
                 }
                 break;
+
             case "ArrowLeft":
-                if (!children.get(item.path)?.length || !expanded.delete(item.path)) {
+                if (children.get(item.path)?.length && expanded.has(item.path)) {
+                    expanded.delete(item.path);
+                } else if (level > 1) {
                     next = rows.findIndex(({ item: node }) => node.path === folderOf(item.path));
                 }
                 break;
+
             default:
                 return;
         }
+
         event.preventDefault();
+
         if (next !== index) {
             void focusRow(next);
         }
@@ -185,12 +214,12 @@
     </div>
     <div role="tree" aria-label="File tree" bind:this={tree}>
         {#each visible as { item, level, position, siblings }, index (item.path)}
-            {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Files"}
+            {@const label = item.id ? titleOf(item.path) : basename(item.path)}
             {@const branch = !!children.get(item.path)?.length}
             {@const isOpen = branch && expanded.has(item.path)}
             {@const Icon = isOpen ? FolderOpen : Folder}
             <button
-                {...(item.path ? drag.item(item) : {})}
+                {...drag.item(item)}
                 {...(item.id ? {} : drag.folder(item.path))}
                 class="nav-item tree-row"
                 role="treeitem"
@@ -203,7 +232,7 @@
                 aria-level={level}
                 aria-posinset={position}
                 aria-setsize={siblings}
-                title={item.id ? withoutExtension(item.path) : item.path || "Files"}
+                title={item.id ? withoutExtension(item.path) : item.path}
                 style:--depth={level - 1}
                 tabindex={item.path === tabPath ? 0 : -1}
                 disabled={!ready}
@@ -240,31 +269,34 @@
         align-items: center;
         margin: -7px 0 3px 11px;
     }
+
     .tree-heading .icon {
         min-width: 28px;
     }
+
     .tree-row {
         min-height: 32px;
         padding: 0 8px 0 min(calc(var(--depth) * 13px), 40%);
         margin: 0;
         gap: 6px;
     }
-    .tree-row:focus-visible {
-        outline-offset: -2px;
-    }
+
     .chevron {
         flex: 0 0 22px;
         align-self: stretch;
         display: grid;
         place-items: center;
     }
+
     .chevron.expanded :global(svg) {
         transform: rotate(90deg);
     }
+
     @media (max-width: 760px) {
         .tree-row {
             min-height: 40px;
         }
+
         .chevron {
             flex-basis: 30px;
         }

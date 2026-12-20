@@ -15,12 +15,14 @@ type CursorTransport = ConstructorParameters<typeof CursorTracker>[1];
 
 async function createStore(digest = "hash-v1"): Promise<ClientStore> {
     const state = createEmptySyncState(getVaultKey(undefined));
+
     state.docs.document = {
         path: "note.md",
         basePath: "note.md",
         observedHash: digest,
         baseContent: { version: 1, hash: digest }
     };
+
     return ClientStore.load({
         load: async () => ({ sync: state }),
         save: async () => undefined
@@ -29,6 +31,7 @@ async function createStore(digest = "hash-v1"): Promise<ClientStore> {
 
 it("stays idle with zero heartbeats when no cursors or listeners exist", async (context) => {
     context.mock.timers.enable({ apis: ["setInterval"] });
+
     const store = await createStore();
     const sent: unknown[] = [];
     const websocket: CursorTransport = {
@@ -55,8 +58,10 @@ it("stays idle with zero heartbeats when no cursors or listeners exist", async (
                 ]
             }
         ]);
+
         tracker.refresh();
         context.mock.timers.tick(60_000);
+
         assert.equal(sent.length, 0);
     } finally {
         tracker.reset();
@@ -66,6 +71,7 @@ it("stays idle with zero heartbeats when no cursors or listeners exist", async (
 
 it("hides cursors ahead of local version until sync catches up and refreshes", async (context) => {
     const store = await createStore("hash-v1");
+
     const websocket: CursorTransport = {
         isWebSocketConnected: true,
         onWebSocketStatusChanged: new EventListeners(),
@@ -76,10 +82,13 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
     context.after(() => {
         tracker.reset();
     });
+
     let received: ClientCursors[] = [];
+
     tracker.onRemoteCursorsUpdated.add((cursors) => {
         received = cursors;
     });
+
     const cursor = (version: number): ClientCursors => ({
         userName: "Other",
         deviceId: "device",
@@ -97,11 +106,14 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
     assert.equal(received[0]?.documentsWithCursors[0]?.vaultUpdateId, 1);
 
     websocket.onRemoteCursorsUpdateReceived.trigger([cursor(3)]);
+
     assert.equal(received.length, 0);
 
     assert.ok(store.state.docs.document);
+
     store.state.docs.document.baseContent = { version: 3, hash: "hash-v1" };
     tracker.refresh();
+
     assert.equal(received[0].documentsWithCursors[0].vaultUpdateId, 3);
     assert.equal(received[0].documentsWithCursors[0].relativePath, "note.md");
 
@@ -111,6 +123,7 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
 
 it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edits", async (context) => {
     context.mock.timers.enable({ apis: ["setInterval"] });
+
     const store = await createStore("hash-v1");
     let dirty = false;
     const sent: {
@@ -119,6 +132,7 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
             vaultUpdateId: VaultUpdateId | null;
         }[];
     }[] = [];
+
     const websocket: CursorTransport = {
         isWebSocketConnected: true,
         onWebSocketStatusChanged: new EventListeners(),
@@ -127,12 +141,14 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
             sent.push(value);
         }
     };
+
     const tracker = new CursorTracker(store, websocket, () => dirty);
 
     try {
         tracker.sendLocalCursorsToServer({
             "note.md": [{ start: 1, end: 2 }]
         });
+
         assert.equal(sent.length, 1);
         assert.equal(sent[0]?.documentsWithCursors[0]?.vaultUpdateId, 1);
 
@@ -140,17 +156,21 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
         tracker.sendLocalCursorsToServer({
             "note.md": [{ start: 1, end: 2 }]
         });
+
         assert.equal(sent.length, 1);
 
         // Dirty local edits publish null version.
         dirty = true;
         tracker.refresh();
+
         assert.equal(sent.at(-1)?.documentsWithCursors[0]?.vaultUpdateId, null);
+
         dirty = false;
 
         // Reconnect and heartbeat re-publish active cursors.
         const beforeReconnect = sent.length;
         websocket.onWebSocketStatusChanged.trigger(true);
+
         assert.equal(sent.length, beforeReconnect + 1);
         assert.equal(sent.at(-1)?.documentsWithCursors[0]?.vaultUpdateId, 1);
 
@@ -159,9 +179,12 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
 
         // Stops heartbeats while disconnected and resumes on reconnect.
         websocket.onWebSocketStatusChanged.trigger(false);
+
         const count = sent.length;
         context.mock.timers.tick(30_000);
+
         assert.equal(sent.length, count);
+
         websocket.onWebSocketStatusChanged.trigger(true);
         assert.equal(sent.length, count + 1);
     } finally {
@@ -185,9 +208,11 @@ it("marks remote cursors outdated when the local document diverges or advances",
     });
 
     let outdated: boolean | undefined = undefined;
+
     tracker.onRemoteCursorsUpdated.add((cursors) => {
         outdated = cursors[0]?.isOutdated;
     });
+
     websocket.onRemoteCursorsUpdateReceived.trigger([
         {
             userName: "Other",
@@ -202,19 +227,23 @@ it("marks remote cursors outdated when the local document diverges or advances",
             ]
         }
     ]);
+
     assert.equal(outdated, false);
 
     dirty = true;
     tracker.refresh();
+
     assert.equal(outdated, true);
 
     dirty = false;
     assert.ok(store.state.docs.document);
+
     store.state.docs.document.baseContent = {
         version: 2,
         hash: "hash-v2"
     };
     store.state.docs.document.observedHash = "hash-v2";
     tracker.refresh();
+
     assert.equal(outdated, true);
 });

@@ -7,13 +7,16 @@ export default {
         ["start", "A"],
         ["start", "B"],
         ["settle"],
+
         ["arm", "A", "unlink", "native:before-unlink:note.md", "hold"],
         ["remove", "B", "note.md"],
         ["notify", "B", "note.md"],
         ["hit", "unlink"],
+
         ["write", "A", "note.md", "edited before unlink"],
         ["release", "unlink"],
         ["settle"],
+
         ["start", "Fresh"],
         ["quiet"]
     ]

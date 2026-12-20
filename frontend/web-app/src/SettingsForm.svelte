@@ -2,11 +2,15 @@
     import type { Submission } from "./forms.svelte";
     import { untrack } from "svelte";
     import Cloud from "@lucide/svelte/icons/cloud";
+    import Monitor from "@lucide/svelte/icons/monitor";
+    import Moon from "@lucide/svelte/icons/moon";
+    import Sun from "@lucide/svelte/icons/sun";
     import type { SyncClient } from "sync-client";
     import { serverURL } from "./endpoint";
     import ReadingSettings from "./ReadingSettings.svelte";
     import { theme, setTheme } from "./theme";
     import { formatBytes } from "./files";
+
     let {
         client,
         bound,
@@ -28,15 +32,24 @@
         persist: () => void;
         form: Submission;
     } = $props();
+
+    const themes = [
+        ["system", "System", Monitor],
+        ["light", "Light", Sun],
+        ["dark", "Dark", Moon]
+    ] as const;
+
     const prefs = untrack(() => client?.settings);
     let endpoint = $state(prefs?.remoteUri || location.origin);
     let vaultName = $state(prefs?.vaultName || "default");
     let token = $state(prefs?.token || "");
+
     function save(pause = false) {
         return form.run(async () => {
             if (!client) {
                 return;
             }
+
             if (pause) {
                 await client.setSetting("isSyncEnabled", false);
             } else {
@@ -46,9 +59,11 @@
                         "Enter a vault name without path separators or control characters."
                     );
                 }
+
                 if (!token.trim()) {
                     throw new Error("Enter an access token.");
                 }
+
                 await client.setSettings(
                     {
                         remoteUri: serverURL(endpoint),
@@ -60,21 +75,33 @@
                     },
                     { waitForSync: false }
                 );
+
                 persist();
             }
+
             close();
         });
     }
 </script>
 
-<label class="appearance">
-    Appearance
-    <select value={theme} onchange={e => setTheme(e.currentTarget.value)}>
-        <option value="system">System</option>
-        <option value="light">Light</option>
-        <option value="dark">Dark</option>
-    </select>
-</label>
+<div class="appearance">
+    <span id="appearance-label">Appearance</span>
+    <div class="themes" role="radiogroup" aria-labelledby="appearance-label">
+        {#each themes as [value, label, Icon]}
+            <label>
+                <input
+                    type="radio"
+                    name="theme"
+                    {value}
+                    defaultChecked={theme === value}
+                    onchange={() => setTheme(value)}
+                />
+                <Icon size={16} />{label}
+            </label>
+        {/each}
+    </div>
+</div>
+
 <ReadingSettings />
 <form
     onsubmit={(e) => {
@@ -146,11 +173,56 @@
 <style>
     .appearance {
         display: flex;
-        justify-content: space-between;
+        flex-wrap: wrap;
         align-items: center;
+        gap: 8px 24px;
         font-size: 13px;
         font-weight: 600;
         margin-bottom: 14px;
     }
-    .appearance select { width: 130px; font-weight: 500; }
+
+    .themes {
+        flex: 1 1 260px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 3px;
+        padding: 3px;
+        border: 1px solid var(--line);
+        border-radius: 9px;
+        background: var(--panel);
+    }
+
+    .themes label {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-height: 34px;
+        border-radius: 6px;
+        color: var(--dim);
+    }
+
+    .themes input {
+        appearance: none;
+        position: absolute;
+        inset: 0;
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        border-radius: inherit;
+        cursor: pointer;
+    }
+
+    .themes label:hover {
+        background: var(--hover);
+        color: var(--ink);
+    }
+
+    .themes label:has(:checked) {
+        background: var(--paper);
+        color: var(--coral);
+        outline: 1px solid var(--line);
+        box-shadow: 0 1px 3px #27212214;
+    }
 </style>

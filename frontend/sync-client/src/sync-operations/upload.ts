@@ -45,12 +45,14 @@ export async function uploadChanges(
     isStopped: () => boolean
 ): Promise<boolean> {
     const { deletes, pending } = planUploads(store.state, excluded);
+
     if (!deletes.length && !pending.length && !store.state.inFlight) {
         return false;
     }
 
     const next = store.cloneSync();
     const changed = new Set<DocumentId>();
+
     async function commitProgress(): Promise<void> {
         if (!changed.size) {
             return;
@@ -77,6 +79,7 @@ export async function uploadChanges(
         ) {
             next.headEventId = version;
             next.stateTag = stateTag;
+
             return true;
         }
 
@@ -109,6 +112,7 @@ export async function uploadChanges(
                       requestId: crypto.randomUUID(),
                       baseStateTag: requireStateTag(next)
                   };
+
         if (receipt !== saved) {
             (next.inFlight ??= {})[id] = receipt;
             changed.add(id);
@@ -128,7 +132,9 @@ export async function uploadChanges(
                 snapshot?.content ?? snapshot
             )
         );
+
         changed.add(id);
+
         if (reply.type !== "Conflict" || spec.parentVersion !== null) {
             delete next.inFlight?.[id];
         }
@@ -150,10 +156,12 @@ export async function uploadChanges(
         }
 
         const doc = next.docs[id];
+
         const reply = await sendWithReceipt(id, remote.path, {
             parentVersion: doc?.baseVersion ?? remote.version,
             path: null
         });
+
         if (reply.type === "Conflict") {
             return true;
         }
@@ -165,6 +173,7 @@ export async function uploadChanges(
         }
 
         Reflect.deleteProperty(next.remoteDocs, id);
+
         if (doc) {
             delete doc.basePath;
             delete doc.baseVersion;
@@ -194,6 +203,7 @@ export async function uploadChanges(
 
         const { id } = ready;
         const doc = next.docs[id];
+
         if (!doc) {
             throw new Error(`Missing document in upload plan: ${id}`);
         }
@@ -207,10 +217,12 @@ export async function uploadChanges(
         const remote = next.remoteDocs[id];
         const parentVersionId =
             remote === undefined ? null : (doc.baseVersion ?? remote.version);
+
         const snapshot =
             !park && ready.needsContent
                 ? await readUpload(fs, targetPath, doc.observedHash)
                 : undefined;
+
         if (snapshot && store.isOversized(snapshot.size)) {
             continue;
         }
@@ -221,6 +233,7 @@ export async function uploadChanges(
             { parentVersion: parentVersionId, path: targetPath },
             snapshot
         );
+
         if (reply.type === "Conflict") {
             return true;
         }
@@ -234,6 +247,7 @@ export async function uploadChanges(
         const { document } = reply;
         doc.basePath = document.path;
         doc.baseVersion = document.version;
+
         if (snapshot) {
             doc.baseContent = {
                 version: document.contentVersion,
@@ -245,6 +259,7 @@ export async function uploadChanges(
             // Record a replay as the local base, but keep the newer snapshot.
             next.pendingStateTag = requireStateTag(next);
             await commitProgress();
+
             return true;
         }
 
@@ -303,6 +318,7 @@ function planUploads(
 
         const doc = state.docs[id];
         const remote = state.remoteDocs[id];
+
         if (doc?.path === undefined) {
             if (remote !== undefined) {
                 deletes.push([id, remote]);
@@ -316,6 +332,7 @@ function planUploads(
             (remote === undefined ||
                 doc.observedHash !== doc.baseContent?.hash);
         const needsRename = remote !== undefined && doc.path !== remote.path;
+
         if (needsContent || needsRename) {
             pending.push({ id, to: doc.path, needsContent });
         }

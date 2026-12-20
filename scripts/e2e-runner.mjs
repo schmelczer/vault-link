@@ -15,6 +15,7 @@ export function parseOptions(env = process.env) {
     const workers = positive(env.E2E_WORKERS ?? "1", "E2E_WORKERS");
 
     if (workers > 32) throw new Error("E2E_WORKERS must be at most 32");
+
     const seedValue =
         env.E2E_SEED ?? String(randomInt(0, 0x100000000 - workers + 1));
     const seed = Number(seedValue);
@@ -56,6 +57,7 @@ export async function runCommand(
     });
 
     let logError;
+
     log.on("error", (error) => {
         logError = error;
         killOwned(child, "SIGTERM");
@@ -64,6 +66,7 @@ export async function runCommand(
     active.add(child);
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
+
     let timedOut = false;
     let hardKill;
 
@@ -74,6 +77,7 @@ export async function runCommand(
     }, timeout);
 
     let spawnError;
+
     child.once("error", (error) => {
         spawnError = error;
     });
@@ -127,12 +131,14 @@ function killOwned(child, signal) {
 
 function positive(value, label) {
     const result = Number(value);
+
     if (
         !/^\d+$/.test(String(value)) ||
         !Number.isSafeInteger(result) ||
         result < 1
     )
         throw new Error(`${label} must be a positive integer`);
+
     return result;
 }
 
@@ -151,23 +157,29 @@ async function main() {
 
     const active = new Set();
     let interrupted = false;
+
     const stop = () => {
         interrupted = true;
+
         for (const child of active) killOwned(child, "SIGTERM");
     };
+
     process.on("SIGINT", stop);
     process.on("SIGTERM", stop);
+
     process.on("exit", () => {
         for (const child of active) killOwned(child, "SIGKILL");
     });
 
     const results = [];
+
     const run = async (name, command, args, cwd = root, env = process.env) => {
         if (interrupted) {
             throw new Error("Interrupted");
         }
 
         const logPath = join(artifacts, `${name}.log`);
+
         const result = await runCommand(command, args, {
             cwd,
             logPath,
@@ -175,14 +187,17 @@ async function main() {
             active,
             env,
         });
+
         results.push({ name, ...result });
         writeFileSync(
             join(artifacts, "results.json"),
             JSON.stringify({ options, results }, null, 2),
         );
+
         console.log(`${result.success ? "PASS" : "FAIL"} ${name}: ${logPath}`);
         return result.success;
     };
+
     const frontend = join(root, "frontend");
 
     if (
@@ -200,8 +215,10 @@ async function main() {
 
     // Share the same release image across workers without racing on a mutable Docker tag.
     let image = process.env.SYNC_FUZZ_IMAGE;
+
     if (!image) {
         const imageFile = join(artifacts, "server-image.id");
+
         if (
             !(await run("build-server", "docker", [
                 "build",
@@ -214,6 +231,7 @@ async function main() {
         ) {
             throw new Error("Server image build failed");
         }
+
         image = readFileSync(imageFile, "utf8").trim();
     }
 
@@ -221,6 +239,7 @@ async function main() {
         Array.from({ length: options.workers }, (_, i) => {
             const seed = options.seed + i;
             const name = `fuzz-${seed}`;
+
             return run(
                 name,
                 process.execPath,
@@ -240,6 +259,7 @@ async function main() {
             );
         }),
     );
+
     if (interrupted || results.some((result) => !result.success)) {
         throw new Error(
             `Tests failed; inspect ${join(artifacts, "results.json")}`,

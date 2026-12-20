@@ -21,6 +21,7 @@ impl VaultRead<'_> {
         };
 
         let exclude = exclude_document_id.hyphenated();
+
         let neighbors: Vec<String> = sqlx::query_scalar(
             "SELECT path FROM (SELECT path FROM current_documents
                 WHERE path_key < ?1 AND document_id != ?2 ORDER BY path_key DESC LIMIT 1)
@@ -51,6 +52,7 @@ impl VaultRead<'_> {
         .bind(request_id.hyphenated())
         .fetch_optional(tx)
         .await?;
+
         Ok(row
             .map(|(event_id, token, fingerprint)| (VaultHead::new(event_id, &token), fingerprint)))
     }
@@ -65,6 +67,7 @@ impl VaultRead<'_> {
         )
         .fetch_optional(tx)
         .await?;
+
         Ok(match row {
             Some((event_id, token)) => VaultHead::new(event_id, &token),
             None => VaultHead::empty(),
@@ -80,9 +83,11 @@ impl VaultRead<'_> {
         if tag == EMPTY_STATE_TAG {
             return Ok((min_event_id == 0).then_some(0));
         }
+
         let Some((id, token)) = tag.split_once(':') else {
             return Ok(None);
         };
+
         let Some(id) = id
             .parse::<VaultUpdateId>()
             .ok()
@@ -90,9 +95,11 @@ impl VaultRead<'_> {
         else {
             return Ok(None);
         };
+
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
+
         Ok(
             sqlx::query_scalar(
                 "SELECT event_id FROM events WHERE event_id = ? AND event_token = ?",
@@ -174,6 +181,7 @@ impl VaultRead<'_> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
+
         Ok(sqlx::query_scalar(
             "SELECT MIN(vault_update_id) FROM documents
              WHERE document_id = ? AND vault_update_id > ? AND vault_update_id <= ?",
@@ -192,11 +200,13 @@ impl VaultRead<'_> {
         page_size: usize,
     ) -> Result<Vec<DocumentVersionWithoutContent>> {
         let limit = i64::try_from(page_size)?;
+
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(Vec::new());
         };
 
         let upper_bound = before.unwrap_or(i64::MAX);
+
         Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
                     content_size, event_id || ':' || event_token AS state_tag
@@ -220,6 +230,7 @@ impl VaultRead<'_> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
+
         Ok(sqlx::query_scalar(
             "SELECT content_size
              FROM documents WHERE vault_update_id = ? AND document_id = ?",
@@ -235,6 +246,7 @@ impl VaultRead<'_> {
             .0
             .as_deref_mut()
             .ok_or_else(|| anyhow::anyhow!("Missing vault"))?;
+
         Ok(sqlx::query_scalar(
             "SELECT bytes FROM document_chunks WHERE version = ? AND chunk_index = ?",
         )
@@ -253,10 +265,13 @@ impl VaultRead<'_> {
         let Some(len) = self.content_size(document_id, version).await? else {
             return Ok(None);
         };
+
         let mut out = Vec::new();
+
         for i in 0..usize::try_from(len)?.div_ceil(crate::consts::CHUNK_SIZE) {
             out.extend(self.content_chunk(version, i64::try_from(i)?).await?);
         }
+
         Ok(Some(out))
     }
 

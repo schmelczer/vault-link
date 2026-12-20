@@ -13,6 +13,7 @@ export function planMoves<T extends { to: string }>(
     parkAliases = false
 ): MoveStep<T>[] {
     const sources = new PathIndex<{ move: T; from: string }>();
+
     for (const move of moves) {
         const from = sourceOf(move);
         if (from !== undefined && from !== move.to) {
@@ -23,8 +24,10 @@ export function planMoves<T extends { to: string }>(
     const waiting = new Map<T, Set<T>>();
     const dependents = new Map<T, T[]>();
     const ready: T[] = [];
+
     for (const move of moves) {
         const blockers = new Set<T>();
+
         for (const { move: other, from } of sources.candidates(move.to)) {
             if (
                 (move !== other || parkAliases) &&
@@ -46,14 +49,17 @@ export function planMoves<T extends { to: string }>(
 
     const steps: MoveStep<T>[] = [];
     let index = 0;
+
     while (index < ready.length || waiting.size) {
         const next = ready[index];
         const move = next ?? cycleMember(waiting);
+
         if (next !== undefined) {
             index++;
         }
 
         steps.push({ move, park: next === undefined });
+
         for (const other of dependents.get(move) ?? []) {
             const blockers = waiting.get(other);
             if (blockers && blockers.delete(move) && !blockers.size) {
@@ -72,9 +78,11 @@ function cycleMember<T>(waiting: ReadonlyMap<T, Set<T>>): T {
     // With no ready move, following any chain of blockers reaches a cycle.
     const seen = new Set<T>();
     let move = waiting.keys().next().value;
+
     while (move !== undefined) {
         seen.add(move);
         const blocker = waiting.get(move)?.values().next().value;
+
         if (blocker !== undefined && seen.has(blocker)) {
             return move;
         }

@@ -1,6 +1,7 @@
 import { randomConflict, raceKinds } from "./corpus/recorded-race.ts";
 import { overlapPuts } from "./races.ts";
 import type { Scenario, Step, ClientAction } from "./types.ts";
+
 // Generate the concrete JSON program up front. The replay engine never calls
 // this PRNG. Distinct slots let the oracle compose edits made from stale copies.
 export function generate(
@@ -11,35 +12,44 @@ export function generate(
     fileBytes = 1024
 ): Scenario {
     let state = seed >>> 0;
+
     function pick(n: number) {
         state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
         return Math.floor((state / 2 ** 32) * n);
     }
+
     pick(256);
     pick(256);
+
     const names = Array.from(
         { length: clients ?? 2 + pick(4) },
         (_, i) => "C" + i
     );
     names[0] = "A";
+
     const shared = "shared.md",
         slot = (a: string, v: number) => "[" + a + " version " + v + "]";
     const rev = Object.fromEntries(names.map((a) => [a, 0]));
+
     const sharedText = () =>
         names
             .map((a) => slot(a, rev[a]))
             .join("\n\nBetween these paragraphs is stable text.\n\n");
+
     const steps: Step[] = [
         ["write", "A", shared, sharedText()],
         ["start", "A"],
         ["settle"]
     ];
+
     for (const a of names.slice(1)) {
         const count = joinFiles ?? 1 + pick(10);
+
         for (let i = 0; i < count; i++) {
             const data = Buffer.alloc(fileBytes, pick(256));
             data[0] = 255;
             data.writeUInt16BE(i, 1);
+
             steps.push([
                 "write",
                 a,
@@ -48,17 +58,21 @@ export function generate(
             ]);
         }
     }
+
     steps.push(
         ["parallel", names.slice(1).map((a): ClientAction => ["start", a])],
         ["settle"]
     );
+
     let powerProfile: Scenario["powerProfile"];
+
     for (let i = 0; i < rounds; i++) {
         const a = names[pick(names.length)],
             b = names.filter((n) => n !== a)[pick(names.length - 1)];
         const file = a + "-" + i + ".md",
             body = seed + "/" + i + "/" + a;
         let growth: number | undefined = 1;
+
         switch (pick(16)) {
             case 15:
                 // Discover successive filesystem changes asynchronously. A scan
@@ -71,6 +85,7 @@ export function generate(
                     ["watch", a, "manual"]
                 );
                 break;
+
             case 0:
                 steps.push(
                     ["pause", a],
@@ -78,11 +93,14 @@ export function generate(
                     ["resume", a]
                 );
                 break;
+
             case 1:
                 steps.push(["kill", a], ["write", a, file, body], ["start", a]);
                 break;
+
             case 2: {
                 const tag = "receipt-" + i;
+
                 steps.push(
                     ["arm", a, tag, "after http PUT documents/* 200", "hold"],
                     ["write", a, file, body],
@@ -93,6 +111,7 @@ export function generate(
                 );
                 break;
             }
+
             case 3:
                 steps.push(
                     ["write", a, file, body],
@@ -102,6 +121,7 @@ export function generate(
                     ["notify", b, file + ".moved", file]
                 );
                 break;
+
             case 4:
                 steps.push(
                     ["server", "kill"],
@@ -111,6 +131,7 @@ export function generate(
                     ["reload", b]
                 );
                 break;
+
             case 5:
                 steps.push(
                     ["write", a, file, body],
@@ -120,6 +141,7 @@ export function generate(
                     ["notify", b, file]
                 );
                 break;
+
             case 6: {
                 growth = undefined;
                 steps.push(
@@ -133,6 +155,7 @@ export function generate(
                 );
                 break;
             }
+
             case 7: {
                 const tag = "fault-" + i;
                 const point = [
@@ -140,6 +163,7 @@ export function generate(
                     "after metadata save",
                     "before http PUT documents/*"
                 ][pick(3)];
+
                 steps.push(
                     [
                         "arm",
@@ -152,20 +176,24 @@ export function generate(
                     ["notify", a, file],
                     ["hit", tag]
                 );
+
                 if (pick(2)) {
                     steps.push(["kill", a], ["start", a]);
                 }
                 break;
             }
+
             case 8: {
                 // Accumulate independent user programs on opposite sides of a
                 // partition. Intermediate superseded bytes need never upload.
                 growth = undefined;
                 steps.push(["kill", a]);
+
                 for (let k = 0; k < 2 + pick(5); k++) {
                     const owner = pick(2) ? a : b,
                         p = file + "-" + k;
                     steps.push(["write", owner, p, body + "/" + k]);
+
                     if (pick(2)) {
                         steps.push([
                             "atomic",
@@ -174,20 +202,25 @@ export function generate(
                             body + "/" + k + "/edited"
                         ]);
                     }
+
                     const move = pick(2);
                     if (move) {
                         steps.push(["move", owner, p, p + ".renamed"]);
                     }
+
                     if (owner === b) {
                         steps.push(["notify", b, move ? p + ".renamed" : p]);
                     }
                 }
+
                 steps.push(["start", a]);
                 break;
             }
+
             case 9: {
                 const dir = "empty-" + i;
                 growth = 0;
+
                 steps.push(
                     ["mkdir", a, dir],
                     ["notify", a, dir],
@@ -197,9 +230,11 @@ export function generate(
                 );
                 break;
             }
+
             case 10: {
                 powerProfile ??= pick(2) ? "discard" : "sector-prefix";
                 const gate = "power-" + i;
+
                 steps.push(
                     ["arm", "server", gate, "before wal sync", "hold"],
                     ["write", a, file, body],
@@ -227,11 +262,13 @@ export function generate(
                 );
                 break;
             }
+
             case 11: {
                 growth = undefined;
                 const first = pick(2) ? a : b,
                     second = first === a ? b : a;
                 const gate = (actor: string) => actor + "-put-" + i;
+
                 // Both CAS requests must be prepared against the same parent.
                 for (const actor of [a, b]) {
                     steps.push([
@@ -242,6 +279,7 @@ export function generate(
                         "defer"
                     ]);
                 }
+
                 for (const actor of [a, b]) {
                     steps.push([
                         "edit",
@@ -251,6 +289,7 @@ export function generate(
                         slot(actor, ++rev[actor])
                     ]);
                 }
+
                 steps.push(
                     [
                         "parallel",
@@ -271,13 +310,16 @@ export function generate(
                 break;
             }
         }
+
         steps.push(growth === undefined ? ["settle"] : ["delta", growth]);
     }
+
     steps.push(
         ["parallel", names.map((a): ClientAction => ["reload", a])],
         ["start", "Fresh"],
         ["quiet"]
     );
+
     return {
         version: 1,
         idSeed: seed,

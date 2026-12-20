@@ -1,4 +1,5 @@
 import type { Fault, PowerProfile } from "./types.ts";
+
 // One private cgroup and bounded filesystem per history. The keeper survives
 // sync-server SIGKILL, so both WAL contents and kernel peak counters survive.
 import { installProbe } from "./sqlite-probe.ts";
@@ -21,10 +22,13 @@ export function serverImage() {
         "2",
         "Linux cgroup v2 required"
     );
+
     const selected = process.env.SYNC_FUZZ_IMAGE;
+
     if (selected) {
         const inspect = () =>
             docker("image", "inspect", "-f", "{{.Id}}", selected);
+
         try {
             return inspect();
         } catch {
@@ -32,6 +36,7 @@ export function serverImage() {
             return inspect();
         }
     }
+
     return execFileSync(
         "docker",
         [
@@ -53,6 +58,7 @@ export function verifyMemory(
 ) {
     const limit = Math.floor((budget * 15) / 16);
     const peak = Number(counts["memory.peak"]);
+
     assert(
         peak > 0 && peak < budget,
         "memory.peak=" + peak + " budget=" + budget
@@ -64,6 +70,7 @@ export function verifyMemory(
     assert.equal(counts["memory.swap.max"], "0");
     assert.equal(counts.oom, "0", "cgroup OOM");
     assert.equal(counts.oom_kill, "0", "server OOM-killed");
+
     return peak;
 }
 
@@ -96,15 +103,19 @@ export async function sandbox(
     );
     const exec = (...args: string[]) => docker("exec", id, ...args);
     const cleanup = () => docker("rm", "-fv", id);
+
     process.once("exit", cleanup);
     const base = "http://" + docker("port", id, "3000/tcp");
     let running = false,
         generation = 0;
+
     const server = {
         base,
         token,
+
         async start() {
             assert(!running, "server already running");
+
             docker(
                 "exec",
                 "-d",
@@ -123,6 +134,7 @@ export async function sandbox(
                 "-ec",
                 "echo $$ > /tmp/server.pid; exec /app/sync_server /tmp/config.json >>/tmp/server.log 2>&1"
             );
+
             for (let i = 0; i < 80; i++) {
                 try {
                     const response = await server.get("/config");
@@ -133,14 +145,18 @@ export async function sandbox(
                 } catch {
                     /* the listener may not be ready yet */
                 }
+
                 await sleep(50);
             }
+
             throw Error(
                 "server failed to start: " + exec("tail", "/tmp/server.log")
             );
         },
+
         kill() {
             assert(running, "server already down");
+
             exec(
                 "sh",
                 "-ec",
@@ -148,9 +164,12 @@ export async function sandbox(
             );
             running = false;
         },
+
         powerloss() {
             assert(powerProfile, "power model was not enabled");
+
             server.kill();
+
             // Discard the entire volatile namespace, including the shared-memory
             // WAL index. SQLite reconstructs the index on its next real open.
             exec(
@@ -164,6 +183,7 @@ export async function sandbox(
                 ].join(" && ")
             );
         },
+
         arm(pattern: string, effect: Fault, nth: number) {
             assert(
                 probeDir &&
@@ -175,8 +195,10 @@ export async function sandbox(
                 effect === "hold" ||
                     (typeof effect === "object" && "error" in effect)
             );
+
             const mode = effect === "hold" ? effect : effect.error;
             assert(["hold", "ENOSPC", "EIO"].includes(mode));
+
             exec(
                 "sh",
                 "-ec",
@@ -185,6 +207,7 @@ export async function sandbox(
                 pattern + " " + mode + " " + nth + " " + ++generation
             );
         },
+
         async hit() {
             await promisify(execFile)(
                 "docker",
@@ -198,8 +221,10 @@ export async function sandbox(
                 { timeout: 20000 }
             );
         },
+
         async prepared(requestId: string) {
             assert(observePreparation);
+
             await promisify(execFile)(
                 "docker",
                 [
@@ -214,9 +239,11 @@ export async function sandbox(
                 { timeout: 20000 }
             );
         },
+
         release() {
             exec("touch", "/tmp/vl-fault/release-" + generation);
         },
+
         storage(action: "full" | "free") {
             if (action === "full") {
                 exec(
@@ -226,12 +253,15 @@ export async function sandbox(
                 );
             } else {
                 assert.equal(action, "free");
+
                 exec("rm", "/db/.filler");
             }
         },
+
         backup(name: string, restore: boolean) {
             assert(!running, "stop server before backup/restore");
             assert.match(name, /^[a-zA-Z0-9_-]+$/);
+
             if (restore) {
                 exec(
                     "sh",
@@ -249,6 +279,7 @@ export async function sandbox(
                     name
                 );
             }
+
             if (powerProfile) {
                 const copy = restore
                     ? 'rm -rf /tmp/vl-media && cp -a "/data/$1.media" /tmp/vl-media'
@@ -256,14 +287,17 @@ export async function sandbox(
                 exec("sh", "-ec", copy, "media", name);
             }
         },
+
         async get(path: string): Promise<Response> {
             const res = await fetch(base + "/vaults/test" + path, {
                 headers: { authorization: "Bearer " + token },
                 signal: AbortSignal.timeout(15_000)
             });
+
             assert(res.ok, path + " HTTP " + res.status);
             return res;
         },
+
         memory(): Record<string, string> {
             // The probe runs OUTSIDE the measured cgroup. memory.peak includes
             // file cache, tmpfs, the keeper, and all server incarnations.
@@ -278,17 +312,21 @@ export async function sandbox(
                 "-ec",
                 'cd "/sys/fs/cgroup$(sed -n \'s/^0:://p\' /proc/1/cgroup)"; for k in memory.peak memory.max memory.swap.max; do echo "$k $(cat "$k")"; done; cat memory.events'
             );
+
             return Object.fromEntries(
                 output.split("\n").map((line) => line.split(" "))
             );
         },
+
         logs() {
             return exec("tail", "-50", "/tmp/server.log");
         },
+
         saveDatabase(destination: string) {
             // Freeze all SQLite threads, including a blocked fault gate, before
             // capturing the DB, shared memory and WAL as one crash image.
             let source = "/db/vaults";
+
             if (exhaustStorage) {
                 // Docker cp can see the empty mount point instead of a private
                 // tmpfs. Snapshot it from inside the service's mount namespace.
@@ -306,9 +344,12 @@ export async function sandbox(
                     ].join("\n")
                 );
             }
+
             docker("pause", id);
+
             try {
                 docker("cp", id + ":" + source, destination);
+
                 if (powerProfile) {
                     docker(
                         "cp",
@@ -320,11 +361,13 @@ export async function sandbox(
                 docker("unpause", id);
             }
         },
+
         close() {
             process.off("exit", cleanup);
             cleanup();
         }
     };
+
     try {
         // Give the service user ownership of both disposable test volumes.
         docker(
@@ -337,13 +380,16 @@ export async function sandbox(
             "/db",
             "/data"
         );
+
         if (powerProfile) {
             exec("mkdir", "/tmp/vl-media");
         }
+
         if (probeDir) {
             installProbe(id, probeDir);
             exec("mkdir", "/tmp/vl-fault");
         }
+
         const config = JSON.stringify({
             // These races deliberately hold one writer while the other PUTs stage.
             ...(observePreparation && {
@@ -354,6 +400,7 @@ export async function sandbox(
             },
             users: [{ name: "test", token, allowed_vaults: ["test"] }]
         });
+
         exec(
             "sh",
             "-ec",
@@ -361,6 +408,7 @@ export async function sandbox(
             "config",
             config
         );
+
         await server.start();
         return server;
     } catch (error) {

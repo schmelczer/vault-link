@@ -17,9 +17,12 @@ function lanes(...actors: string[]): SchedulePoint[][] {
         [actor, "after http PUT documents/* 200"]
     ]);
 }
+
 const base = "Left.\n\nKeep this paragraph.\n\nRight.";
+
 const initialText = (kind: RaceKind) =>
     kind === "overlap" ? "Due Monday" : base;
+
 export function raceSteps(
     kind: RaceKind,
     a: string,
@@ -45,8 +48,10 @@ export function raceSteps(
                   ["release", left],
                   ["release", right]
               ];
+
     let edits: Step[];
     let merged: string | undefined;
+
     if (kind === "overlap") {
         edits = [
             ["edit", a, path, "Monday", "Tuesday"],
@@ -69,6 +74,7 @@ export function raceSteps(
                 : ["write", b, path, "replacement B"]
         ];
     }
+
     return [
         ["arm", a, left, "before http PUT documents/*", "defer"],
         ["arm", b, right, "before http PUT documents/*", "defer"],
@@ -80,16 +86,20 @@ export function raceSteps(
                 ["notify", b, path]
             ]
         ],
+
         ["hit", left],
         ["hit", right],
         ...window,
+
         ["drain"],
         ...(merged === undefined ? [] : [["expect", path, merged] as Step]),
         ["settle"]
     ];
 }
+
 function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
     const path = kind === "binary" ? "note.bin" : "note.md";
+
     return {
         version: 1,
         steps: [
@@ -104,27 +114,33 @@ function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
             ["settle"],
             ["start", "B"],
             ["settle"],
+
             ...raceSteps(kind, "A", "B", path, "race", order),
             ...(kind === "delete-edit"
                 ? []
                 : [["events", kind === "delete-delete" ? 2 : 3] as Step]),
+
             ["start", "Fresh"],
             ["quiet"]
         ]
     };
 }
+
 export function* competingWriteOrders(kind: RaceKind = "disjoint") {
     for (const order of interleavings(lanes("A", "B"))) {
         yield competingWrites(kind, order);
     }
 }
+
 const writers = ["A", "B", "C"];
+
 function threeWriters(window: Step[]): Scenario {
     const path = "three.bin";
     const steps: Step[] = [
         ["write", "A", path, "common"],
         ["start", "A"],
         ["settle"],
+
         [
             "parallel",
             [
@@ -134,27 +150,33 @@ function threeWriters(window: Step[]): Scenario {
         ],
         ["settle"]
     ];
+
     for (const actor of writers) {
         steps.push(
             ["arm", actor, actor, "before http PUT documents/*", "defer"],
             ["write", actor, path, "version " + actor]
         );
     }
+
     steps.push([
         "parallel",
         writers.map((actor): ClientAction => ["notify", actor, path])
     ]);
+
     for (const actor of writers) {
         steps.push(["hit", actor]);
     }
+
     steps.push(
         ...window,
         ["drain"],
         ["settle"],
+
         ["events", 4],
         ["start", "Fresh"],
         ["quiet"]
     );
+
     return { version: 1, steps };
 }
 
@@ -172,6 +194,7 @@ export function* threeWriterOrders(): Generator<Scenario> {
 // commit is blocked. Enumerate both the preparation order and the reply order.
 export function* threePreparedWriterOrders(): Generator<Scenario> {
     const permutations = [...interleavings(writers.map((actor) => [actor]))];
+
     for (const [first, ...rest] of permutations) {
         for (const replies of permutations) {
             const window: Step[] = [
@@ -189,14 +212,17 @@ export function* threePreparedWriterOrders(): Generator<Scenario> {
                 ["release", first],
                 ["hit", "commit"]
             ];
+
             for (const actor of rest) {
                 window.push(["release", actor], ["server-prepared", actor]);
             }
+
             window.push(["release", "commit"]);
             yield threeWriters(window);
         }
     }
 }
+
 export function randomConflict(
     kind: RaceKind,
     a: string,
@@ -206,6 +232,7 @@ export function randomConflict(
 ): Step[] {
     const path = tag + (kind === "binary" ? ".bin" : ".md");
     const orders = [...interleavings(lanes(a, b))];
+
     return [
         ["write", a, path, initialText(kind)],
         ["notify", a, path],
@@ -213,4 +240,5 @@ export function randomConflict(
         ...raceSteps(kind, a, b, path, tag, orders[order])
     ];
 }
+
 export default competingWrites("disjoint");

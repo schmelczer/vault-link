@@ -12,7 +12,6 @@ export default [
             "**/dist/",
             "**/.vitepress/cache/",
             "**/target/",
-            "sync-server/artifacts/",
             "logs/",
             "release/",
             "**/*.mjs",
@@ -20,11 +19,13 @@ export default [
             "**/*.js"
         ]
     },
+
     {
         files: ["**/*.{ts,tsx,mts,cts,svelte}"],
         languageOptions: { parser: tseslint.parser },
         rules: { curly: ["error", "all"] }
     },
+
     {
         files: ["**/*.svelte"],
         languageOptions: {
@@ -32,6 +33,7 @@ export default [
             parserOptions: { parser: tseslint.parser }
         }
     },
+
     ...tseslint.config({
         basePath: import.meta.dirname,
         files: ["**/*.{ts,tsx,mts,cts}"],
@@ -61,6 +63,7 @@ export default [
             "@typescript-eslint/no-magic-numbers": "off",
             "@typescript-eslint/prefer-readonly-parameter-types": "off",
             "@typescript-eslint/naming-convention": "off",
+
             "no-restricted-properties": [
                 "error",
                 {
@@ -79,6 +82,7 @@ export default [
                     message: "Use replaceAll instead of replace to replace all occurrences of a substring."
                 }
             ],
+
             "no-restricted-syntax": [
                 "error",
                 {
@@ -98,6 +102,7 @@ export default [
                     message: "Use `removeFromArray(array, item)` instead of filter(function(x) { return x !== item }) for better performance. Import from 'sync-client/src/utils/remove-from-array'."
                 }
             ],
+
             "unused-imports/no-unused-vars": [
                 "warn",
                 {
@@ -115,6 +120,7 @@ export default [
             }
         }
     }),
+
     {
         basePath: import.meta.dirname,
         files: ["sync-client/**/*.ts"],
@@ -127,11 +133,13 @@ export default [
         },
         rules: {
             "local/exported-functions-first": "error",
+
             // Exported functions may call helpers declared later in the file.
             "@typescript-eslint/no-use-before-define": [
                 "error",
                 { functions: false, variables: false }
             ],
+
             "padding-line-between-statements": [
                 "error",
                 { blankLine: "always", prev: "block-like", next: "*" }

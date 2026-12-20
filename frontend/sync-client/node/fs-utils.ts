@@ -68,6 +68,7 @@ export function flush(name: string, directory = false): void {
         constants.O_RDONLY |
             (directory ? constants.O_DIRECTORY : constants.O_NOFOLLOW)
     );
+
     try {
         fsyncSync(fd);
     } finally {
@@ -83,6 +84,7 @@ export function pinPath(
 ): () => void {
     const checkType = (entry: BigIntStats): boolean =>
         directory ? entry.isDirectory() : isIndependentFile(entry);
+
     if (!original || !checkType(original)) {
         throw Error(
             `Unsupported ${directory ? "directory" : "metadata file"}: ${name}`

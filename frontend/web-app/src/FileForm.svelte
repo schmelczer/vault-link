@@ -3,6 +3,7 @@
     import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
     import { inFolder, isNote, withoutExtension, pathForTitle } from "./files";
+
     let {
         kind,
         initial,
@@ -18,21 +19,26 @@
         close: () => void;
         form: Submission;
     } = $props();
+
     let path = $state(untrack(() => kind === "rename" ? withoutExtension(initial) : initial));
     let field = $state<HTMLInputElement>();
+
     onMount(() => {
         field?.focus();
         field?.select();
     });
+
     function submit() {
         return form.run(async () => {
             let name = normalizePath(path.trim());
             if (!name) {
                 throw new Error("Enter a filename.");
             }
+
             if (kind === "new" && !isNote(name)) {
                 name += ".md";
             }
+
             await save(kind === "new" ? inFolder(folder, name)
                 : kind === "rename" ? pathForTitle(initial, name) : name);
             close();

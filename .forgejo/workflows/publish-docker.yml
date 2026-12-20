@@ -36,7 +36,10 @@ jobs:
         id: registry
         env:
           IMAGE_SUFFIX: ${{ matrix.suffix }}
+        shell: bash
         run: |
+          set -euo pipefail
+
           host=${GITHUB_SERVER_URL#*://}
           host=${host%%/*}
           echo "host=$host" >> "$GITHUB_OUTPUT"

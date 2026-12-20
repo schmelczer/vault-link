@@ -83,6 +83,7 @@ export class Syncer {
         this.active = false;
         this.cancelRetry?.();
         this.cancelRetry = undefined;
+
         await this.activeAttempt;
     }
 
@@ -92,6 +93,7 @@ export class Syncer {
         }
 
         this.pendingPaths ??= new Set();
+
         if (this.activeAttempt !== undefined) {
             return;
         }
@@ -99,6 +101,7 @@ export class Syncer {
         this.cancelRetry?.();
         this.cancelRetry = undefined;
         this.failure = undefined;
+
         this.activeAttempt = Promise.resolve()
             .then(async () => {
                 if (this.active) {
@@ -111,6 +114,7 @@ export class Syncer {
             .finally(() => {
                 this.finishAttempt();
             });
+
         this.onSyncAttemptStatusChanged.trigger(SyncAttemptStatus.SYNCING);
     }
 
@@ -123,6 +127,7 @@ export class Syncer {
         }
 
         this.pendingPaths ??= new Set();
+
         if (oldPath !== undefined && oldPath !== "") {
             this.pendingPaths.add(oldPath);
         }
@@ -159,6 +164,7 @@ export class Syncer {
             this.ignoredFiles,
             (candidate) => this.store.isIgnored(candidate)
         );
+
         return upToDate
             ? DocumentSyncStatus.UP_TO_DATE
             : DocumentSyncStatus.SYNCING;
@@ -203,6 +209,7 @@ export class Syncer {
             this.failure === undefined
                 ? syncIntervalMs
                 : networkRetryIntervalMs;
+
         if (intervalMs !== undefined && intervalMs !== 0) {
             this.cancelRetry = this.clock.after(intervalMs, () => {
                 this.requestSync();
@@ -212,6 +219,7 @@ export class Syncer {
 
     private async runAttempt(): Promise<void> {
         await this.service.getConfig();
+
         if (this.active) {
             this.hooks.onServerConfigReady();
         }
@@ -219,6 +227,7 @@ export class Syncer {
         while (this.pendingPaths !== undefined && this.active) {
             const paths = this.pendingPaths;
             this.pendingPaths = undefined;
+
             if (await this.executePass(paths)) {
                 this.requestSync();
             }
@@ -276,6 +285,7 @@ export class Syncer {
 
         this.service.resetConfig();
         this.logger.error(`Sync paused for retry: ${String(error)}`);
+
         this.failure =
             error instanceof Error
                 ? error

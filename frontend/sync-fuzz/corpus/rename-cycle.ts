@@ -8,15 +8,18 @@ export const rotation: Step[] = [
     ["write", "B", "right.bin", "right"],
     ["start", "B"],
     ["settle"],
+
     ["freeze", "A"],
     ["start", "A"],
     ["settle"],
+
     ["disconnect", "A"],
     ["idle", "A"],
     ["arm", "A", "fetch", "before http GET vault-snapshot", "defer"],
     ["notify", "A", "left.bin"],
     ["hit", "fetch"]
 ];
+
 for (const [from, to] of [
     ["left.bin", "parking.bin"],
     ["middle.bin", "left.bin"],
@@ -34,10 +37,12 @@ export default {
     version: 1,
     steps: [
         ...rotation,
+
         ["arm", "A", "parked", "native:copied:*", "hold"],
         ["release", "fetch"],
         ["hit", "parked"],
         ["kill", "A"],
+
         ["start", "A"],
         ["start", "Fresh"],
         ["settle"],

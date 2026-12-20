@@ -2,6 +2,7 @@ export function message(error: unknown): string {
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
         return "Device storage is full. Free space and retry.";
     }
+
     return error instanceof Error ? error.message : String(error);
 }
 
@@ -15,8 +16,10 @@ export class Submission {
         if (this.busy) {
             return;
         }
+
         this.busy = true;
         this.error = "";
+
         try {
             await action();
         } catch (error) {

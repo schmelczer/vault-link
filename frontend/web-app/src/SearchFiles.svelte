@@ -23,38 +23,47 @@
         open: (id: string) => void;
         placeholder?: string;
     } = $props();
+
     let query = $state(""),
         limit = $state(50),
         snippets = $state.raw<{ file: Entry; snippet: string }[]>([]),
         scanning = $state(false),
         error = $state("");
+
     let term = $derived(normalizePath(query.trim()).toLowerCase());
     let directories = $derived(
         term ? folders.filter((path) => path.toLowerCase().includes(term)).slice(0, limit) : []
     );
+
     let names = $derived.by(() => {
         const result: Entry[] = [];
+
         for (const file of recent) {
             if (result.length + directories.length === limit) {
                 break;
             }
+
             if (file.path.toLowerCase().includes(term)) {
                 result.push(file);
             }
         }
+
         return result;
     });
 
     // Keep recently searched notes across keystrokes with a bounded character budget.
     const cache = new Map<string, string>();
     let cachedChars = 0;
+
     async function noteText(file: Entry) {
         const hit = cache.get(file.revision);
         if (hit !== undefined) {
             return hit;
         }
+
         const data = await vault.read(file.path);
         const text = data && decodeNote(data.content);
+
         if (
             text !== undefined &&
             text.length <= 2_000_000 &&
@@ -66,9 +75,11 @@
                 cachedChars -= cache.get(oldest)!.length;
                 cache.delete(oldest);
             }
+
             cache.set(file.revision, text);
             cachedChars += text.length;
         }
+
         return text;
     }
 
@@ -78,31 +89,42 @@
             available = limit - directories.length - names.length;
         snippets = [];
         error = "";
+
         const shouldScan = !!needle && available > 0;
         scanning = shouldScan;
+
         if (!shouldScan) {
             return;
         }
+
         let cancelled = false;
+
         // Search one note at a time.
         async function scan() {
             const matches: typeof snippets = [];
+
             try {
                 for (const file of candidates) {
                     if (cancelled || matches.length >= available) {
                         break;
                     }
+
                     if (!isNote(file.path) || file.path.toLowerCase().includes(needle)) {
                         continue;
                     }
+
                     const text = await noteText(file);
+
                     if (cancelled) {
                         break;
                     }
+
                     if (text === undefined) {
                         continue;
                     }
+
                     const at = text.toLowerCase().indexOf(needle);
+
                     if (at >= 0) {
                         matches.push({
                             file,
@@ -110,11 +132,13 @@
                                 .slice(Math.max(0, at - 25), at + needle.length + 45)
                                 .replace(/\s+/gu, " ")
                         });
+
                         if (matches.length === 1 || matches.length % 5 === 0) {
                             snippets = [...matches];
                         }
                     }
                 }
+
                 if (!cancelled) {
                     snippets = matches;
                 }
@@ -128,7 +152,9 @@
                 }
             }
         }
+
         const timer = setTimeout(scan, 120);
+
         return () => {
             cancelled = true;
             clearTimeout(timer);

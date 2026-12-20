@@ -56,6 +56,7 @@ export class StatusDescription {
                 text: "VaultLink is starting up…",
                 cls: "warning"
             });
+
             return;
         }
 
@@ -64,6 +65,7 @@ export class StatusDescription {
                 text: `VaultLink failed to connect to the remote server with error '${this.lastConnectionState.serverMessage}'`,
                 cls: "error"
             });
+
             return;
         }
 
@@ -75,6 +77,7 @@ export class StatusDescription {
                 text: `${this.lastConnectionState.serverMessage} but the WebSocket connection could not be established.`,
                 cls: "error"
             });
+
             return;
         }
 
@@ -91,6 +94,7 @@ export class StatusDescription {
             text: `${this.syncClient.documentCount}`,
             cls: "number"
         });
+
         container.createSpan({
             text: ` documents. `
         });
@@ -101,6 +105,7 @@ export class StatusDescription {
         }
 
         const status = this.syncClient.syncAttemptStatus;
+
         if (status === SyncAttemptStatus.FAILED) {
             container.createSpan({
                 text: "The last sync attempt failed. ",
@@ -124,6 +129,7 @@ export class StatusDescription {
             text: `${this.lastHistoryStats.success}`,
             cls: ["number", "good"]
         });
+
         container.createSpan({
             text: " times and failed "
         });
@@ -131,6 +137,7 @@ export class StatusDescription {
             text: `${this.lastHistoryStats.error}`,
             cls: ["number", "bad"]
         });
+
         container.createSpan({
             text: " times."
         });

@@ -10,6 +10,7 @@ import {
 describe("manifest reconciliation", () => {
     it("merges independent local and remote changes and resolves path conflicts deterministically", () => {
         const state = createEmptySyncState("test");
+
         state.remoteDocs = {
             shared: {
                 path: "shared.md",
@@ -19,6 +20,7 @@ describe("manifest reconciliation", () => {
                 contentSize: 5
             }
         };
+
         state.docs = {
             shared: {
                 basePath: "shared.md",
@@ -65,6 +67,7 @@ describe("manifest reconciliation", () => {
 
     it("preserves excluded server entries via frozen basePath and baseVersion", () => {
         const state = createEmptySyncState("test");
+
         state.remoteDocs = {
             secret: {
                 path: "private/secret.md",
@@ -81,6 +84,7 @@ describe("manifest reconciliation", () => {
                 contentSize: 5
             }
         };
+
         state.docs = {
             secret: {
                 basePath: "private/secret.md",
@@ -100,6 +104,7 @@ describe("manifest reconciliation", () => {
 
         const isIgnored = (path: string): boolean =>
             path.startsWith("private/");
+
         const reconciled = reconcileManifest(
             state,
             {
@@ -136,6 +141,7 @@ describe("manifest reconciliation", () => {
     it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {
         const state = createEmptySyncState("test");
         state.docs.local = { path: "large/x", observedHash: "local" };
+
         const remote = {
             small: {
                 path: "N.bin",
@@ -166,12 +172,14 @@ describe("manifest reconciliation", () => {
             { isIgnored: () => false, isOversized: (size) => size > 5 },
             ignored
         );
+
         assert.equal(excluded.get("small"), "remote");
         assert.equal(excluded.get("large"), "oversized");
         assert.equal(excluded.get("local"), "oversized");
         assert.equal(excluded.has("other"), false);
 
         const next = reconcileManifest(state, remote, excluded, ignored);
+
         assert.equal(next.docs.local?.path, "large/x");
         assert.equal(next.docs.small, undefined);
         assert.equal(next.docs.large, undefined);
@@ -185,6 +193,7 @@ describe("manifest reconciliation", () => {
             [],
             ["ignored.md"]
         );
+
         assert.equal(resolved.a, "ignored (conflict a).md");
     });
 });

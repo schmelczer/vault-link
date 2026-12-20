@@ -32,6 +32,7 @@ export class FileDrag {
             ondragstart: (event: DragEvent): void => {
                 if (event.dataTransfer) {
                     const files = selection?.();
+
                     this.source =
                         files?.some((file) => file.id === item.id) === true
                             ? { ...item, selection: files }
@@ -60,9 +61,11 @@ export class FileDrag {
                 ) {
                     return;
                 }
+
                 event.preventDefault();
                 const allowed = this.allowed(this.source, path);
                 event.dataTransfer.dropEffect = allowed ? "move" : "none";
+
                 if (
                     allowed &&
                     event.currentTarget instanceof HTMLElement &&
@@ -92,9 +95,11 @@ export class FileDrag {
                 ) {
                     return;
                 }
+
                 event.preventDefault();
                 const { source } = this;
                 this.end();
+
                 if (this.allowed(source, path)) {
                     void this.move(source, path).catch(this.report);
                 }
@@ -122,19 +127,24 @@ export class FileDrag {
         folder: string
     ): Promise<void> {
         const destination = inFolder(folder, basename(source.path));
+
         if (folder && !this.workspace.folders.includes(folder)) {
             throw new Error("The destination folder has moved or was deleted.");
         }
+
         if (source.id === undefined) {
             await this.workspace.moveFolder(source.path, destination);
             return;
         }
+
         // A move may also rewrite links in the open draft.
         await this.workspace.current?.flush();
+
         if (source.selection && source.selection.length > 0) {
             await this.workspace.db.moveSelection(source.selection, folder);
             return;
         }
+
         await this.workspace.db.rename(
             source.path,
             destination,

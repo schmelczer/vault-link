@@ -11,6 +11,7 @@ module.exports = (env, argv) => ({
     watchOptions: {
         ignored: "**/node_modules"
     },
+
     externals: {
         "node:assert/strict": "commonjs node:assert/strict",
         "node:fs/promises": "commonjs node:fs/promises",
@@ -28,6 +29,7 @@ module.exports = (env, argv) => ({
         "@codemirror/state": "commonjs @codemirror/state",
         "@codemirror/view": "commonjs @codemirror/view"
     },
+
     optimization: {
         minimizer: [
             new TerserPlugin({
@@ -37,6 +39,7 @@ module.exports = (env, argv) => ({
             })
         ]
     },
+
     plugins: [
         new MiniCssExtractPlugin({
             filename: "styles.css"
@@ -53,6 +56,7 @@ module.exports = (env, argv) => ({
                         "/volumes/syncthing/Desktop/test/test/.obsidian/plugins/vault-link",
                         "/volumes/syncthing/Desktop/test/test2/.obsidian/plugins/vault-link"
                     ];
+
                     destinations.forEach((destination) => {
                         fs.copy(source, destination)
                             .then(() =>
@@ -70,6 +74,7 @@ module.exports = (env, argv) => ({
             }
         }
     ],
+
     module: {
         rules: [
             {
@@ -99,6 +104,7 @@ module.exports = (env, argv) => ({
             }
         ]
     },
+
     resolve: {
         extensions: [
             ".ts",
@@ -109,6 +115,7 @@ module.exports = (env, argv) => ({
             src: path.resolve(__dirname, "src")
         }
     },
+
     output: {
         clean: true,
         filename: "main.js",

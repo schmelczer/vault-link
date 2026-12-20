@@ -6,7 +6,7 @@ You'll need the server address, a token and the remote vault name. If you host t
 
 Get `main.js`, `manifest.json` and `styles.css` from whoever runs your server. Copy all three into `.obsidian/plugins/vault-link/` inside your vault on each device. Create the directory if needed. Reload Obsidian, allow community plugins and enable **VaultLink** under **Settings → Community plugins**.
 
-If you're building the plugin yourself, use Node.js 25 and the same source checkout as the server. From the repository root, run these commands. The three files will be in `obsidian-plugin/dist/`.
+To build the plugin yourself, use Node.js 25 and run these commands from the repository root. The three files will be in `obsidian-plugin/dist/`.
 
 ```sh
 cd frontend

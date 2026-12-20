@@ -86,6 +86,7 @@ impl SyncServerError {
                 causes: Vec::new(),
             };
         }
+
         SerializedError {
             error_type: self.kind,
             message: self.cause.to_string(),
@@ -129,6 +130,7 @@ mod tests {
         let root = std::io::Error::other("disk offline");
         let wrapped = anyhow::Error::new(root).context("read failed");
         let serialized = ErrorKind::ServerError.error(wrapped).serialize();
+
         assert_eq!(serialized.error_type, ErrorKind::ServerError);
         assert_eq!(serialized.message, "Internal server error");
         assert_eq!(serialized.causes, Vec::<String>::new());
@@ -136,6 +138,7 @@ mod tests {
         let client_root = std::io::Error::other("bad byte");
         let client_wrapped = anyhow::Error::new(client_root).context("invalid input");
         let client_serialized = ErrorKind::ClientError.error(client_wrapped).serialize();
+
         assert_eq!(client_serialized.error_type, ErrorKind::ClientError);
         assert_eq!(client_serialized.message, "invalid input");
         assert_eq!(client_serialized.causes, ["bad byte"]);

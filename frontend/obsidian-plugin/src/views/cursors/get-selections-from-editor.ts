@@ -9,6 +9,7 @@ export interface Selection {
 
 export function getSelectionsFromEditor(editor: Editor): Selection[] {
     const text = editor.getValue();
+
     return editor.listSelections().map(({ anchor, head }, i) => ({
         id: i,
         start: lineAndColumnToPosition(text, anchor.line, anchor.ch),

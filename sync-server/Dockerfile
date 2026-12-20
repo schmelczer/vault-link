@@ -1,10 +1,12 @@
 FROM --platform=$BUILDPLATFORM node:25-slim AS website
 
 WORKDIR /build/frontend
+
 COPY frontend/package.json frontend/package-lock.json ./
 COPY frontend/sync-client/package.json ./sync-client/
 COPY frontend/web-app/package.json ./web-app/
 RUN npm ci -w sync-client -w vaultlink-web
+
 COPY frontend/sync-client/ ./sync-client/
 COPY frontend/web-app/ ./web-app/
 RUN npm run build -w vaultlink-web

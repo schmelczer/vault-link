@@ -1,5 +1,6 @@
 export function getRandomColor(name: string): string {
     let hash = 0;
+
     for (let i = 0; i < name.length; i++) {
         hash = (hash << 5) - hash + name.charCodeAt(i);
         hash |= 0;
@@ -26,6 +27,7 @@ export function lineAndColumnToPosition(
     }
 
     let position = 0;
+
     for (const precedingLine of lines.slice(0, line)) {
         position += precedingLine.length + 1;
     }
@@ -49,6 +51,7 @@ export function positionToLineAndColumn(
     }
 
     const lines = normalized.substring(0, position).split("\n");
+
     return {
         line: lines.length - 1,
         column: (lines.at(-1) ?? "").length
@@ -82,6 +85,7 @@ export function rateLimit<Args extends unknown[], R>(
                 ? minIntervalMs()
                 : minIntervalMs;
         cooldown = new Promise((resolve) => setTimeout(resolve, interval));
+
         return fn(...args);
     };
 }

@@ -48,6 +48,7 @@ export async function applyFilePlan(
     const journal = new FileJournal(store, result.stateTag);
     let changedDisk = false;
     const written = new Set<DocumentId>();
+
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
     async function contentIO<T>(
         id: DocumentId,
@@ -87,12 +88,14 @@ export async function applyFilePlan(
         }
 
         const { write, baseContent, baseVersion, observedHash } = plan;
+
         if (write) {
             try {
                 if (write.preserveLocal === true && write.expected) {
                     // Give unsent work its own durable identity before allocating a conflict path.
                     const fork = store.cloneSync();
                     forkLocalDocument(fork, id, path, write.expected.hash);
+
                     await store.commitSync(fork);
                     throw new LocalChangesDuringReconciliation(path);
                 }
@@ -100,6 +103,7 @@ export async function applyFilePlan(
                 const destination = existing
                     ? path
                     : await resolveDestination(fs, result, id, path);
+
                 await journal.begin(id, {
                     kind: "write",
                     path: destination,
@@ -111,6 +115,7 @@ export async function applyFilePlan(
                     base: baseContent,
                     baseVersion
                 });
+
                 if (!existing) {
                     await createParentDirectory(fs, destination);
                 }
@@ -118,6 +123,7 @@ export async function applyFilePlan(
                 await contentIO(id, destination, async () =>
                     writePlannedContent(fs, destination, write)
                 );
+
                 if (deferred?.has(id) ?? false) {
                     await journal.finish(id, store.state.docs[id]);
                     return;
@@ -126,8 +132,10 @@ export async function applyFilePlan(
                 changedDisk = true;
                 written.add(id);
                 delete doc.fingerprint;
+
                 if (!existing) {
                     doc.path = destination;
+
                     const localId = (await fs.stat(destination))?.localId;
                     if (localId !== undefined) {
                         doc.localId = localId;
@@ -142,11 +150,14 @@ export async function applyFilePlan(
 
         Object.assign(doc, { baseContent, baseVersion, observedHash });
         delete doc.discardedBranchHash;
+
         // A content replacement does not incorporate a still-pending rename.
         const progress = { ...doc };
+
         if (existing) {
             progress.path = path;
             const prior = current.docs[id]?.basePath;
+
             if (prior === undefined) {
                 delete progress.basePath;
             } else {
@@ -173,6 +184,7 @@ export async function applyFilePlan(
                     : undefined;
             const to = result.docs[id]?.path;
             const prepare = writes.get(id);
+
             if (from === undefined) {
                 continue;
             }
@@ -222,6 +234,7 @@ export async function applyFilePlan(
 
             const from = currentDoc.path;
             const info = await fs.stat(from);
+
             if (info?.kind !== FileKind.File) {
                 throw new LocalChangesDuringReconciliation(from);
             }
@@ -232,10 +245,12 @@ export async function applyFilePlan(
             }
 
             await journal.begin(id, { kind: "delete" });
+
             if (fs.streams) {
                 await fs.streams.delete(from, currentDoc.observedHash);
             } else {
                 const live = await fs.read(from);
+
                 if (
                     !live ||
                     (await hash(live.content)) !== currentDoc.observedHash
@@ -270,15 +285,18 @@ export async function applyFilePlan(
                       true
                   )
                 : await resolveDestination(fs, result, move.id, move.to);
+
             const ticket = crypto.randomUUID();
             const recoverable =
                 !fs.renameIfUnchanged && fs.recoverableRename !== undefined;
             const doc = store.state.docs[move.id];
+
             if (doc?.observedHash === undefined) {
                 throw new LocalChangesDuringReconciliation(move.from);
             }
 
             await createParentDirectory(fs, destination);
+
             await journal.begin(move.id, {
                 kind: "move",
                 requestId: ticket,
@@ -287,6 +305,7 @@ export async function applyFilePlan(
                 recoverable,
                 expectedHash: doc.observedHash
             });
+
             if (fs.renameIfUnchanged) {
                 await fs.renameIfUnchanged(move.from, destination, {
                     ...(doc.localId !== undefined && { localId: doc.localId }),
@@ -312,13 +331,16 @@ export async function applyFilePlan(
             changedDisk = true;
             const progress = { ...doc, path: destination };
             delete progress.fingerprint;
+
             await journal.finish(move.id, progress);
+
             if (recoverable) {
                 await fs.finishRename?.(destination, ticket);
             }
 
             await removeEmptyParents(fs, move.from);
             move.from = destination;
+
             const target = result.docs[move.id];
             if (!park && target) {
                 target.path = destination;
@@ -329,6 +351,7 @@ export async function applyFilePlan(
         // Phase 4: Download and create new files one at a time.
         for (const [id, prepare] of writes) {
             const before = current.docs[id];
+
             if (
                 before?.observedHash !== undefined &&
                 before.path !== undefined
@@ -366,9 +389,11 @@ async function writePlannedContent(
     }
 
     const before = expected?.content;
+
     if (mergeableText === true && before && fs.atomicUpdateText) {
         const original = decodeText(before);
         const updated = decodeText(replacement.content);
+
         await fs.atomicUpdateText(path, (live) => {
             if (live.text !== original) {
                 throw new LocalChangesDuringReconciliation(path);
@@ -378,8 +403,10 @@ async function writePlannedContent(
                 live.cursors.length === 0
                     ? []
                     : reconcile(live.text, live, updated).cursors;
+
             return { text: updated, cursors };
         });
+
         return;
     }
 
@@ -387,10 +414,12 @@ async function writePlannedContent(
         await fs.writeIfUnchanged(path, before, {
             content: replacement.content
         });
+
         return;
     }
 
     const current = await fs.read(path);
+
     if (
         current?.content.length !== before?.length ||
         (current &&

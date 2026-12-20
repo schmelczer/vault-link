@@ -9,6 +9,7 @@ pub(crate) fn run(config_path: &Path) -> Result<()> {
     let server = Config::load_optional(config_path)
         .context("Failed to load config for healthcheck")?
         .map_or_else(ServerConfig::default, |config| config.server);
+
     probe_health(server.bind_host(), server.port)
 }
 
@@ -31,6 +32,7 @@ fn probe_health(host: &str, port: u16) -> Result<()> {
         .path_and_query("/vaults/healthcheck/config")
         .build()
         .context("Invalid healthcheck address")?;
+
     let status = ureq::get(&uri)
         .config()
         .proxy(None)
@@ -41,6 +43,7 @@ fn probe_health(host: &str, port: u16) -> Result<()> {
         .call()
         .with_context(|| format!("Failed to probe {uri}"))?
         .status();
+
     ensure!(status == StatusCode::OK, "Unhealthy response: {status}");
     Ok(())
 }
@@ -56,6 +59,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.yml");
         std::fs::write(&path, "not valid: [").unwrap();
+
         assert!(run(&path).is_err());
     }
 
@@ -79,6 +83,7 @@ mod tests {
                 host: host.to_owned(),
                 ..ServerConfig::default()
             };
+
             assert_eq!(server.bind_host(), host.trim_matches(['[', ']']));
             assert_eq!(
                 probe_address(server.bind_host(), 3000),
@@ -99,19 +104,23 @@ mod tests {
                 "/vaults/healthcheck/config",
                 get(move || async move { status }),
             );
+
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
                 .unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(axum::serve(listener, app).into_future());
+
             let result = tokio::task::spawn_blocking(move || probe_health("0.0.0.0", port))
                 .await
                 .unwrap();
+
             assert_eq!(
                 result.is_ok(),
                 status == StatusCode::OK,
                 "{status}: {result:?}"
             );
+
             server.abort();
         }
     }

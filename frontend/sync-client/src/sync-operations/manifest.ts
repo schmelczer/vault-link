@@ -24,6 +24,7 @@ export function documentPaths(
     docs: Readonly<Record<DocumentId, { path?: RelativePath }>>
 ): FileManifestEntries {
     const entries: FileManifestEntries = {};
+
     for (const [id, doc] of Object.entries(docs)) {
         if (doc.path !== undefined) {
             entries[id] = doc.path;
@@ -45,15 +46,19 @@ export function documentExclusions(
 ): Map<DocumentId, Exclusion> {
     const excluded = new Map<DocumentId, Exclusion>();
     const protectedPaths = new PathIndex(ignoredFiles);
+
     const unavailable = (path: RelativePath): boolean =>
         protectedPaths.conflict(path.split("/")) !== undefined;
+
     const ignored = (path: RelativePath): boolean =>
         policy.isIgnored(path) || unavailable(path);
+
     const oversizedPaths = new PathIndex(
         Object.values(remoteDocs)
             .filter((doc) => policy.isOversized(doc.contentSize))
             .map((doc) => doc.path)
     );
+
     for (const id of new Set([
         ...Object.keys(state.docs),
         ...Object.keys(remoteDocs)
@@ -61,6 +66,7 @@ export function documentExclusions(
         const doc = state.docs[id];
         const remote = remoteDocs[id];
         const localPath = doc?.path ?? doc?.basePath;
+
         if (localPath !== undefined && ignored(localPath)) {
             excluded.set(id, "local");
         } else if (
@@ -75,6 +81,7 @@ export function documentExclusions(
                 doc.path !== undefined &&
                 doc.basePath === remote.path &&
                 !unavailable(remote.path);
+
             if (!movedOut) {
                 excluded.set(id, "remote");
             }
@@ -106,6 +113,7 @@ export function isDocumentUpToDate(
 
     const doc = state.docs[id];
     const remote = state.remoteDocs[id];
+
     return (
         doc?.path === path &&
         remote?.path === path &&
@@ -125,6 +133,7 @@ export function resolvePaths(
     reservedPaths: readonly RelativePath[] = []
 ): FileManifestEntries {
     const result: FileManifestEntries = {};
+
     for (const id of protectedIds) {
         if (proposed[id] !== undefined) {
             result[id] = proposed[id];
@@ -135,11 +144,13 @@ export function resolvePaths(
         ...Object.values(result),
         ...reservedPaths
     ]);
+
     const entries = Object.entries(proposed).sort(
         ([aId, aPath], [bId, bPath]) => {
             // Preserve remote paths first, then break ties by document ID.
             const aMatchesRemote = remote[aId]?.path === aPath;
             const bMatchesRemote = remote[bId]?.path === bPath;
+
             if (aMatchesRemote !== bMatchesRemote) {
                 return aMatchesRemote ? -1 : 1;
             }
@@ -200,6 +211,7 @@ export function reconcileManifest(
                 remoteDoc === undefined ||
                 remoteDoc.contentVersion === doc?.baseContent?.version);
         const chosen = remoteUnchanged ? oldPath : remotePath;
+
         if (excluded.has(id)) {
             if (oldPath !== undefined) {
                 proposed[id] = oldPath;
@@ -220,6 +232,7 @@ export function reconcileManifest(
         if (remoteDoc !== undefined) {
             const entry = (next.docs[id] ??= {});
             entry.basePath = remoteDoc.path;
+
             if (
                 chosen === undefined ||
                 remoteDoc.contentVersion === entry.baseContent?.version
@@ -240,6 +253,7 @@ export function reconcileManifest(
     for (const id of allIds) {
         const path = resolved[id];
         const doc = next.docs[id];
+
         if (path !== undefined) {
             const entry = (next.docs[id] ??= {});
             if (entry.path !== path) {

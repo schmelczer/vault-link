@@ -9,6 +9,7 @@ import { SyncType } from "sync-client";
 export class HistoryView extends ItemView {
     public static readonly TYPE = "history-view";
     public static readonly ICON = "square-stack";
+
     private timer: NodeJS.Timeout | null = null;
 
     private historyContainer: HTMLElement | undefined;
@@ -37,12 +38,16 @@ export class HistoryView extends ItemView {
         switch (type) {
             case SyncType.CREATE:
                 return "file-plus";
+
             case SyncType.DELETE:
                 return "trash-2";
+
             case SyncType.UPDATE:
                 return "file-pen-line";
+
             case SyncType.MOVE:
                 return "move-right";
+
             case SyncType.SKIPPED:
                 return "circle-slash";
             case undefined:
@@ -87,9 +92,11 @@ export class HistoryView extends ItemView {
 
     private static getTimestampAndAuthor(entry: HistoryEntry): string {
         let content = intlFormatDistance(entry.timestamp, new Date());
+
         if ("author" in entry && entry.author !== undefined) {
             content += ` by ${entry.author}`;
         }
+
         return content;
     }
 
@@ -109,6 +116,7 @@ export class HistoryView extends ItemView {
 
         await this.updateView();
         this.clearTimer();
+
         this.timer = setInterval(
             () =>
                 void this.updateView().catch((error: unknown) => {
@@ -158,6 +166,7 @@ export class HistoryView extends ItemView {
         });
 
         const newEntries = new Set(entries);
+
         for (const [entry, element] of this.historyEntryToElement) {
             if (!newEntries.has(entry)) {
                 element.remove();

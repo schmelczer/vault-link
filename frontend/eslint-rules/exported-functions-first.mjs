@@ -11,6 +11,7 @@ export default {
                 "Move this exported function above the non-exported helper functions."
         }
     },
+
     create(context) {
         return {
             Program(program) {
@@ -44,6 +45,7 @@ export default {
                     const declaration = isExport
                         ? statement.declaration
                         : statement;
+
                     if (!declaration) {
                         continue;
                     }
@@ -64,6 +66,7 @@ export default {
                     } else if (declaration.type === "VariableDeclaration") {
                         for (const variable of declaration.declarations) {
                             let initializer = variable.init;
+
                             while (
                                 initializer &&
                                 [
@@ -93,6 +96,7 @@ export default {
                 }
 
                 let seenHelper = false;
+
                 for (const { node, exported } of functions) {
                     if (!exported) {
                         seenHelper = true;

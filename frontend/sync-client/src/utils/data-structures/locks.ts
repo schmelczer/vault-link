@@ -5,6 +5,7 @@ export class Lock {
     public withLock<R>(fn: () => R | Promise<R>): Promise<R> {
         const operation = this.tail.then(fn);
         this.tail = operation.catch(() => undefined);
+
         return operation;
     }
 }

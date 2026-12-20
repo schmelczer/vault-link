@@ -4,6 +4,7 @@ import type { SyntaxNode } from "@lezer/common";
 import { cells } from "./table-cells";
 
 type Alignment = "left" | "center" | "right";
+
 const markers = { left: "---", center: ":---:", right: "---:" };
 
 function encode(value: string): string {
@@ -19,8 +20,10 @@ function spreadsheet(text: string): string[][] {
     let value = "",
         quoted = false;
     const source = text.replaceAll(/\r\n?/gu, "\n").replace(/\n$/u, "");
+
     for (let i = 0; i < source.length; i++) {
         const ch = source[i];
+
         if (ch === '"' && (quoted || !value)) {
             if (quoted && source[i + 1] === '"') {
                 value += '"';
@@ -31,6 +34,7 @@ function spreadsheet(text: string): string[][] {
         } else if (!quoted && (ch === "\t" || ch === "\n")) {
             result[result.length - 1].push(encode(value));
             value = "";
+
             if (ch === "\n") {
                 result.push([]);
             }
@@ -38,6 +42,7 @@ function spreadsheet(text: string): string[][] {
             value += ch;
         }
     }
+
     result[result.length - 1].push(encode(value));
     return result;
 }
@@ -45,6 +50,7 @@ function spreadsheet(text: string): string[][] {
 function markdown(rows: string[][], align: Alignment[]): string {
     const line = (values: string[]): string =>
         "| " + align.map((_, i) => values[i] ?? "").join(" | ") + " |";
+
     return [
         line(rows[0]),
         line(align.map((a) => markers[a])),
@@ -64,7 +70,9 @@ export function sheetAsTable(text: string): string | undefined {
     if (!text.includes("\t") || !text.trim().includes("\n")) {
         return;
     }
+
     const rows = spreadsheet(text);
+
     if (
         rows.length < 2 ||
         rows[0].length < 2 ||
@@ -72,6 +80,7 @@ export function sheetAsTable(text: string): string | undefined {
     ) {
         return;
     }
+
     return markdown(
         rows,
         rows[0].map(() => "left")
@@ -91,6 +100,7 @@ function sizeColumns(table: HTMLTableElement, widths: number[]): void {
     table.style.width = widths.length
         ? widths.reduce((a, b) => a + b, 0) + "px"
         : "";
+
     for (const cell of Array.from(table.rows[0].cells)) {
         cell.style.width = widths.length ? widths[cell.cellIndex] + "px" : "";
     }
@@ -99,6 +109,7 @@ function sizeColumns(table: HTMLTableElement, widths: number[]): void {
 function readWidths(key: string, count: number): number[] {
     try {
         const widths: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+
         if (
             Array.isArray(widths) &&
             widths.length === count &&
@@ -109,6 +120,7 @@ function readWidths(key: string, count: number): number[] {
     } catch {
         /* Optional local layout preference. */
     }
+
     return [];
 }
 
@@ -127,6 +139,7 @@ function resizeColumns(
 ): void {
     const headers = Array.from(table.rows[0].cells);
     sizeColumns(table, widths);
+
     headers.forEach((cell, index) => {
         const handle =
             cell.querySelector<HTMLButtonElement>(".md-col-resize") ??
@@ -134,9 +147,11 @@ function resizeColumns(
         handle.className = "md-col-resize";
         handle.title = "Drag to resize · Double-click to reset widths";
         handle.setAttribute("aria-label", "Resize column " + (index + 1));
+
         handle.onclick = (e): void => {
             e.stopPropagation();
         };
+
         const adjust = (delta: number): void => {
             if (!widths.length) {
                 widths.push(
@@ -145,36 +160,45 @@ function resizeColumns(
                     )
                 );
             }
+
             widths[index] = Math.min(1600, Math.max(72, widths[index] + delta));
             sizeColumns(table, widths);
         };
+
         handle.onpointerdown = (e): void => {
             e.preventDefault();
             e.stopPropagation();
             handle.setPointerCapture(e.pointerId);
+
             let last = e.clientX;
+
             handle.onpointermove = (event): void => {
                 adjust(event.clientX - last);
                 last = event.clientX;
             };
         };
+
         handle.onlostpointercapture = (): void => {
             handle.onpointermove = null;
             saveWidths(key, widths);
         };
+
         handle.onkeydown = (e): void => {
             if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") {
                 return;
             }
+
             e.preventDefault();
             adjust(e.key === "ArrowLeft" ? -16 : 16);
             saveWidths(key, widths);
         };
+
         handle.ondblclick = (): void => {
             widths.length = 0;
             sizeColumns(table, widths);
             saveWidths(key, widths);
         };
+
         if (!handle.parentElement) {
             cell.append(handle);
         }
@@ -193,18 +217,23 @@ export function tableTools(
     const { doc } = view.state;
     const widths = readWidths(key, align.length);
     resizeColumns(table, key, widths);
+
     let row = Math.min(Number(table.dataset.row ?? 1), table.rows.length - 1);
     let col = Math.min(Number(table.dataset.col ?? 0), align.length - 1);
     const bar =
         table.parentElement?.querySelector(".md-table-tools") ??
         document.createElement("div");
+
     bar.className = "md-table-tools";
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", "Table controls");
+
     if (!bar.parentElement) {
         table.before(bar);
     }
+
     const controls: HTMLButtonElement[] = [];
+
     const apply = (change: (rows: string[][]) => void): void => {
         if (
             view.state.doc.sliceString(node.from, node.to) !==
@@ -212,7 +241,9 @@ export function tableTools(
         ) {
             return;
         }
+
         const rows: string[][] = [];
+
         for (let child = node.firstChild; child; child = child.nextSibling) {
             if (child.name === "TableHeader" || child.name === "TableRow") {
                 rows.push(
@@ -222,11 +253,13 @@ export function tableTools(
                 );
             }
         }
+
         change(rows);
         const text = markdown(rows, align);
         saveWidths(key, widths);
         table.dataset.row = String(row);
         table.dataset.col = String(col);
+
         view.dispatch({
             changes: {
                 from: node.from,
@@ -241,6 +274,7 @@ export function tableTools(
         });
         table.rows.item(row)?.cells.item(col)?.focus({ preventScroll: true });
     };
+
     const button = (
         label: string,
         caption: string,
@@ -252,67 +286,84 @@ export function tableTools(
         control.textContent = caption;
         control.onclick = action;
         controls.push(control);
+
         return control;
     };
+
     button("Add row below", "+ Row", () => {
         apply((rows) => {
             rows.splice(++row, 0, []);
         });
     });
+
     const delRow = button("Remove row", "− Row", () => {
         apply((rows) => {
             removeAt(rows, row);
             row = Math.min(row, rows.length - 1);
         });
     });
+
     button("Add column to the right", "+ Column", () => {
         apply((rows) => {
             col++;
             align.splice(col, 0, "left");
+
             if (widths.length) {
                 widths.splice(col, 0, 144);
             }
+
             for (const line of rows) {
                 line.splice(col, 0, "");
             }
         });
     });
+
     const delCol = button("Remove column", "− Column", () => {
         apply((rows) => {
             removeAt(align, col);
             removeAt(widths, col);
+
             for (const line of rows) {
                 removeAt(line, col);
             }
+
             col = Math.min(col, align.length - 1);
         });
     });
+
     const choices: Alignment[] = ["left", "center", "right"];
+
     const buttons = choices.map((a) => {
         const control = button("Align column " + a, "", () => {
             apply(() => {
                 align[col] = a;
             });
         });
+
         control.className = "md-align";
         control.style.alignItems =
             a === "left" ? "flex-start" : a === "right" ? "flex-end" : "center";
+
         control.append(
             document.createElement("i"),
             document.createElement("i"),
             document.createElement("i")
         );
+
         return control;
     });
+
     const alignment = document.createElement("div");
     alignment.className = "md-align-group";
     alignment.append(...buttons);
     bar.replaceChildren(...controls.slice(0, 4), alignment);
+
     const refresh = (): void => {
         table.dataset.row = String(row);
         table.dataset.col = String(col);
         delRow.disabled = row === 0;
         delCol.disabled = align.length <= 1;
+
         buttons.forEach((control, i) => {
             control.setAttribute(
                 "aria-pressed",
@@ -320,15 +371,19 @@ export function tableTools(
             );
         });
     };
+
     refresh();
     handlers.get(table)?.abort();
+
     const listener = new AbortController();
     handlers.set(table, listener);
+
     table.addEventListener(
         "focusin",
         (e) => {
             const cell =
                 e.target instanceof Element && e.target.closest("td,th");
+
             if (
                 cell instanceof HTMLTableCellElement &&
                 cell.parentElement instanceof HTMLTableRowElement
@@ -340,30 +395,38 @@ export function tableTools(
         },
         { signal: listener.signal }
     );
+
     table.onpaste = (e): void => {
         const text = e.clipboardData?.getData("text/plain");
+
         if (
             text === undefined ||
             !/[\t\n]/u.test(text.replace(/\r?\n$/u, ""))
         ) {
             return;
         }
+
         e.preventDefault();
         e.stopPropagation();
+
         if (e.target instanceof HTMLInputElement) {
             e.target.blur();
         }
+
         apply((rows) => {
             spreadsheet(text).forEach((line, index) => {
                 while (rows.length <= row + index) {
                     rows.push([]);
                 }
+
                 while (align.length < col + line.length) {
                     align.push("left");
+
                     if (widths.length) {
                         widths.push(144);
                     }
                 }
+
                 line.forEach((value, i) => {
                     rows[row + index][col + i] = value;
                 });

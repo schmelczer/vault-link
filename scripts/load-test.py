@@ -17,10 +17,12 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "sync-server/target/release/sync_server"
 CLI = ROOT / "frontend/local-client-cli/dist/cli.js"
+
 MIB = 1024 * 1024
 BUDGET = 128_000_000
 LIMIT = 120_000_000  # Leave headroom for kernel accounting overshoot.
 NODE_IMAGE = "node:25-slim"
+
 DEFAULT_CASES = [(1, 0), (1, 4096), (1, 16 * MIB), (1, 256 * MIB + 1)]
 MERGE_BYTES = 16 * 1024
 ATTACHMENT_BYTES = 96 * MIB
@@ -29,23 +31,28 @@ ATTACHMENT_BYTES = 96 * MIB
 def workload(value):
     if not re.fullmatch(r"[1-9]\d*x\d+", value):
         raise argparse.ArgumentTypeError("expected COUNTxBYTES, e.g. 512x4096")
+
     return tuple(map(int, value.split("x")))
 
 
 def seed_vault(directory, count, size):
     directory.mkdir(exist_ok=True)
     expected = {}
+
     for i in range(count):
         path = directory / f"file-{i}.bin"
         digest = hashlib.sha256()
         remaining = size
+
         with path.open("wb") as output:
             while remaining:
                 chunk = os.urandom(min(MIB, remaining))
                 output.write(chunk)
                 digest.update(chunk)
                 remaining -= len(chunk)
+
         expected[path.name] = digest.digest()
+
     return expected
 
 
@@ -56,16 +63,21 @@ def downloaded_hashes(directory, container):
         with tempfile.TemporaryDirectory() as temp:
             docker("cp", f"{container}:/work/{directory.name}/.", temp)
             return downloaded_hashes(Path(temp), None)
+
     actual = {}
+
     for path in directory.rglob("*"):
         relative = path.relative_to(directory)
         if relative.parts[0] == ".vaultlink" or not path.is_file():
             continue
+
         digest = hashlib.sha256()
         with path.open("rb") as source:
             for chunk in iter(lambda: source.read(MIB), b""):
                 digest.update(chunk)
+
         actual[str(relative)] = digest.digest()
+
     return actual
 
 
@@ -84,20 +96,24 @@ def sandbox(directory, server_image):
     if not server_image:
         yield None
         return
+
     # Use a private network namespace and a single memory charge domain.
     # A keeper retains the high-water mark across restarts.
     if docker("info", "-f", "{{.CgroupVersion}}") != "2":
         raise RuntimeError("the combined memory test requires Linux cgroup v2")
+
     source = docker("create", server_image)
     try:
         docker("cp", source + ":/app/sync_server", str(directory / "sync_server"))
     finally:
         docker("rm", "-v", source)
+
     container = docker(
         "run", "-d", "--network=none", "--memory", str(LIMIT),
         "--memory-swap", str(LIMIT), "--cpus=1", "--no-healthcheck",
         "-v", "/work", "-w", "/work", NODE_IMAGE, "sleep", "infinity"
     )
+
     try:
         docker("cp", str(CLI), container + ":/cli.js")
         docker("cp", str(directory / "sync_server"), container + ":/work/sync_server")
@@ -115,8 +131,10 @@ def sandbox(directory, server_image):
                 done
                 cat memory.events"""
             )
+
             counters = dict(line.split() for line in output.splitlines())
             print("  cgroup:", output.replace("\n", ", "), flush=True)
+
             if not (0 < int(counters["memory.max"]) <= LIMIT
                     and counters["memory.swap.max"] == "0"
                     and 0 < int(counters["memory.peak"]) <= BUDGET
@@ -133,11 +151,13 @@ def running(command, directory, name, env, container):
             "docker", "exec", "-e", "RUST_LOG=" + env.get("RUST_LOG", ""),
             container, "sh", "-ec", 'echo $$ > "$0.pid"; exec "$@"', name, *command,
         ]
+
     log = directory / f"{name}.log"
     with log.open("w") as output:
         process = subprocess.Popen(
             command, cwd=directory, env=env, stdout=output, stderr=subprocess.STDOUT
         )
+
         try:
             yield process, log
             if process.poll() is not None:
@@ -152,6 +172,7 @@ def running(command, directory, name, env, container):
                 docker("exec", container, "sh", "-ec", 'kill -TERM "$(cat "$0.pid")"', name)
             else:
                 process.terminate()
+
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -165,34 +186,44 @@ def rss_sample(processes):
     output = subprocess.check_output(
         ["ps", "-o", "pid=,rss=", "-p", ",".join(map(str, pids))], text=True
     )
+
     rows = (line.split() for line in output.splitlines())
     rss = {int(pid): int(kib) * 1024 for pid, kib in rows}
+
     if any(pid not in rss for pid in pids):
         raise RuntimeError("a measured process disappeared during RSS sampling")
+
     return tuple(rss[pid] for pid in pids)
 
 
 def wait_for(pattern, log, processes, timeout, peaks=None, require_commit=False):
     deadline = time.monotonic() + timeout
     committed = not require_commit
+
     with log.open(errors="replace") as lines:
         while time.monotonic() < deadline:
             for process in processes:
                 if process.poll() is not None:
                     raise RuntimeError(f"{process.args[0]} exited with {process.returncode}")
+
             if peaks is not None:
                 sample = rss_sample(processes)
                 peaks[log.stem] = max(peaks.get(log.stem, sample), sample, key=sum)
+
             for line in lines:
                 if "Sync status: failed" in line:
                     raise RuntimeError(f"sync failed in {log.name}")
+
                 # Reconciliation can briefly go idle before retrying a fork.
                 if "Document committed (create)" in line:
                     committed = True
+
                 match = re.search(pattern, line)
                 if committed and match:
                     return match
+
             time.sleep(0.02)
+
     raise RuntimeError(f"timed out after {timeout}s waiting for {pattern!r} in {log.name}")
 
 
@@ -200,28 +231,34 @@ def text_fixture(directory, value, size, container=None):
     directory.mkdir(exist_ok=True)
     content = value * size
     (directory / "note.md").write_bytes(content)
+
     if container:
         docker("cp", str(directory / "note.md"),
                f"{container}:/work/{directory.name}/note.md")
+
     return hashlib.sha256(content).digest()
 
 
 def run_case(directory, count, size, timeout, peaks, container, conflicts=False):
     upload, download = directory / "upload", directory / "download"
+
     if conflicts:
         expected = {"note.md": text_fixture(upload, b"a", size)}
         file_mib = ATTACHMENT_BYTES // MIB
     else:
         expected = seed_vault(upload, count, size)
         file_mib = max(1, (size + MIB - 1) // MIB)
+
     (directory / "config.yml").write_text(
         f"server:\n  host: 127.0.0.1\n  port: 0\n  max_body_size_mb: {file_mib}\n"
         "users:\n  - name: load-test\n    token: load-test\n"
     )
+
     work = Path("/work") if container else directory
     if container:
         docker("cp", str(directory / "config.yml"), container + ":/work/config.yml")
         docker("cp", str(upload), container + ":/work/upload")
+
     server_path = work / "sync_server" if container else SERVER
     cli_path = "/cli.js" if container else CLI
     env = {k: v for k, v in os.environ.items() if not k.startswith("VAULTLINK_")}
@@ -239,27 +276,34 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
                     "-l", work / folder, "-r", ready[1], "-v", "load-test",
                     "-t", "load-test", "--max-file-size-mb", str(file_mib),
                 ]
+
                 with running(command, directory, label, env, container) as (cli, cli_log):
                     wait_for(r"Sync status: idle", cli_log, [server, cli], timeout,
                              None if container else peaks, require_commit)
+
             yield sync
 
     with serve("server") as sync:
         sync("upload", "upload", require_commit=True)
+
         if conflicts:
             sync("download", "download")
             verify_download(downloaded_hashes(download, container), expected)
+
             # First force a conflict on large text, then on two small edits
             # whose common ancestor is too large to load into the merge.
             for label, length in (("large", size), ("ancestor", 12)):
                 expected["note.md"] = text_fixture(upload, b"b", length, container)
                 saved = text_fixture(download, b"c", length, container)
+
                 sync("upload", label + "-edit")
                 sync("download", label + "-conflict", require_commit=True)
+
                 actual = downloaded_hashes(download, container)
                 siblings = actual.keys() - expected.keys()
                 if len(siblings) != 1:
                     raise RuntimeError(f"missing or duplicate conflict copy ({label})")
+
                 expected[siblings.pop()] = saved
                 verify_download(actual, expected)
 
@@ -269,13 +313,16 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
             text_fixture(upload, b"a ", words, container)
             sync("upload", "merge-base")
             sync("download", "merge-checkpoint")
+
             text_fixture(upload, b"b ", words, container)
             text_fixture(download, b"c ", words, container)
             expected.update(seed_vault(upload, 1, ATTACHMENT_BYTES))
             if container:
                 docker("cp", str(upload / "file-0.bin"), container + ":/work/upload/")
+
             sync("upload", "merge-edit", require_commit=True)
             sync("download", "merge-and-download")
+
             merged = (b"b " * words).rstrip() + b"c " * words
             expected["note.md"] = hashlib.sha256(merged).digest()
             verify_download(downloaded_hashes(download, container), expected)
@@ -286,6 +333,7 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
     with serve("restart") as sync:
         sync(folder, folder)
         verify_download(downloaded_hashes(directory / folder, container), expected)
+
         sync(folder, "rescan")
         verify_download(downloaded_hashes(directory / folder, container), expected)
 
@@ -300,21 +348,26 @@ def main():
     parser.add_argument("--conflicts", action="store_true",
                         help="also verify large conflicting text and oversized merge ancestors")
     args = parser.parse_args()
+
     if args.timeout < 1:
         parser.error("--timeout must be positive")
+
     if (not args.cgroup and not SERVER.is_file()) or not CLI.is_file():
         parser.error("build the release sync-server and local-client-cli first (see README.md)")
 
     maximum = 0
     maximum_label = None
     failed = False
+
     cases = [(n, size, False) for n, size in args.cases or DEFAULT_CASES]
     if args.conflicts:
         cases.append((1, 2 * MIB, True))
+
     for count, size, conflicts in cases:
         peaks = {}
         label = "text conflicts" if conflicts else f"{count}x{size}"
         print(f"Syncing {label}", flush=True)
+
         with tempfile.TemporaryDirectory(prefix="vaultlink-load-") as temp:
             try:
                 with sandbox(Path(temp), args.cgroup) as container:
@@ -322,25 +375,30 @@ def main():
             except (OSError, RuntimeError, subprocess.SubprocessError) as error:
                 print(f"FAIL {label}: {error}", file=sys.stderr)
                 failed = True
+
         for phase, (server, cli) in peaks.items():
             total = server + cli
             print(f"  {phase}: {total / 1e6:.2f} MB (server {server / 1e6:.2f}, CLI {cli / 1e6:.2f})")
             if maximum_label is None or total > maximum:
                 maximum, maximum_label = total, f"{label} {phase}"
+
     if maximum_label:
         print(f"Maximum sampled combined RSS: {maximum:,} bytes ({maximum / 1e6:.2f} MB)"
               f" during {maximum_label}.")
+
     if maximum > BUDGET:
         print("FAIL: combined RSS exceeded the 128 MB budget.")
         failed = True
     elif not failed:
         method = "cgroup" if args.cgroup else "sampled RSS"
         print(f"PASS: verified all downloads within the 128 MB budget ({method}).")
+
     return int(failed)
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
     try:
         sys.exit(main())
     except KeyboardInterrupt:

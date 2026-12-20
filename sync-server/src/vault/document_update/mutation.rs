@@ -38,6 +38,7 @@ impl DocumentWriter<'_> {
                 if let Err(rollback) = tx.rollback().await {
                     error!("Failed to roll back transaction for vault `{vault}`: {rollback}");
                 }
+
                 Err(error)
             }
         }
@@ -54,12 +55,15 @@ impl DocumentWriter<'_> {
     ) -> Result<(), SyncServerError> {
         let task_guard = self.shutdown.subscribe();
         let hubs = self.hubs.clone();
+
         tokio::spawn(async move {
             let _task_guard = task_guard;
+
             if let Err(err) = tx.commit().await {
                 error!("Failed to commit transaction for vault `{vault}`: {err}");
                 return Err(err);
             }
+
             hubs.notify_about_vault_update(&vault, head_event_id);
             Ok(())
         })
@@ -76,6 +80,7 @@ impl Upload {
         mut tx: VaultRead<'_>,
     ) -> Result<Precondition, SyncServerError> {
         let request = &self.request;
+
         if tx
             .resolve_state_tag(&request.base_state_tag, self.parent.unwrap_or(0))
             .await?
@@ -83,15 +88,18 @@ impl Upload {
         {
             return conflict(&mut tx).await;
         }
+
         if let Some(reply) = self.replay_response(&mut tx).await? {
             return Ok(Precondition::Reply(reply));
         }
+
         let current = tx.get_current_document(&request.document_id).await?;
         if current.as_ref().map(|doc| doc.version) != self.parent
             || (self.parent.is_none() && tx.has_document_history(&request.document_id).await?)
         {
             return conflict(&mut tx).await;
         }
+
         if let Action::Write(dest, _) | Action::Rename(dest) = &self.action
             && !tx
                 .path_available(&dest.path, &dest.key, &request.document_id)
@@ -99,6 +107,7 @@ impl Upload {
         {
             return conflict(&mut tx).await;
         }
+
         Ok(Precondition::Ready(current))
     }
 
@@ -111,10 +120,12 @@ impl Upload {
         else {
             return Ok(None);
         };
+
         if fingerprint != self.request.fingerprint {
             return Err(ErrorKind::ClientError
                 .error(anyhow!("Request ID was reused with a different payload")));
         }
+
         let reply = match &self.action {
             Action::Delete => DocumentUpdateResponse::Deleted {
                 document_id: self.request.document_id,
@@ -130,6 +141,7 @@ impl Upload {
                             "Stored event does not match document content request"
                         ))
                     })?;
+
                 DocumentUpdateResponse::Accepted {
                     document,
                     state_tag: event.state_tag,
@@ -150,6 +162,7 @@ impl Upload {
                 }
             }
         };
+
         Ok(Some(reply))
     }
 
@@ -161,6 +174,7 @@ impl Upload {
             Precondition::Reply(reply) => return Ok(WriteOutcome::Unchanged(reply)),
             Precondition::Ready(current) => current,
         };
+
         let event = tx
             .allocate_event(self.request.request_id, &self.request.fingerprint)
             .await?;
@@ -179,6 +193,7 @@ impl Upload {
                     device_id: self.request.device_id,
                     content_size: content.size,
                 };
+
                 tx.insert_document_version(&document, content.file).await?;
                 (document, destination.key)
             }
@@ -186,11 +201,13 @@ impl Upload {
                 let mut current = current.expect("rename requires a checked parent");
                 current.path = destination.path;
                 current.version = vault_update_id;
+
                 (current, destination.key)
             }
             Action::Delete => {
                 tx.delete_current_document(&self.request.document_id)
                     .await?;
+
                 return Ok(WriteOutcome::Commit {
                     head: vault_update_id,
                     reply: DocumentUpdateResponse::Deleted {
@@ -203,6 +220,7 @@ impl Upload {
         };
 
         tx.upsert_current_document(&document, &path_key).await?;
+
         Ok(WriteOutcome::Commit {
             head: vault_update_id,
             reply: DocumentUpdateResponse::Accepted {

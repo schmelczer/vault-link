@@ -17,6 +17,7 @@ export function bounded<T>(
     ms = stallTimeoutMs
 ): Promise<T> {
     let timer: NodeJS.Timeout;
+
     return Promise.race([
         promise,
         new Promise<never>((_, reject) => {
@@ -34,6 +35,7 @@ export class Actor {
     private readonly syncTimeout: () => number;
     private readonly child: ChildProcess;
     private readonly exit: Promise<unknown[]>;
+
     constructor(
         onEvent: (e: WorkerEvent) => void,
         worker = new URL("./worker.ts", import.meta.url),
@@ -45,21 +47,26 @@ export class Actor {
             env: { ...process.env, SYNC_FUZZ_ID_SEED: identitySeed },
             stdio: ["ignore", "inherit", "inherit", "ipc", "pipe"]
         });
+
         this.exit = once(this.child, "exit");
+
         this.child.on("message", (msg: WorkerReply) => {
             if (!("id" in msg)) {
                 return onEvent(msg);
             }
+
             const call = this.pending.get(msg.id);
             if (!call) {
                 return;
             }
+
             if (msg.error) {
                 call.reject(Error(msg.error));
             } else {
                 call.resolve(msg.result);
             }
         });
+
         this.exit.then(([code, signal]) => {
             for (const call of this.pending.values()) {
                 call.reject(Error("worker exited: " + (signal ?? code)));
@@ -72,9 +79,12 @@ export class Actor {
         const id = ++this.seq;
         const call = Promise.withResolvers<Diagnostics | void>();
         this.pending.set(id, call);
+
         try {
             assert(this.child.connected, "worker disconnected");
+
             this.child.send({ id, cmd });
+
             return await bounded(
                 call.promise,
                 cmd[0],
@@ -86,11 +96,14 @@ export class Actor {
             this.pending.delete(id);
         }
     }
+
     release() {
         const pipe = this.child.stdio[4];
         assert(pipe instanceof Writable);
+
         pipe.write(Buffer.from([1]));
     }
+
     async kill() {
         this.child.kill("SIGKILL");
         await bounded(this.exit, "worker exit");

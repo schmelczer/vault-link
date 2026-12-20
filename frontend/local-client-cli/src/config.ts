@@ -18,6 +18,7 @@ export interface ClientOptions {
 
 export function parseFileSize(value: string): number {
     const mb = Number(value);
+
     if (
         !/^\d+(?:\.\d+)?$/u.test(value) ||
         !Number.isFinite(mb) ||
@@ -27,11 +28,13 @@ export function parseFileSize(value: string): number {
             "--max-file-size-mb requires a nonnegative decimal size in MB"
         );
     }
+
     return mb;
 }
 
 export function parseRetryInterval(value: string): number {
     const ms = Number(value);
+
     if (
         !/^\d+$/u.test(value) ||
         !Number.isSafeInteger(ms) ||
@@ -42,6 +45,7 @@ export function parseRetryInterval(value: string): number {
             "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
         );
     }
+
     return ms;
 }
 
@@ -50,6 +54,7 @@ export function parseHealthPort(value: string): number {
     if (!/^\d+$/u.test(value) || port < 1 || port > 65535) {
         throw new Error("health_port must be between 1 and 65535");
     }
+
     return port;
 }
 
@@ -62,6 +67,7 @@ function nonemptyString(value: unknown, key: string): string {
     if (typeof value !== "string" || value.trim() === "") {
         throw new Error(`${key} must be a nonempty string`);
     }
+
     return value;
 }
 
@@ -72,17 +78,20 @@ function isMapping(value: unknown): value is Record<string, unknown> {
 export function loadClientConfig(file: string): ClientOptions {
     const source = readFileSync(file, "utf8");
     let document: unknown = undefined;
+
     try {
         document = parse(source, { prettyErrors: false, stringKeys: true });
     } catch {
         // YAML syntax errors may include the line containing the access token.
         throw new Error(`Invalid YAML in ${file}`);
     }
+
     if (!isMapping(document)) {
         throw new Error(`Expected a YAML mapping in ${file}`);
     }
 
     const options: ClientOptions = {};
+
     for (const [key, value] of Object.entries(document)) {
         switch (key) {
             case "local_path":
@@ -91,30 +100,37 @@ export function loadClientConfig(file: string): ClientOptions {
                     nonemptyString(value, key)
                 );
                 break;
+
             case "health_port":
                 if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
                 }
                 options.healthPort = parseHealthPort(String(value));
                 break;
+
             case "remote_uri":
                 options.remoteUri = nonemptyString(value, key);
                 break;
+
             case "vault_name":
                 options.vaultName = nonemptyString(value, key);
                 break;
+
             case "token":
                 options.token = nonemptyString(value, key);
                 break;
+
             case "log_level":
                 options.logLevel = nonemptyString(value, key);
                 break;
+
             case "max_file_size_mb":
                 if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
                 }
                 options.maxFileSizeMb = parseFileSize(String(value));
                 break;
+
             case "websocket_retry_interval_ms":
                 if (typeof value !== "number") {
                     throw new Error(`${key} must be a number`);
@@ -123,6 +139,7 @@ export function loadClientConfig(file: string): ClientOptions {
                     String(value)
                 );
                 break;
+
             case "ignore_patterns":
                 if (
                     !Array.isArray(value) ||
@@ -135,15 +152,18 @@ export function loadClientConfig(file: string): ClientOptions {
                 }
                 options.ignorePattern = value;
                 break;
+
             case "quiet":
                 if (typeof value !== "boolean") {
                     throw new Error(`${key} must be a boolean`);
                 }
                 options.quiet = value;
                 break;
+
             default:
                 throw new Error(`Unknown option '${key}' in ${file}`);
         }
     }
+
     return options;
 }

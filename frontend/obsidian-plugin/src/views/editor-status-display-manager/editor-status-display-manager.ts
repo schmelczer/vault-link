@@ -42,9 +42,11 @@ export class EditorStatusDisplayManager {
                 const previousStatus = this.lastStatuses.get(filePath);
                 const currentStatus =
                     this.client.getDocumentSyncingStatus(filePath);
+
                 if (previousStatus === currentStatus) {
                     return;
                 }
+
                 this.lastStatuses.set(filePath, currentStatus);
 
                 if (currentStatus == DocumentSyncStatus.SYNCING_IS_DISABLED) {
@@ -59,6 +61,7 @@ export class EditorStatusDisplayManager {
                 }
 
                 const iconContainer = element.querySelector(".icon");
+
                 if (iconContainer != null) {
                     setIcon(
                         iconContainer as HTMLElement, // eslint-disable-line @typescript-eslint/no-unsafe-type-assertion

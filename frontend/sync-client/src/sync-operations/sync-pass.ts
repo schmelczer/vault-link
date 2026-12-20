@@ -49,9 +49,11 @@ export async function runSyncPass(
     onHistoryReset: () => void
 ): Promise<boolean> {
     await recoverFileMoves(fs, store);
+
     const current = store.state;
     const needsRefresh =
         current.pendingStateTag !== undefined || current.inFlight !== undefined;
+
     const snapshot = await service.getVaultSnapshot(
         needsRefresh ? undefined : current.stateTag,
         current.pendingStateTag ?? current.stateTag
@@ -63,6 +65,7 @@ export async function runSyncPass(
 
     if (snapshot !== undefined) {
         remoteDocs = {};
+
         for (const doc of snapshot.documents) {
             remoteDocs[doc.documentId] = remoteDocMeta(doc);
         }
@@ -75,6 +78,7 @@ export async function runSyncPass(
                 (snapshot.headEventId < current.headEventId ||
                     (snapshot.headEventId === current.headEventId &&
                         snapshot.stateTag !== current.stateTag)));
+
         if (isHistoryReset) {
             logger.warn(
                 "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
@@ -92,6 +96,7 @@ export async function runSyncPass(
         dirtyPaths,
         initial ? documentPaths(remoteDocs) : undefined
     );
+
     onScanned(scan.ignoredFiles);
 
     if (baseState !== current) {
@@ -99,6 +104,7 @@ export async function runSyncPass(
             const prior = current.docs[id];
             const digest =
                 prior?.discardedBranchHash ?? prior?.baseContent?.hash;
+
             if (digest !== undefined && prior?.path === doc.path) {
                 doc.discardedBranchHash = digest;
             }
@@ -146,6 +152,7 @@ export async function runSyncPass(
         excluded,
         scan.ignoredFiles
     );
+
     if (snapshot !== undefined) {
         next.headEventId = snapshot.headEventId;
         next.stateTag = snapshot.stateTag;
@@ -153,12 +160,14 @@ export async function runSyncPass(
     }
 
     const writes = new Map<DocumentId, PrepareContentWrite>();
+
     for (const [id, doc] of Object.entries(next.docs)) {
         const { path } = doc;
         const remote = next.remoteDocs[id];
         const scanned = scan.state.docs[id];
         const currentPath =
             scanned?.observedHash === undefined ? undefined : scanned.path;
+
         if (
             path === undefined ||
             remote === undefined ||
@@ -189,6 +198,7 @@ export async function runSyncPass(
     }
 
     const deferred = new Map<DocumentId, string>();
+
     const written = await applyFilePlan(
         fs,
         store,
@@ -221,6 +231,7 @@ export async function runSyncPass(
         excluded,
         isStopped
     );
+
     if (deferred.size && !again) {
         throw new Error(
             `Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`

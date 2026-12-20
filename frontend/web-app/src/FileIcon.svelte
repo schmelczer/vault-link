@@ -12,6 +12,7 @@
         path: string;
         size?: number;
     } = $props();
+
     let mime = $derived(mimeFor(path));
     let visible = $state(false);
     let revision = $derived(visible && workspace.file(id)?.revision);
@@ -21,6 +22,7 @@
         const observer = new IntersectionObserver(([entry]) => {
             visible = entry.isIntersecting;
         }, { rootMargin: "100px" });
+
         observer.observe(node);
         return { destroy: () => observer.disconnect() };
     }
@@ -30,9 +32,11 @@
         if (!expected) {
             return;
         }
+
         const type = mime;
         let cancelled = false;
         let objectURL: string | undefined;
+
         void workspace.db.snapshot(id).then((snapshot) => {
             if (!cancelled && snapshot?.entry.revision === expected) {
                 const { blob } = snapshot;
@@ -40,8 +44,10 @@
                 url = objectURL;
             }
         }).catch(() => { /* Keep the icon if a preview isn't available. */ });
+
         return () => {
             cancelled = true;
+
             if (objectURL) {
                 URL.revokeObjectURL(objectURL);
                 url = "";
@@ -76,11 +82,13 @@
         border-radius: 4px;
         overflow: hidden;
     }
+
     :global(.tile) .thumbnail {
         width: 34px;
         height: 34px;
         border-radius: 7px;
     }
+
     img {
         width: 100%;
         height: 100%;

@@ -23,6 +23,7 @@
         workspace: Workspace;
         run: (command: MenuCommand, target: BrowserItem) => void;
     } = $props();
+
     let target = $state.raw<BrowserItem>();
     let menu = $state<HTMLDivElement>();
     let trigger: HTMLElement | undefined;
@@ -31,33 +32,41 @@
     export async function show(event: MouseEvent, item: BrowserItem) {
         event.preventDefault();
         trigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
+
         const rect = trigger?.getBoundingClientRect();
         const atPointer = event.type === "contextmenu" && (event.clientX || event.clientY);
         x = atPointer ? event.clientX : rect?.left ?? 8;
         y = atPointer ? event.clientY : rect?.bottom ?? 8;
         target = item;
+
         await tick();
+
         if (menu) {
             x = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8));
             y = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8));
             menu.querySelector("button")?.focus({ preventScroll: true });
         }
     }
+
     function close() {
         target = undefined;
     }
+
     function outside(event: Event) {
         if (target && event.target instanceof Node && !menu?.contains(event.target)) {
             close();
         }
     }
+
     function keydown(event: KeyboardEvent) {
         if (!menu) {
             return;
         }
+
         const items = Array.from(menu.querySelectorAll("button"));
         const index = items.findIndex(button => document.activeElement === button);
         let next;
+
         switch (event.key) {
             case "ArrowUp": next = (index + items.length - 1) % items.length; break;
             case "ArrowDown": next = (index + 1) % items.length; break;
@@ -71,6 +80,7 @@
                 return;
             default: return;
         }
+
         event.preventDefault();
         items[next]?.focus();
     }
@@ -80,13 +90,15 @@
     onscrollcapture={outside} onblur={close} />
 {#if target}
     {@const item = target}
-    {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Files"}
+    {@const label = item.id ? titleOf(item.path) : basename(item.path) || "Workspace root"}
+
     {#snippet option(command: MenuCommand, name: string, Icon: typeof Star)}
         <button role="menuitem" tabindex="-1" class:danger={command.startsWith("delete")}
             onclick={() => { run(command, item); close(); }}>
             <Icon size={16} />{name}
         </button>
     {/snippet}
+
     <div class="item-menu" role="menu" tabindex="-1" aria-label={label} bind:this={menu}
         style:left={x + "px"} style:top={y + "px"} onkeydown={keydown}>
         <p class="ellip">{label}</p>
@@ -123,11 +135,13 @@
         border: 1px solid var(--line);
         border-radius: 11px;
     }
+
     p {
         color: var(--dim);
         font-size: 12px;
         padding: 6px 10px;
     }
+
     button {
         display: flex;
         gap: 10px;
@@ -137,10 +151,12 @@
         width: 100%;
         border-radius: 6px;
     }
+
     button:hover, button:focus-visible {
         outline: none;
         background: var(--hover);
     }
+
     .danger { color: var(--coral); }
     hr { border: 0; border-top: 1px solid var(--line); margin: 4px; }
 </style>

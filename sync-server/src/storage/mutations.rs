@@ -11,6 +11,7 @@ impl WriteTransaction {
         fingerprint: &[u8],
     ) -> Result<VaultHead> {
         let token = uuid::Uuid::new_v4().simple().to_string();
+
         let event_id = sqlx::query(
             "INSERT INTO events(request_id, request_fingerprint, event_token) VALUES (?, ?, ?)",
         )
@@ -31,6 +32,7 @@ impl WriteTransaction {
     ) -> Result<()> {
         let version = document.content_version;
         let size = i64::try_from(document.content_size)?;
+
         sqlx::query(
             "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size)
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -45,9 +47,11 @@ impl WriteTransaction {
         .await?;
 
         let mut buffer = vec![0; CHUNK_SIZE];
+
         for (index, offset) in (0..document.content_size).step_by(CHUNK_SIZE).enumerate() {
             let len = (document.content_size - offset).min(CHUNK_SIZE);
             source.read_exact(&mut buffer[..len]).await?;
+
             sqlx::query(
                 "INSERT INTO document_chunks(version, chunk_index, bytes) VALUES (?, ?, ?)",
             )
@@ -57,6 +61,7 @@ impl WriteTransaction {
             .execute(&mut *self.tx)
             .await?;
         }
+
         Ok(())
     }
 

@@ -39,6 +39,7 @@ struct Destination {
 impl Destination {
     fn parse(path: String) -> Result<Self, SyncServerError> {
         validate_path(&path).map_err(|error| ErrorKind::ClientError.error(error))?;
+
         Ok(Self {
             key: path_sort_key(&path),
             path,
@@ -91,11 +92,13 @@ impl Upload {
             parent_version_id: parent,
             path,
         } = push;
+
         if parent.is_some_and(|id| id < 0) {
             return Err(
                 ErrorKind::ClientError.error(anyhow!("parentVersionId must be nonnegative"))
             );
         }
+
         // The request ID indexes the receipt. A retry may have a newer checkpoint.
         let hash = content.as_ref().map(|file| file.hash);
         let operation =
@@ -109,6 +112,7 @@ impl Upload {
             (Some(_), None, None) => Ok(Action::Delete),
         }
         .map_err(|message| ErrorKind::ClientError.error(anyhow!(message)))?;
+
         Ok(Self {
             action,
             parent,
@@ -132,15 +136,18 @@ impl DocumentWriter<'_> {
         upload: Upload,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         let mut tx = self.database.create_readonly_transaction(&vault).await?;
+
         // A retry or conflict can complete without waiting for a busy writer.
         if let Precondition::Reply(reply) = upload.check_preconditions(tx.queries()).await? {
             return Ok(reply);
         }
+
         drop(tx);
         debug!(
             "Prepared document update {} for commit",
             upload.request.request_id
         );
+
         self.commit(vault, upload).await
     }
 }

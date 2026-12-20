@@ -37,6 +37,7 @@ export function isFileTypeMergeable(
 ): boolean {
     const name = pathOrFileName.split("/").at(-1) ?? "";
     const separator = name.lastIndexOf(".");
+
     if (separator < 0) {
         return false;
     }
@@ -57,6 +58,7 @@ export async function hash(content: Uint8Array): Promise<string> {
               )
             : new Uint8Array(content)
     );
+
     return Array.from(new Uint8Array(digest), (byte) =>
         byte.toString(16).padStart(2, "0")
     ).join("");

@@ -27,7 +27,9 @@ interface RemoteCursor {
 export class RemoteCursorsPluginValue implements PluginValue {
     private static cursors: RemoteCursor[] = [];
     private static app?: App;
+
     public decorations: DecorationSet = RangeSet.of([]);
+
     // Each split receives its own CodeMirror transactions for the same file.
     private positions = new Map<RemoteCursor, CursorSpan>();
     private path?: string;
@@ -37,6 +39,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
         app: App
     ): void {
         RemoteCursorsPluginValue.app = app;
+
         RemoteCursorsPluginValue.cursors = [
             ...RemoteCursorsPluginValue.cursors.filter(({ deviceId }) =>
                 clients.some(
@@ -54,6 +57,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
                 )
                 .flatMap((client) => {
                     const clientCursors = client.documentsWithCursors;
+
                     return clientCursors.flatMap((cursor) =>
                         cursor.cursors.map((span) => ({
                             name: client.userName,
@@ -87,11 +91,13 @@ export class RemoteCursorsPluginValue implements PluginValue {
             "markdown"
         ) ?? []) {
             const { view } = leaf;
+
             // @ts-expect-error Obsidian exposes the CodeMirror view on the editor.
             if (view instanceof MarkdownView && view.editor.cm === editor) {
                 return view.file?.path;
             }
         }
+
         return undefined;
     }
 
@@ -104,6 +110,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
             if (cursor.path !== path) {
                 continue;
             }
+
             const previous =
                 this.path === path ? this.positions.get(cursor) : undefined;
             const { length } = update.state.doc;
@@ -113,9 +120,11 @@ export class RemoteCursorsPluginValue implements PluginValue {
             const end = previous
                 ? update.changes.mapPos(previous.end, 1)
                 : Math.min(cursor.span.end, length);
+
             positions.set(cursor, { start, end });
 
             const color = getRandomColor(cursor.name);
+
             if (start < end) {
                 decorations.push(
                     Decoration.mark({
@@ -123,6 +132,7 @@ export class RemoteCursorsPluginValue implements PluginValue {
                     }).range(start, end)
                 );
             }
+
             decorations.push(
                 Decoration.widget({
                     side: end > start ? -1 : 1,

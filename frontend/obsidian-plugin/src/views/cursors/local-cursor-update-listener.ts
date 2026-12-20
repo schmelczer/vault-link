@@ -23,6 +23,7 @@ export class LocalCursorUpdateListener {
 
     private updateAllSelections(): void {
         const currentCursors = this.getAllSelections();
+
         this.client
             .updateLocalCursors(currentCursors)
             .catch((error: unknown) => {
@@ -34,17 +35,21 @@ export class LocalCursorUpdateListener {
 
     private getAllSelections(): Record<string, Selection[]> {
         const cursors: Record<string, Selection[]> = {};
+
         this.workspace
             .getLeavesOfType("markdown")
             .map((leaf) => leaf.view)
             .filter((view) => view instanceof MarkdownView)
             .forEach((view) => {
                 const { file } = view;
+
                 if (!file) {
                     return;
                 }
+
                 cursors[file.path] = getSelectionsFromEditor(view.editor);
             });
+
         return cursors;
     }
 }

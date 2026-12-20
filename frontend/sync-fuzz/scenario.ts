@@ -44,6 +44,7 @@ async function readExistingFile(path: string): Promise<Buffer | undefined> {
         if (error.code === "ENOENT" || error.code === "ENOTDIR") {
             return undefined;
         }
+
         throw error;
     });
 }
@@ -59,6 +60,7 @@ interface Client {
     mediaIds?: Map<string, string>;
     checkpointSettings?: Settings;
 }
+
 type Rule = { name: string; fired?: boolean; effect: Fault } & (
     | { target: "server"; pattern: string; finished?: boolean }
     | {
@@ -118,10 +120,11 @@ const commands = {
     idle: "actor",
     observe: "actor",
     report: "actor",
-    retain: "bytes",
+    retain: "path bytes",
     disk: "actor tree",
     expect: "path bytes"
 } satisfies Record<Step[0], string>;
+
 const asyncCommands = new Set([
     "tick",
     "notify",
@@ -135,6 +138,7 @@ const asyncCommands = new Set([
     "cursor",
     "network"
 ]);
+
 const localSettings = new Set([
     "isSyncEnabled",
     "networkRetryIntervalMs",
@@ -146,35 +150,43 @@ const localSettings = new Set([
     "credential",
     "vaultName"
 ]);
+
 const actorName = (v: unknown) =>
     typeof v === "string" && /^[A-Za-z][A-Za-z0-9_-]*$/.test(v);
+
 const object = (v: unknown): v is Record<string, unknown> =>
     v !== null && typeof v === "object" && !Array.isArray(v);
+
 function checkCommand(step: unknown): asserts step is Step {
     assert(
         Array.isArray(step) && Object.hasOwn(commands, step[0]),
         "unknown command " + JSON.stringify(step)
     );
+
     const [op, ...args] = step as [keyof typeof commands, ...unknown[]];
-    const grammar =
-        op === "retain" && args.length === 2 ? "path bytes" : commands[op];
-    const spec = grammar.split(" ").filter(Boolean);
+    const spec = commands[op].split(" ").filter(Boolean);
+
     assert(args.length <= spec.length, op + ": extra arguments");
+
     for (const [i, param] of spec.entries()) {
         const v = args[i];
         if (v === undefined && param.endsWith("?")) {
             continue;
         }
+
         let valid: boolean = true;
+
         switch (param.replace(/\?$/, "")) {
             case "actor":
                 valid =
                     actorName(v) &&
                     (v !== "server" || op === "arm" || op === "powerloss");
                 break;
+
             case "mode":
                 valid = v === "record" || v === "replay";
                 break;
+
             case "points":
                 valid =
                     Array.isArray(v) &&
@@ -191,9 +203,11 @@ function checkCommand(step: unknown): asserts step is Step {
                                 /^(before ws |native:)/.test(p[1]))
                     );
                 break;
+
             case "name":
                 valid = actorName(v);
                 break;
+
             case "actors":
                 valid =
                     Array.isArray(v) &&
@@ -206,21 +220,26 @@ function checkCommand(step: unknown): asserts step is Step {
                 valid =
                     typeof v === "string" && (param !== "tag" || v.length > 0);
                 break;
+
             case "path":
                 safePath(v);
                 break;
+
             case "bytes":
                 bytes(v);
                 break;
+
             case "tree":
                 assert(object(v));
                 for (const [path, data] of Object.entries(v)) {
                     safePath(path);
+
                     if (data !== null) {
                         bytes(data);
                     }
                 }
                 break;
+
             case "cursors":
                 valid =
                     object(v) &&
@@ -235,9 +254,11 @@ function checkCommand(step: unknown): asserts step is Step {
                             )
                     );
                 break;
+
             case "object":
                 valid = object(v);
                 break;
+
             case "settings":
                 valid =
                     object(v) &&
@@ -245,41 +266,52 @@ function checkCommand(step: unknown): asserts step is Step {
                         if (!localSettings.has(key)) {
                             return false;
                         }
+
                         if (key === "credential") {
                             return value === "valid" || value === "invalid";
                         }
+
                         if (key === "vaultName") {
                             return (
                                 typeof value === "string" && actorName(value)
                             );
                         }
+
                         if (key === "isSyncEnabled") {
                             return typeof value === "boolean";
                         }
+
                         if (key === "ignorePatterns") {
                             return (
                                 Array.isArray(value) &&
                                 value.every((p) => typeof p === "string")
                             );
                         }
+
                         return typeof value === "number";
                     });
                 break;
+
             case "discovery":
                 valid = v === "automatic" || v === "manual";
                 break;
+
             case "online":
                 valid = v === "online" || v === "offline";
                 break;
+
             case "lifecycle":
                 valid = v === "kill" || v === "start";
                 break;
+
             case "capacity":
                 valid = v === "full" || v === "free";
                 break;
+
             case "branch":
                 valid = v === "branch";
                 break;
+
             case "replace":
                 valid = v === "replace";
                 break;
@@ -290,9 +322,11 @@ function checkCommand(step: unknown): asserts step is Step {
                     Number.isSafeInteger(v) &&
                     v >= (param === "count" ? 0 : 1);
                 break;
+
             case "effect": {
                 const pattern = args[2];
                 assert(typeof pattern === "string");
+
                 if (args[0] === "server") {
                     valid =
                         /^(?:(?:before|after) (?:db|wal) (?:write|sync)|after (?:db|wal) sector)$/.test(
@@ -303,6 +337,7 @@ function checkCommand(step: unknown): asserts step is Step {
                                 (v.error === "EIO" || v.error === "ENOSPC")));
                     break;
                 }
+
                 valid =
                     v === "hold" ||
                     (object(v) && typeof v.error === "string") ||
@@ -331,22 +366,28 @@ function checkCommand(step: unknown): asserts step is Step {
             case "operation": {
                 const ops = param === "operations" ? v : [v];
                 assert(Array.isArray(ops) && ops.length);
+
                 for (const child of ops) {
                     assert(
                         asyncCommands.has(child?.[0]),
                         "expected client scheduling command"
                     );
+
                     checkCommand(child);
                 }
+
                 valid = new Set(ops.map((c) => c[1])).size === ops.length;
                 break;
             }
+
             default:
                 throw Error("unknown grammar type " + param);
         }
+
         assert(valid, op + ": invalid " + param);
     }
 }
+
 export function validate(trace: unknown): asserts trace is Scenario {
     assert(object(trace));
     assert.equal(trace.version, 1);
@@ -373,8 +414,10 @@ export function validate(trace: unknown): asserts trace is Scenario {
             ["discard", "sector-prefix"].includes(String(trace.powerProfile)),
         "unknown power profile"
     );
+
     for (const step of trace.steps) {
         checkCommand(step);
+
         if (
             step[0] === "arm" &&
             step[1] === "server" &&
@@ -399,6 +442,7 @@ export async function replay(
     workerEntry?: URL
 ) {
     validate(trace);
+
     const model = new Expectations();
     const expected = model.authored,
         clients = new Map<string, Client>(),
@@ -406,14 +450,18 @@ export async function replay(
         backups = new Map<string, Ledger>();
     const identities = new Map<string, string>(),
         tasks = new Map<string, Promise<{ error?: Error }>>();
+
     let schedule: BoundarySchedule | undefined;
     const deliveries = new Map<string, PromiseWithResolvers<void>>();
     let scheduleTags = new Map<string, number>();
+
     let stepIndex = 0;
     let ledger: Ledger = { acks: new Map() };
     let lastHead: number | undefined, backgroundError: unknown;
+
     function client(name: string): Client {
         model.replica(name);
+
         if (!clients.has(name)) {
             clients.set(name, {
                 incarnation: 0,
@@ -421,46 +469,57 @@ export async function replay(
                 metadata: join(directory, name + ".json")
             });
         }
+
         return clients.get(name)!;
     }
+
     // Initial sync and reload can transfer every file serially. Budget for
     // two one-way delays per request before applying the usual stall timeout.
     const syncTimeout = () =>
         trace.latency
             ? stallTimeoutMs + 1000 * expected.files.size
             : Math.max(stallTimeoutMs, 100 * expected.files.size);
+
     function worker(name: string) {
         const c = client(name);
         if (c.actor) {
             return c.actor;
         }
+
         c.actor = new Actor(
             (msg) => {
                 try {
                     if ("violation" in msg) {
                         throw Error(name + ": " + msg.violation);
                     }
+
                     if ("delay" in msg) {
                         record({ actor: name, ...msg });
                         return;
                     }
+
                     if ("delivered" in msg) {
                         const completion = deliveries.get(msg.delivered);
                         assert(completion, "unexpected HTTP completion");
+
                         completion.resolve();
                         return;
                     }
+
                     if ("hit" in msg) {
                         const r = rules.get(msg.hit);
+
                         assert(
                             r?.target === "client" &&
                                 r.name === name &&
                                 !r.fired
                         );
+
                         r.fired = true;
                         r.requestId = msg.requestId;
                         r.ready.resolve();
                         record({ actor: name, ...msg });
+
                         const index = scheduleTags.get(msg.hit);
                         if (index !== undefined) {
                             schedule!.arrive(index, msg.observed ?? msg.label);
@@ -468,6 +527,7 @@ export async function replay(
                     } else {
                         recordPutReply(ledger, msg);
                         const id = msg.request.requestId;
+
                         if ("ack" in msg) {
                             record({
                                 actor: name,
@@ -491,17 +551,23 @@ export async function replay(
             JSON.stringify([trace.idSeed ?? 0, name, c.incarnation++]),
             syncTimeout
         );
+
         return c.actor;
     }
+
     function running(name: string) {
         const c = client(name);
         assert(c.started && c.actor, "inactive client " + name);
+
         return c.actor;
     }
+
     async function start(name: string) {
         const c = client(name);
         assert(!c.started, "already started: " + name);
+
         await mkdir(c.root, { recursive: true });
+
         await worker(name).call(
             "start",
             c.root,
@@ -510,16 +576,20 @@ export async function replay(
             server.token,
             trace.latency
         );
+
         c.started = true;
         model.replica(name).started = true;
         model.offer(name);
     }
+
     async function kill(name: string, graceful: boolean) {
         const c = client(name);
         const a = running(name);
+
         if (graceful) {
             await a.call("close");
         }
+
         await a.kill();
         c.actor = undefined;
         c.frozen = false;
@@ -527,6 +597,7 @@ export async function replay(
         model.replica(name).started = false;
         model.replica(name).online = true;
     }
+
     async function settle(names = [...clients.keys()]) {
         assert(
             Array.isArray(names) &&
@@ -534,40 +605,52 @@ export async function replay(
                 names.every((name) => clients.get(name)?.started),
             "settle requires selected clients running"
         );
+
         const deadline = performance.now() + syncTimeout();
         let previous: number | undefined, last: Error | undefined;
+
         do {
             // A WAN initial sync can keep many sequential transfers in flight.
             // Sample the server after draining, then compare readers to that head.
             const checks = await Promise.allSettled(
                 names.map((name) => running(name).call("idle"))
             );
+
             // Freeze the receipts before reading their corresponding snapshot.
             const acks = new Map(ledger.acks);
+
             const view = await inspect(server, {
                 ...ledger,
                 renameConflicts: ledger.renameConflicts?.slice(),
                 acks
             });
+
             ledger.snapshot = view.snapshot;
+
             try {
                 for (const result of checks) {
                     if (result.status === "rejected") {
                         throw result.reason;
                     }
                 }
+
                 const shared = model.shared(names, view.tree);
                 shared.tree.compareFiles(view.tree, "server");
+
                 const projections = new Map<string, Tree>();
+
                 for (const name of names) {
                     const replica = model.replica(name);
                     const projection = replica.project(shared.tree);
                     projections.set(name, projection);
+
                     const disk = await readDisk(client(name).root);
                     projection.compareFiles(disk, name);
+
                     const { sync }: StoredClient = JSON.parse(
                         await readFile(client(name).metadata, "utf8")
                     );
+
                     assert(sync, name + ": missing durable sync metadata");
                     assert.equal(
                         sync.vaultKey,
@@ -593,6 +676,7 @@ export async function replay(
                         !Object.keys(sync.inFlight ?? {}).length,
                         name + ": unacknowledged work"
                     );
+
                     checkRecoveryMetadata(
                         sync,
                         view.tree,
@@ -601,6 +685,7 @@ export async function replay(
                         name
                     );
                 }
+
                 if (view.head === previous && acks.size === ledger.acks.size) {
                     checkIdentities(
                         identities,
@@ -608,49 +693,64 @@ export async function replay(
                         shared.recoveryPaths
                     );
                     shared.confirm();
+
                     for (const [name, tree] of projections) {
                         model.replica(name).local = tree;
                     }
+
                     lastHead = view.head;
                     record({ settled: view.head });
+
                     return;
                 }
+
                 previous = view.head;
             } catch (e) {
                 last = errorOf(e);
                 previous = undefined;
             }
+
             await sleep(60);
         } while (performance.now() < deadline);
+
         throw Error(
             "failed to settle: " + (last?.message ?? "history still changing"),
             { cause: last }
         );
     }
+
     async function step(command: Step): Promise<void> {
         const [op, a, b, c, d, n] = command;
+
         switch (op) {
             case "freeze": {
                 const c = client(a);
+
                 assert(
                     !c.started && !c.frozen,
                     "freeze before starting the client"
                 );
+
                 await worker(a).call("freeze");
                 c.frozen = true;
                 break;
             }
+
             case "tick":
                 return running(a).call("tick", b);
+
             case "schedule": {
                 assert(!schedule, "drain the previous schedule first");
+
                 const source = stepIndex;
                 const points = b;
                 const groups = new Map<string, [string, string][]>();
                 const tags = points.map(
                     (_, index) => "~schedule-" + source + "-" + index
                 );
+
                 scheduleTags = new Map(tags.map((tag, index) => [tag, index]));
+
                 schedule = new BoundarySchedule(
                     points,
                     a,
@@ -661,19 +761,24 @@ export async function replay(
                             point: points[index],
                             label
                         });
+
                         await step(["release", tags[index]]);
                         await deliveries.get(tags[index])?.promise;
                     }
                 );
+
                 for (const [i, [name, pattern]] of points.entries()) {
                     const tag = tags[i];
                     assert(!rules.has(tag), "duplicate schedule tag");
+
                     if (pattern.startsWith("deliver http ")) {
                         deliveries.set(tag, Promise.withResolvers<void>());
                     }
+
                     const group = groups.get(name) ?? [];
                     group.push([tag, pattern]);
                     groups.set(name, group);
+
                     rules.set(tag, {
                         target: "client",
                         name,
@@ -682,6 +787,7 @@ export async function replay(
                         effect: isAsyncBoundary(pattern) ? "defer" : "hold"
                     });
                 }
+
                 await Promise.all(
                     [...groups].map(([name, gates]) =>
                         worker(name).call("gates", gates)
@@ -689,8 +795,10 @@ export async function replay(
                 );
                 break;
             }
+
             case "drain":
                 assert(schedule, "no active schedule");
+
                 try {
                     await bounded(schedule.done, "schedule");
                 } catch (error) {
@@ -698,6 +806,7 @@ export async function replay(
                         errorOf(error).message + " " + schedule.describe()
                     );
                 }
+
                 schedule = undefined;
                 scheduleTags.clear();
                 deliveries.clear();
@@ -706,6 +815,7 @@ export async function replay(
             case "powerloss": {
                 if (a === "server") {
                     server.powerloss();
+
                     for (const rule of rules.values()) {
                         if (rule.target === "server" && rule.fired) {
                             rule.finished = true;
@@ -713,13 +823,17 @@ export async function replay(
                     }
                     break;
                 }
+
                 const c = client(a);
                 const image = join(directory, ".media", a);
+
                 if (op === "flush") {
                     assert(!c.started, "flush requires a stopped client");
+
                     c.checkpointSettings = structuredClone(
                         model.replica(a).settings
                     );
+
                     await flushDevice(
                         c,
                         image,
@@ -727,12 +841,15 @@ export async function replay(
                     );
                 } else {
                     await kill(a, false);
+
                     const replica = model.replica(a);
                     replica.settings = {};
+
                     replica.configure({
                         ignorePatterns: [],
                         ...c.checkpointSettings
                     });
+
                     await recoverDevice(
                         c,
                         image,
@@ -745,8 +862,10 @@ export async function replay(
             case "atomic": {
                 const path = join(client(a).root, safePath(b));
                 await mkdir(dirname(path), { recursive: true });
+
                 const data = bytes(c);
                 const seen = await readExistingFile(path);
+
                 if (op === "atomic") {
                     const temp = path + "." + randomUUID() + ".tmp";
                     await writeFile(temp, data, { flag: "wx" });
@@ -754,26 +873,32 @@ export async function replay(
                 } else {
                     await writeFile(path, data);
                 }
+
                 model.change(a, b, data, { overwrite: true, seen });
                 break;
             }
+
             case "edit": {
                 const path = join(client(a).root, safePath(b));
                 const seen = await readFile(path);
                 const data = replaceOnce(seen, c, d);
+
                 await writeFile(path, data);
                 model.change(a, b, data, { overwrite: true, seen });
                 break;
             }
+
             case "competing-move": {
                 // This device still has the last agreed identity under its old
                 // name, while another writer is scheduled to publish the winner.
                 const replica = model.replica(a);
                 const value = replica.local.files.get(b);
                 const id = identities.get(d);
+
                 const stored: StoredClient = JSON.parse(
                     await readFile(client(a).metadata, "utf8")
                 );
+
                 assert(
                     value && id && stored.sync?.docs[id]?.path === b,
                     "competing rename must share a settled source identity"
@@ -782,21 +907,28 @@ export async function replay(
                     !expected.files.has(b) && expected.files.has(d),
                     "winner must already be modeled"
                 );
+
                 const dest = join(client(a).root, safePath(c));
+
                 assert(
                     !(await readExistingFile(dest)) && !expected.files.has(c),
                     "occupied competing destination"
                 );
+
                 const source = join(client(a).root, safePath(b));
                 assert.deepEqual(await readFile(source), value);
+
                 await mkdir(dirname(dest), { recursive: true });
                 await rename(source, dest);
+
                 replica.local.files.delete(b);
                 replica.local.write(c, value);
                 break;
             }
+
             case "move": {
                 const path = join(client(a).root, safePath(b));
+
                 assert(
                     expected.files.has(b) || expected.dirs.has(b),
                     "move needs source"
@@ -806,20 +938,27 @@ export async function replay(
                         (!expected.files.has(c) && !expected.dirs.has(c)),
                     "occupied destination"
                 );
+
                 const dest = join(client(a).root, safePath(c));
+
                 const previousTarget =
                     d === "replace" && expected.files.has(b)
                         ? await readExistingFile(dest)
                         : undefined;
+
                 await mkdir(dirname(dest), { recursive: true });
                 await rename(path, dest);
+
                 const moved = (p: string) => p === b || p.startsWith(b + "/");
+
                 for (const source of [...expected.dirs].filter(moved)) {
                     expected.dirs.delete(source);
                     expected.mkdir(c + source.slice(b.length));
                 }
+
                 for (const source of [...expected.files.keys()].filter(moved)) {
                     const to = c + source.slice(b.length);
+
                     model.change(a, to, expected.files.get(source)!, {
                         local: model.replica(a).local.files.get(source),
                         overwrite: true,
@@ -827,59 +966,70 @@ export async function replay(
                     });
                     model.change(a, source, undefined);
                     model.moveObligations(source, to);
+
                     // Replacing a tracked file while offline is observed as an
                     // edit at its existing identity plus a missing source.
                     // Moving to a new path preserves the source identity.
                     if (!(previousTarget && identities.has(to))) {
                         identities.delete(to);
+
                         if (identities.has(source)) {
                             identities.set(to, identities.get(source)!);
                         }
                     }
+
                     identities.delete(source);
                 }
                 break;
             }
+
             case "remove": {
                 const path = join(client(a).root, safePath(b));
                 const seen = await readFile(path);
+
                 await unlink(path);
                 model.change(a, b, undefined, { overwrite: true, seen });
                 identities.delete(b);
                 break;
             }
+
             case "mkdir": {
                 const path = join(client(a).root, safePath(b));
                 await mkdir(path, { recursive: true });
+
                 expected.mkdir(b);
                 break;
             }
+
             case "rmdir": {
                 const path = join(client(a).root, safePath(b));
                 await rmdir(path);
+
                 expected.dirs.delete(b);
                 break;
             }
+
             case "disk": {
                 const tree = new Tree();
+
                 for (const [p, v] of Object.entries(b)) {
                     v === null
                         ? tree.mkdir(safePath(p))
                         : tree.write(safePath(p), bytes(v));
                 }
+
                 tree.compare(await readDisk(client(a).root), a);
                 break;
             }
+
             case "expect":
                 model.change(undefined, safePath(a), bytes(b));
                 break;
+
             case "retain":
-                if (command.length === 3) {
-                    model.retain(bytes(command[2]), safePath(command[1]));
-                } else {
-                    model.retain(bytes(a));
-                }
+                model.retain(safePath(a), bytes(b));
                 break;
+
             case "begin":
                 assert(!tasks.has(a), "duplicate task " + a);
                 tasks.set(
@@ -890,10 +1040,13 @@ export async function replay(
                     )
                 );
                 break;
+
             case "end": {
                 assert(tasks.has(a), "unknown task " + a);
+
                 const { error } = await tasks.get(a)!;
                 tasks.delete(a);
+
                 if (b !== undefined) {
                     assert(
                         error && error.message.includes(b),
@@ -904,21 +1057,29 @@ export async function replay(
                 }
                 break;
             }
+
             case "idle":
                 return running(a).call("idle");
+
             case "elapse":
                 return sleep(a);
+
             case "disconnect":
                 return running(a).call("disconnect");
+
             case "observe":
                 return running(a).call("observe");
+
             case "report":
                 record({ actor: a, ...(await running(a).call("diagnose")) });
                 break;
+
             case "start":
                 return start(a);
+
             case "kill":
                 return kill(a, false);
+
             case "reload":
                 await kill(a, true);
                 return start(a);
@@ -929,31 +1090,40 @@ export async function replay(
                     a,
                     { isSyncEnabled: op === "resume" }
                 ]);
+
             case "network":
                 await worker(a).call("network", b === "online");
                 model.replica(a).online = b === "online";
                 model.offer(a);
                 break;
+
             case "watch":
                 client(a).autoWatch = b === "automatic";
                 break;
+
             case "notify":
                 return c === undefined
                     ? running(a).call(op, b)
                     : running(a).call(op, b, c);
+
             case "settings":
                 await running(a).call(op, b);
                 model.replica(a).configure(b);
                 model.offer(a);
                 break;
+
             case "message":
                 return running(a).call(op, b);
+
             case "cursor":
                 return running(a).call(op, b);
+
             case "reset":
                 return running(a).call(op);
+
             case "arm": {
                 assert(!rules.has(b), "fault tag must be unique");
+
                 if (a === "server") {
                     assert(
                         ![...rules.values()].some(
@@ -961,14 +1131,17 @@ export async function replay(
                         ),
                         "one outstanding server fault"
                     );
+
                     rules.set(b, {
                         target: "server",
                         name: a,
                         effect: d,
                         pattern: c
                     });
+
                     return server.arm(c, d, n ?? 1);
                 }
+
                 rules.set(b, {
                     name: a,
                     target: "client",
@@ -976,17 +1149,22 @@ export async function replay(
                     effect: d,
                     actor: worker(a)
                 });
+
                 return worker(a).call("arm", b, c, d, n ?? 1);
             }
+
             case "prepared": {
                 const gate = rules.get(a);
+
                 assert(
                     gate?.target === "client" && gate.fired && gate.requestId,
                     "expected a gated PUT"
                 );
+
                 const stored: StoredClient = JSON.parse(
                     await readFile(client(gate.name).metadata, "utf8")
                 );
+
                 assert(
                     Object.values(stored.sync?.inFlight ?? {}).some(
                         (row) =>
@@ -995,39 +1173,53 @@ export async function replay(
                     ),
                     "request was not durable before delivery: " + gate.requestId
                 );
+
                 record({ prepared: a, requestId: gate.requestId });
                 break;
             }
+
             case "hit": {
                 assert(rules.has(a), "unknown fault " + a);
+
                 const rule = rules.get(a)!;
+
                 if (rule.target === "server") {
                     await server.hit();
                     rule.fired = true;
                     rule.finished = rule.effect !== "hold";
                     record({ actor: "server", hit: a, label: rule.pattern });
+
                     return;
                 }
+
                 return bounded(rule.ready.promise, "fault not observed: " + a);
             }
+
             case "server-prepared": {
                 const rule = rules.get(a);
+
                 assert(
                     rule?.target === "client" && rule.requestId,
                     "server-prepared needs a hit PUT gate"
                 );
+
                 await server.prepared(rule.requestId);
                 record({ serverPrepared: a, requestId: rule.requestId });
                 break;
             }
+
             case "release": {
                 const rule = rules.get(a);
+
                 if (rule?.target === "server") {
                     assert(rule.fired && !rule.finished);
+
                     server.release();
                     rule.finished = true;
+
                     return;
                 }
+
                 assert(
                     rule?.fired &&
                         (rule.effect === "hold" || rule.effect === "defer") &&
@@ -1035,13 +1227,17 @@ export async function replay(
                         client(rule.name).actor === rule.actor,
                     "gate not held"
                 );
+
                 rule.released = true;
+
                 return rule.effect === "defer"
                     ? rule.actor.call("continue", a)
                     : rule.actor.release();
             }
+
             case "parallel": {
                 const results = await Promise.allSettled(a.map(step));
+
                 for (const r of results) {
                     if (r.status === "rejected") {
                         throw r.reason;
@@ -1049,6 +1245,7 @@ export async function replay(
                 }
                 break;
             }
+
             case "server":
                 if (a === "start") {
                     return server.start();
@@ -1060,12 +1257,15 @@ export async function replay(
                     }
                 }
                 break;
+
             case "storage":
                 return server.storage(a);
+
             case "backup":
                 server.backup(a, false);
                 backups.set(a, structuredClone(ledger));
                 break;
+
             case "restore":
                 assert(backups.has(a));
                 server.backup(a, true);
@@ -1074,6 +1274,7 @@ export async function replay(
                     identities.clear();
                 }
                 break;
+
             case "events":
                 assert.equal(
                     (await (await server.get("/vault-snapshot")).json())
@@ -1082,28 +1283,35 @@ export async function replay(
                     "unexpected number of committed events"
                 );
                 break;
+
             case "settle":
                 return settle(a);
             case "delta":
             case "quiet": {
                 assert(lastHead !== undefined, "quiet requires a prior settle");
+
                 const before = lastHead;
                 await settle();
+
                 assert.equal(
                     lastHead - before,
                     op === "quiet" ? 0 : a,
                     "unexpected number of new mutations"
                 );
+
                 break;
             }
         }
     }
+
     try {
         for (const [i, cmd] of trace.steps.entries()) {
             stepIndex = i;
             record({ step: i, cmd });
+
             try {
                 await step(cmd);
+
                 switch (cmd[0]) {
                     case "move":
                     case "competing-move":
@@ -1117,6 +1325,7 @@ export async function replay(
                         if (!replica.started || !replica.autoWatch) {
                             break;
                         }
+
                         if (cmd[0] === "move" || cmd[0] === "competing-move") {
                             await running(cmd[1]).call(
                                 "notify",
@@ -1129,6 +1338,7 @@ export async function replay(
                         break;
                     }
                 }
+
                 if (backgroundError) {
                     throw backgroundError;
                 }
@@ -1144,11 +1354,14 @@ export async function replay(
                 );
             }
         }
+
         assert(!schedule, "undrained schedule");
         assert.equal(tasks.size, 0, "unjoined background action");
+
         for (const [tag, r] of rules) {
             assert(r.fired, "fault never fired: " + tag);
         }
+
         return lastHead;
     } finally {
         await Promise.all(

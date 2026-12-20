@@ -1,6 +1,7 @@
 <script lang="ts" module>
     const indexes = new WeakMap<Vault, PropertyIndex>();
 </script>
+
 <script lang="ts">
     import { untrack } from "svelte";
     import ArrowUp from "@lucide/svelte/icons/arrow-up";
@@ -43,31 +44,39 @@
     let views = $state.raw<TableView[]>([]);
     let active = $state(0);
     let view = $state(untrack(() => folderView(folder)));
+
     let panel = $state<"filters" | "columns" | "save" | "new" | "add" | undefined>();
     let search = $state("");
     let name = $state("");
     let editing = $state<Column>();
+
     let loadError = $state("");
     let readError = $state("");
     let loading = $state(true);
+
     let canUpdate = $state(false);
     let source = $state("");
     let limit = $state(100);
     const form = new Submission();
+
     let path = $derived(base?.path);
     let revision = $derived(base?.revision);
     let loadedRevision: string | undefined;
     let loadedFolder: string | undefined;
     let heading = $derived(path ? titleOf(path) : basename(folder) || "Files");
+
     let catalogue = $derived.by(() => {
         const all = columnsFor(rows,view.columns);
+
         for (const key of [...view.order ?? [],view.sort,...view.filters.map(f=>f.key)]) {
             if (key && !all.some(c=>c.name===key)) {
                 all.push({name:key,type:"text",options:[]});
             }
         }
+
         return all;
     });
+
     let visible = $derived(view.order?.map(key => catalogue.find(col => col.name === key)!) ?? catalogue);
     let results = $derived(query(rows,view,search));
     let filterKeys = $derived(["",...catalogue.map(column => column.name)]);
@@ -80,33 +89,42 @@
         search = "";
         limit = 100;
     }
+
     $effect(() => {
         const version = revision;
         const parent = folder;
         const file = untrack(() => base);
+
         // Opening a row replaces the workspace route while this table stays
         // mounted. Keep the current filters and column selection in that case.
         if (!file || (version === loadedRevision && parent === loadedFolder)) {
             return;
         }
+
         const request = new AbortController();
         loadError = "";
         views = [];
+
         void db.snapshot(file.id).then(async snapshot => {
             if (request.signal.aborted || !snapshot || snapshot.entry.revision !== version) {
                 return;
             }
+
             const text = decodeNote(new Uint8Array(await snapshot.blob.arrayBuffer()));
+
             if (request.signal.aborted) {
                 return;
             }
+
             if (text === undefined) {
                 throw new Error("This .base file is not valid UTF-8.");
             }
+
             source = text;
             views = readBase(text,parent);
             loadedRevision = version;
             loadedFolder = parent;
+
             // Imported Bases may have comments, other views or plugin settings.
             // Only replace files that round-trip byte for byte.
             canUpdate = views.length === 1 && serializeBase(views[0],parent) === text;
@@ -116,17 +134,22 @@
                 loadError = message(error);
             }
         });
+
         return () => request.abort();
     });
+
     $effect(() => {
         if (base && !views.length) {
             return;
         }
+
         const index = indexes.get(db) ?? new PropertyIndex();
         indexes.set(db,index);
+
         const request = new AbortController();
         const scope = {...folderView(folder),folder:view.folder,recursive:view.recursive,extensions:[...view.extensions]};
         loading = true;
+
         void index.rows(db,files,scope,request.signal).then(list => {
             if (!request.signal.aborted) {
                 rows = list;
@@ -139,6 +162,7 @@
                 loading = false;
             }
         });
+
         return () => request.abort();
     });
 
@@ -146,65 +170,83 @@
         form.error = "";
         editing = undefined;
         panel = next;
+
         if (next === "save") {
             name = base ? heading + " copy" : heading;
         } else if (next === "new") {
             name = "";
         }
     }
+
     function sort(key:string) {
         view.descending = view.sort === key && !view.descending;
         view.sort = key;
     }
+
     function toggle(key:string) {
         const order = visible.map(c=>c.name);
         view.order = order.includes(key) ? order.filter(name => name !== key) : [...order,key];
     }
+
     function move(key:string,delta:number) {
         const order = visible.map(c=>c.name);
         const i = order.indexOf(key);
         [order[i],order[i+delta]] = [order[i+delta],order[i]];
         view.order = order;
     }
+
     function configure(column:Column) {
         if (!editing && catalogue.some(c => c.name === column.name)) {
             throw new Error("This column already exists.");
         }
+
         if (!editing && view.order) {
             view.order = [...view.order,column.name];
         }
+
         view.columns = [...view.columns.filter(c=>c.name!==column.name),column];
     }
+
     function setCell(row:Row,col:Column,value:Value) {
         const field = row.fields.find(f=>f.name===col.name);
         const specific = view.columns.some(c => c.name === col.name);
         const column = !specific && field && field.type === col.type &&
             (col.type !== "select" || field.options.includes(String(value))) ? field : col;
+
         return editCell(db,row.entry,{...column,value});
     }
+
     function serialize() {
         return serializeBase({...view,order:visible.map(c=>c.name),columns:catalogue},folder);
     }
+
     async function save() {
         if (!base || !canUpdate) {
             return;
         }
+
         const file = base;
         const latest = await db.snapshot(file.id);
+
         if (!latest || latest.entry.revision !== file.revision || (await latest.blob.text()) !== source) {
             throw new Error("The view changed. Reload it before saving.");
         }
+
         await db.edit(file.id,file.revision,serialize());
         refresh();
     }
+
     async function create() {
         const saveView = panel === "save";
         const extension = saveView ? ".base" : ".md";
         const stem = name.trim().replace(saveView ? /\.base$/iu : /\.md$/iu,"");
+
         if (!stem || /[\\/]/u.test(stem)) {
             throw new Error("Enter a name without slashes.");
         }
+
         let text = "";
+
         if (saveView) {
             text = serialize();
         } else {
@@ -212,23 +254,29 @@
                 const {type} = col;
                 const match = view.filters.find(filter=>filter.key===col.name && filter.op==="==");
                 let value = emptyValue(type);
+
                 if (match) {
                     value = type === "number" ? Number(match.value) : type === "checkbox" ? match.value === "true" :
                         type === "multi" ? [match.value] : match.value;
                 }
+
                 text = patchProperty(text,col.name,{...col,value});
             }
         }
+
         requestPersistence();
         const destination = saveView ? folder : view.folder ?? folder;
+
         const file = await db.create(inFolder(destination,stem+extension),new Blob([text]));
         show(undefined);
+
         if (saveView) {
             open(file.id);
         } else {
             peek(file.id);
         }
     }
+
     async function download() {
         const file = base && await db.snapshot(base.id);
         if (file) {
@@ -245,6 +293,7 @@
         {/if}
     </button>
 {/snippet}
+
 <section class="database" aria-label="Database">
     <div class="heading">
         <div>
@@ -258,6 +307,7 @@
         {/if}
         <button class="secondary" onclick={showFiles}><List size={16} />View as files</button>
     </div>
+
     {#if loadError}
         <p class="notice" role="alert">{loadError} The original file is unchanged.</p>
     {:else if base && !views.length}
@@ -270,6 +320,7 @@
                 {/each}
             </div>
         {/if}
+
         <div class="tools">
             <div class="inline-search">
                 <Search size={16} /><input aria-label="Search table" placeholder="Search this table…" bind:value={search}/>
@@ -286,6 +337,7 @@
             <button class="secondary" onclick={() => show("save")}>{base ? "Save as" : "Save view"}</button>
             <button class="primary" onclick={() => show("new")}><Plus size={16}/>New row</button>
         </div>
+
         {#if panel === "filters"}
             <section class="panel" aria-label="Table filters">
                 {#each view.filters as filter,i}
@@ -331,6 +383,7 @@
                 <button class="primary" disabled={form.busy}>{panel==="save" ? "Save .base file" : "Create row"}</button>
             </form>
         {/if}
+
         {#if readError || form.error}<p role="alert" class="notice">{readError || form.error}</p>{/if}
         <div class="grid">
             <table aria-label={heading}>
@@ -354,7 +407,7 @@
                             {#each visible as col (col.name)}
                                 <td class:compact={col.type==="number" || col.type==="checkbox"}>
                                     {#if row.error || row.unsupported.includes(col.name)}
-                                        <span class="muted">Edit in source</span>
+                                        <span class="muted">{row.error ? "Edit in note" : "Read-only"}</span>
                                     {:else}
                                         <PropertyInput column={col} label={col.name+" · "+titleOf(row.entry.path)}
                                             value={fieldValue(row,col.name)} save={value => setCell(row,col,value)} />
@@ -370,6 +423,7 @@
         {#if !results.length && !loading}
             <p class="empty">{rows.length ? "No rows match these filters." : "Create a row or add Markdown notes to this folder."}</p>
         {/if}
+
         <div class="summary">
             <span>{loading ? "Reading notes…" : results.length+" "+(results.length===1 ? "row" : "rows")}</span>
             {#if results.length>limit}<button class="secondary" onclick={() => (limit+=100)}>Show more rows</button>{/if}
@@ -380,21 +434,25 @@
 
 <style>
     .database { margin: auto; padding: 42px clamp(20px,4vw,72px) 72px; max-width: 1800px; }
+
     .heading,.tools,.summary,.constraint,.column,.create,.tabs { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .heading { margin-bottom: 26px; }
     h1 { margin-top: 7px; overflow-wrap: anywhere; }
     .heading div:first-child { min-width: 0; }
+
     .tools { margin-bottom: 15px; }
     .tabs { margin-bottom: 12px; }
     .tabs button { border-radius: 5px; padding: 6px 12px; }
     button[aria-pressed="true"] { color: var(--coral); background: var(--light-coral); }
     .inline-search { flex: 1 1 180px; min-width: 0; }
+
     .panel { padding: 12px; background: var(--panel); border-radius: 8px; margin-bottom: 14px; }
     .field { background: var(--field); padding: 8px 10px; color: var(--ink); border: 1px solid var(--line); border-radius: 6px; flex: 1 1 120px; }
     .constraint { margin-bottom: 8px; font-size: 13px; }
     .column { max-width: 470px; margin-bottom: 7px; }
     label { display: flex; align-items: center; gap: 8px; flex: 1; overflow-wrap: anywhere; }
     label input { accent-color: var(--coral); }
+
     .grid { border: 1px solid var(--line); border-radius: 9px; overflow: auto; }
     table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 14px; text-align: left; }
     th,td { border-right: 1px solid var(--line); padding: 4px 6px; min-width: 168px; max-width: 300px; }
@@ -404,11 +462,14 @@
     thead th, thead th:first-child { background: var(--panel); padding: 0; color: var(--dim); font-size: 13px; }
     tbody :is(td,th) { border-top: 1px solid var(--line); }
     tbody tr:hover, tbody tr:hover th, .sort:hover { background: var(--hover); }
+
     .sort,.page { display: flex; align-items: center; text-align: left; gap: 8px; width: 100%; padding: 12px; font-weight: 600; }
     .page { padding: 10px 7px; }
     .page :global(svg) { color: var(--muted); }
     .page:hover, .warning { color: var(--coral); }
+
     .summary { justify-content: space-between; margin-top: 12px; color: var(--dim); font-size: 12px; }
+
     @media (max-width:760px) {
         .database { padding: 24px 16px; }
         .inline-search { flex-basis: 100%; }

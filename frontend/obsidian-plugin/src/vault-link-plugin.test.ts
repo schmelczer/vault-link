@@ -11,6 +11,7 @@ import { MarkdownView } from "../test-support/obsidian-host";
 const hostUrl = pathToFileURL(
     require.resolve("../test-support/obsidian-host")
 ).href;
+
 const host = registerHooks({
     resolve(specifier, context, next) {
         return specifier === "obsidian" || specifier.endsWith(".scss")
@@ -18,20 +19,24 @@ const host = registerHooks({
             : next(specifier, context);
     }
 });
+
 after(() => {
     host.deregister();
 });
 
 test("unloading cancels queued startup and disposes a client created after unload", async () => {
     const { default: VaultLink } = await import("./vault-link-plugin");
+
     for (const layoutWasReady of [false, true]) {
         let ready: () => Promise<void> = () =>
             assert.fail("missing layout callback");
+
         const workspace = {
             onLayoutReady: (callback: typeof ready): void => {
                 ready = callback;
             }
         };
+
         const plugin = new VaultLink(
             { workspace } as unknown as App,
             {} as PluginManifest
@@ -39,10 +44,12 @@ test("unloading cancels queued startup and disposes a client created after unloa
         const created = Promise.withResolvers<undefined>();
         let creates = 0;
         let destroys = 0;
+
         Object.assign(plugin, {
             createSyncClient: async () => {
                 creates++;
                 await created.promise;
+
                 return {
                     start: (): never => assert.fail("started after unload"),
                     destroy: (): void => {
@@ -53,11 +60,15 @@ test("unloading cancels queued startup and disposes a client created after unloa
             registerObsidianExtensions: () =>
                 assert.fail("registered after unload")
         });
+
         await plugin.onload();
+
         const pending = layoutWasReady ? ready() : undefined;
         plugin.unload();
         created.resolve(undefined);
+
         await (pending ?? ready());
+
         assert.equal(creates, layoutWasReady ? 1 : 0);
         assert.equal(destroys, creates);
     }
@@ -79,6 +90,7 @@ test("remote selections map once in each split and stay fixed in other notes", a
         getLeavesOfType: (): typeof leaves => leaves
     };
     const app = { workspace } as unknown as App;
+
     RemoteCursorsPluginValue.setCursors(
         [
             {
@@ -97,23 +109,29 @@ test("remote selections map once in each split and stay fixed in other notes", a
         ],
         app
     );
+
     const plugins = views.map(() => new RemoteCursorsPluginValue());
+
     function update(index: number, insert = ""): [number, number] | undefined {
         const tx = initial.update({ changes: { from: 0, insert } });
+
         plugins[index].update({
             view: views[index].editor.cm,
             startState: initial,
             state: tx.state,
             changes: tx.changes
         } as unknown as ViewUpdate);
+
         const mark = plugins[index].decorations.iter();
         return mark.value ? [mark.from, mark.to] : undefined;
     }
+
     assert.deepEqual(update(1), [4, 5]);
     assert.deepEqual(update(2), [4, 5]);
     assert.equal(update(0, "xxx"), undefined);
     assert.deepEqual(update(1), [4, 5]);
     assert.deepEqual(update(1, "xxx"), [7, 8]);
     assert.deepEqual(update(2, "xxx"), [7, 8]);
+
     RemoteCursorsPluginValue.setCursors([], app);
 });

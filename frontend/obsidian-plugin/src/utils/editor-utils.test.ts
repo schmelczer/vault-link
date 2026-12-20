@@ -40,6 +40,7 @@ describe("lineAndColumnToPosition", () => {
 describe("positionToLineAndColumn", () => {
     test("converts position to line and column in multi-line text", () => {
         const text = "ab\ncd\n";
+
         assert.deepStrictEqual(positionToLineAndColumn(text, 0), {
             line: 0,
             column: 0
@@ -98,20 +99,24 @@ describe("rateLimit", () => {
     it("should call the function immediately on first invocation", async () => {
         const mockFn = mock.fn<() => Promise<string>>();
         mockFn.mock.mockImplementation(async () => "result");
+
         const rateLimited = rateLimit(mockFn, 100);
 
         const promise = rateLimited();
         assert.strictEqual(mockFn.mock.callCount(), 1);
+
         await promise;
     });
 
     it("should call the function again after the interval has passed", async () => {
         const mockFn = mock.fn<(value: number) => Promise<string>>();
         mockFn.mock.mockImplementation(async () => "result");
+
         const rateLimited = rateLimit(mockFn, 100);
 
         await rateLimited(1);
         mock.timers.tick(200);
+
         await rateLimited(2);
 
         assert.strictEqual(mockFn.mock.callCount(), 2);
@@ -121,12 +126,15 @@ describe("rateLimit", () => {
     it("should use the most recent arguments if multiple calls are made within interval", async () => {
         const mockFn = mock.fn<(value: string) => Promise<string>>();
         mockFn.mock.mockImplementation(async (val: string) => `${val}-result`);
+
         const rateLimited = rateLimit(mockFn, 100);
 
         const promise1 = rateLimited("first");
         mock.timers.tick(10);
+
         const promise2 = rateLimited("second");
         mock.timers.tick(10);
+
         const promise3 = rateLimited("third");
         mock.timers.tick(1000);
 

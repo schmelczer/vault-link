@@ -33,9 +33,11 @@ pub fn single_header<'a>(
 ) -> Result<Option<&'a HeaderValue>, DuplicateHeader> {
     let mut values = headers.get_all(name).iter();
     let first = values.next();
+
     if values.next().is_some() {
         return Err(DuplicateHeader);
     }
+
     Ok(first)
 }
 
@@ -116,6 +118,7 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
     async fn from_request(req: Request, state: &Arc<AppState>) -> Result<Self, Self::Rejection> {
         let headers = req.headers();
         let device = device_id(headers)?;
+
         if !headers.get(header::CONTENT_TYPE).is_some_and(|v| {
             v.as_bytes()
                 .eq_ignore_ascii_case(b"application/octet-stream")
@@ -124,12 +127,14 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
                 ErrorKind::UnsupportedMediaType.error(anyhow!("Expected application/octet-stream"))
             );
         }
+
         let permit = state
             .transfer_slots
             .clone()
             .acquire_owned()
             .await
             .map_err(anyhow::Error::from)?;
+
         let header = single_header(headers, &METADATA_HEADER)
             .ok()
             .flatten()
@@ -137,16 +142,19 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             .ok_or_else(|| {
                 ErrorKind::ClientError.error(anyhow!("Missing or invalid {METADATA_HEADER}"))
             })?;
+
         let bytes = STANDARD
             .decode(header.as_bytes())
             .map_err(|e| ErrorKind::ClientError.error(e))?;
         let Json(metadata) = Json::<PutDocument>::from_bytes(&bytes).map_err(map_json_rejection)?;
         let hash = single_header(headers, &HASH_HEADER)
             .map_err(|_| ErrorKind::ClientError.error(anyhow!("Multiple {HASH_HEADER} headers")))?;
+
         let content = if let Some(hash) = hash {
             let mut expected = [0; 32];
             hex::decode_to_slice(hash.as_bytes(), &mut expected)
                 .map_err(|e| ErrorKind::ClientError.error(e))?;
+
             Some(
                 StagedContent::receive(
                     state.database.staging_directory(),
@@ -160,8 +168,10 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             to_bytes(req.into_body(), 0).await.map_err(|_| {
                 ErrorKind::ClientError.error(anyhow!("File bodies require {HASH_HEADER}"))
             })?;
+
             None
         };
+
         Ok(Self {
             permit,
             metadata,

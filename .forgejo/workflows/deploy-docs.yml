@@ -3,15 +3,8 @@ name: Build documentation
 on:
   push:
     branches: ["main"]
-    paths: &docs_paths
-      - "docs/**"
-      - ".nvmrc"
-      - "scripts/build-docs.sh"
-      - "scripts/utils/check-node.sh"
-      - ".forgejo/workflows/deploy-docs.yml"
   pull_request:
     branches: ["main"]
-    paths: *docs_paths
   workflow_dispatch:
 
 jobs:

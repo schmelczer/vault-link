@@ -28,6 +28,7 @@ impl AppState {
         let database = Database::try_new(&config.database).await?;
 
         let transfer_slots = Arc::new(Semaphore::new(config.server.max_concurrent_transfers));
+
         Ok(Arc::new(Self {
             access: AccessControl::new(config.users),
             config: config.server,

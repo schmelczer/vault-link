@@ -3,19 +3,23 @@
     import { message } from "./forms.svelte";
     import Plus from "@lucide/svelte/icons/plus";
     import X from "@lucide/svelte/icons/x";
+
     let { column, value, save, label = column.name }: {
         column: Column;
         value: Value;
         save: (next: Value) => void | Promise<void>;
         label?: string;
     } = $props();
+
     let adding = $state(false);
     let draft = $state("");
     let editing = $state<string>();
     let problem = $state("");
     let reset = $state(0);
+
     async function commit(next: Value) {
         problem = "";
+
         try {
             await save(next);
         } catch (error) {
@@ -23,36 +27,46 @@
             reset++;
         }
     }
+
     function finish(input: HTMLInputElement) {
         if (input.value === (editing ?? display(value)) || !input.validity.valid) {
             return;
         }
+
         if (editing !== undefined && editing !== display(value)) {
             problem = "Changed elsewhere. Your entry was “" + input.value + "”.";
             reset++;
+
             return;
         }
+
         void commit(!input.value ? null : column.type === "number" ? input.valueAsNumber : input.value);
     }
+
     let selected = $derived(Array.isArray(value) ? value : []);
     let choices = $derived([...new Set([...column.options, ...selected])]);
     let valid = $derived(compatible(column.type,value) &&
         (column.type !== "select" || !value || column.options.includes(String(value))));
+
     function accept() {
         const values = draft.split(",").map(s => s.trim()).filter(Boolean);
         if (values.length) {
             void commit([...new Set([...selected,...values])]);
         }
+
         adding = false;
         draft = "";
     }
+
     function keys(e: KeyboardEvent & {currentTarget: HTMLInputElement}) {
         if (e.isComposing) {
             return;
         }
+
         if (e.key === "Escape") {
             e.currentTarget.value = display(value);
         }
+
         if (e.key === "Enter" || e.key === "Escape") {
             e.preventDefault();
             e.currentTarget.blur();
@@ -132,9 +146,11 @@
         padding: 2px 5px;
         border-radius: 5px;
     }
+
     .property-value:hover { background: var(--hover); }
     .property-value:focus-within { box-shadow: inset 0 0 0 1.5px var(--coral); background: var(--field); }
     .invalid, [role="alert"] { color: var(--coral); overflow-wrap: anywhere; }
+
     input, select {
         background-color: transparent;
         color: inherit;
@@ -144,12 +160,17 @@
         border: none;
         outline: none;
     }
+
     select { padding-right: 28px; }
     option { background: var(--paper); }
+
     input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--coral); cursor: pointer; }
+
     button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; border-radius: 5px; font-size: 12px; overflow-wrap: anywhere; }
+
     .chip, .choice:hover { color: var(--coral); background: var(--light-coral); }
     .add, .choice { color: var(--dim); }
     .add:hover { color: var(--coral); }
+
     @media (max-width: 760px) { input, select { font-size: 16px; } }
 </style>

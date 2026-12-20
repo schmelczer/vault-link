@@ -24,7 +24,9 @@ impl Push {
         checkpoint: &str,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
         self.body.base_state_tag = checkpoint.to_owned();
+
         let upload = vault.upload(self).await?;
+
         vault
             .writer()
             .apply_document_update(vault.vault.clone(), upload)
@@ -42,6 +44,7 @@ impl Push {
             .queries()
             .get_vault_head()
             .await?;
+
         self.send_at(vault, &head.state_tag).await
     }
 }
@@ -73,6 +76,7 @@ impl TestVault {
         })
         .await
         .unwrap();
+
         Self {
             directory,
             database,
@@ -96,6 +100,7 @@ impl TestVault {
         let permit = self.upload_slots.clone().acquire_owned().await.unwrap();
         let content = if let Some(bytes) = push.content {
             let expected = Sha256::digest(&bytes).into();
+
             Some(
                 StagedContent::receive(
                     self.directory.path(),
@@ -108,6 +113,7 @@ impl TestVault {
         } else {
             None
         };
+
         Upload::new(
             push.body,
             content,
@@ -128,6 +134,7 @@ impl TestVault {
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
+
         tx.queries().get_current_document(&document).await.unwrap()
     }
 
@@ -137,12 +144,14 @@ impl TestVault {
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
+
         let doc = tx
             .queries()
             .get_current_document(&document)
             .await
             .unwrap()
             .unwrap();
+
         tx.queries()
             .get_document_content(&document, doc.content_version)
             .await
@@ -156,6 +165,7 @@ impl TestVault {
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
+
         tx.queries().get_vault_snapshot().await.unwrap()
     }
 }
@@ -193,9 +203,11 @@ fn snapshot(
         Some(text.as_bytes().to_vec()),
     )
 }
+
 fn rename(document_id: DocumentId, parent: VaultUpdateId, path: &str) -> Push {
     push(document_id, Some(parent), Some(path), None)
 }
+
 fn delete(document_id: DocumentId, parent: VaultUpdateId) -> Push {
     push(document_id, Some(parent), None, None)
 }
@@ -214,21 +226,28 @@ fn accepted(response: DocumentUpdateResponse) -> (VaultDocument, String) {
 async fn oversized_snapshot_does_not_consume_a_version_or_request_id() {
     let mut vault = TestVault::new().await;
     vault.max_body_bytes = 4;
+
     let document = DocumentId::new_v4();
+
     let (base, _) = accepted(
         vault
             .send_at_head(snapshot(document, None, "a.md", "x"))
             .await,
     );
+
     let edit = snapshot(document, Some(base.version), "a.md", "12345");
     let request_id = edit.body.request_id;
+
     assert!(matches!(
         edit.send_at_head(&vault).await,
         Err(e) if e.kind == ErrorKind::PayloadTooLarge
     ));
+
     let mut retry = snapshot(document, Some(base.version), "a.md", "1234");
     retry.body.request_id = request_id;
+
     let (head, _) = accepted(vault.send_at_head(retry).await);
+
     assert_eq!(head.version, base.version + 1);
     assert_eq!(vault.latest_content(document).await, b"1234");
 }
@@ -239,6 +258,7 @@ async fn binary_snapshot_preserves_bytes() {
     let document = uuid::Uuid::new_v4();
     let content = [0, 255, 13, 10, 42];
     let create = push(document, None, Some("bin.dat"), Some(content.to_vec()));
+
     accepted(vault.send_at_head(create).await);
     assert_eq!(vault.latest_content(document).await, content);
 }
@@ -250,28 +270,35 @@ async fn staged_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_o
     let vault = TestVault::new().await;
     let slots = &vault.upload_slots;
     let capacity = slots.available_permits();
+
     for cancel in [true, false] {
         let writer = vault
             .database
             .create_write_transaction(&vault.vault)
             .await
             .unwrap();
+
         let document_id = DocumentId::new_v4();
         let push = snapshot(document_id, None, "queued.md", "buffered");
+
         let prepared = vault.upload(push).await.unwrap();
         let mut pending = Box::pin(vault.writer().commit(vault.vault.clone(), prepared));
+
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
 
         if cancel {
             drop(pending);
             writer.rollback().await.unwrap();
+
             assert!(vault.current_doc(document_id).await.is_none());
         } else {
             writer.rollback().await.unwrap();
             accepted(pending.await.unwrap());
+
             assert_eq!(vault.latest_content(document_id).await, b"buffered");
         }
+
         assert_eq!(slots.available_permits(), capacity);
     }
 }
@@ -282,6 +309,7 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
     let document = uuid::Uuid::new_v4();
     let create = snapshot(document, None, "base.md", "base");
     let request_id = create.body.request_id;
+
     let (base, _) = accepted(vault.send_at_head(create).await);
     let writer = vault
         .database
@@ -292,6 +320,7 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut retry = snapshot(document, None, "base.md", "base");
         retry.body.request_id = request_id;
+
         assert_eq!(
             accepted(vault.send_at_head(retry).await).0.version,
             base.version
@@ -302,8 +331,10 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
                 .await,
             DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == base.version
         ));
+
         let mut invalid = snapshot(document, Some(base.version), "base.md", "");
         invalid.body.path = None;
+
         assert!(matches!(
             invalid.send_at_head(&vault).await,
             Err(e) if e.kind == ErrorKind::ClientError
@@ -311,6 +342,7 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
     })
     .await
     .expect("read checks and validation should complete with another writer active");
+
     drop(writer);
 }
 
@@ -318,11 +350,13 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
 async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
     let vault = TestVault::new().await;
     let document = uuid::Uuid::new_v4();
+
     let (base, checkpoint) = accepted(
         vault
             .send_at_head(snapshot(document, None, "doc.md", "base"))
             .await,
     );
+
     let (left, right) = tokio::join!(
         snapshot(document, Some(base.version), "doc.md", "left").send_at(&vault, &checkpoint),
         snapshot(document, Some(base.version), "doc.md", "right").send_at(&vault, &checkpoint),
@@ -338,7 +372,9 @@ async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
         ) => (document, head_event_id),
         outcomes => panic!("Expected one accepted push and one conflict: {outcomes:?}"),
     };
+
     let latest = vault.latest_content(document).await;
+
     assert_eq!(winner.version, head_event_id);
     assert!(latest == b"left" || latest == b"right");
 
@@ -347,12 +383,14 @@ async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
         .create_readonly_transaction(&vault.vault)
         .await
         .unwrap();
+
     let original = tx
         .queries()
         .get_document_content(&document, base.content_version)
         .await
         .unwrap()
         .unwrap();
+
     assert_eq!(original, b"base");
     assert_eq!(tx.queries().get_latest_event_id().await.unwrap(), 2);
 }
@@ -363,21 +401,26 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     let document = uuid::Uuid::new_v4();
     let create = snapshot(document, None, "a.md", "created");
     let create_id = create.body.request_id;
+
     let (base, base_tag) = accepted(vault.send_at_head(create).await);
 
     let update = snapshot(document, Some(base.version), "a.md", "updated");
     let update_id = update.body.request_id;
+
     let (updated, updated_tag) = accepted(vault.send_at_head(update).await);
 
     // Case-only rename keeps contentVersion unchanged.
     let rename_req = rename(document, updated.version, "A.md");
     let rename_id = rename_req.body.request_id;
+
     let (renamed, rename_tag) = accepted(vault.send_at_head(rename_req).await);
+
     assert_eq!(renamed.path, "A.md");
     assert_eq!(renamed.version, updated.version + 1);
     assert_eq!(renamed.content_version, updated.content_version);
 
     let reopened = vault.reopen().await;
+
     for (request_id, parent, path, text, original, tag) in [
         (create_id, None, "a.md", "created", &base, &base_tag),
         (
@@ -392,7 +435,9 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         let mut retry = snapshot(document, parent, path, text);
         retry.body.request_id = request_id;
         retry.device_id = "new-session-after-restart".to_owned();
+
         let (acknowledged, ack_tag) = accepted(retry.send_at_head(&reopened).await.unwrap());
+
         assert_eq!(
             serde_json::to_value(acknowledged).unwrap(),
             serde_json::to_value(original).unwrap()
@@ -403,14 +448,17 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     // Replay of latest rename returns Accepted with exact tag.
     let mut rename_retry = rename(document, updated.version, "A.md");
     rename_retry.body.request_id = rename_id;
+
     let (ack_rename, ack_rename_tag) =
         accepted(rename_retry.send_at_head(&reopened).await.unwrap());
+
     assert_eq!(ack_rename.version, renamed.version);
     assert_eq!(ack_rename_tag, rename_tag);
 
     // Delete and replay delete.
     let del = delete(document, renamed.version);
     let del_id = del.body.request_id;
+
     let DocumentUpdateResponse::Deleted {
         document_id,
         vault_update_id,
@@ -419,12 +467,15 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     else {
         panic!("expected Deleted");
     };
+
     assert_eq!(document_id, document);
     assert_eq!(vault_update_id, renamed.version + 1);
 
     let mut del_retry = delete(document, renamed.version);
     del_retry.body.request_id = del_id;
+
     let retry_resp = del_retry.send_at_head(&reopened).await.unwrap();
+
     assert_eq!(
         serde_json::to_value(retry_resp).unwrap(),
         serde_json::json!({
@@ -438,6 +489,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     // Superseded rename replay after delete returns Conflict.
     let mut old_rename_retry = rename(document, updated.version, "A.md");
     old_rename_retry.body.request_id = rename_id;
+
     assert!(matches!(
         old_rename_retry.send_at_head(&reopened).await.unwrap(),
         DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == vault_update_id
@@ -446,6 +498,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     // Reusing a request ID with different document or payload is rejected.
     let mut reused = snapshot(uuid::Uuid::new_v4(), None, "a.md", "created");
     reused.body.request_id = create_id;
+
     assert!(matches!(
         reused.send_at_head(&reopened).await,
         Err(e) if e.kind == ErrorKind::ClientError
@@ -457,6 +510,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         snapshot(document, Some(1), "a.md", "created"),
     ] {
         changed_payload.body.request_id = create_id;
+
         assert!(matches!(
             changed_payload.send_at_head(&reopened).await,
             Err(e) if e.kind == ErrorKind::ClientError
@@ -464,6 +518,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     }
 
     let snap = reopened.snapshot().await;
+
     assert_eq!(snap.head_event_id, vault_update_id);
     assert!(snap.documents.is_empty());
 }
@@ -475,15 +530,19 @@ async fn concurrent_retries_return_the_same_acknowledgement_and_append_one_event
     let original = snapshot(document, None, "c.md", "created");
     let request_id = original.body.request_id;
     let mut retry = snapshot(document, None, "c.md", "created");
+
     retry.body.request_id = request_id;
     retry.device_id = "reconnected-device".to_owned();
 
     let (left, right) = tokio::join!(vault.send_at_head(original), vault.send_at_head(retry));
+
     assert_eq!(
         serde_json::to_value(left).unwrap(),
         serde_json::to_value(right).unwrap()
     );
+
     let snap = vault.snapshot().await;
+
     assert_eq!(snap.head_event_id, 1);
     assert_eq!(snap.documents.len(), 1);
 }
@@ -496,19 +555,23 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
         .create_write_transaction(&vault.vault)
         .await
         .unwrap();
+
     sqlx::query("CREATE TRIGGER reject_event BEFORE INSERT ON documents BEGIN SELECT RAISE(ABORT, 'simulated event write failure'); END")
         .execute(tx.connection())
         .await
         .unwrap();
+
     tx.commit().await.unwrap();
 
     let document = uuid::Uuid::new_v4();
     let request = snapshot(document, None, "c.md", "created");
     let request_id = request.body.request_id;
+
     assert!(request.send_at_head(&vault).await.is_err());
     assert!(vault.current_doc(document).await.is_none());
 
     let snap = vault.snapshot().await;
+
     assert_eq!(snap.head_event_id, 0);
     assert!(snap.documents.is_empty());
 
@@ -517,17 +580,22 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
         .create_write_transaction(&vault.vault)
         .await
         .unwrap();
+
     sqlx::query("DROP TRIGGER reject_event")
         .execute(tx.connection())
         .await
         .unwrap();
+
     tx.commit().await.unwrap();
 
     let mut retry = snapshot(document, None, "c.md", "created");
     retry.body.request_id = request_id;
+
     let (doc, _) = accepted(vault.send_at_head(retry).await);
     assert_eq!(doc.version, 1);
+
     let snap = vault.snapshot().await;
+
     assert_eq!(snap.head_event_id, 1);
     assert_eq!(snap.documents.len(), 1);
 }
@@ -538,20 +606,24 @@ async fn snapshot_after_rename_uses_the_rename_version_as_parent() {
     let document = uuid::Uuid::new_v4();
     let original = "Hello world 🌍";
     let desired = "Hi beautiful world 🌍";
+
     let (base, _) = accepted(
         vault
             .send_at_head(snapshot(document, None, "a.md", original))
             .await,
     );
+
     let (renamed, _) = accepted(
         vault
             .send_at_head(rename(document, base.version, "b.md"))
             .await,
     );
+
     assert_eq!(renamed.content_version, base.content_version);
 
     let update = snapshot(document, Some(renamed.version), "b.md", desired);
     let (updated, _) = accepted(vault.send_at_head(update).await);
+
     assert_eq!(vault.latest_content(document).await, desired.as_bytes());
     assert_eq!(updated.content_version, updated.version);
 
@@ -565,7 +637,9 @@ async fn snapshot_after_rename_uses_the_rename_version_as_parent() {
             ))
             .await,
     );
+
     let foreign_base = snapshot(document, Some(another.version), "b.md", "wrong parent");
+
     assert!(matches!(
         vault.send_at_head(foreign_base).await,
         DocumentUpdateResponse::Conflict { head_event_id }
@@ -578,6 +652,7 @@ async fn path_collisions_return_conflict_and_invalid_shapes_return_client_error(
     let vault = TestVault::new().await;
     let doc_a = uuid::Uuid::new_v4();
     let doc_b = uuid::Uuid::new_v4();
+
     let (a, _) = accepted(
         vault
             .send_at_head(snapshot(doc_a, None, "Notes/a.md", "a"))
@@ -618,9 +693,12 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     let create = snapshot(doc, None, "a.md", "original");
     let request_id = create.body.request_id;
     let mut retry = snapshot(doc, None, "a.md", "different");
+
     retry.body.request_id = request_id;
+
     let prepared = vault.upload(retry).await.unwrap();
     let (base, _) = accepted(vault.send_at_head(create).await);
+
     assert!(matches!(
         vault
             .writer()
@@ -634,6 +712,7 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
             .send_at_head(snapshot(doc, Some(base.version), "a.md", "after-error"))
             .await,
     );
+
     assert_eq!(next.version, base.version + 1);
     assert_eq!(vault.latest_content(doc).await, b"after-error");
 }

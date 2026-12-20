@@ -9,6 +9,7 @@ export const INTERNAL_DIRECTORY = ".vault-link-sync";
 // Reserve private staging names even when this adapter does not handle the operation.
 const writeTemporaryName =
     /^\.vaultlink-[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
+
 export const isWriteTemporaryPath = (path: string): boolean =>
     path.split("/").some((part) => writeTemporaryName.test(part));
 
@@ -61,9 +62,11 @@ export class PathIndex<T = never> {
     public reserve(path: RelativePath, owner?: T): void {
         let parent = this.root;
         const parts = path.split("/");
+
         for (const [index, part] of parts.entries()) {
             const key = getPathKey(part);
             let node = parent.get(key);
+
             if (!node) {
                 node = { spelling: part, file: false, children: new Map() };
                 parent.set(key, node);
@@ -101,6 +104,7 @@ export class PathIndex<T = never> {
         const current = [...parts];
         const suffix =
             " (conflict " + sanitizeSegment(id.replaceAll("/", "_")) + ")";
+
         for (let attempt = 0; ; attempt++) {
             const index = this.conflict(current);
             if (index === undefined) {
@@ -112,6 +116,7 @@ export class PathIndex<T = never> {
                 suffix + (attempt ? " (" + attempt + ")" : ""),
                 index === current.length - 1
             );
+
             if (candidate === current[index]) {
                 throw new Error(
                     "Unable to allocate a portable path: " + wanted
@@ -126,6 +131,7 @@ export class PathIndex<T = never> {
         parts: readonly string[]
     ): { index: number; node: PathNode<T> } | undefined {
         let parent = this.root;
+
         for (const [index, part] of parts.entries()) {
             const node = parent.get(getPathKey(part));
             if (!node) {
@@ -149,6 +155,7 @@ export class PathIndex<T = never> {
 
 export function validatePortablePaths(paths: Iterable<RelativePath>): void {
     const occupied = new PathIndex();
+
     for (const path of paths) {
         if (
             path !== normalizePath(path) ||
@@ -186,8 +193,10 @@ export function appendSuffix(
 
     function fit(value: string, budget: number): string {
         let result = "";
+
         for (const character of value) {
             budget -= encoder.encode(character).length;
+
             if (budget < 0) {
                 break;
             }
@@ -210,9 +219,11 @@ function findConflictIndex(
     right: readonly string[]
 ): number | undefined {
     const shared = Math.min(left.length, right.length);
+
     for (let i = 0; i < shared; i++) {
         const a = left[i] ?? "";
         const b = right[i] ?? "";
+
         if (a !== b) {
             const key = getPathKey(b);
             return getPathKey(a) === key ? i : undefined;
@@ -224,6 +235,7 @@ function findConflictIndex(
 
 function reservedName(part: string): boolean {
     const stem = getPathKey((part.split(".", 1)[0] ?? "").replace(/ +$/u, ""));
+
     return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/u.test(
         stem
     );
@@ -234,11 +246,13 @@ function sanitizeSegment(part: string): string {
         .replace(/[<>:"\\|?*\p{Cc}]/gu, "_")
         .replace(/[. ]+$/u, "_");
     const safe = reservedName(result) ? "_" + result : result || "_";
+
     if (encoder.encode(safe).length <= 255) {
         return safe;
     }
 
     const shortened = appendSuffix(safe, "").replace(/[. ]+$/u, "_");
+
     return reservedName(shortened)
         ? appendSuffix("_" + shortened, "")
         : shortened;

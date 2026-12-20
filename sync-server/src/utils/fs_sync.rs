@@ -37,6 +37,7 @@ pub fn flush_storage_ancestors(target: &Path) -> Result<()> {
                         .with_context(|| format!("Cannot stat directory {}", ancestor.display()));
                 }
             };
+
             if metadata.dev() != device {
                 break;
             }
@@ -71,5 +72,6 @@ pub fn flush_storage_ancestors(target: &Path) -> Result<()> {
             }
         }
     }
+
     Ok(())
 }

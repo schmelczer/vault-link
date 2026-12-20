@@ -109,6 +109,7 @@ export interface SyncState {
     readonly vaultKey: string;
     headEventId?: VaultUpdateId;
     stateTag?: string;
+
     // A checkpoint covering operations newer than the last complete snapshot.
     pendingStateTag?: string;
     remoteDocs: Record<DocumentId, RemoteDocMeta>;
@@ -126,6 +127,7 @@ export interface MetadataPersistenceProvider {
     // Also protect metadata in a host-specific installation directory.
     readonly vaultRelativePath?: RelativePath;
     load: () => Promise<StoredClient | undefined>;
+
     // Incremental commits can name the only document IDs whose rows changed.
     save: (
         data: StoredClient,
@@ -146,6 +148,7 @@ export function getVaultKey(
     settings: Partial<SyncSettings> | undefined
 ): string {
     const resolved = { ...DEFAULT_SETTINGS, ...settings };
+
     return JSON.stringify([
         resolved.remoteUri.replace(/\/$/u, ""),
         resolved.vaultName.trim().toLowerCase()
@@ -178,8 +181,10 @@ export function createIgnoreMatcher(
             logger?.warn(
                 `Failed to parse '${pattern.pattern}' as a glob pattern, skipping it`
             );
+
             return false;
         });
+
     return (path) => {
         if (
             isInternalPath(path) ||
@@ -191,8 +196,10 @@ export function createIgnoreMatcher(
 
         // An excluded directory excludes its descendants on scans and downloads.
         let prefix = path;
+
         while (prefix) {
             const entry = prefix;
+
             if (
                 patterns.some(
                     (pattern) =>
@@ -254,6 +261,7 @@ export function pruneDeadDocuments(
 ): void {
     for (const id of ids) {
         const doc = state.docs[id];
+
         if (
             doc &&
             doc.path === undefined &&
@@ -284,6 +292,7 @@ export class ClientStore {
             this.currentSettings.ignorePatterns,
             logger
         );
+
         logger?.debug(
             `Loaded settings: ${JSON.stringify(redactSettings(this.currentSettings), null, 2)}`
         );
@@ -320,9 +329,11 @@ export class ClientStore {
 
     public isIgnored(path: RelativePath): boolean {
         const metadata = this.persistence.vaultRelativePath;
+
         if (metadata !== undefined) {
             const candidate = getPathKey(path);
             const file = getPathKey(metadata);
+
             if (
                 candidate === file ||
                 candidate.startsWith(file + ".") ||
@@ -355,6 +366,7 @@ export class ClientStore {
         change: Partial<SyncSettings>
     ): Promise<{ current: SyncSettings; previous: SyncSettings }> {
         const update = structuredClone(change);
+
         return this.lock.withLock(async () => {
             const previous = this.settings;
             const nextSettings: SyncSettings = {
@@ -371,8 +383,10 @@ export class ClientStore {
                 settings: nextSettings,
                 sync: nextSync
             });
+
             this.currentSettings = nextSettings;
             this.syncState = nextSync;
+
             this.matchesIgnore = createIgnoreMatcher(
                 nextSettings.ignorePatterns,
                 this.logger
@@ -380,6 +394,7 @@ export class ClientStore {
             this.logger?.debug(
                 `Updated settings: ${JSON.stringify(redactSettings(nextSettings))}`
             );
+
             return { current: this.settings, previous };
         });
     }
@@ -391,6 +406,7 @@ export class ClientStore {
         const snapshot = changedIds
             ? this.snapshotChanges(next, changedIds)
             : structuredClone(next);
+
         await this.lock.withLock(async () => {
             if (!hasPendingOperations(snapshot.inFlight)) {
                 delete snapshot.inFlight;
@@ -398,6 +414,7 @@ export class ClientStore {
 
             pruneDeadDocuments(snapshot, changedIds);
             const owners = this.indexChanges(snapshot, changedIds);
+
             await this.persistence.save(
                 {
                     settings: this.currentSettings,
@@ -405,6 +422,7 @@ export class ClientStore {
                 },
                 changedIds
             );
+
             this.syncState = snapshot;
             this.owners = owners;
         });
@@ -425,6 +443,7 @@ export class ClientStore {
         }
 
         const owners = new Map<RelativePath, DocumentId>();
+
         for (const [id, doc] of Object.entries(snapshot.docs)) {
             if (doc.path !== undefined) {
                 if (owners.has(doc.path)) {
@@ -445,11 +464,13 @@ export class ClientStore {
         // Reuse the immutable, previously committed entries. The operation draft remains
         // independently mutable while a persistence provider retains its snapshot.
         const { docs, remoteDocs, inFlight, ...header } = next;
+
         function updated<T>(
             previous: Record<string, T>,
             draft: Record<string, T>
         ): Record<string, T> {
             const rows = { ...previous };
+
             for (const id of ids) {
                 const row = draft[id];
                 if (row === undefined) {
@@ -478,6 +499,7 @@ function bindVault(
     state: SyncState | undefined
 ): SyncState {
     const vaultKey = getVaultKey(settings);
+
     if (state === undefined) {
         return createEmptySyncState(vaultKey);
     }

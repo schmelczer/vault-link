@@ -9,6 +9,7 @@ export default {
         ["settle"],
         ["start", "B"],
         ["settle"],
+
         [
             "arm",
             "B",
@@ -18,10 +19,12 @@ export default {
         ],
         ["cursor", "A", { "note.md": [{ start: 1, end: 3 }] }],
         ["hit", "old-position"],
+
         ["write", "B", "note.md", "second version"],
         ["notify", "B", "note.md"],
         ["delta", 1],
         ["release", "old-position"],
+
         [
             "arm",
             "A",
@@ -32,6 +35,7 @@ export default {
         ["tick", "A", 15000],
         ["hit", "heartbeat"],
         ["cursor", "A", {}],
+
         ["disconnect", "A"],
         ["start", "Fresh"],
         ["quiet"]

@@ -44,6 +44,7 @@ pub async fn fetch_document_version_content(
     if vault_update_id <= 0 {
         return Err(ErrorKind::ClientError.error(anyhow!("Version must be positive")));
     }
+
     let deadline = Instant::now() + state.config.response_timeout;
 
     let permit = state
@@ -52,6 +53,7 @@ pub async fn fetch_document_version_content(
         .acquire_owned()
         .await
         .map_err(anyhow::Error::from)?;
+
     let mut tx = state
         .database
         .create_readonly_transaction(&ctx.vault_id)
@@ -69,6 +71,7 @@ pub async fn fetch_document_version_content(
             "Checkpoint does not cover this version. Refresh the vault snapshot."
         )));
     }
+
     let content_len = tx
         .queries()
         .content_size(&document_id, vault_update_id)
@@ -80,18 +83,21 @@ pub async fn fetch_document_version_content(
         })?;
 
     let content_len = usize::try_from(content_len).map_err(anyhow::Error::from)?;
+
     let chunks = stream::try_unfold(
         (tx, permit, 0_i64, content_len),
         move |(mut tx, permit, index, remaining)| async move {
             if remaining == 0 {
                 return Ok(None);
             }
+
             if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Download response timed out",
                 ));
             }
+
             let chunk = tokio::time::timeout_at(
                 deadline,
                 tx.queries().content_chunk(vault_update_id, index),
@@ -99,20 +105,25 @@ pub async fn fetch_document_version_content(
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
+
             let len = remaining.min(CHUNK_SIZE);
+
             if chunk.len() != len {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Incomplete stored version",
                 ));
             }
+
             Ok(Some((
                 Bytes::from(chunk),
                 (tx, permit, index + 1, remaining - len),
             )))
         },
     );
+
     let body = Body::from_stream(chunks);
+
     Ok((
         [
             (

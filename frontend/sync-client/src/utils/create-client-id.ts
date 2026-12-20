@@ -11,5 +11,6 @@ export function createClientId(): string {
             : typeof process !== "undefined"
               ? process.platform
               : "unknown";
+
     return `vault-link/${version} (${crypto.randomUUID()}; ${platform})`;
 }

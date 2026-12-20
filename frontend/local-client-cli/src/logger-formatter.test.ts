@@ -9,11 +9,15 @@ test("headless logging filters at source, keeps no history and preserves message
     const lines: LogLine[] = [];
     logger.onLogEmitted.add((line) => lines.push(line));
     logger.info("unwanted");
+
     const message = 'Read "notes/2.md" with version v1.2.3';
     logger.error(message);
+
     assert.equal(lines.length, 1);
     assert.deepEqual(logger.getMessages(LogLevel.DEBUG), []);
+
     const [line] = lines;
+
     assert.equal(
         formatLogLine(line),
         `${line.timestamp.toISOString()} ERROR ${message}`

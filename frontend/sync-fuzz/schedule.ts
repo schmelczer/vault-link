@@ -27,31 +27,41 @@ export class BoundarySchedule {
         this.points = points;
         this.mode = mode;
         this.grant = grant;
+
         // A grant can fail before the scenario gets to its drain command.
         this.completed.promise.catch(() => {});
     }
+
     arrive(index: number, label: string) {
         assert(this.points[index] && !this.ready.has(index));
+
         this.ready.set(index, label);
         void this.pump();
     }
+
     private async pump() {
         if (this.pumping || this.failed) {
             return;
         }
+
         this.pumping = true;
+
         try {
             while (this.granted < this.points.length) {
                 const index =
                     this.mode === "replay"
                         ? this.granted
                         : this.ready.keys().next().value;
+
                 if (index === undefined || !this.ready.has(index)) {
                     return;
                 }
+
                 const label = this.ready.get(index)!;
                 this.ready.delete(index);
+
                 const observed = this.points[index][2];
+
                 if (observed !== undefined) {
                     assert.equal(
                         label,
@@ -59,9 +69,11 @@ export class BoundarySchedule {
                         "scheduled operation diverged"
                     );
                 }
+
                 await this.grant(index, label);
                 this.granted++;
             }
+
             this.completed.resolve();
         } catch (error) {
             this.failed = true;
@@ -70,9 +82,11 @@ export class BoundarySchedule {
             this.pumping = false;
         }
     }
+
     get done() {
         return this.completed.promise;
     }
+
     describe() {
         return JSON.stringify({
             granted: this.granted,

@@ -44,6 +44,7 @@ impl VaultHead {
             state_tag: format!("{event_id}:{token}"),
         }
     }
+
     fn empty() -> Self {
         Self {
             event_id: 0,
@@ -133,22 +134,27 @@ impl Database {
                     vault_directory.display()
                 )
             })?;
+
         let directory_lock = tokio::task::spawn_blocking(move || {
             let lock = lock_directory(&vault_directory)?;
             #[cfg(unix)]
             crate::utils::fs_sync::flush_storage_ancestors(&vault_directory)?;
+
             Ok::<_, anyhow::Error>(Arc::new(lock))
         })
         .await??;
 
         let pools = Arc::new(VaultPools::default());
         let registry = Arc::downgrade(&pools);
+
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(IDLE_CONNECTION_TIMEOUT).await;
+
                 let Some(pools) = registry.upgrade() else {
                     break;
                 };
+
                 Self::evict_drained_pools(&pools);
             }
         });
@@ -175,6 +181,7 @@ impl Database {
         // filesystem case/Unicode aliasing (e.g. composed vs. decomposed é on
         // macOS) cannot make separately authorized vaults share a database.
         let digest = Sha256::digest(vault.as_str().as_bytes());
+
         config
             .databases_directory_path
             .join(VAULT_DATABASE_DIRECTORY)
@@ -224,6 +231,7 @@ impl Database {
             .await
             .map_err(anyhow::Error::from)
             .and_then(|res| res);
+
             if let Err(error) = flushed {
                 pool.close().await;
                 return Err(error);
@@ -238,6 +246,7 @@ impl Database {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         MIGRATOR.run_direct(None, &mut *tx, false).await?;
         tx.commit().await?;
+
         Ok(())
     }
 
@@ -263,6 +272,7 @@ impl Database {
             .entry(vault.clone())
             .or_default()
             .clone();
+
         if let Err(error) = slot
             .pool
             .get_or_try_init(|| async {
@@ -272,11 +282,14 @@ impl Database {
             .await
         {
             let mut pools = Self::lock_pools(&self.pools);
+
             if Arc::strong_count(&slot) == 2 && !slot.pool.initialized() {
                 pools.remove(vault);
             }
+
             return Err(error);
         }
+
         Ok(slot)
     }
 
@@ -286,11 +299,13 @@ impl Database {
         let Some(vault_pool) = self.existing_vault_pool(vault).await? else {
             return Ok(ReadTransaction(None));
         };
+
         let tx = vault_pool
             .connections()
             .begin()
             .await
             .context("Cannot create transaction")?;
+
         Ok(ReadTransaction(Some(tx)))
     }
 
@@ -302,6 +317,7 @@ impl Database {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .context("Cannot create write transaction")?;
+
         Ok(WriteTransaction {
             tx,
             _write_guard: write_guard,
@@ -321,6 +337,7 @@ fn lock_directory(directory: &Path) -> Result<File> {
         .truncate(false)
         .open(&path)
         .with_context(|| format!("Cannot open {}", path.display()))?;
+
     match file.try_lock() {
         Ok(()) => Ok(file),
         Err(TryLockError::WouldBlock) => anyhow::bail!(

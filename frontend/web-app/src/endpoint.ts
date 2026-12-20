@@ -1,5 +1,6 @@
 export function serverURL(value: string): string {
     const uri = new URL(value.trim());
+
     if (
         uri.username ||
         uri.password ||
@@ -9,6 +10,7 @@ export function serverURL(value: string): string {
     ) {
         throw new Error("Enter the server’s HTTP or HTTPS base URL.");
     }
+
     if (
         uri.protocol === "http:" &&
         !["localhost", "[::1]"].includes(uri.hostname) &&
@@ -16,5 +18,6 @@ export function serverURL(value: string): string {
     ) {
         throw new Error("Use HTTPS for a remote sync server.");
     }
+
     return uri.href.replace(/\/$/u, "");
 }

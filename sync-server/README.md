@@ -73,10 +73,8 @@ coincided with the image's first health check. The two-connection profile in the
 
 ## API v6
 
-Upgrade clients and server together. Start with a fresh database directory.
-Earlier SQLite databases are incompatible and there is no history migration.
-Keep a backup of existing data. Every content download requires a checkpoint,
-including previews, restores and merge bases.
+Every content download requires a checkpoint, including previews, restores
+and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The

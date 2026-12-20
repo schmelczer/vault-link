@@ -38,7 +38,10 @@ jobs:
         run: npm ci --workspace sync-client --workspace local-client-cli
 
       - name: Check combined server and CLI memory
+        shell: bash
         run: |
+          set -euo pipefail
+
           (cd frontend && npm run build -w sync-client -w local-client-cli)
           image=$(docker build -q -f sync-server/Dockerfile .)
           echo "SYNC_FUZZ_IMAGE=$image" >> "$GITHUB_ENV"
@@ -47,7 +50,10 @@ jobs:
 
       - name: Expand scheduled fuzz campaigns
         if: github.event_name == 'schedule'
+        shell: bash
         run: |
+          set -euo pipefail
+
           echo "E2E_ITERATIONS=500" >> "$GITHUB_ENV"
           echo "E2E_TIMEOUT_SECONDS=10800" >> "$GITHUB_ENV"
 

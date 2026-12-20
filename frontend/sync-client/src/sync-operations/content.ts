@@ -72,9 +72,11 @@ export async function planContentWrite(
         : undefined;
     const remoteText = localText === undefined ? undefined : mergeText(remote);
     const mergeableText = localText !== undefined && remoteText !== undefined;
+
     // Only concurrent text edits need to download a historical version.
     if (typeof base === "function") {
         const fetched = mergeableText ? await base() : undefined;
+
         // A known oversized ancestor is different from an empty ancestor.
         if (fetched === null) {
             return {
@@ -97,11 +99,13 @@ export async function planContentWrite(
 
     if (mergeableText) {
         const original = base ? mergeText(base) : "";
+
         if (original !== undefined) {
             const merged = reconcile(original, localText, remoteText);
             const replacement = await toHashedSnapshot({
                 content: new TextEncoder().encode(merged.text)
             });
+
             return replacement.hash === local.hash
                 ? undefined
                 : { expected: local, replacement, mergeableText };
@@ -135,6 +139,7 @@ export async function prepareDownload(
         vaultUpdateId: remote.contentVersion,
         stateTag
     };
+
     const { mergeableFileExtensions } = await service.getConfig();
     const forMerge =
         fs.streams !== undefined &&
@@ -142,10 +147,12 @@ export async function prepareDownload(
         isFileTypeMergeable(path, mergeableFileExtensions) &&
         remote.contentSize <= MERGE_LIMIT &&
         ((await fs.stat(currentPath))?.size ?? 0) <= MERGE_LIMIT;
+
     const local =
         currentPath === undefined
             ? undefined
             : await inspectFile(fs, currentPath, forMerge);
+
     if (
         currentPath !== undefined &&
         (!local || store.isOversized(local.size))
@@ -170,6 +177,7 @@ export async function prepareDownload(
 
     const known = doc.baseContent;
     let base: MergeBase | undefined = undefined;
+
     if (local && local.hash === doc.discardedBranchHash) {
         // A restore discards a clean version. Preserve any subsequent edits.
         base = local;
@@ -191,6 +199,7 @@ export async function prepareDownload(
         remoteSnapshot,
         mergeableFileExtensions
     );
+
     if (!write && "dispose" in remoteSnapshot) {
         remoteSnapshot.dispose();
     }

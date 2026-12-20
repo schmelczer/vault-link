@@ -10,6 +10,7 @@ export const nodeTransport: HttpTransport = async (
 ) => {
     const request = url.startsWith("https:") ? https.request : http.request;
     const length = body instanceof Uint8Array ? body.length : body?.size;
+
     return new Promise((resolve, reject) => {
         const req = request(
             url,
@@ -26,7 +27,9 @@ export const nodeTransport: HttpTransport = async (
                 const ok = status >= 200 && status < 300;
                 const chunks: Buffer[] = [];
                 let buffered = 0;
+
                 res.on("error", reject);
+
                 res.on("data", (chunk: Buffer) => {
                     try {
                         if (ok && consume) {
@@ -44,12 +47,15 @@ export const nodeTransport: HttpTransport = async (
                         res.destroy();
                     }
                 });
+
                 res.on("end", () => {
                     if (!res.complete) {
                         reject(Error("Truncated response"));
                         return;
                     }
+
                     const data = Buffer.concat(chunks);
+
                     resolve({
                         status,
                         ok,
@@ -61,7 +67,9 @@ export const nodeTransport: HttpTransport = async (
                 });
             }
         );
+
         req.on("error", reject);
+
         if (body && "pump" in body) {
             void body
                 .pump(
