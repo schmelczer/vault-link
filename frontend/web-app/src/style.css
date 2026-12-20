@@ -577,7 +577,7 @@ select {
     margin: 10px 0 4px;
 }
 .document-column {
-    width: min(100%, 930px);
+    width: min(100%, var(--editor-width, 930px));
     padding-inline: clamp(24px, 5vw, 72px);
     margin-inline: auto;
 }
@@ -609,7 +609,9 @@ select {
 }
 .doc-title {
     margin: 0 0 3px;
-    font-size: clamp(40px, 4.1vw, 58px);
+    font-size: clamp(34px, 3.5vw, 46px);
+    letter-spacing: -1.2px;
+    line-height: 1.12;
 }
 .doc-title button,
 .doc-title input {
@@ -643,6 +645,7 @@ select {
     min-width: 0;
 }
 .formatbar {
+    flex: none;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -655,6 +658,7 @@ select {
 }
 .main-scroll.scrolled .formatbar {
     border-top-color: transparent;
+    box-shadow: 0 6px 7px -7px #1c131824;
 }
 .formatbar i {
     height: 18px;
@@ -670,7 +674,7 @@ select {
 }
 .cm-editor {
     font:
-        16px/1.7 "DM Sans",
+        var(--editor-size, 16px) / var(--editor-leading, 1.7) "DM Sans",
         sans-serif;
     color: var(--ink);
 }
@@ -1258,7 +1262,7 @@ details p {
         gap: 0;
     }
     .formatbar .icon {
-        min-width: 0;
+        min-width: 28px;
         flex: 1;
         min-height: 39px;
         padding: 5px;
@@ -1287,4 +1291,266 @@ details p {
     .breadcrumbs {
         gap: 4px;
     }
+}
+
+/* Document layout */
+.attachment:not(.pdf) .doc-title {
+    font-size: clamp(27px, 2.7vw, 35px);
+    letter-spacing: -0.6px;
+}
+.cm-editor .cm-content {
+    scroll-margin-block-start: 68px;
+}
+.cm-editor .cm-line {
+    position: relative;
+}
+.cm-editor .section-toggle {
+    position: absolute;
+    left: -23px;
+    top: 0.28em;
+    width: 21px;
+    height: 23px;
+    display: inline-grid;
+    place-items: center;
+    color: var(--muted);
+    border-radius: 4px;
+}
+.section-toggle::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+}
+.section-toggle[aria-expanded="false"]::before {
+    transform: rotate(-45deg);
+}
+.section-toggle:hover {
+    background: var(--hover);
+    color: var(--coral);
+}
+.cm-editor .cm-foldPlaceholder {
+    border: 0;
+    color: var(--coral);
+    background: var(--light-coral);
+    padding: 0 7px;
+    margin-left: 8px;
+}
+.cm-editor .md-missing {
+    font: inherit;
+    color: var(--coral);
+    text-decoration: underline dotted;
+    text-underline-offset: 4px;
+}
+.document.pdf .linked {
+    grid-column: 1 / -1;
+}
+.undo-action {
+    color: #ffc2a8;
+    font-weight: 700;
+    padding: 5px;
+    flex: none;
+}
+.toast {
+    pointer-events: none;
+}
+.toast button {
+    pointer-events: auto;
+}
+@media (max-width: 760px) {
+    .cm-editor .section-toggle {
+        left: -16px;
+        width: 16px;
+    }
+    .formatbar {
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+}
+@media (prefers-reduced-motion: no-preference) {
+    .document,
+    .folders,
+    dialog[open],
+    .item-menu {
+        animation: appear 0.14s ease-out;
+    }
+    .nav-item,
+    .icon,
+    .file-row,
+    .section-toggle::before {
+        transition:
+            background-color 0.12s,
+            color 0.12s,
+            transform 0.14s;
+    }
+    @keyframes appear {
+        from {
+            opacity: 0.4;
+        }
+        to {
+            opacity: 1;
+        }
+    }
+}
+
+/* Inline image controls */
+.md-image {
+    position: relative;
+}
+.md-image img[width] {
+    max-height: none;
+    height: auto;
+}
+.md-image .image-zoom,
+.md-image .image-resize {
+    position: absolute;
+    z-index: 1;
+    right: 6px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: #1c1919c9;
+    color: white;
+    font-size: 20px;
+}
+.md-image .image-zoom {
+    top: 6px;
+    cursor: zoom-in;
+}
+.md-image .image-resize {
+    bottom: 6px;
+    touch-action: none;
+    cursor: nwse-resize;
+}
+.image-resize::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-right: 2px solid;
+    border-bottom: 2px solid;
+}
+@media (hover: hover) {
+    .md-image:not(:hover, :focus-within) button {
+        opacity: 0;
+    }
+}
+.zoom {
+    max-width: 100%;
+    cursor: zoom-in;
+}
+dialog.lightbox {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    background: #161416;
+    padding: 12px;
+}
+.lightbox .icon {
+    position: absolute;
+    right: 14px;
+    top: 14px;
+    background: #292728;
+    color: white;
+}
+.lightbox img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+/* Table controls follow the selected cell, even while scrolling horizontally. */
+.md-table-tools {
+    position: sticky;
+    left: 0;
+    width: 100%;
+    display: flex;
+    gap: 2px;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 4px 6px;
+    background: var(--paper);
+    border-bottom: 1px solid var(--line);
+    cursor: default;
+}
+.md-table-tools button {
+    padding: 4px 7px;
+    font-size: 12px;
+    line-height: 1.5;
+    border-radius: 5px;
+    color: var(--dim);
+    font-weight: 550;
+}
+.md-table-tools button:disabled {
+    opacity: 0.4;
+}
+.md-table-tools button:is(:hover, [aria-pressed="true"]):enabled {
+    background: var(--light-coral);
+    color: var(--coral);
+}
+.md-table-tools .md-align {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px;
+}
+.md-align-group {
+    display: flex;
+    gap: 2px;
+    margin-left: auto;
+}
+@media (max-width: 520px) {
+    .md-table-tools {
+        padding-inline: 3px;
+        gap: 0;
+    }
+    .md-table-tools button {
+        padding: 6px 5px;
+    }
+    .md-table-tools .md-align {
+        padding-inline: 6px;
+    }
+}
+.md-align i {
+    width: 13px;
+    height: 1.5px;
+    background: currentColor;
+}
+.md-align i:nth-child(2) {
+    width: 9px;
+}
+.md-col-resize {
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 10px;
+    height: 100%;
+    touch-action: none;
+    cursor: col-resize;
+}
+.md-col-resize::before {
+    content: "";
+    position: absolute;
+    inset: 30% 3px;
+    border-inline: 1px solid var(--muted);
+    opacity: 0.6;
+}
+.md-col-resize:is(:hover, :focus-visible) {
+    background: var(--light-coral);
+}
+.md-table tr > :is(th, td) {
+    overflow-wrap: anywhere;
+}
+.md-table :is(th, td) > input {
+    z-index: 1;
+}
+.md-table table[style*="fixed"] :is(th, td) {
+    min-width: 0;
+    max-width: none;
 }

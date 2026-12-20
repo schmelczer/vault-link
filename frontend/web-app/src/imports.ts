@@ -2,6 +2,7 @@ import { writable } from "svelte/store";
 import { normalizePath } from "sync-client";
 import { inFolder } from "./files";
 import { message } from "./forms.svelte";
+import type { Entry } from "./storage";
 import type { Workspace } from "./workspace.svelte";
 
 let requestedPersistence = false;
@@ -116,7 +117,18 @@ export class Imports {
             total: (previous?.total ?? 0) + files.length
         }));
         try {
-            await this.save(files, target, failures);
+            const saved: Entry[] = [];
+            await this.save(files, target, failures, saved);
+            if (target === undefined && saved.length) {
+                this.workspace.db.onUndo?.({
+                    message:
+                        "Imported " +
+                        saved.length +
+                        (saved.length === 1 ? " file" : " files"),
+                    run: async () =>
+                        this.workspace.db.deleteSelection(saved, false)
+                });
+            }
         } finally {
             this.pending--;
             if (this.pending === 0) {
@@ -155,7 +167,8 @@ export class Imports {
     private async save(
         files: { path: string; blob: File }[],
         target: string | undefined,
-        failures: string[]
+        failures: string[],
+        saved: Entry[]
     ): Promise<void> {
         const { db } = this.workspace;
         const attach = (path: string): void => {
@@ -186,6 +199,7 @@ export class Imports {
                     ? await db.createBatch(batch).catch(() => undefined)
                     : undefined;
             if (imported) {
+                saved.push(...imported);
                 for (const { path } of imported) {
                     attach(path);
                 }
@@ -194,7 +208,7 @@ export class Imports {
             }
             for (const { path, blob } of batch) {
                 try {
-                    await db.create(path, blob);
+                    saved.push(await db.create(path, blob));
                     attach(path);
                 } catch (error) {
                     failures.push(blob.name + " — " + message(error));

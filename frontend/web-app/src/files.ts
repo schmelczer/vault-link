@@ -26,6 +26,7 @@ export function decodeNote(bytes: Uint8Array): string | undefined {
 
 export const isMarkdown = (path: string): boolean =>
     /\.(md|markdown)$/iu.test(path);
+export const isBase = (path: string): boolean => /\.base$/iu.test(path);
 export const isNote = (path: string): boolean =>
     isMarkdown(path) || /\.txt$/iu.test(path);
 export const basename = (path: string): string =>

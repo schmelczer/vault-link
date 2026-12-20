@@ -761,3 +761,60 @@ test("wiki suggestions disambiguate titles and filter embeds to images", () => {
     );
     assert.deepEqual(wiki.suggestions(source, true), choices.slice(-1));
 });
+
+test("batch moves are atomic and undo restores exact links without losing later edits", async () => {
+    const db = await Vault.open(crypto.randomUUID());
+    const a = await db.create("A.md", new Blob(["A"]));
+    const b = await db.create("B.md", new Blob(["B"]));
+    const link = await db.create("Note.md", new Blob(["[A](A.md) [[B]]"]));
+    const later = await db.create("Later.md", new Blob(["[A](A.md)"]));
+    const conflict = await db.create("Shelf/B.md", new Blob(["Other"]));
+    await db.createFolder("Shelf/Nested");
+    await assert.rejects(db.moveSelection([a, b], "Shelf"), /conflict/u);
+    assert.equal(db.entry(a.id)?.path, a.path);
+    await db.deleteFile(conflict.path);
+    const actions: (() => Promise<void>)[] = [];
+    db.onUndo = (action): void => {
+        actions.push(action.run);
+    };
+    await db.moveSelection([a, b], "Shelf");
+    assert.equal(db.entry(b.id)?.path, "Shelf/B.md");
+    const changed = present(await db.snapshot(later.id));
+    await db.edit(
+        later.id,
+        changed.entry.revision,
+        changed.text + " more text"
+    );
+    await actions[0]();
+    assert.equal((await db.snapshot(link.id))?.text, "[A](A.md) [[B]]");
+    assert.match((await db.snapshot(later.id))?.text ?? "", /more text$/u);
+    assert.equal(db.entry(a.id)?.path, a.path);
+    await db.moveSelection([a, b], "Shelf");
+    await db.edit(b.id, b.revision, "revised");
+    await assert.rejects(actions[1](), /changed/u);
+    assert.equal(db.entry(a.id)?.path, "Shelf/A.md");
+    assert.equal((await db.snapshot(b.id))?.text, "revised");
+});
+
+test("undo restores deleted folder trees, bytes and stars and rejects occupied paths", async () => {
+    const db = await Vault.open(crypto.randomUUID());
+    const actions: (() => Promise<void>)[] = [];
+    db.onUndo = (action): void => {
+        actions.push(action.run);
+    };
+    await db.createFolder("A/Empty");
+    const file = await db.create("A/Doc.md", new Blob(["Original"]));
+    await db.star(file.path);
+    await db.deleteFolder("A");
+    await actions[2]();
+    assert.ok(db.folders.includes("A/Empty"));
+    assert.equal(db.entry(file.id)?.starred, true);
+    assert.equal((await db.snapshot(file.id))?.text, "Original");
+    await db.moveFolder("A", "B");
+    await actions[3]();
+    assert.equal(db.entry(file.id)?.path, "A/Doc.md");
+    await db.deleteSelection([file]);
+    const replacement = await db.create(file.path, new Blob(["Replacement"]));
+    await assert.rejects(actions[4](), /conflict/u);
+    assert.equal((await db.snapshot(replacement.id))?.text, "Replacement");
+});

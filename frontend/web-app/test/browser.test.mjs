@@ -222,6 +222,7 @@ test("an optional app icon can fail while the editor still opens offline", async
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
     await context.setOffline(true);
     await page.reload();
+    await page.locator(".brand use").waitFor({ state: "visible" });
     await createNote(page, "Offline");
     await typeNote(page, "stored offline");
     await page.reload();
@@ -667,7 +668,8 @@ test("a quota-blocked download allows an independent upload and resumes after sp
     );
     await page.getByRole("button", { name: "Sync needs attention" }).click();
     await page.getByRole("alert").filter({ hasText: "archive.bin" }).waitFor();
-    await page.getByRole("button", { name: "Cancel" }).click();
+    await page.getByRole("dialog").getByText(/Pending downloads/u).waitFor();
+    await exactButton(page,"Close dialog").click();
     await page.evaluate(() => window.restoreQuota());
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await page
@@ -1645,4 +1647,375 @@ test("pasted Markdown tables render immediately and allow typing below", async (
     await input.fill("Edited");
     await input.press("Enter");
     assert.deepEqual(await table.locator("td").allTextContents(), ["A", "Edited"]);
+});
+
+test("properties and saved folder tables edit the same Markdown pages", async t => {
+    const { page } = await workspace(t);
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await importFiles(page, [
+        ["Alpha.md", '---\nstatus: Planned # keep me\npoints: 12\ndue: 2026-01-02\nready: false\ntags: [one, two]\n---\nAlpha body'],
+        ["Beta.md", "---\nstatus: Done\npoints: 3\n---\nBeta body"],
+        ["Ignored.txt", "Not a page"]
+    ]);
+    await page.locator(".file-list .file-row").getByText("Alpha", {exact:true}).waitFor();
+    await exactButton(page, "View as table").click();
+    const grid = page.getByRole("table");
+    const button = name => exactButton(page, name);
+    const field = name => page.getByLabel(name, { exact: true });
+    await exactButton(grid, "Sort by points").click();
+    assert.deepEqual((await grid.getByRole("rowheader").allTextContents()).map(s => s.trim()), ["Beta", "Alpha"]);
+    await field("points · Alpha").fill("8");
+    await field("points · Alpha").press("Enter");
+    await field("ready · Alpha").check();
+    await button("Filter").click();
+    await button("Add filter").click();
+    await field("Filter column").selectOption("status");
+    await field("Comparison").selectOption("==");
+    await field("Filter value").fill("Planned");
+    assert.equal(await grid.getByRole("rowheader").count(), 1);
+    await button("Save view").click();
+    await field("View name").fill("Plan");
+    await button("Save .base file").click();
+    await page.getByRole("heading", { name: "Plan", exact: true }).waitFor();
+    await field("Search table").fill("Alph");
+    await exactButton(grid, "Alpha").click();
+    await page.getByLabel("Note body").getByText("Alpha body").waitFor();
+    assert.equal(await field("points").inputValue(), "8");
+    assert.ok(await field("ready").isChecked());
+    await button("Add property").click();
+    await field("Property name").fill("priority");
+    await field("Property type").selectOption("select");
+    await field("Choices").fill("High, Low");
+    await button("Create property").click();
+    await field("priority").selectOption("High");
+    await button("Add to tags").click();
+    await field("Add to tags").fill("three");
+    await field("Add to tags").press("Enter");
+    await button("Markdown source").click();
+    const source = await field("Note body").innerText();
+    assert.match(source, /status: Planned # keep me/u);
+    assert.match(source, /priority: High/u);
+    assert.match(source, /three/u);
+    await button("Show properties").click();
+    await field("Note body").focus();
+    await page.keyboard.insertText("Updated ");
+    await button("Back to table").click();
+    await exactButton(grid, "Alpha").waitFor();
+    assert.equal(await field("Search table").inputValue(), "Alph");
+    await page.reload();
+    await exactButton(grid, "Alpha").waitFor();
+    assert.equal(await grid.getByRole("rowheader").count(), 1);
+    await button("Columns").click();
+    await field("priority").check();
+    await button("Save changes").click();
+    await button("Save changes").waitFor({state:"hidden"});
+    await field("priority · Alpha").waitFor();
+    await page.reload();
+    await field("priority · Alpha").waitFor();
+    assert.equal(await field("priority · Alpha").inputValue(), "High");
+    await exactButton(grid, "Alpha").click();
+    await field("Note body").getByText("Updated Alpha body").waitFor();
+    assert.deepEqual(errors, []);
+});
+
+test("a new folder table can create typed columns and rows on mobile", async t => {
+    const {page} = await workspace(t, undefined, {viewport: {width:390, height:844}});
+    const button = name => exactButton(page, name);
+    await button("View as table").click();
+    await button("New column").click();
+    await page.getByLabel("Property name").fill("deadline");
+    await page.getByLabel("Property type").selectOption("date");
+    await button("Create column").click();
+    await button("New row").click();
+    await page.getByLabel("Row name").fill("Book trip");
+    await button("Create row").click();
+    await page.getByLabel("deadline", {exact:true}).fill("2026-08-12");
+    await button("Back to table").click();
+    const date = page.getByLabel("deadline · Book trip");
+    await date.waitFor();
+    await until(async () => await date.inputValue() === "2026-08-12");
+    await button("View as files").click();
+    await page.locator(".file-row").getByText("Book trip").waitFor();
+});
+
+test("bulk file selection supports range, ZIP, starring, moves, deletion and undo", async t => {
+    const {page} = await workspace(t);
+    page.setDefaultTimeout(3000);
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("Archive");
+    await exactButton(page, "Create folder").click();
+    await exactButton(page.locator(".breadcrumbs"),"Files").click();
+    await importFiles(page, [["One.md","First"],["Two.md","Second"],["Three.md","Third"]]);
+    const row = name => page.locator(".file-list .file-row").filter({hasText:name});
+    await row("One").click({modifiers:["Meta"]});
+    await row("Two").click({modifiers:["Shift"]});
+    await page.getByText("3 selected").waitFor();
+    await row("Three").click({modifiers:["Meta"]});
+    await page.getByText("2 selected").waitFor();
+    const download = page.waitForEvent("download");
+    await exactButton(page,"Download selected files").click();
+    const {unzipSync} = await import("fflate");
+    const archive = unzipSync(await readFile(await (await download).path()));
+    assert.equal(new TextDecoder().decode(archive["Two.md"]), "Second");
+    assert.deepEqual(Object.keys(archive).sort(), ["One.md", "Two.md"]);
+    await exactButton(page,"Star selected files").click();
+    await page.locator(".file-list .starred").nth(1).waitFor();
+    assert.equal(await page.locator(".file-list .starred").count(), 2);
+    const undo = exactButton(page,"Undo file action");
+    await undo.click();
+    await page.locator(".file-list .starred").first().waitFor({state:"hidden"});
+    await page.getByLabel("Select One.md").click();
+    await page.getByLabel("Select Two.md").click();
+    await row("Two").dragTo(row("Archive"));
+    await row("One").waitFor({state:"hidden"});
+    await row("Two").waitFor({state:"hidden"});
+    await undo.click();
+    await row("One").waitFor();
+    await row("Two").waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByLabel("Select Three.md").click();
+    await exactButton(page,"Select all").click();
+    await exactButton(page,"Delete selected files").click();
+    await exactButton(page.getByRole("dialog"),"Delete files").click();
+    await row("Three").waitFor({state:"hidden"});
+    await undo.click();
+    await row("Two").click();
+    await page.getByLabel("Note body").getByText("Second").waitFor();
+});
+
+test("Quick Look previews notes, images and PDFs with keyboard navigation", async t => {
+    const {page} = await workspace(t);
+    await importFiles(page,[["A.md","**Draft preview**\n\n- [ ] review"],["B.png",await readFile(new URL("icon-192.png",root))],["C.pdf","%PDF-1.5"]]);
+    const row = page.locator(".file-list .file-row").filter({hasText:"A"});
+    await row.press("Space");
+    const dialog = page.getByRole("dialog",{name:"Quick Look"});
+    await dialog.getByText("Draft preview",{exact:true}).waitFor();
+    assert.ok(await dialog.getByRole("checkbox").isDisabled());
+    await page.keyboard.press("ArrowRight");
+    await dialog.getByRole("img").evaluate(img => img.decode());
+    await page.keyboard.press("ArrowRight");
+    await dialog.locator("iframe").waitFor();
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
+    await row.waitFor();
+    assert.equal(new URL(page.url()).hash,"");
+});
+
+test("backlinks open referencing notes and unresolved links create a destination", async t => {
+    const {page} = await workspace(t);
+    await importFiles(page,[["Guide.md","[[New page]]"],["Other.md","[Guide](Guide.md)"],["Literal.md","\u0060[[Guide]]\u0060"]]);
+    await page.getByRole("treeitem",{name:"Guide"}).click();
+    const backlinks = page.getByRole("region",{name:"Backlinks"});
+    await exactButton(backlinks,"Other").waitFor();
+    assert.equal(await backlinks.getByRole("button").count(),1);
+    await page.getByTitle("Create note New page").click();
+    await page.getByRole("heading",{name:"New page"}).waitFor();
+    await exactButton(backlinks,"Guide").click();
+    await page.getByRole("link",{name:"New page"}).waitFor();
+});
+
+test("selection formatting and folding respect heading boundaries", async t => {
+    const {page} = await workspace(t);
+    await importFiles(page,[["Draft.md","Intro\n\n## First\n\nHidden\n\n### Child\n\nNested\n\n## Second\n\nStill here"]]);
+    await page.getByRole("treeitem",{name:"Draft"}).click();
+    const body = page.getByLabel("Note body");
+    await exactButton(body,"Collapse heading").first().click();
+    await body.getByText("Hidden",{exact:true}).waitFor({state:"hidden"});
+    await body.getByText("Still here").waitFor();
+    await exactButton(body,"Expand heading").click();
+    await body.getByText("Hidden",{exact:true}).waitFor();
+    await body.getByText("Intro",{exact:true}).dblclick();
+    await exactButton(page,"Selection Bold").click();
+    await body.blur();
+    await exactButton(page,"Find in note").click();
+    assert.match(await body.innerText(),/\*\*Intro\*\*/u);
+});
+
+async function pasteText(locator, text) {
+    await locator.evaluate((target, content) => {
+        const data = new DataTransfer();
+        data.setData("text/plain",content);
+        target.dispatchEvent(new ClipboardEvent("paste",{clipboardData:data,bubbles:true,cancelable:true}));
+    }, text);
+}
+test("spreadsheet paste and table structure controls change Markdown", async t => {
+    const {page} = await workspace(t);
+    page.setDefaultTimeout(3000);
+    await createNote(page,"Sheet");
+    const body = page.getByLabel("Note body");
+    await pasteText(body,"Name\tAmount\nItem\t50");
+    const grid = body.getByRole("table");
+    await grid.getByText("50",{exact:true}).click();
+    await exactButton(body,"Align column right").click();
+    assert.equal(await grid.locator("td").last().evaluate(td=>td.style.textAlign),"right");
+    await exactButton(body,"Add row below").click();
+    await exactButton(body,"Add column to the right").click();
+    assert.equal(await grid.locator("td").count(),6);
+    await grid.getByText("50",{exact:true}).click();
+    await pasteText(grid.getByRole("textbox"),"19\tMy | label\n20\tDone");
+    assert.deepEqual(await grid.locator("td").allTextContents(),["Item","19","My | label","","20","Done"]);
+    const first = grid.locator("th").first();
+    const width = (await first.boundingBox()).width;
+    await exactButton(grid,"Resize column 1").press("ArrowRight");
+    assert.ok((await first.boundingBox()).width>width);
+    await grid.getByText("Done").click();
+    await exactButton(body,"Remove row").click();
+    await exactButton(body,"Remove column").click();
+    await page.getByText("Saved on this device",{exact:true}).waitFor();
+    assert.deepEqual(await grid.locator("td").allTextContents(),["Item","19"]);
+    await page.reload();
+    await grid.waitFor();
+    assert.deepEqual(await grid.locator("td").allTextContents(),["Item","19"]);
+});
+
+test("inline image size and editor preferences persist, previews and sync activity open", async t => {
+    const {page} = await workspace(t);
+    page.setDefaultTimeout(3000);
+    await importFiles(page,[["Draft.md","![Map](photo.png)"],["photo.png",await readFile(new URL("icon-192.png",root))]]);
+    await page.getByRole("treeitem",{name:"Draft"}).click();
+    const body = page.getByLabel("Note body");
+    const img = body.getByAltText("Map");
+    await img.evaluate(image=>image.decode());
+    await exactButton(body,"Resize image").press("ArrowLeft");
+    await body.locator('img[width="168"]').waitFor();
+    await exactButton(body,"View full image").click();
+    await page.getByRole("dialog",{name:"Image preview"}).getByAltText("Map").waitFor();
+    await page.keyboard.press("Escape");
+    await exactButton(page,"Workspace settings").click();
+    await page.getByText("Editor layout",{exact:true}).click();
+    await page.getByRole("slider",{name:/Font size/u}).press("ArrowRight");
+    await exactButton(page,"Close dialog").click();
+    await page.reload();
+    await body.locator('img[width="168"]').waitFor();
+    assert.equal(await body.evaluate(el=>getComputedStyle(el).fontSize),"17px");
+    await page.locator(".sync-pill").click();
+    await exactButton(page,"Manage sync").click();
+    await page.getByLabel("Appearance").waitFor();
+});
+
+test("saved .base tables and cell edits sync between workspaces", async t => {
+    const server = await syncServer(t);
+    await server.publish(crypto.randomUUID(), "Note.md", "---\nstatus: Planned\n---\nBody");
+    const {page:first} = await workspace(t);
+    const {page:second} = await workspace(t);
+    await server.connect(first);
+    await exactButton(first,"View as table").click();
+    await first.getByLabel("status · Note").waitFor();
+    await exactButton(first,"Save view").click();
+    await first.getByLabel("View name").fill("Tasks");
+    await exactButton(first,"Save .base file").click();
+    await until(async () => (await server.snapshot()).documents.some(doc=>doc.path==="Tasks.base"));
+    await server.connect(second);
+    await second.locator(".file-row").getByText("Tasks", {exact:true}).click();
+    const cell = second.getByLabel("status · Note");
+    await cell.fill("Finished");
+    await cell.press("Enter");
+    await until(async () => await first.getByLabel("status · Note").inputValue() === "Finished");
+    await exactButton(first.getByRole("table"),"Note").click();
+    await first.getByLabel("Note body").getByText("Body").waitFor();
+    assert.equal(await first.getByLabel("status", {exact:true}).inputValue(), "Finished");
+});
+
+test("sync activity tracks an outstanding upload and undo restores a synced deletion", async t => {
+    const server = await syncServer(t);
+    const id = crypto.randomUUID();
+    await server.publish(id,"Report.md","Original");
+    const {page} = await workspace(t,undefined,{serviceWorkers:"block"});
+    await server.connect(page);
+    await page.getByRole("treeitem",{name:"Report"}).click();
+    await page.getByText(syncedLabel,{exact:true}).waitFor();
+    const dialog = page.getByRole("dialog");
+    await page.locator(".sync-pill").click();
+    await dialog.getByText("No pending transfers.").waitFor();
+    await exactButton(dialog,"Close dialog").click();
+    const held = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    await page.route(server.url+"/vaults/default/documents/"+id,async route=>{
+        if(route.request().method()==="PUT"){held.resolve(); await release.promise;}
+        await route.continue();
+    });
+    await page.getByLabel("Note body").focus();
+    await page.keyboard.insertText("Updated ");
+    try {
+        await held.promise;
+        await page.locator(".sync-pill").click();
+        await dialog.getByText(/Pending uploads/u).waitFor();
+        await dialog.locator(".transfer").getByText("Report.md").waitFor();
+    } finally { release.resolve(); }
+    await dialog.getByText("No pending transfers.").waitFor();
+    await exactButton(dialog,"Close dialog").click();
+    await exactButton(page,"Delete file").click();
+    await exactButton(dialog,"Delete file").click();
+    await until(async()=> (await server.snapshot()).documents.length===0);
+    await page.locator(".sync-pill").filter({hasText:"Up to date"}).waitFor();
+    await exactButton(page,"Undo file action").click();
+    await until(async()=> (await server.snapshot()).documents.some(doc=>doc.path==="Report.md"));
+    await page.getByRole("treeitem",{name:"Report"}).click();
+    await page.getByLabel("Note body").getByText("Updated Original").waitFor();
+});
+
+test("the property editor preserves body drafts and exposes malformed YAML as source", async t => {
+    const {page} = await workspace(t);
+    const button = name => exactButton(page, name);
+    const body = page.getByLabel("Note body");
+    await createNote(page,"New page");
+    await page.keyboard.insertText("Original body");
+    await button("Add property").click();
+    await page.getByLabel("Property name").fill("owner");
+    await button("Create property").click();
+    await page.getByLabel("owner", {exact:true}).fill("Jane");
+    await body.click();
+    await body.press("End");
+    await page.keyboard.insertText(" updated");
+    await button("Markdown source").click();
+    assert.match(await body.innerText(), /owner: Jane/u);
+    await button("Show properties").click();
+    await button("Remove owner").click();
+    await button("Remove property").click();
+    await button("Markdown source").click();
+    assert.equal(await body.innerText(), "Original body updated");
+    await body.press("ControlOrMeta+a");
+    await page.keyboard.insertText("---\ninvalid: [\n---\nText");
+    await page.getByRole("alert").waitFor();
+    await page.reload();
+    await page.getByRole("alert").waitFor();
+    assert.equal(await button("Add property").count(),0);
+    assert.match(await body.innerText(), /invalid:/u);
+});
+
+test("drag handles resize wiki images and columns, and formatting stays visible on mobile", async t => {
+    const {page} = await workspace(t,undefined,{viewport:{width:375,height:800},colorScheme:"dark"});
+    const text = "![[Sample.png]]\n\n| First | Second |\n| --- | --- |\n| Hi | Bye |\n\n" + "A long note\n".repeat(100);
+    await importFiles(page,[["Draft.md",text],["Sample.png",await readFile(new URL("icon-192.png",root))]]);
+    await page.getByRole("treeitem",{name:"Draft"}).waitFor({state:"hidden"});
+    await page.locator(".file-list .file-row").filter({hasText:"Draft"}).click();
+    const body = page.getByLabel("Note body");
+    await body.getByRole("img").evaluate(image=>image.decode());
+    async function resize(name, distance) {
+        const handle = exactButton(body,name);
+        await handle.scrollIntoViewIfNeeded();
+        const {x,y,width,height} = await handle.boundingBox();
+        await page.mouse.move(x+width/2,y+height/2);
+        await page.mouse.down();
+        await page.mouse.move(x+width/2+distance,y+height/2,{steps:5});
+        await page.mouse.up();
+    }
+    await resize("Resize image",-42);
+    await body.locator('img[width="150"]').waitFor();
+    const first = body.locator("th").first();
+    const before = (await first.boundingBox()).width;
+    await resize("Resize column 1",32);
+    assert.ok((await first.boundingBox()).width >= before+30);
+    await page.locator(".main-scroll").evaluate(el=>el.scrollTop = 1000);
+    await page.waitForFunction(()=>{
+        const scroll=document.querySelector(".main-scroll");
+        return Math.abs(scroll.getBoundingClientRect().top-document.querySelector(".formatbar").getBoundingClientRect().top)<2;
+    });
+    assert.ok(await page.locator(".main-scroll").evaluate(el=>el.scrollWidth<=el.clientWidth));
+    await page.getByText("Saved on this device",{exact:true}).waitFor();
+    await page.reload();
+    await body.locator('img[width="150"]').waitFor();
+    assert.ok((await first.boundingBox()).width >= before+30);
 });

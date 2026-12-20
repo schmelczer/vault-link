@@ -2,7 +2,8 @@
     import FileText from "@lucide/svelte/icons/file-text";
     import ImageIcon from "@lucide/svelte/icons/image";
     import File from "@lucide/svelte/icons/file";
-    import { isNote, mimeFor } from "./files";
+    import Table from "@lucide/svelte/icons/table-2";
+    import { isBase, isNote, mimeFor } from "./files";
     import type { Workspace } from "./workspace.svelte";
 
     let { workspace, id, path, size = 16 }: {
@@ -57,6 +58,8 @@
             <ImageIcon {size} />
         {/if}
     </span>
+{:else if isBase(path)}
+    <Table {size} />
 {:else if isNote(path)}
     <FileText {size} />
 {:else}

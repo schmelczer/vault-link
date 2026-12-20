@@ -27,7 +27,8 @@
         "fflate": "^0.8.4",
         "idb": "^8.0.3",
         "svelte": "^5.0.0",
-        "sync-client": "file:../sync-client"
+        "sync-client": "file:../sync-client",
+        "yaml": "^2.9.1"
     },
     "devDependencies": {
         "copy-webpack-plugin": "^13.0.0",

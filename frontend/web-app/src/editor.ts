@@ -15,6 +15,11 @@ import {
     markdownLanguage
 } from "@codemirror/lang-markdown";
 import {
+    codeFolding,
+    foldable,
+    foldedRanges,
+    foldEffect,
+    unfoldEffect,
     HighlightStyle,
     LanguageDescription,
     syntaxHighlighting,
@@ -43,8 +48,10 @@ import {
     type ViewUpdate
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import { wikiSyntax } from "./links";
-import { completeWiki, markdownPreviews } from "./previews";
+import type { Entry, Vault } from "./storage";
+import { wikiSyntax, WikiIndex } from "./links";
+import { completeWiki, markdownPreviews, noteLinks } from "./previews";
+import { emptyTable, sheetAsTable } from "./table-tools";
 import { remoteCursors } from "./cursors";
 
 const lineEnding = new Compartment();
@@ -92,6 +99,7 @@ const commands = [
     { label: "Task", detail: "- [ ]", apply: "- [ ] " },
     { label: "Bullet list", detail: "–", apply: "- " },
     { label: "Numbered list", detail: "1.", apply: "1. " },
+    { label: "Table", detail: "2 × 2", apply: emptyTable + "\n\n" },
     { label: "Quote", detail: ">", apply: "> " }
 ];
 function slash(context: CompletionContext): CompletionResult | null {
@@ -111,6 +119,38 @@ function slash(context: CompletionContext): CompletionResult | null {
     };
 }
 
+class SectionToggle extends WidgetType {
+    public constructor(private readonly collapsed: boolean) {
+        super();
+    }
+    public eq(other: SectionToggle): boolean {
+        return this.collapsed === other.collapsed;
+    }
+    public toDOM(view: EditorView): HTMLElement {
+        const button = document.createElement("button");
+        button.className = "section-toggle";
+        button.title = this.collapsed ? "Expand heading" : "Collapse heading";
+        button.setAttribute("aria-label", button.title);
+        button.setAttribute("aria-expanded", String(!this.collapsed));
+        button.onmousedown = (e): void => {
+            e.preventDefault();
+        };
+        button.onclick = (): void => {
+            const line = view.state.doc.lineAt(view.posAtDOM(button));
+            const range = foldable(view.state, line.from, line.to);
+            if (range) {
+                view.dispatch({
+                    effects: (this.collapsed ? unfoldEffect : foldEffect).of(
+                        range
+                    ),
+                    selection: { anchor: line.from }
+                });
+            }
+        };
+        return button;
+    }
+}
+
 class Checkbox extends WidgetType {
     public constructor(public readonly checked: boolean) {
         super();
@@ -121,6 +161,7 @@ class Checkbox extends WidgetType {
     public toDOM(view: EditorView): HTMLInputElement {
         const box = document.createElement("input");
         box.type = "checkbox";
+        box.disabled = view.state.readOnly;
         box.checked = this.checked;
         box.setAttribute(
             "aria-label",
@@ -151,6 +192,26 @@ function decorate(view: EditorView): DecorationSet {
             from,
             to,
             enter(node) {
+                if (/^(?:ATX|Setext)Heading[1-6]$/u.test(node.name)) {
+                    const line = view.state.doc.lineAt(node.from);
+                    const range = foldable(view.state, line.from, line.to);
+                    if (range) {
+                        let collapsed = false;
+                        foldedRanges(view.state).between(
+                            range.from,
+                            range.from,
+                            (start) => {
+                                collapsed ||= start === range.from;
+                            }
+                        );
+                        marks.push(
+                            Decoration.widget({
+                                widget: new SectionToggle(collapsed),
+                                side: -1
+                            }).range(line.from)
+                        );
+                    }
+                }
                 const activeLine =
                     searching ||
                     (view.hasFocus &&
@@ -265,6 +326,8 @@ const tasks = ViewPlugin.fromClass(
                 change.docChanged ||
                 change.viewportChanged ||
                 change.selectionSet ||
+                foldedRanges(change.startState) !==
+                    foldedRanges(change.state) ||
                 change.focusChanged ||
                 searchPanelOpen(change.startState) !==
                     searchPanelOpen(change.state) ||
@@ -276,6 +339,23 @@ const tasks = ViewPlugin.fromClass(
     },
     { decorations: (value) => value.decorations }
 );
+
+export function insertTable(view: EditorView): void {
+    const { from, to } = view.state.selection.main;
+    const before = view.state.doc.lineAt(from).from === from ? "" : "\n\n";
+    const table = before + emptyTable + "\n\n";
+    view.dispatch({
+        changes: {
+            from,
+            to,
+            insert: table.replaceAll("\n", view.state.lineBreak)
+        },
+        selection: { anchor: from + table.length },
+        userEvent: "input.table",
+        scrollIntoView: true
+    });
+    view.focus();
+}
 
 export function format(view: EditorView, command: Format): void {
     const { from, to } = view.state.selection.main;
@@ -363,6 +443,51 @@ function findPanel(view: EditorView): Panel {
     };
 }
 
+const markdownSupport = markdown({
+    base: markdownLanguage,
+    addKeymap: false,
+    codeLanguages: (name) =>
+        LanguageDescription.matchLanguageName(languages, name, false) ??
+        LanguageDescription.matchFilename(
+            languages,
+            "file." + name.toLowerCase()
+        ),
+    extensions: wikiSyntax
+});
+
+export function previewNote(
+    parent: HTMLElement,
+    text: string,
+    entry: Entry,
+    db: Vault,
+    open: (id: string) => void
+): EditorView {
+    const files = new Map(db.files.map((file) => [file.path, file]));
+    const view = new EditorView({
+        parent,
+        state: EditorState.create({
+            doc: text,
+            extensions: [
+                EditorView.editable.of(false),
+                EditorState.readOnly.of(true),
+                EditorState.changeFilter.of(() => false),
+                markdownSupport,
+                syntaxHighlighting(styles),
+                codeFolding(),
+                tasks,
+                markdownPreviews,
+                EditorView.lineWrapping
+            ]
+        })
+    });
+    view.dispatch({
+        effects: noteLinks(db, entry, files, new WikiIndex(files.keys()), {
+            open
+        })
+    });
+    return view;
+}
+
 export function createEditor(
     parent: HTMLElement,
     text: string,
@@ -376,30 +501,25 @@ export function createEditor(
             extensions: [
                 lineEnding.of(EditorState.lineSeparator.of(separator(text))),
                 // CodeMirror splits pasted strings on the configured separator only.
-                EditorView.clipboardInputFilter.of((input, state) =>
-                    input.replaceAll(/\r\n?|\n/gu, state.lineBreak)
-                ),
+                EditorView.clipboardInputFilter.of((input, state) => {
+                    const line = state.doc.lineAt(state.selection.main.from);
+                    const block = syntaxTree(state).resolve(line.from);
+                    const sheet =
+                        !line.text.trim() && block.name === "Document"
+                            ? sheetAsTable(input)
+                            : undefined;
+                    return (sheet ?? input).replaceAll(
+                        /\r\n?|\n/gu,
+                        state.lineBreak
+                    );
+                }),
                 EditorView.contentAttributes.of({
                     "aria-label": "Note body",
                     spellcheck: "true",
                     autocapitalize: "sentences"
                 }),
                 history(),
-                markdown({
-                    base: markdownLanguage,
-                    addKeymap: false,
-                    codeLanguages: (name) =>
-                        LanguageDescription.matchLanguageName(
-                            languages,
-                            name,
-                            false
-                        ) ??
-                        LanguageDescription.matchFilename(
-                            languages,
-                            "file." + name.toLowerCase()
-                        ),
-                    extensions: wikiSyntax
-                }),
+                markdownSupport,
                 Prec.high(
                     keymap.of([
                         {
@@ -411,6 +531,7 @@ export function createEditor(
                         { key: "Backspace", run: deleteMarkupBackward }
                     ])
                 ),
+                codeFolding(),
                 syntaxHighlighting(styles),
                 tasks,
                 markdownPreviews,

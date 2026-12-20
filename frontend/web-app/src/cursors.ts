@@ -68,6 +68,7 @@ function decorationsFor(
 
 export const setRemoteCursors = StateEffect.define<{
     path: string;
+    offset: number;
     clients: MaybeOutdatedClientCursors[];
     localEdits: boolean;
 }>();
@@ -94,13 +95,20 @@ export const remoteCursors = StateField.define<Map<string, DecorationSet>>({
                 }
                 // While versions diverge, retain the positions mapped through local edits.
                 const mapped = previous.get(client.deviceId);
+                const { offset } = effect.value;
+                const spans = doc.cursors
+                    .filter(({ start, end }) => Math.max(start, end) >= offset)
+                    .map(({ start, end }) => ({
+                        start: Math.max(0, start - offset),
+                        end: Math.max(0, end - offset)
+                    }));
                 next.set(
                     client.deviceId,
                     (client.isOutdated || effect.value.localEdits) &&
                         mapped &&
                         mapped.size > 0
                         ? mapped
-                        : decorationsFor(client, doc.cursors, tr.newDoc.length)
+                        : decorationsFor(client, spans, tr.newDoc.length)
                 );
             }
             previous = next;

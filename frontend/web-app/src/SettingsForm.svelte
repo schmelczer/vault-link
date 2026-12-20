@@ -4,6 +4,7 @@
     import Cloud from "@lucide/svelte/icons/cloud";
     import type { SyncClient } from "sync-client";
     import { serverURL } from "./endpoint";
+    import ReadingSettings from "./ReadingSettings.svelte";
     import { theme, setTheme } from "./theme";
     import { formatBytes } from "./files";
     let {
@@ -74,6 +75,7 @@
         <option value="dark">Dark</option>
     </select>
 </label>
+<ReadingSettings />
 <form
     onsubmit={(e) => {
         e.preventDefault();

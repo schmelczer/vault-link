@@ -23,11 +23,17 @@
     import Download from "@lucide/svelte/icons/download";
     import Star from "@lucide/svelte/icons/star";
     import Trash2 from "@lucide/svelte/icons/trash-2";
-    import { createEditor, applyIncoming, format, type Format } from "./editor";
-    import { downloadFile, formatBytes, isMarkdown, isNote, mimeFor, titleOf } from "./files";
+    import Table from "@lucide/svelte/icons/table";
+    import { insertTable, createEditor, applyIncoming, format, type Format } from "./editor";
+    import { downloadFile, formatBytes, isMarkdown, isNote, mimeFor, titleOf, inFolder, folderOf } from "./files";
+    import SelectionToolbar from "./SelectionToolbar.svelte";
+    import Backlinks from "./Backlinks.svelte";
+    import X from "@lucide/svelte/icons/x";
     import FileTitle from "./FileTitle.svelte";
-    import { setLinks } from "./previews";
-    import { attachmentLink, linkedPaths, resolveHref, WikiIndex } from "./links";
+    import Properties from "./Properties.svelte";
+    import { patchProperty, readNote, type Property } from "./frontmatter";
+    import { noteLinks } from "./previews";
+    import { attachmentLink, linkedPaths, WikiIndex } from "./links";
     import type { Entry, Vault } from "./storage";
     import type { DocumentSession } from "./document-session.svelte";
 
@@ -40,7 +46,7 @@
         queued,
         onmissing,
         vault,
-        files,
+        files, allFiles,
         ondelete,
         onattach,
         onopen,
@@ -57,6 +63,7 @@
         onmissing: () => void;
         vault: Vault;
         files: Pick<Entry, "path" | "id">[];
+        allFiles: Entry[];
         ondelete: () => void;
         onattach: () => void;
         onopen: (id: string) => void;
@@ -65,6 +72,47 @@
         focusBody?: boolean;
     } = $props();
     let editable = $derived(session.snapshot.text !== undefined);
+    let markdown = $derived(editable && isMarkdown(entry.path));
+    let raw = $state(false);
+    // Keep CodeMirror's lazy body reads. A body keystroke doesn't need to
+    // reparse the header or materialize the whole document.
+    let savedProperties = $derived(readNote(markdown ? session.savedText : ""));
+    let draftProperties = $state.raw<ReturnType<typeof readNote>>();
+    let properties = $derived(session.dirty && draftProperties ? draftProperties : savedProperties);
+    let source = $derived(raw || !!properties.error);
+    let editorVersion = $state(0);
+    let prefix = $derived(source ? "" : properties.prefix);
+    let offset = $derived(prefix.replaceAll("\r\n", "\n").length);
+    function setProperty(name: string, field?: Property) {
+        const next = patchProperty(session.text, name, field);
+        draftProperties = readNote(next);
+        session.edit(() => next);
+    }
+    function change(read: () => string) {
+        if (!session.dirty) {
+            draftProperties = undefined;
+        }
+        let header = prefix;
+        if (header.endsWith("---")) {
+            header += header.includes("\r\n") ? "\r\n" : "\n";
+        }
+        if (source || (!header && markdown && view?.state.doc.line(1).text.trimEnd() === "---")) {
+            raw = true;
+        }
+        session.edit(header ? () => header + read() : read);
+    }
+    function toggleSource() {
+        if (source) {
+            const parsed = readNote(session.text);
+            if (parsed.error) {
+                report(parsed.error);
+                return;
+            }
+            draftProperties = parsed;
+        }
+        raw = !source;
+        editorVersion++;
+    }
     let pdf = $derived(mimeFor(entry.path) === "application/pdf");
     let canDownloadFile = $derived(!editable || !isMarkdown(entry.path));
     let editorHost = $state<HTMLDivElement>();
@@ -76,32 +124,30 @@
     let previewReason = $derived(
         isNote(entry.path) && !editable ? "This file contains binary data or invalid UTF-8." : ""
     );
+    let lightbox: HTMLDialogElement;
+    let enlarged = $state({url: "", alt: ""});
+    function enlarge(src: string, alt: string) {
+        enlarged = {url: src, alt};
+        lightbox.showModal();
+    }
+    async function createLinked(href: string) {
+        const filename = isMarkdown(href) ? href : href + ".md";
+        const destination = filename.includes("/") ? filename.replace(/^\//u, "") : inFolder(folderOf(entry.path), filename);
+        await session.flush();
+        const file = await vault.create(destination, new Blob());
+        onopen(file.id);
+    }
     let filesByPath = $derived(new Map(files.map((file) => [file.path, file])));
     let wiki = $derived(new WikiIndex(filesByPath.keys()));
     $effect(() => {
         if (!view) {
             return;
         }
-        const index = wiki;
-        const entries = filesByPath;
-        const note = cursorPath;
         view.dispatch({
-            effects: setLinks.of({
-                resolve: (href, internal) => {
-                    const target = internal ? index.resolve(note, href) : resolveHref(note, href);
-                    return target ? entries.get(target)?.id : undefined;
-                },
+            effects: noteLinks(vault, {path:cursorPath,id:session.id}, filesByPath, wiki, {
                 open: onopen,
-                choices: imagesOnly => index.suggestions(note, imagesOnly),
-                image: async id => {
-                    const snapshot = await vault.snapshot(id);
-                    if (snapshot) {
-                        const mime = mimeFor(snapshot.entry.path);
-                        if (mime.startsWith("image/")) {
-                            return snapshot.blob.slice(0, snapshot.blob.size, mime);
-                        }
-                    }
-                }
+                create: href => createLinked(href).catch(report),
+                enlarge
             })
         });
     });
@@ -123,7 +169,7 @@
             return;
         }
         const editor = untrack(() =>
-            createEditor(host, session.text, (read) => session.edit(read), (next) => (selection = next))
+            createEditor(host, session.text.slice(prefix.length), change, (next) => (selection = next))
         );
         selection = editor.state.selection;
         view = editor;
@@ -139,7 +185,7 @@
         const { text, blob, entry } = session.snapshot;
         if (text !== undefined) {
             if (view && !session.dirty) {
-                applyIncoming(view, text);
+                applyIncoming(view, text.slice(prefix.length));
             }
             return;
         }
@@ -166,7 +212,7 @@
                     return;
                 }
                 const spans = selection.ranges.map(({ from, to }) => ({
-                    start: from, end: to
+                    start: from + offset, end: to + offset
                 }));
                 void sync.updateLocalCursors({ [path]: spans }).catch(report);
             }, 60);
@@ -181,6 +227,7 @@
             view.dispatch({
                 effects: setRemoteCursors.of({
                     path: cursorPath,
+                    offset,
                     clients: client ? remoteCursors : [],
                     localEdits: session.dirty || queued
                 })
@@ -223,7 +270,7 @@
 </script>
 
 <svelte:document bind:visibilityState={visibility} />
-<article class="document document-column" class:pdf>
+<article class="document document-column" class:attachment={!editable} class:pdf>
     <FileTitle path={entry.path} rename={(from, to) => session.rename(from, to)} {report} />
     <div class="doc-info">
         <span>
@@ -262,6 +309,9 @@
         </div>
     {/if}
     {#if editable}
+        {#if markdown}
+            <Properties data={properties} save={setProperty} {source} toggle={toggleSource} {report} />
+        {/if}
         <div class="formatbar" role="toolbar" aria-label="Formatting">
             {#each formats as [command, label, Icon]}
                 <button
@@ -287,6 +337,7 @@
                     }}><Icon size={18} /></button
                 >
             {/each}
+            <button class="icon" title="Insert table" aria-label="Insert table" onmousedown={e => e.preventDefault()} onclick={() => view && insertTable(view)}><Table size={17} /></button>
             <i></i><button
                 class="icon"
                 aria-label="Link a file"
@@ -307,7 +358,8 @@
                 onclick={() => view && openSearchPanel(view)}><Search size={16} /></button
             >
         </div>
-        <div class="editor-host" bind:this={editorHost}></div>
+        {#key editorVersion}<div class="editor-host" bind:this={editorHost}></div>{/key}
+        {#if view && selection}<SelectionToolbar {view} {selection} />{/if}
         {#if linked.length}
             <div class="linked">
                 <span class="eyeline">Linked files</span>{#each linked as file (file.id)}<button
@@ -321,10 +373,7 @@
         <iframe class="pdf-viewer" title={titleOf(entry.path)} src={url}></iframe>
     {:else if url}
         <div class="preview">
-            {#if mimeFor(entry.path).startsWith("image/")}<img
-                    src={url}
-                    alt={titleOf(entry.path)}
-                />
+            {#if mimeFor(entry.path).startsWith("image/")}<button class="zoom" aria-label="View full image" onclick={() => enlarge(url, titleOf(entry.path))}><img src={url} alt={titleOf(entry.path)} /></button>
             {:else}<File size={40} />
                 <p>{previewReason || "Download this file to open it in another app."}</p>{/if}
         </div>
@@ -333,4 +382,9 @@
             >
         {/if}
     {/if}
+    <Backlinks target={entry} files={allFiles} {vault} {wiki} open={onopen} />
 </article>
+<dialog class="lightbox" bind:this={lightbox} aria-label="Image preview" onclose={() => enlarged = {url:"", alt:""}}>
+    <button class="icon" aria-label="Close image" onclick={() => lightbox.close()}><X size={19} /></button>
+    {#if enlarged.url}<img src={enlarged.url} alt={enlarged.alt} referrerpolicy="no-referrer" />{/if}
+</dialog>

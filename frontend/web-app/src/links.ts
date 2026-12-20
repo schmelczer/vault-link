@@ -108,6 +108,18 @@ export class WikiIndex {
         return items;
     }
 
+    public ambiguous(href: string): boolean {
+        const name = normalizePath(href).toLowerCase();
+        return (
+            !name.includes("/") &&
+            [name, name + ".md", name + ".markdown"].some(
+                (candidate) =>
+                    this.names.has(candidate) &&
+                    this.names.get(candidate) === undefined
+            )
+        );
+    }
+
     public resolve(note: string, href: string): string | undefined {
         const name = normalizePath(href).toLowerCase();
         const candidates = [name, name + ".md", name + ".markdown"];
@@ -287,6 +299,68 @@ export function linkedPaths(
     );
 }
 
+// Cache references, never note bodies. Resolve wiki names against the current
+// directory listing so a newly created note can acquire backlinks immediately.
+export class BacklinkIndex {
+    private readonly refs = new Map<
+        string,
+        { path: string; revision: string; links: LinkDestination[] }
+    >();
+
+    public async find(
+        target: Entry,
+        files: Entry[],
+        wiki: WikiIndex,
+        read: (id: string, revision: string) => Promise<string | undefined>,
+        signal: AbortSignal
+    ): Promise<Entry[]> {
+        const ids = new Set(files.map((file) => file.id));
+        for (const id of this.refs.keys()) {
+            if (!ids.has(id)) {
+                this.refs.delete(id);
+            }
+        }
+        const result: Entry[] = [];
+        for (const file of files) {
+            if (signal.aborted) {
+                return [];
+            }
+            if (file.id === target.id || !isMarkdown(file.path)) {
+                continue;
+            }
+            let cached = this.refs.get(file.id);
+            if (
+                !cached ||
+                cached.path !== file.path ||
+                cached.revision !== file.revision
+            ) {
+                const text = await read(file.id, file.revision);
+                signal.throwIfAborted();
+                if (text === undefined) {
+                    continue;
+                }
+                cached = {
+                    path: file.path,
+                    revision: file.revision,
+                    links: destinations(text, file.path, undefined, true)
+                };
+                this.refs.set(file.id, cached);
+            }
+            if (
+                cached.links.some(
+                    (link) =>
+                        (link.wiki === true
+                            ? wiki.resolve(file.path, link.href)
+                            : link.target) === target.path
+                )
+            ) {
+                result.push(file);
+            }
+        }
+        return result;
+    }
+}
+
 export function linksAfterMove(
     text: string,
     note: string,
@@ -355,7 +429,8 @@ export class LinkIndex {
     public async plan(
         entries: ReadonlyMap<string, Entry>,
         moves: ReadonlyMap<string, string>,
-        read: (entry: Entry) => Promise<Blob>
+        read: (entry: Entry) => Promise<Blob>,
+        remember?: (before: Blob, after: Entry) => void
     ): Promise<{ entry: Entry; blob: Blob }[]> {
         const candidates = new Set<string>();
         for (const [from, to] of moves) {
@@ -382,8 +457,9 @@ export class LinkIndex {
             ) {
                 continue;
             }
+            const original = await read(note);
             const text = decodeNote(
-                new Uint8Array(await (await read(note)).arrayBuffer())
+                new Uint8Array(await original.arrayBuffer())
             );
             const links =
                 text === undefined
@@ -419,6 +495,7 @@ export class LinkIndex {
                     },
                     blob
                 });
+                remember?.(original, updates[updates.length - 1].entry);
             }
         }
         return updates;

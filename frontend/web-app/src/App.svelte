@@ -10,6 +10,7 @@
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import ArrowLeft from "@lucide/svelte/icons/arrow-left";
     import SidebarResize from "./SidebarResize.svelte";
+    import QuickLook from "./QuickLook.svelte";
     import FileIcon from "./FileIcon.svelte";
     import ItemMenu, { type MenuCommand } from "./ItemMenu.svelte";
     import { FileDrag, type BrowserItem } from "./file-drag";
@@ -22,18 +23,21 @@
     import LoaderCircle from "@lucide/svelte/icons/loader-circle";
     import SearchFiles from "./SearchFiles.svelte";
     import type DocumentView from "./Document.svelte";
+    import SyncActivity from "./SyncActivity.svelte";
     import SettingsForm from "./SettingsForm.svelte";
     import FileForm from "./FileForm.svelte";
     import FolderForm from "./FolderForm.svelte";
     import FileHistory from "./FileHistory.svelte";
     import FileBrowser from "./FileBrowser.svelte";
+    import Database from "./Database.svelte";
     import FileTree from "./FileTree.svelte";
     import { offlineShell } from "./offline";
-    import { estimateStorage, type Entry, type FolderSnapshot } from "./storage";
+    import { estimateStorage, type Entry, type FolderSnapshot, type UndoAction } from "./storage";
     import {
         basename,
         downloadFile,
         folderChain,
+        isBase,
         inFolder,
         formatBytes,
         titleOf,
@@ -44,6 +48,7 @@
         | "new"
         | "delete"
         | "rename"
+        | "activity"
         | "settings"
         | "search"
         | "link"
@@ -61,11 +66,20 @@
     const imports = new Imports(workspace, (path) => doc?.insertAttachment(path), report);
     const { progress } = imports;
     let { ready, db, current, currentFile, folder, folders, files, Document } = $derived(workspace);
+    let origin = $derived(workspace.rowOrigin);
+    let table = $derived(origin ?? (workspace.table || (currentFile && isBase(currentFile.path))
+        ? { folder, base: currentFile?.id } : undefined));
     let { client, online } = $derived(sync);
     let currentSync = $derived(sync.file);
     let fatal = $state("");
     let actionFile = $state.raw<Entry>();
     let menu: ItemMenu;
+    let preview = $state<QuickLook>();
+    let browser = $state<FileBrowser>();
+    function look(id: string) {
+        const list = browser?.ordered() ?? [];
+        preview?.show(id, list.some(file => file.id === id) ? list : files);
+    }
     let deleteFolder = $state.raw<FolderSnapshot>();
     let actionPath = $state("");
     let doc = $state<DocumentView>(),
@@ -102,7 +116,38 @@
             storage = estimate;
         }
     }
+    let undo = $state.raw<UndoAction>();
+    function dismissToast() {
+        clearTimeout(toastTimer);
+        toast = "";
+        undo = undefined;
+    }
+    function offer(action: UndoAction) {
+        dismissToast();
+        toast = action.message;
+        undo = action;
+        toastTimer = setTimeout(dismissToast, 15000);
+    }
+    async function revert() {
+        const action = undo;
+        if (!action) { return; }
+        dismissToast();
+        try {
+            await current?.flush();
+            const {folderMove} = action;
+            const path = folder;
+            const generation = workspace.generation;
+            await action.run();
+            if (folderMove && !current && workspace.generation === generation &&
+                (path === folderMove.to || path.startsWith(folderMove.to + "/"))) {
+                await openFolder(folderMove.from + path.slice(folderMove.to.length), false);
+            }
+        } catch (error) {
+            report(error);
+        }
+    }
     function report(e: unknown) {
+        dismissToast();
         toast = message(e);
         clearTimeout(toastTimer);
         toastTimer = setTimeout(() => (toast = ""), 10000);
@@ -123,6 +168,7 @@
                     return;
                 }
                 await workspace.open();
+                workspace.db.onUndo = offer;
                 void refreshStorage();
                 await lifetime;
             })
@@ -183,7 +229,11 @@
         if (item.id ? file?.path !== item.path : item.path && !folders.includes(item.path)) {
             throw new Error("This item has moved or was deleted.");
         }
-        if (command === "open") {
+        if (command === "preview" && file) {
+            look(file.id);
+            return;
+        }
+        if (command === "open" || command === "preview") {
             return file ? openFile(file.id) : openFolder(item.path);
         }
         if (command === "copy") {
@@ -218,7 +268,8 @@
             for (let n = 2; taken.has(next.toLowerCase()); n++) {
                 next = stem + " copy " + n + extension;
             }
-            await db.create(next, snapshot.blob);
+            const copy = await db.create(next, snapshot.blob);
+            offer({message: "Created " + basename(next), run: () => db.deleteSelection([copy], false)});
             return;
         }
         await openModal(command, item.path, file);
@@ -308,6 +359,16 @@
         doc?.insertAttachment(entry.path);
     }
     function keys(event: KeyboardEvent) {
+        if (event.defaultPrevented || document.querySelector("dialog[open]") && !modal) { return; }
+        if (!modal && event.key === " " && event.target instanceof HTMLElement) {
+            const id = event.target.closest<HTMLElement>("[data-file-id]")?.dataset.fileId;
+            const selected = id ?? (event.target === document.body ? browser?.activeId() : undefined);
+            if (selected) {
+                event.preventDefault();
+                look(selected);
+                return;
+            }
+        }
         if (!modal && (event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey))
             && event.target instanceof HTMLElement && event.target.closest(".nav-item, .file-row")) {
             event.preventDefault();
@@ -361,10 +422,10 @@
     onchange={imports.selected}
 />
 <input type="file" multiple hidden bind:this={imports.picker} onchange={imports.selected} />
-{#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile)}
-    <button class="file-row" {...(detail === undefined ? drag.item(f) : {})}
+{#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile, activate?: (event: MouseEvent, file: Entry) => void, selection?: () => Entry[])}
+    <button class="file-row" data-file-id={detail === undefined ? f.id : undefined} {...(detail === undefined ? drag.item(f, selection) : {})}
         oncontextmenu={detail === undefined ? event => showMenu(event, f) : undefined}
-        onclick={() => select(f.id)}>
+        onclick={(e) => activate ? activate(e, f) : select(f.id)}>
         <span class="tile small sage"><FileIcon {workspace} id={f.id} path={f.path} size={19} /></span>
         <span class="row-copy"
             ><strong>{titleOf(f.path)}</strong><small>{detail ?? formatBytes(f.size)}</small></span
@@ -401,7 +462,7 @@
                     <p class="eyeline">{label}</p>
                     {#each entries as f (f.id)}
                         <button
-                            {...drag.item(f)}
+                            data-file-id={f.id} {...drag.item(f)}
                             oncontextmenu={event => showMenu(event, f)}
                             class="nav-item"
                             class:active={current?.id === f.id}
@@ -453,7 +514,7 @@
         </div>
     </aside>
     {#if !collapsed}<SidebarResize bind:width={sidebarWidth} />{/if}
-    <main inert={mobileNav}>
+    <main inert={mobileNav} class:peeking={!!origin}>
         <header class="topbar">
             <button
                 class="icon nav-toggle"
@@ -486,7 +547,7 @@
                 {/if}
             </nav>
             <div class="flex-space"></div>
-            <button class="sync-pill" disabled={!ready} onclick={() => openModal("settings")}
+            <button class="sync-pill" title="Sync activity" disabled={!ready} onclick={() => openModal("activity")}
                 ><i class:warn={sync.attempt === "failed" || !online || !!current?.problem}></i>{sync.label}</button
             >
             <button
@@ -505,12 +566,34 @@
                 <span>{$progress.done.toLocaleString()} of {$progress.total.toLocaleString()}</span>
             </div>
         {/if}
+        {#if ready && table}
+            <div class="main-scroll" inert={!!origin}>
+                {#key table.base ?? "folder:" + table.folder}
+                    <Database {db} {files} folder={table.folder}
+                        base={table.base ? workspace.file(table.base) : undefined}
+                        showFiles={() => openFolder(folder)} open={openFile} peek={workspace.openRow}
+                        history={() => openModal("history")}
+                        refresh={() => current?.refresh().catch(report)} {report} />
+                {/key}
+            </div>
+            {#if origin}
+                <button class="row-shade" aria-label="Return to table" onclick={workspace.goBack}></button>
+            {/if}
+        {/if}
+        {#if !table || origin}
         <div
             class="main-scroll"
+            class:row-pane={!!origin}
             class:note={current?.snapshot.text !== undefined}
             class:scrolled
             onscroll={(event) => (scrolled = event.currentTarget.scrollTop > 0)}
         >
+            {#if origin}
+                <div class="row-actions">
+                    <button class="secondary" onclick={workspace.goBack}><ArrowLeft size={15} />Back to table</button>
+                    <button class="secondary" onclick={() => (workspace.rowOrigin = undefined)}>Open full page</button>
+                </div>
+            {/if}
             {#if sync.unavailable}<p class="notice" role="alert">{sync.unavailable}</p>{/if}
             {#if $offlineShell === "failed"}<p class="notice" role="alert">
                     Offline launch is unavailable. Reopen online to finish installation.
@@ -522,7 +605,7 @@
                 </section>
             {:else if !ready}<section class="canvas" role="status">Opening workspace…</section>
             {:else if !current}
-                {#key folder}<FileBrowser
+                {#key folder}<FileBrowser bind:this={browser} {db} {report} {look} openFile={openFile}
                         path={folder}
                         bind:sort
                         {folders}
@@ -533,6 +616,7 @@
                         importFiles={() => imports.pick()}
                         importFolder={() => imports.pick("folder")}
                         newFolder={() => openModal("new-folder")}
+                        openTable={() => workspace.openTable(folder)}
                         editFolder={() => openModal("edit-folder")}
                         deleteFolder={() => openModal("delete-folder")}
                         {drag}
@@ -550,6 +634,7 @@
                         onmissing={() => openFolder(folder, false)}
                         vault={db}
                         files={workspace.treeFiles}
+                        allFiles={files}
                         focusBody={workspace.focusBody}
                         {report}
                         ondelete={() => openModal("delete")}
@@ -571,9 +656,11 @@
                 </footer>
             {/if}
         </div>
+        {/if}
     </main>
 </div>
 
+{#if ready}<QuickLook bind:this={preview} {db} open={openFile} {current} />{/if}
 <ItemMenu bind:this={menu} {workspace} run={(command, target) => runCommand(command, target).catch(report)} />
 <dialog
     class:history-dialog={modal === "history"}
@@ -598,6 +685,7 @@
                     "edit-folder": "Rename or move folder",
                     "delete-folder": "Delete folder?",
                     history: "File history",
+                    activity: "Sync activity",
                     settings: "Workspace settings",
                     search: "Search workspace",
                     link: "Link a file"
@@ -647,6 +735,8 @@
             {:else}
                 <p>History will appear after this file syncs to the server.</p>
             {/if}
+        {:else if modal === "activity"}
+            <SyncActivity {workspace} settings={() => openModal("settings")} />
         {:else if modal === "settings"}
             <SettingsForm
                 {client}
@@ -682,9 +772,27 @@
     {/if}
 </dialog>
 {#if toast}<div class="toast" role="status">
-        <Info size={17} /><span>{toast}</span><button
+        <Info size={17} /><span>{toast}</span>{#if undo}<button class="undo-action" aria-label="Undo file action" onclick={revert}>Undo</button>{/if}<button
             class="icon"
             aria-label="Dismiss message"
-            onclick={() => (toast = "")}><X size={15} /></button
+            onclick={dismissToast}><X size={15} /></button
         >
     </div>{/if}
+
+<style>
+    .peeking { position: relative; }
+    .row-shade, .row-pane { position: absolute; inset: 58px 0 0; z-index: 2; }
+    .row-shade { background: #302b2733; }
+    .row-pane {
+        left: auto;
+        width: min(740px, 82%);
+        background: var(--paper);
+        border-left: 1px solid var(--line);
+        box-shadow: -10px 0 30px #251e1912;
+    }
+    .row-actions { display: flex; justify-content: space-between; padding: 14px 18px 0; }
+    .row-pane :global(.document) { padding-block-start: 24px; }
+    @media (max-width:760px) {
+        .row-shade, .row-pane { width: 100%; top: calc(53px + env(safe-area-inset-top)); }
+    }
+</style>

@@ -9,6 +9,8 @@ export class Workspace {
     public Document = $state.raw<typeof DocumentView>();
     public focusBody = $state(false);
     public folder = $state("");
+    public table = $state(false);
+    public rowOrigin = $state.raw<{ folder: string; base?: string }>();
     public generation = 0;
     public readonly sync: VaultSync;
     // The vault owns the index. Content edits leave the sidebar tree intact.
@@ -127,6 +129,13 @@ export class Workspace {
 
     public openFolder = async (path: string, push = true): Promise<void> =>
         this.transition(undefined, false, push, path);
+    public openTable = async (path: string, push = true): Promise<void> =>
+        this.transition(undefined, false, push, path, true);
+    public openRow = async (id: string): Promise<void> =>
+        this.transition(id, false, true, "", false, {
+            folder: this.folder,
+            base: this.current?.id
+        });
     public openFile = async (
         id: string,
         focus = false,
@@ -143,6 +152,8 @@ export class Workspace {
         this.dismiss();
         if (id !== null && this.db.entry(id)) {
             await this.openFile(id, false, false);
+        } else if (params.has("table")) {
+            await this.openTable(params.get("table") ?? "", false);
         } else {
             await this.openFolder(params.get("folder") ?? "", false);
         }
@@ -163,9 +174,11 @@ export class Workspace {
     private recordRoute(push: boolean): void {
         const hash = this.current
             ? "#file=" + this.current.id
-            : this.folder
-              ? "#folder=" + encodeURIComponent(this.folder)
-              : "";
+            : this.table
+              ? "#table=" + encodeURIComponent(this.folder)
+              : this.folder
+                ? "#folder=" + encodeURIComponent(this.folder)
+                : "";
         if (location.hash === hash) {
             return;
         }
@@ -189,7 +202,9 @@ export class Workspace {
         id: string | undefined,
         focus: boolean,
         push: boolean,
-        nextFolder = ""
+        nextFolder = "",
+        table = false,
+        rowOrigin?: { folder: string; base?: string }
     ): Promise<void> {
         const request = ++this.generation;
         try {
@@ -219,6 +234,8 @@ export class Workspace {
                 throw new Error("This file was deleted.");
             }
             this.current = id !== undefined ? destination : undefined;
+            this.table = table;
+            this.rowOrigin = rowOrigin;
             this.folder = this.currentFile
                 ? folderOf(this.currentFile.path)
                 : this.existingFolder(nextFolder);

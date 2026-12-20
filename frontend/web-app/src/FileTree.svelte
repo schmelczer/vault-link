@@ -194,6 +194,7 @@
                 {...(item.id ? {} : drag.folder(item.path))}
                 class="nav-item tree-row"
                 role="treeitem"
+                data-file-id={item.id}
                 class:active={selectedPath === item.path}
                 aria-label={label}
                 aria-current={selectedPath === item.path ? "page" : undefined}

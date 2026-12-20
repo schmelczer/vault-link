@@ -1,5 +1,5 @@
 <script lang="ts" module>
-    export type MenuCommand = "open" | "rename" | "new" | "new-folder" | "edit-folder" |
+    export type MenuCommand = "preview" | "open" | "rename" | "new" | "new-folder" | "edit-folder" |
         "delete-folder" | "delete" | "duplicate" | "star" | "copy" | "download";
 </script>
 
@@ -9,6 +9,7 @@
     import type { Workspace } from "./workspace.svelte";
     import { basename, titleOf } from "./files";
     import ArrowUpRight from "@lucide/svelte/icons/arrow-up-right";
+    import Eye from "@lucide/svelte/icons/eye";
     import Pencil from "@lucide/svelte/icons/pencil";
     import Copy from "@lucide/svelte/icons/copy";
     import Star from "@lucide/svelte/icons/star";
@@ -91,6 +92,7 @@
         <p class="ellip">{label}</p>
         {@render option("open", "Open", ArrowUpRight)}
         {#if item.id}
+            {@render option("preview", "Quick Look", Eye)}
             {@render option("rename", "Rename", Pencil)}
             {@render option("duplicate", "Duplicate", Copy)}
             {@render option("star", workspace.file(item.id)?.starred ? "Remove star" : "Star file", Star)}

@@ -18,12 +18,20 @@ import {
     type DecorationSet
 } from "@codemirror/view";
 import type { SyntaxNode } from "@lezer/common";
+import { tableTools } from "./table-tools";
 import { bindCell, cells } from "./table-cells";
-import { wikiParts } from "./links";
+import type { WikiIndex } from "./links";
+import { wikiParts, resolveHref } from "./links";
+import { mimeFor } from "./files";
+import type { Vault, Entry } from "./storage";
 
 interface Links {
+    noteId: string;
     resolve: (href: string, wiki: boolean) => string | undefined;
     open: (id: string) => void;
+    create?: (href: string) => void;
+    ambiguous: (href: string) => boolean;
+    enlarge?: (url: string, alt: string) => void;
     choices: (
         imagesOnly: boolean
     ) => { label: string; detail: string; href: string }[];
@@ -31,6 +39,38 @@ interface Links {
 }
 
 export const setLinks = StateEffect.define<Links>();
+export function noteLinks(
+    vault: Vault,
+    note: Pick<Entry, "path" | "id">,
+    entries: ReadonlyMap<string, Pick<Entry, "id">>,
+    index: WikiIndex,
+    actions: Pick<Links, "open" | "create" | "enlarge">
+): StateEffect<Links> {
+    const { path } = note;
+    return setLinks.of({
+        ...actions,
+        noteId: note.id,
+        resolve(href, internal) {
+            const target = internal
+                ? index.resolve(path, href)
+                : resolveHref(path, href);
+            return target !== undefined ? entries.get(target)?.id : undefined;
+        },
+        ambiguous: (href) => index.ambiguous(href),
+        choices: (imagesOnly) => index.suggestions(path, imagesOnly),
+        async image(id) {
+            const entry = vault.entry(id);
+            if (!entry || !mimeFor(entry.path).startsWith("image/")) {
+                return;
+            }
+            const snapshot = await vault.snapshot(id);
+            if (snapshot) {
+                const { blob } = snapshot;
+                return blob.slice(0, blob.size, mimeFor(snapshot.entry.path));
+            }
+        }
+    });
+}
 const focus = StateEffect.define<boolean>();
 
 function internalLink(links: Links, id: string): HTMLAnchorElement {
@@ -60,10 +100,23 @@ class WikiLink extends WidgetType {
         const { href, label } = wikiParts(this.raw);
         const id = this.links.resolve(href, true);
         if (id === undefined) {
-            const missing = document.createElement("span");
+            const ambiguous = this.links.ambiguous(href);
+            const canCreate = !ambiguous && this.links.create !== undefined;
+            const missing = document.createElement(
+                canCreate ? "button" : "span"
+            );
             missing.className = "md-missing";
-            missing.textContent = this.raw;
-            missing.title = "No unique file found for " + href;
+            missing.textContent = label;
+            missing.title = ambiguous
+                ? "Multiple matches. Include a folder path."
+                : canCreate
+                  ? "Create note " + href
+                  : href;
+            if (canCreate) {
+                missing.onclick = (): void => {
+                    this.links.create?.(href);
+                };
+            }
             return missing;
         }
         const anchor = internalLink(this.links, id);
@@ -160,6 +213,9 @@ function inline(
 }
 
 function reveal(view: EditorView, element: HTMLElement): void {
+    if (view.state.readOnly) {
+        return;
+    }
     const from = view.posAtDOM(element);
     view.dispatch({ selection: { anchor: from + 1 }, scrollIntoView: true });
     view.focus();
@@ -208,6 +264,7 @@ class InlineImage extends WidgetType {
     public constructor(
         private readonly href: string,
         private readonly alt: string,
+        private readonly raw: string,
         private readonly id: string | undefined,
         private readonly links: Links
     ) {
@@ -217,20 +274,31 @@ class InlineImage extends WidgetType {
     public eq(other: InlineImage): boolean {
         return (
             this.href === other.href &&
-            this.alt === other.alt &&
+            this.raw === other.raw &&
             this.id === other.id
         );
     }
 
     public toDOM(view: EditorView): HTMLElement {
         const wrap = document.createElement("span");
-        wrap.className = "md-image";
-        wrap.title = "Edit image Markdown";
-        wrap.onclick = (): void => {
-            reveal(view, wrap);
-        };
         const img = document.createElement("img");
-        img.alt = this.alt;
+        wrap.className = "md-image";
+        wrap.title = view.state.readOnly ? this.href : "Edit image Markdown";
+        wrap.onclick = (e): void => {
+            if (e.target === wrap || e.target === img) {
+                reveal(view, wrap);
+            }
+        };
+        const edge = this.raw.startsWith("![[")
+            ? this.raw.length - 2
+            : this.raw.indexOf("](");
+        const size = /\|(\d{1,4})$/u.exec(this.raw.slice(0, edge));
+        img.alt = size
+            ? this.alt.replace(/\|?\d+$/u, "") || this.href
+            : this.alt;
+        if (size) {
+            img.width = Number(size[1]);
+        }
         img.loading = "lazy";
         img.referrerPolicy = "no-referrer";
         const unavailable = (): void => {
@@ -238,12 +306,94 @@ class InlineImage extends WidgetType {
             wrap.classList.add("md-missing");
         };
         img.onerror = unavailable;
-        wrap.append(img);
+        const zoom = document.createElement("button");
+        zoom.className = "image-zoom";
+        zoom.title = "View full image";
+        zoom.setAttribute("aria-label", zoom.title);
+        zoom.textContent = "⤢";
+        zoom.onclick = (): void => {
+            this.links.enlarge?.(img.src, img.alt);
+        };
+        const handle = document.createElement("button");
+        handle.className = "image-resize";
+        handle.setAttribute("aria-label", "Resize image");
+        handle.title =
+            "Drag or use arrow keys to resize · Double-click to reset";
+        const clamp = (next: number): number =>
+            Math.min(4096, Math.max(48, Math.round(next)));
+        const commit = (width?: number): void => {
+            const from = view.posAtDOM(wrap);
+            if (
+                edge < 0 ||
+                view.state.doc.sliceString(from, from + this.raw.length) !==
+                    this.raw
+            ) {
+                return;
+            }
+            view.dispatch({
+                changes: {
+                    from: from + (size?.index ?? edge),
+                    to: from + edge,
+                    insert: width !== undefined ? "|" + width : ""
+                },
+                userEvent: "input.resize"
+            });
+        };
+        handle.onpointerdown = (e): void => {
+            e.preventDefault();
+            handle.setPointerCapture(e.pointerId);
+            const start = e.clientX;
+            const { width } = img.getBoundingClientRect();
+            let next: number | undefined = undefined;
+            handle.onpointermove = (event): void => {
+                next = clamp(width + event.clientX - start);
+                img.width = next;
+                view.requestMeasure();
+            };
+            handle.onpointerup = (): void => {
+                handle.onpointermove = null;
+                if (next !== undefined) {
+                    commit(next);
+                }
+            };
+            handle.onpointercancel = (): void => {
+                handle.onpointermove = null;
+                if (size) {
+                    img.width = Number(size[1]);
+                } else {
+                    img.removeAttribute("width");
+                }
+            };
+        };
+        handle.onkeydown = (e): void => {
+            if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+                e.preventDefault();
+                commit(clamp(img.width + (e.key === "ArrowRight" ? 24 : -24)));
+            }
+        };
+        handle.ondblclick = (): void => {
+            commit();
+        };
+        const placeholder = document.createTextNode(img.alt);
+        wrap.append(placeholder);
+        img.onload = (): void => {
+            if (!wrap.contains(img)) {
+                return;
+            }
+            if (!view.state.readOnly) {
+                wrap.append(zoom, handle);
+            }
+            view.requestMeasure();
+        };
+        const display = (src: string): void => {
+            img.src = src;
+            wrap.replaceChildren(img);
+        };
         if (this.id !== undefined) {
             void this.links
                 .image(this.id)
                 .then((blob) => {
-                    if (!wrap.contains(img)) {
+                    if (!wrap.contains(placeholder)) {
                         return;
                     }
                     if (!blob) {
@@ -252,15 +402,12 @@ class InlineImage extends WidgetType {
                     }
                     const src = URL.createObjectURL(blob);
                     wrap.dataset.src = src;
-                    img.src = src;
+                    display(src);
                 })
                 .catch(unavailable);
         } else {
-            img.src = this.href;
+            display(this.href);
         }
-        img.onload = (): void => {
-            view.requestMeasure();
-        };
         return wrap;
     }
 
@@ -286,7 +433,7 @@ function linkWidget(
         const id = links.resolve(href, true);
         return id === undefined
             ? undefined
-            : new InlineImage(href, label, id, links);
+            : new InlineImage(href, label, raw, id, links);
     }
     const url = node.name === "URL" ? node : node.getChild("URL");
     if (!url) {
@@ -302,7 +449,7 @@ function linkWidget(
             ? undefined
             : links.resolve(href.split(/[?#]/u, 1)[0], false);
         return remote || id !== undefined
-            ? new InlineImage(href, label, id, links)
+            ? new InlineImage(href, label, raw, id, links)
             : undefined;
     }
     return /^(?:https?:\/\/|mailto:)/iu.test(href)
@@ -314,7 +461,8 @@ class Table extends WidgetType {
     public constructor(
         private readonly node: SyntaxNode,
         private readonly doc: Text,
-        private readonly links: Links
+        private readonly links: Links,
+        private readonly index: number
     ) {
         super();
     }
@@ -322,6 +470,7 @@ class Table extends WidgetType {
     public eq(other: Table): boolean {
         return (
             this.links === other.links &&
+            this.index === other.index &&
             this.node.from === other.node.from &&
             this.node.to === other.node.to &&
             this.doc.sliceString(this.node.from, this.node.to) ===
@@ -399,7 +548,9 @@ class Table extends WidgetType {
                         inline(label, part.content, this.doc, this.links);
                     }
                 }
-                bindCell(cell, part, this.doc, view);
+                if (!view.state.readOnly) {
+                    bindCell(cell, part, this.doc, view);
+                }
             }
             while (tr.cells.length > parts.length) {
                 tr.deleteCell(-1);
@@ -408,12 +559,23 @@ class Table extends WidgetType {
         while (table.rows.length > index) {
             table.deleteRow(-1);
         }
+        if (view.state.readOnly) {
+            return;
+        }
+        tableTools(
+            view,
+            table,
+            this.node,
+            alignment,
+            "vaultlink-table:" + this.links.noteId + ":" + this.index
+        );
     }
 }
 
 // Block widgets must come from editor state, before CodeMirror measures the viewport.
 function previews(state: EditorState, links: Links): DecorationSet {
     const ranges: Range<Decoration>[] = [];
+    let tableIndex = 0;
     syntaxTree(state).iterate({
         enter(node) {
             if (
@@ -428,7 +590,12 @@ function previews(state: EditorState, links: Links): DecorationSet {
                 return false;
             }
             if (node.name === "Table") {
-                const widget = new Table(node.node, state.doc, links);
+                const widget = new Table(
+                    node.node,
+                    state.doc,
+                    links,
+                    tableIndex++
+                );
                 ranges.push(
                     Decoration.replace({ widget, block: true }).range(
                         node.from,

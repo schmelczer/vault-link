@@ -1,5 +1,6 @@
 import type { HTMLAttributes } from "svelte/elements";
 import { basename, folderOf, inFolder } from "./files";
+import type { Entry } from "./storage";
 import type { Workspace } from "./workspace.svelte";
 
 export interface BrowserItem {
@@ -11,7 +12,7 @@ export interface BrowserItem {
 const type = "application/x-vaultlink-file";
 
 export class FileDrag {
-    private source?: BrowserItem;
+    private source?: BrowserItem & { selection?: Entry[] };
     private highlight?: HTMLElement;
 
     public constructor(
@@ -20,7 +21,8 @@ export class FileDrag {
     ) {}
 
     public item(
-        item: BrowserItem
+        item: BrowserItem,
+        selection?: () => Entry[]
     ): Pick<
         HTMLAttributes<HTMLElement>,
         "draggable" | "ondragstart" | "ondragend"
@@ -29,7 +31,11 @@ export class FileDrag {
             draggable: true,
             ondragstart: (event: DragEvent): void => {
                 if (event.dataTransfer) {
-                    this.source = item;
+                    const files = selection?.();
+                    this.source =
+                        files?.some((file) => file.id === item.id) === true
+                            ? { ...item, selection: files }
+                            : item;
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData(type, "move");
                 }
@@ -111,7 +117,10 @@ export class FileDrag {
         this.source = undefined;
     }
 
-    private async move(source: BrowserItem, folder: string): Promise<void> {
+    private async move(
+        source: BrowserItem & { selection?: Entry[] },
+        folder: string
+    ): Promise<void> {
         const destination = inFolder(folder, basename(source.path));
         if (folder && !this.workspace.folders.includes(folder)) {
             throw new Error("The destination folder has moved or was deleted.");
@@ -122,6 +131,10 @@ export class FileDrag {
         }
         // A move may also rewrite links in the open draft.
         await this.workspace.current?.flush();
+        if (source.selection && source.selection.length > 0) {
+            await this.workspace.db.moveSelection(source.selection, folder);
+            return;
+        }
         await this.workspace.db.rename(
             source.path,
             destination,

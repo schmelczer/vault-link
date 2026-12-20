@@ -36,6 +36,8 @@ self.addEventListener("fetch", (event) => {
     const req = event.request;
     if (req.method !== "GET" || req.headers.has("Authorization")) return;
     const url = new URL(req.url);
+    // SVG fragments such as logo.svg#mark share the cached file.
+    url.hash = "";
     const isHome =
         req.mode === "navigate" &&
         (url.origin + url.pathname === scope ||
