@@ -180,26 +180,33 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
 }
 
 #[tokio::test]
-async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
+async fn upload_status_matches_only_this_documents_content_writes_at_the_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let other = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let [create, edit, rename, delete, unknown] = std::array::from_fn(|_| uuid::Uuid::new_v4());
     let mut tag = json!("0:empty");
     let mut parent = Value::Null;
     let mut tags = vec![tag.clone()];
 
-    for value in [Some("a"), Some("b"), Some("c"), None] {
+    for (request_id, destination, content) in [
+        (create, Some("x.md"), Some("a")),
+        (edit, Some("x.md"), Some("b")),
+        (rename, Some("new.md"), None),
+        (delete, None, None),
+    ] {
         let mut body = json!({
-            "requestId": uuid::Uuid::new_v4(), "baseStateTag": tag,
-            "parentVersionId": parent, "path": null
+            "requestId": request_id, "baseStateTag": tag,
+            "parentVersionId": parent, "path": destination
         });
 
-        if let Some(text) = value {
-            body["path"] = json!("x.md");
+        if let Some(text) = content {
             body["content"] = json!(text);
         }
 
         let (status, reply) = request(router.clone(), &path, "admin", Some(body)).await;
+
         assert_eq!(status, StatusCode::OK);
 
         tag = reply["stateTag"].clone();
@@ -207,34 +214,57 @@ async fn recovery_lookup_is_bounded_by_the_checkpoint_and_survives_deletion() {
         parent = reply["document"]["version"].clone();
     }
 
-    for (after, through, expected) in [
-        (0, 0, json!(null)),
-        (0, 4, json!(1)),
-        (1, 1, json!(null)),
-        (1, 4, json!(2)),
-        (2, 3, json!(3)),
-        (3, 4, json!(null)),
+    for (doc, request_id, through, version, has_history) in [
+        (&path, create, 0, None, false),
+        (&path, create, 4, Some(1), true),
+        (&path, edit, 1, None, true),
+        (&path, edit, 2, Some(2), true),
+        (&path, edit, 4, Some(2), true),
+        (&path, rename, 4, None, true),
+        (&path, delete, 4, None, true),
+        (&path, unknown, 4, None, true),
+        (&other, create, 4, None, false),
     ] {
         let tag = tags[through].as_str().unwrap();
-        let uri = format!("{path}/history/first?after={after}&baseStateTag={tag}");
+        let uri = format!("{doc}/upload-status?requestId={request_id}&baseStateTag={tag}");
 
         let (status, reply) = request(router.clone(), &uri, "admin", None).await;
 
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply, expected);
+        assert_eq!(
+            reply,
+            json!({"version": version, "hasHistory": has_history})
+        );
     }
+}
+
+#[tokio::test]
+async fn upload_status_requires_a_canonical_request_id_and_a_valid_checkpoint() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let id = "12345678-1234-1234-1234-abcdef123456";
 
     for (query, expected) in [
-        ("after=-1&baseStateTag=0:empty", StatusCode::BAD_REQUEST),
-        ("after=0", StatusCode::BAD_REQUEST),
-        ("after=0&baseStateTag=3:restored", StatusCode::CONFLICT),
+        ("baseStateTag=0:empty".to_owned(), StatusCode::BAD_REQUEST),
+        (format!("requestId={id}"), StatusCode::BAD_REQUEST),
+        (
+            format!("requestId={}&baseStateTag=0:empty", id.to_uppercase()),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            format!("requestId={id}&baseStateTag=3:restored"),
+            StatusCode::CONFLICT,
+        ),
     ] {
-        let uri = format!("{path}/history/first?{query}");
+        let uri = format!("{path}/upload-status?{query}");
 
-        assert_eq!(
-            request(router.clone(), &uri, "admin", None).await.0,
-            expected
-        );
+        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
+
+        assert_eq!(status, expected);
+        if expected == StatusCode::CONFLICT {
+            assert_eq!(reply["errorType"], "HistoryReset");
+        }
     }
 }
 
@@ -411,6 +441,13 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             format!("/vaults/ghost/documents/{doc}/history"),
             None,
             StatusCode::NOT_FOUND,
+        ),
+        (
+            format!(
+                "/vaults/ghost/documents/{doc}/upload-status?requestId={doc}&baseStateTag=0:empty"
+            ),
+            None,
+            StatusCode::OK,
         ),
         (
             format!("/vaults/ghost/documents/{doc}/versions/1/content?baseStateTag=1:lost"),

@@ -478,8 +478,7 @@ async function syncServer(t, additionalUsers = []) {
     const url = "http://127.0.0.1:" + port;
     const headers = {
         Authorization: "Bearer " + token,
-        "Device-Id": "fixture",
-        "Content-Type": "application/json"
+        "Device-Id": "fixture"
     };
 
     async function snapshot() {
@@ -514,15 +513,17 @@ async function syncServer(t, additionalUsers = []) {
             path
         };
 
+        const form = new FormData();
+        const hash = await crypto.subtle.digest("SHA-256", Buffer.from(text));
+
+        form.set("metadata", JSON.stringify(metadata));
+        form.set("sha256", Buffer.from(hash).toString("hex"));
+        form.set("file", new Blob([text]), "file");
+
         const response = await fetch(url + "/vaults/default/documents/" + id, {
             method: "PUT",
-            headers: {
-                ...headers,
-                "Content-Type": "application/octet-stream",
-                "VaultLink-Metadata": Buffer.from(JSON.stringify(metadata)).toString("base64"),
-                "VaultLink-SHA256": Buffer.from(await crypto.subtle.digest("SHA-256", Buffer.from(text))).toString("hex")
-            },
-            body: text
+            headers,
+            body: form
         });
 
         assert.equal((await response.json()).type, "Accepted");

@@ -93,12 +93,22 @@ impl Upload {
             return Ok(Precondition::Reply(reply));
         }
 
-        let current = tx.get_current_document(&request.document_id).await?;
-        if current.as_ref().map(|doc| doc.version) != self.parent
-            || (self.parent.is_none() && tx.has_document_history(&request.document_id).await?)
-        {
-            return conflict(&mut tx).await;
-        }
+        let current = if let Some(parent) = self.parent {
+            let current = tx.get_current_document(&request.document_id).await?;
+
+            if current.as_ref().is_none_or(|doc| doc.version != parent) {
+                return conflict(&mut tx).await;
+            }
+
+            current
+        } else {
+            // Every live or deleted document has a creation in its history.
+            if tx.has_document_history(&request.document_id).await? {
+                return conflict(&mut tx).await;
+            }
+
+            None
+        };
 
         if let Action::Write(dest, _) | Action::Rename(dest) = &self.action
             && !tx

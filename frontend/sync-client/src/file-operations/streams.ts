@@ -27,7 +27,6 @@ export interface FileStreams {
         size: number,
         currentPath?: string
     ) => Promise<StagedFile>;
-    digest: (download: Download) => Promise<string>;
     delete: (path: string, expectedHash: string) => Promise<void>;
 }
 

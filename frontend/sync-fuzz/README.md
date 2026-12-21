@@ -108,7 +108,7 @@ export default {
 } satisfies Scenario;
 ```
 
-API v6 commits the path and bytes together. Creating `note.md` and editing it once advances the vault head twice. After the restart, both clients and the server must contain `note.md = edited again`.
+API v7 commits the path and bytes together. Creating `note.md` and editing it once advances the vault head twice. After the restart, both clients and the server must contain `note.md = edited again`.
 
 ## Commands
 

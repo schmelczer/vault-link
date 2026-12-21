@@ -81,29 +81,47 @@ async fn assert_json_error(
     assert_eq!(body["errorType"], expected_type);
 }
 
-// Fixtures specify raw text. Only metadata goes in the header.
-fn put(mut builder: http::request::Builder, mut metadata: Value) -> Request {
-    use sha2::{Digest as _, Sha256};
+const MULTIPART: &str = "multipart/form-data; boundary=test-boundary";
 
-    let mut body = Body::empty();
+fn multipart(fields: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut body = Vec::new();
 
-    if metadata["content"].is_string() {
-        let content = metadata.as_object_mut().unwrap().remove("content").unwrap();
-        let bytes = content.as_str().unwrap().as_bytes();
-        builder = builder.header("VaultLink-SHA256", hex::encode(Sha256::digest(bytes)));
-        body = Body::from(bytes.to_vec());
+    for (name, bytes) in fields {
+        let header =
+            format!("--test-boundary\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n");
+
+        body.extend_from_slice(header.as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
     }
 
-    builder
-        .method(Method::PUT)
-        .header(http::header::CONTENT_TYPE, "application/octet-stream")
-        .header("VaultLink-Metadata", encode_metadata(&metadata))
-        .body(body)
-        .unwrap()
+    body.extend_from_slice(b"--test-boundary--\r\n");
+    body
 }
 
-fn encode_metadata(metadata: &Value) -> String {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
+fn document_form(mut metadata: Value) -> Vec<u8> {
+    use sha2::{Digest as _, Sha256};
 
-    STANDARD.encode(metadata.to_string())
+    // Leave invalid inline content in the JSON so the server can reject it.
+    if !metadata["content"].is_string() {
+        return multipart(&[("metadata", metadata.to_string().as_bytes())]);
+    }
+
+    let content = metadata.as_object_mut().unwrap().remove("content").unwrap();
+    let bytes = content.as_str().unwrap().as_bytes();
+    let hash = hex::encode(Sha256::digest(bytes));
+
+    multipart(&[
+        ("metadata", metadata.to_string().as_bytes()),
+        ("sha256", hash.as_bytes()),
+        ("file", bytes),
+    ])
+}
+
+fn put(builder: http::request::Builder, metadata: Value) -> Request {
+    builder
+        .method(Method::PUT)
+        .header(http::header::CONTENT_TYPE, MULTIPART)
+        .body(Body::from(document_form(metadata)))
+        .unwrap()
 }

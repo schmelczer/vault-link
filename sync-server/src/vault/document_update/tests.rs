@@ -1,11 +1,10 @@
 use std::sync::Arc;
 
-use axum::body::Body;
+use futures_util::stream;
 
 use super::*;
 use crate::{
     config::DatabaseConfig,
-    vault::document::VaultSnapshot,
     vault::ids::{UserId, VaultId},
 };
 
@@ -99,14 +98,11 @@ impl TestVault {
     async fn upload(&self, push: Push) -> Result<Upload, SyncServerError> {
         let permit = self.upload_slots.clone().acquire_owned().await.unwrap();
         let content = if let Some(bytes) = push.content {
-            let expected = Sha256::digest(&bytes).into();
-
             Some(
                 StagedContent::receive(
                     self.directory.path(),
-                    Body::from(bytes),
+                    stream::iter([Ok(bytes.into())]),
                     self.max_body_bytes,
-                    expected,
                 )
                 .await?,
             )
@@ -159,14 +155,18 @@ impl TestVault {
             .unwrap()
     }
 
-    async fn snapshot(&self) -> VaultSnapshot {
+    async fn assert_snapshot(&self, expected_head: VaultUpdateId, expected_documents: usize) {
         let mut tx = self
             .database
             .create_readonly_transaction(&self.vault)
             .await
             .unwrap();
 
-        tx.queries().get_vault_snapshot().await.unwrap()
+        let head = tx.queries().get_vault_head().await.unwrap();
+        let documents = tx.queries().get_current_documents().await.unwrap();
+
+        assert_eq!(head.event_id, expected_head);
+        assert_eq!(documents.len(), expected_documents);
     }
 }
 
@@ -517,10 +517,7 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         ));
     }
 
-    let snap = reopened.snapshot().await;
-
-    assert_eq!(snap.head_event_id, vault_update_id);
-    assert!(snap.documents.is_empty());
+    reopened.assert_snapshot(vault_update_id, 0).await;
 }
 
 #[tokio::test]
@@ -541,10 +538,7 @@ async fn concurrent_retries_return_the_same_acknowledgement_and_append_one_event
         serde_json::to_value(right).unwrap()
     );
 
-    let snap = vault.snapshot().await;
-
-    assert_eq!(snap.head_event_id, 1);
-    assert_eq!(snap.documents.len(), 1);
+    vault.assert_snapshot(1, 1).await;
 }
 
 #[tokio::test]
@@ -570,10 +564,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
     assert!(request.send_at_head(&vault).await.is_err());
     assert!(vault.current_doc(document).await.is_none());
 
-    let snap = vault.snapshot().await;
-
-    assert_eq!(snap.head_event_id, 0);
-    assert!(snap.documents.is_empty());
+    vault.assert_snapshot(0, 0).await;
 
     let mut tx = vault
         .database
@@ -594,10 +585,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
     let (doc, _) = accepted(vault.send_at_head(retry).await);
     assert_eq!(doc.version, 1);
 
-    let snap = vault.snapshot().await;
-
-    assert_eq!(snap.head_event_id, 1);
-    assert_eq!(snap.documents.len(), 1);
+    vault.assert_snapshot(1, 1).await;
 }
 
 #[tokio::test]

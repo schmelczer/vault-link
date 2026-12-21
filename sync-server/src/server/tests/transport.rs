@@ -1,4 +1,4 @@
-use super::{assert_json_error, request};
+use super::{MULTIPART, assert_json_error, document_form, multipart, request};
 use crate::{
     app_state::AppState,
     config::Config,
@@ -27,26 +27,20 @@ async fn upload_admission_precedes_reading_the_body() {
     let (read, mut observed) = tokio::sync::oneshot::channel();
     let body = Body::from_stream(futures_util::stream::once(async move {
         read.send(()).unwrap();
-        Ok::<_, std::convert::Infallible>("hello")
+
+        Ok::<_, std::convert::Infallible>(document_form(json!({
+            "requestId": uuid::Uuid::new_v4(),
+            "baseStateTag": "0:empty",
+            "parentVersionId": null,
+            "path": "a.md",
+            "content": "hello"
+        })))
     }));
     let request = Request::builder()
         .method(Method::PUT)
         .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            "VaultLink-Metadata",
-            super::encode_metadata(&json!({
-                "requestId": uuid::Uuid::new_v4(),
-                "baseStateTag": "0:empty",
-                "parentVersionId": null,
-                "path": "a.md"
-            })),
-        )
-        .header(
-            "VaultLink-SHA256",
-            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"hello")),
-        )
+        .header(header::CONTENT_TYPE, MULTIPART)
         .header("device-id", "test")
         .body(body)
         .unwrap();
@@ -157,8 +151,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .method(Method::PUT)
             .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("VaultLink-Metadata", "invalid base64")
+            .header(header::CONTENT_TYPE, MULTIPART)
             .header("Device-Id", "test")
             .body(Body::empty())
             .unwrap(),
@@ -186,7 +179,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .method(Method::PUT)
             .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_TYPE, MULTIPART)
             .header("Device-Id", "test")
             .body(Body::empty())
             .unwrap(),
@@ -361,7 +354,7 @@ async fn shutdown_bounds_stalled_http() {
 }
 
 #[tokio::test]
-async fn json_put_rejected_without_waiting_for_transfer_slot() {
+async fn invalid_content_types_are_rejected_before_waiting_for_a_transfer_slot() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.database.databases_directory_path = directory.path().to_owned();
@@ -373,20 +366,34 @@ async fn json_put_rejected_without_waiting_for_transfer_slot() {
 
     let router = build_router(state);
 
-    assert_json_error(
-        router,
-        Request::builder()
+    for (content_type, status, kind) in [
+        (
+            "application/json",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UnsupportedMediaType",
+        ),
+        (
+            "application/octet-stream",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "UnsupportedMediaType",
+        ),
+        (
+            "multipart/form-data",
+            StatusCode::BAD_REQUEST,
+            "ClientError",
+        ),
+    ] {
+        let req = Request::builder()
             .method(Method::PUT)
             .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, content_type)
             .header("Device-Id", "test")
-            .body(Body::from("{}"))
-            .unwrap(),
-        StatusCode::UNSUPPORTED_MEDIA_TYPE,
-        "UnsupportedMediaType",
-    )
-    .await;
+            .body(Body::empty())
+            .unwrap();
+
+        assert_json_error(router.clone(), req, status, kind).await;
+    }
 }
 
 #[tokio::test]
@@ -402,63 +409,64 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
     let state = AppState::try_new(config).await.unwrap();
     let router = build_router(state);
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
-    let metadata = json!({"requestId":uuid::Uuid::new_v4(), "path":"café.bin","parentVersionId":null,"baseStateTag":"0:empty"});
+    let metadata = json!({
+        "requestId": uuid::Uuid::new_v4(),
+        "path": "café.bin",
+        "parentVersionId": null,
+        "baseStateTag": "0:empty"
+    })
+    .to_string();
 
-    let request = || {
-        Request::builder()
-            .method(Method::PUT)
-            .uri(&path)
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header("Device-Id", "test")
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("VaultLink-Metadata", super::encode_metadata(&metadata))
-    };
-
-    assert_json_error(
-        router.clone(),
-        request().body(Body::from("no digest")).unwrap(),
-        StatusCode::BAD_REQUEST,
-        "ClientError",
-    )
-    .await;
-
-    let upload = |body: Body, digest: String| {
+    let upload = |body: Body| {
         router.clone().oneshot(
-            request()
-                .header("VaultLink-SHA256", digest)
+            Request::builder()
+                .method(Method::PUT)
+                .uri(&path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("Device-Id", "test")
+                .header(header::CONTENT_TYPE, MULTIPART)
                 .body(body)
                 .unwrap(),
         )
     };
 
-    let data: Vec<u8> = (0..=255).cycle().take(2 * 65536 + 3).collect();
+    let data: Vec<u8> = (0..=255).cycle().take(1024 * 1024).collect();
     let hash = hex::encode(Sha256::digest(&data));
+    let form = |bytes: &[u8], digest: &str| {
+        multipart(&[
+            ("metadata", metadata.as_bytes()),
+            ("sha256", digest.as_bytes()),
+            ("file", bytes),
+        ])
+    };
 
-    let bad = upload(Body::from("wrong"), hash.clone()).await.unwrap();
+    let bad = upload(Body::from(form(b"wrong", &hash))).await.unwrap();
+
     assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
 
-    let big = upload(Body::from(vec![1; 1024 * 1024 + 1]), hash.clone())
+    let big = upload(Body::from(form(&vec![1; data.len() + 1], &hash)))
         .await
         .unwrap();
 
     assert_eq!(big.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
+    let bytes = form(&data, &hash);
     let broken = Body::from_stream(futures_util::stream::iter([
-        Ok(vec![1; 80000]),
+        Ok(bytes[..80000].to_vec()),
         Err(io::Error::other("interrupted")),
     ]));
 
     assert_eq!(
-        upload(broken, hash.clone()).await.unwrap().status(),
+        upload(broken).await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
 
-    let parts: Vec<_> = data
+    let parts: Vec<_> = bytes
         .chunks(5011)
         .map(|part| Ok::<_, io::Error>(part.to_vec()))
         .collect();
 
-    let accepted = upload(Body::from_stream(futures_util::stream::iter(parts)), hash)
+    let accepted = upload(Body::from_stream(futures_util::stream::iter(parts)))
         .await
         .unwrap();
 
@@ -470,9 +478,7 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
     assert_eq!(result["document"]["version"], 1);
     assert_eq!(result["document"]["contentSize"], data.len());
 
-    let retry = upload(Body::from(data.clone()), hex::encode(Sha256::digest(&data)))
-        .await
-        .unwrap();
+    let retry = upload(Body::from(bytes)).await.unwrap();
 
     assert_eq!(retry.status(), StatusCode::OK);
 
@@ -481,9 +487,12 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
 
     assert_eq!(replayed, result);
 
-    let changed = upload(Body::from("other"), hex::encode(Sha256::digest(b"other")))
-        .await
-        .unwrap();
+    let changed = upload(Body::from(form(
+        b"other",
+        &hex::encode(Sha256::digest(b"other")),
+    )))
+    .await
+    .unwrap();
 
     assert_eq!(changed.status(), StatusCode::BAD_REQUEST);
 
@@ -506,4 +515,77 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
         to_bytes(response.into_body(), data.len()).await.unwrap(),
         data
     );
+}
+
+#[tokio::test]
+async fn multipart_validates_the_entire_form_before_accepting_an_empty_file() {
+    use sha2::{Digest as _, Sha256};
+
+    let directory = tempfile::tempdir().unwrap();
+    let router = super::app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let metadata = json!({
+        "requestId": uuid::Uuid::new_v4(),
+        "baseStateTag": "0:empty",
+        "parentVersionId": null,
+        "path": "empty.bin"
+    })
+    .to_string();
+    let hash = hex::encode(Sha256::digest([]));
+    let meta = ("metadata", metadata.as_bytes());
+    let digest = ("sha256", hash.as_bytes());
+    let file = ("file", &[][..]);
+    let put = |body: Vec<u8>| {
+        Request::builder()
+            .method(Method::PUT)
+            .uri(&path)
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .header("Device-Id", "test")
+            .header(header::CONTENT_TYPE, MULTIPART)
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    let mut truncated = multipart(&[meta, digest, file]);
+    truncated.truncate(truncated.len() - 4);
+
+    for body in [
+        multipart(&[("metadata", b"{")]),
+        multipart(&[file, digest]),
+        multipart(&[meta, file]),
+        multipart(&[meta, digest]),
+        multipart(&[meta, ("sha256", b"invalid"), file]),
+        multipart(&[meta, file, digest, meta]),
+        multipart(&[meta, file, digest, file]),
+        multipart(&[meta, file, digest, digest]),
+        multipart(&[meta, file, digest, ("unknown", b"x")]),
+        truncated,
+    ] {
+        assert_json_error(
+            router.clone(),
+            put(body),
+            StatusCode::BAD_REQUEST,
+            "ClientError",
+        )
+        .await;
+    }
+
+    assert_json_error(
+        router.clone(),
+        put(multipart(&[("metadata", &vec![b' '; 16 * 1024 + 1])])),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "PayloadTooLarge",
+    )
+    .await;
+
+    let before = request(router.clone(), "/vaults/test/vault-snapshot", "admin", None).await;
+
+    assert_eq!(before.1["headEventId"], 0);
+
+    let response = router
+        .oneshot(put(multipart(&[file, digest, meta])))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
 }

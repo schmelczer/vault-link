@@ -1,5 +1,4 @@
-import { bytesToBase64 } from "byte-base64";
-import { hash } from "../utils/content-utils";
+import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 import type { UploadSource } from "../file-operations/streams";
 import { systemClock, type SyncClock } from "./clock";
 import { SUPPORTED_API_VERSION } from "../consts";
@@ -12,6 +11,7 @@ import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
 import type { DocumentVersionWithoutContent } from "./types/DocumentVersionWithoutContent";
 import type { PutDocument } from "./types/PutDocument";
 import type { ServerConfigResponse } from "./types/ServerConfigResponse";
+import type { UploadStatus } from "./types/UploadStatus";
 import type { VaultSnapshot } from "./types/VaultSnapshot";
 import {
     AuthenticationError,
@@ -25,12 +25,17 @@ type HttpReply = Pick<
     "status" | "ok" | "json" | "text" | "arrayBuffer"
 >;
 
+export interface DocumentBody {
+    metadata: string;
+    file: UploadSource | HashedSnapshot | undefined;
+}
+
 export type HttpTransport = (
     url: string,
     options: {
         headers: Record<string, string>;
         signal: AbortSignal;
-        body: Uint8Array<ArrayBuffer> | UploadSource | undefined;
+        body: DocumentBody | undefined;
         consume: ((chunk: Uint8Array) => void) | undefined;
     }
 ) => Promise<HttpReply>;
@@ -43,7 +48,7 @@ type Version = Pick<
 export class ContentLimitExceeded extends Error {}
 
 interface RequestOptions<T> {
-    body?: UploadSource | Uint8Array<ArrayBuffer>;
+    body?: DocumentBody;
     consume?: (chunk: Uint8Array) => void;
     signal?: AbortSignal | undefined;
     headers?: Record<string, string>;
@@ -149,21 +154,13 @@ export class SyncService {
         metadata: PutDocument,
         content?: Uint8Array | UploadSource
     ): Promise<DocumentUpdateResponse> {
-        const digest =
-            content instanceof Uint8Array ? await hash(content) : content?.hash;
+        const file =
+            content instanceof Uint8Array
+                ? await toHashedSnapshot({ content })
+                : content;
 
         return this.request(`/documents/${id}`, {
-            body:
-                content instanceof Uint8Array
-                    ? new Uint8Array(content)
-                    : (content ?? new Uint8Array()),
-            headers: {
-                "Content-Type": "application/octet-stream",
-                "VaultLink-Metadata": bytesToBase64(
-                    new TextEncoder().encode(JSON.stringify(metadata))
-                ),
-                ...(digest !== undefined && { "VaultLink-SHA256": digest })
-            }
+            body: { metadata: JSON.stringify(metadata), file }
         });
     }
 
@@ -183,18 +180,15 @@ export class SyncService {
         );
     }
 
-    public async firstContentAfter(
+    public async getUploadStatus(
         documentId: DocumentId,
-        after: VaultUpdateId,
+        requestId: string,
         baseStateTag: string
-    ): Promise<VaultUpdateId | null> {
-        const query = new URLSearchParams({
-            after: String(after),
-            baseStateTag
-        });
+    ): Promise<UploadStatus> {
+        const query = new URLSearchParams({ requestId, baseStateTag });
 
         return this.request(
-            `/documents/${documentId}/history/first?${query.toString()}`
+            `/documents/${documentId}/upload-status?${query.toString()}`
         );
     }
 
@@ -266,7 +260,7 @@ export class SyncService {
             this.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
         const timeout = this.clock.timeoutSignal(
-            (body && "pump" in body) || consume
+            (body?.file && "pump" in body.file) || consume
                 ? Math.max(requestTimeoutMs, 30 * 60_000)
                 : requestTimeoutMs
         );
@@ -335,20 +329,27 @@ export class SyncService {
 }
 
 function browserTransport(fetch: typeof globalThis.fetch): HttpTransport {
+    // WebKit can drop the file bytes from a delayed PUT if the form is collected.
+    const pendingUploads = new Set<FormData>();
+
     return async (url, { headers, signal, body, consume }) => {
-        if (body && "pump" in body) {
-            throw new Error(
-                "Streamed files require a streaming HTTP transport"
-            );
+        if (body) {
+            const form = documentForm(body);
+            pendingUploads.add(form);
+
+            try {
+                return await fetch(url, {
+                    method: "PUT",
+                    body: form,
+                    signal,
+                    headers
+                });
+            } finally {
+                pendingUploads.delete(form);
+            }
         }
 
-        const response = await fetch(url, {
-            ...(body === undefined
-                ? { method: "GET" }
-                : { method: "PUT", body }),
-            signal,
-            headers
-        });
+        const response = await fetch(url, { method: "GET", signal, headers });
 
         if (response.ok && consume && response.body) {
             const reader = response.body.getReader();
@@ -370,6 +371,24 @@ function browserTransport(fetch: typeof globalThis.fetch): HttpTransport {
 
         return response;
     };
+}
+
+function documentForm({ metadata, file }: DocumentBody): FormData {
+    const form = new FormData();
+    form.set("metadata", metadata);
+
+    if (file) {
+        if ("pump" in file) {
+            throw new Error(
+                "Streamed files require a streaming HTTP transport"
+            );
+        }
+
+        form.set("sha256", file.hash);
+        form.set("file", new Blob([file.content]), "file");
+    }
+
+    return form;
 }
 
 function contentPath({ documentId, vaultUpdateId, stateTag }: Version): string {

@@ -200,7 +200,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
                 .header("Access-Control-Request-Method", "PUT")
                 .header(
                     "Access-Control-Request-Headers",
-                    "authorization,content-type,device-id,if-none-match,vaultlink-metadata,vaultlink-sha256",
+                    "authorization,content-type,device-id,if-none-match",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -224,8 +224,6 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
     for header_name in [
         "authorization",
         "content-type",
-        "vaultlink-metadata",
-        "vaultlink-sha256",
         "device-id",
         "if-none-match",
     ] {
@@ -447,7 +445,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
             .method(Method::PUT)
             .uri(format!("/vaults/test/documents/{doc}"))
             .header(header::AUTHORIZATION, "Bearer admin")
-            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_TYPE, super::MULTIPART)
             .header("Device-Id", "one")
             .header("Device-Id", "two")
             .body(Body::empty())
@@ -499,7 +497,7 @@ async fn every_protected_route_authenticates_before_validating_inputs() {
     for (method, path) in [
         (Method::GET, "vault-snapshot?bad=1"),
         (Method::GET, "documents/invalid/history?limit=bad"),
-        (Method::GET, "documents/invalid/history/first?after=bad"),
+        (Method::GET, "documents/invalid/upload-status?requestId=bad"),
         (Method::GET, "documents/invalid/versions/bad/content"),
         (Method::PUT, "documents/invalid"),
     ] {

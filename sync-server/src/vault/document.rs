@@ -3,6 +3,14 @@ use time::OffsetDateTime;
 
 use super::ids::{DeviceId, DocumentId, UserId, VaultUpdateId};
 
+#[derive(Debug, Default, Serialize, sqlx::FromRow)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct UploadStatus {
+    pub version: Option<VaultUpdateId>,
+    pub has_history: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]

@@ -100,7 +100,7 @@ impl Upload {
         }
 
         // The request ID indexes the receipt. A retry may have a newer checkpoint.
-        let hash = content.as_ref().map(|file| file.hash);
+        let hash = content.as_ref().map(StagedContent::hash);
         let operation =
             serde_json::to_vec(&(document_id, parent, &path, hash)).map_err(anyhow::Error::from)?;
         let action = match (parent, path, content) {

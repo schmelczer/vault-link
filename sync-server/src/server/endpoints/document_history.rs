@@ -13,8 +13,10 @@ use crate::{
     consts::{DEFAULT_HISTORY_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE},
     errors::{ErrorKind, SyncServerError},
     server::{auth::VaultContext, extractors::DocumentParam},
-    vault::document::DocumentVersionWithoutContent,
-    vault::ids::VaultUpdateId,
+    vault::{
+        document::{DocumentVersionWithoutContent, UploadStatus},
+        ids::{VaultUpdateId, deserialize_uuid},
+    },
 };
 
 #[derive(Debug, Deserialize, FromRequestParts)]
@@ -71,36 +73,32 @@ pub async fn document_history(
 #[derive(Debug, Deserialize, FromRequestParts)]
 #[from_request(via(Query), rejection(SyncServerError))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FirstContentQuery {
-    after: VaultUpdateId,
+pub struct UploadStatusQuery {
+    #[serde(deserialize_with = "deserialize_uuid")]
+    request_id: uuid::Uuid,
     base_state_tag: String,
 }
 
-/// Only the first content change after a pending upload's parent can be its
-/// lost acknowledgement. Keep the lookup bounded to the client's snapshot.
-pub async fn first_content_after(
+pub async fn upload_status(
     ctx: VaultContext,
     DocumentParam { document_id }: DocumentParam,
-    query: FirstContentQuery,
+    query: UploadStatusQuery,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Option<VaultUpdateId>>, SyncServerError> {
-    if query.after < 0 {
-        return Err(ErrorKind::ClientError.error(anyhow!("after must be nonnegative")));
-    }
-
+) -> Result<Json<UploadStatus>, SyncServerError> {
     let mut tx = state
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
     let mut read = tx.queries();
 
-    let head = read
+    let through = read
         .resolve_state_tag(&query.base_state_tag, 0)
         .await?
         .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
 
-    Ok(Json(
-        read.first_content_after(&document_id, query.after, head)
-            .await?,
-    ))
+    let status = read
+        .get_upload_status(&document_id, query.request_id, through)
+        .await?;
+
+    Ok(Json(status))
 }

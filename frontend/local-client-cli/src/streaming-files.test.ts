@@ -14,7 +14,7 @@ async function vault(t: TestContext): Promise<StreamingFiles> {
     return new StreamingFiles(root);
 }
 
-test("upload and recovery use bounded chunks and reject a replaced source", async (t) => {
+test("uploads use bounded chunks and reject a replaced source", async (t) => {
     const fs = await vault(t);
     const content = Buffer.alloc(3 * 65536 + 1, 0xac);
 
@@ -25,17 +25,19 @@ test("upload and recovery use bounded chunks and reject a replaced source", asyn
     assert.ok(source);
 
     const sizes: number[] = [];
+    const hash = createHash("sha256");
 
-    const digest = await fs.streams.digest(async (consume) => {
-        await source.pump(async (chunk) => {
-            sizes.push(chunk.length);
-            consume(chunk);
-        });
+    await source.pump(async (chunk) => {
+        sizes.push(chunk.length);
+        hash.update(chunk);
     });
 
     assert.deepEqual(sizes, [65536, 65536, 65536, 1]);
-    assert.equal(digest, createHash("sha256").update(content).digest("hex"));
-    assert.equal(source.hash, digest);
+    assert.equal(
+        source.hash,
+        createHash("sha256").update(content).digest("hex")
+    );
+    assert.equal(hash.digest("hex"), source.hash);
 
     await fs.write("x", { content: new Uint8Array([1]) });
 
@@ -44,7 +46,7 @@ test("upload and recovery use bounded chunks and reject a replaced source", asyn
         LocalChangesDuringReconciliation
     );
     await assert.rejects(
-        fs.streams.delete("x", digest),
+        fs.streams.delete("x", source.hash),
         LocalChangesDuringReconciliation
     );
     assert.deepEqual((await fs.read("x"))?.content, Buffer.from([1]));

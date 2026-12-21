@@ -1,6 +1,49 @@
 import * as http from "node:http";
 import * as https from "node:https";
-import type { HttpTransport } from "sync-client";
+import { randomUUID } from "node:crypto";
+import type { DocumentBody, HttpTransport, UploadSource } from "sync-client";
+
+interface MultipartUpload {
+    contentType: string;
+    size: number;
+    pump: UploadSource["pump"];
+}
+
+// Frame the file without buffering it. Only fixed field names appear in part headers.
+function multipart({ metadata, file }: DocumentBody): MultipartUpload {
+    const boundary = "vaultlink-" + randomUUID();
+    const field = (name: string): string =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"`;
+
+    let start = `${field("metadata")}\r\n\r\n${metadata}`;
+
+    if (file) {
+        start += `\r\n${field("sha256")}\r\n\r\n${file.hash}`;
+        start += `\r\n${field("file")}; filename="file"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+    }
+
+    const prefix = Buffer.from(start);
+    const suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const size = file ? ("pump" in file ? file.size : file.content.length) : 0;
+
+    return {
+        contentType: `multipart/form-data; boundary=${boundary}`,
+        size: prefix.length + size + suffix.length,
+        pump: async (write): Promise<void> => {
+            await write(prefix);
+
+            if (file) {
+                if ("pump" in file) {
+                    await file.pump(write);
+                } else {
+                    await write(file.content);
+                }
+            }
+
+            await write(suffix);
+        }
+    };
+}
 
 // Use the socket write callback as the ownership boundary for the reusable
 // upload buffer. File responses go directly to the synchronous disk sink.
@@ -9,7 +52,7 @@ export const nodeTransport: HttpTransport = async (
     { body, headers, signal, consume }
 ) => {
     const request = url.startsWith("https:") ? https.request : http.request;
-    const length = body instanceof Uint8Array ? body.length : body?.size;
+    const upload = body && multipart(body);
 
     return new Promise((resolve, reject) => {
         const req = request(
@@ -19,7 +62,10 @@ export const nodeTransport: HttpTransport = async (
                 signal,
                 headers: {
                     ...headers,
-                    ...(length !== undefined && { "Content-Length": length })
+                    ...(upload && {
+                        "Content-Type": upload.contentType,
+                        "Content-Length": upload.size
+                    })
                 }
             },
             (res) => {
@@ -70,8 +116,8 @@ export const nodeTransport: HttpTransport = async (
 
         req.on("error", reject);
 
-        if (body && "pump" in body) {
-            void body
+        if (upload) {
+            void upload
                 .pump(
                     async (chunk) =>
                         new Promise<void>((done, fail) => {
@@ -96,7 +142,7 @@ export const nodeTransport: HttpTransport = async (
                     }
                 );
         } else {
-            req.end(body);
+            req.end();
         }
     });
 };

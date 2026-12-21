@@ -102,8 +102,17 @@ describe("SyncClient sync loop", () => {
                         documents: [vaultDoc("a", "a.md", serverVersion, v2)]
                     };
                 },
-                getDocumentVersionContent: async ({ vaultUpdateId }) =>
-                    bytes(vaultUpdateId === 1 ? v1 : v2),
+                getUploadStatus: async (query) => {
+                    assert.deepEqual(query, {
+                        documentId: "a",
+                        requestId: "req-v2",
+                        baseStateTag: "2:h"
+                    });
+
+                    return { version: 2, hasHistory: true };
+                },
+                getDocumentVersionContent: async () =>
+                    assert.fail("Recovery should use the saved upload hash"),
                 putDocument: async (id, req) => {
                     assert.equal(req.baseStateTag, "2:h");
                     assert.ok(req.content instanceof Uint8Array);

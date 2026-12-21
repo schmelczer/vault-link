@@ -150,12 +150,12 @@ async fn schema_init_preserves_requests_and_content_on_reopen() {
     );
 
     let mut tx = reopened.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = tx.queries().get_vault_snapshot().await.unwrap();
+    let head = tx.queries().get_vault_head().await.unwrap();
+    let documents = tx.queries().get_current_documents().await.unwrap();
 
-    assert_eq!(snapshot.head_event_id, event.event_id);
-    assert_eq!(snapshot.state_tag, event.state_tag);
-    assert_eq!(snapshot.documents.len(), 1);
-    assert_eq!(snapshot.documents[0].path, "only.md");
+    assert_eq!(head, event);
+    assert_eq!(documents.len(), 1);
+    assert_eq!(documents[0].path, "only.md");
 }
 
 #[tokio::test]
@@ -189,10 +189,12 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
     let mut tx = database.create_readonly_transaction(&vault).await.unwrap();
     let mut reads = tx.queries();
 
-    let snapshot = reads.get_vault_snapshot().await.unwrap();
-    assert_eq!(snapshot.state_tag, "2:rename");
+    let head = reads.get_vault_head().await.unwrap();
+    let documents = reads.get_current_documents().await.unwrap();
 
-    let [doc] = snapshot.documents.as_slice() else {
+    assert_eq!(head.state_tag, "2:rename");
+
+    let [doc] = documents.as_slice() else {
         panic!("expected one live document")
     };
 
@@ -254,17 +256,17 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
     tx.commit().await.unwrap();
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
-    let snapshot = tx.queries().get_vault_snapshot().await.unwrap();
+    let current_head = tx.queries().get_vault_head().await.unwrap();
+    let documents = tx.queries().get_current_documents().await.unwrap();
 
-    assert_eq!(snapshot.head_event_id, head.event_id);
-    assert_eq!(snapshot.state_tag, head.state_tag);
-    assert_eq!(snapshot.documents.len(), 2);
-    assert_eq!(snapshot.documents[0].document_id, binary_id);
-    assert_eq!(snapshot.documents[0].path, "binary.dat");
-    assert_eq!(snapshot.documents[0].content_size, binary.content_size);
-    assert_eq!(snapshot.documents[1].document_id, text_id);
-    assert_eq!(snapshot.documents[1].path, "text.md");
-    assert_eq!(snapshot.documents[1].content_size, text.content_size);
+    assert_eq!(current_head, head);
+    assert_eq!(documents.len(), 2);
+    assert_eq!(documents[0].document_id, binary_id);
+    assert_eq!(documents[0].path, "binary.dat");
+    assert_eq!(documents[0].content_size, binary.content_size);
+    assert_eq!(documents[1].document_id, text_id);
+    assert_eq!(documents[1].path, "text.md");
+    assert_eq!(documents[1].content_size, text.content_size);
 }
 
 #[tokio::test]
@@ -300,7 +302,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
 
     let other = tokio::time::timeout(Duration::from_millis(300), async {
         let mut tx = database.create_readonly_transaction(&other_vault).await?;
-        tx.queries().get_vault_snapshot().await
+        tx.queries().get_vault_head().await
     })
     .await;
 
@@ -322,7 +324,7 @@ async fn opening_a_locked_vault_does_not_block_unrelated_vaults() {
         other
             .expect("a blocked database open must not lock every vault")
             .unwrap()
-            .head_event_id,
+            .event_id,
         saved.version
     );
 }
@@ -489,10 +491,9 @@ async fn missing_vault_read_stays_empty_across_first_write() {
     assert!(
         empty
             .queries()
-            .get_vault_snapshot()
+            .get_current_documents()
             .await
             .unwrap()
-            .documents
             .is_empty()
     );
 

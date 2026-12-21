@@ -1,4 +1,4 @@
-# Sync client (API v6)
+# Sync client (API v7)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
@@ -10,9 +10,9 @@ inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
 
 The CLI supplies `FileStreams` and an HTTP transport to hash, transfer and
-stage content incrementally. All hosts send file bytes directly in the PUT
-body with metadata and a SHA-256 digest in headers. Renames and deletions
-omit the digest and send an empty body.
+stage content incrementally. Each PUT uses `multipart/form-data` with JSON
+in `metadata`. Creates and edits include the binary `file` and its `sha256`
+digest, even when the file is empty. Renames and deletions send only `metadata`.
 Concurrent text edits are merged only when each input fits in 16 KiB.
 An oversized local file, remote version or common ancestor causes the
 client to keep both conflicting edits under separate names.
@@ -41,11 +41,14 @@ even if a backup restore reuses the version number.
 
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The file journal records each completed change before the next operation.
-After a restart, the scanner verifies pending writes by hash. [Upload recovery](src/sync-operations/recovery.ts)
-checks the first content version after the upload's parent, bounded by the
-current snapshot. It compares the recorded upload hash with those bytes
-before deciding whether to merge, delete or assign a new document ID. A failed download after a
-server restore retains the old branch's content hash until reconciliation.
+After a restart, the scanner verifies pending disk writes by hash.
+[Upload recovery](src/sync-operations/recovery.ts) checks the saved request ID
+against the current snapshot. If the server committed the upload, the client
+uses the returned version and the saved upload hash as its merge base without
+downloading the uploaded bytes. For a missing file, the server also reports
+whether the document ID has any history so the client can retry a new create
+or preserve local edits under a fresh ID. A failed download after a server
+restore retains the old branch's content hash until reconciliation.
 
 The same [move planner](src/sync-operations/moves.ts) orders local and remote
 renames. It temporarily moves a member of each blocked cycle outside all

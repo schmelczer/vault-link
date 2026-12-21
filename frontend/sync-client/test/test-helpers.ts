@@ -17,6 +17,7 @@ import { SUPPORTED_API_VERSION } from "../src/consts";
 import { isInternalPath } from "../src/utils/portable-path";
 import type { DocumentUpdateResponse } from "../src/services/types/DocumentUpdateResponse";
 import type { PutDocument } from "../src/services/types/PutDocument";
+import type { UploadStatus } from "../src/services/types/UploadStatus";
 import type { VaultDocument } from "../src/services/types/VaultDocument";
 import type { VaultSnapshot } from "../src/services/types/VaultSnapshot";
 
@@ -299,6 +300,12 @@ export interface FakeServerHandlers {
         baseStateTag: string | null
     ) => Promise<VaultSnapshot | Response | undefined>;
 
+    getUploadStatus?: (params: {
+        documentId: string;
+        requestId: string | null;
+        baseStateTag: string | null;
+    }) => Promise<UploadStatus>;
+
     getDocumentVersionContent?: (params: {
         documentId: string;
         vaultUpdateId: number;
@@ -467,8 +474,24 @@ export async function createClientFixture(
             });
         }
 
-        if (suffix.endsWith("/history/first")) {
-            return Response.json(null);
+        const statusMatch = /^\/documents\/([^/]+)\/upload-status$/u.exec(
+            suffix
+        );
+
+        if (statusMatch) {
+            const documentId = statusMatch[1] ?? "";
+            const status = await handlers.getUploadStatus?.({
+                documentId,
+                requestId: url.searchParams.get("requestId"),
+                baseStateTag: url.searchParams.get("baseStateTag")
+            });
+
+            return Response.json(
+                status ?? {
+                    version: null,
+                    hasHistory: serverDocs.has(documentId)
+                }
+            );
         }
 
         if (suffix.endsWith("/history")) {
@@ -496,18 +519,22 @@ export async function createClientFixture(
 
         if (putMatch) {
             const documentId = putMatch[1] ?? "";
-            assert.ok(init?.body instanceof Uint8Array);
+            assert.ok(init?.body instanceof FormData);
 
-            const metadata = headers.get("VaultLink-Metadata");
-            assert.ok(metadata !== null);
+            const metadata = init.body.get("metadata");
+            const file = init.body.get("file");
+
+            assert.ok(typeof metadata === "string");
+            assert.ok(file === null || file instanceof File);
+            assert.equal(init.body.has("sha256"), file !== null);
 
             // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The fixture handles requests serialized by SyncService.
-            const request = JSON.parse(
-                Buffer.from(metadata, "base64").toString("utf8")
-            ) as PutDocument;
+            const request = JSON.parse(metadata) as PutDocument;
             const body = {
                 ...request,
-                ...(headers.has("VaultLink-SHA256") && { content: init.body })
+                ...(file && {
+                    content: new Uint8Array(await file.arrayBuffer())
+                })
             };
 
             if (handlers.putDocument) {

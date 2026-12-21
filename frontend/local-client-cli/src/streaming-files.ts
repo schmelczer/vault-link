@@ -42,15 +42,6 @@ export class StreamingFiles extends NodeFileSystemOperations {
         },
         stage: async (download, size, currentPath) =>
             this.stage(download, size, currentPath),
-        digest: async (download) => {
-            const hash = createHash("sha256");
-
-            await download((chunk) => {
-                hash.update(chunk);
-            });
-
-            return hash.digest("hex");
-        },
         delete: async (path, hash) => this.deleteFile(path, hash)
     };
 

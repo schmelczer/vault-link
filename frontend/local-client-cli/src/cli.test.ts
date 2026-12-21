@@ -1,4 +1,6 @@
 import { test } from "node:test";
+import { buffer } from "node:stream/consumers";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
@@ -95,7 +97,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
             send({
                 serverVersion: "test",
-                supportedApiVersion: 6,
+                supportedApiVersion: 7,
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
@@ -106,19 +108,32 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 documents: [...docs.values()]
             });
         } else if (req.method === "PUT") {
-            req.resume();
+            const type = req.headers["content-type"];
 
-            const metadata = req.headers["vaultlink-metadata"];
+            assert.ok(type !== undefined);
+            assert.match(type, /^multipart\/form-data; boundary=/u);
 
-            assert.equal(
-                req.headers["content-type"],
-                "application/octet-stream"
-            );
+            const bytes = await buffer(req);
+
+            assert.equal(bytes.length, Number(req.headers["content-length"]));
+
+            const form = await new Response(new Uint8Array(bytes), {
+                headers: { "Content-Type": type }
+            }).formData();
+            const metadata = form.get("metadata");
+            const file = form.get("file");
+
             assert.ok(typeof metadata === "string");
-
-            const body: unknown = JSON.parse(
-                Buffer.from(metadata, "base64").toString("utf8")
+            assert.ok(file === null || file instanceof File);
+            assert.equal(
+                form.get("sha256"),
+                file &&
+                    createHash("sha256")
+                        .update(new Uint8Array(await file.arrayBuffer()))
+                        .digest("hex")
             );
+
+            const body: unknown = JSON.parse(metadata);
 
             assert.ok(
                 body !== null &&
@@ -148,7 +163,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                     path: body.path,
                     version: head,
                     contentVersion: head,
-                    contentSize: 1,
+                    contentSize: file?.size ?? 0,
                     updatedDate: new Date().toISOString(),
                     userId: "user",
                     deviceId: "test"
@@ -270,10 +285,21 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
     await fs.unlink(path.join(root, "note.md"));
     await fs.symlink(path.join(base, "outside"), path.join(root, "note.md"));
-    await fs.writeFile(path.join(root, "other.md"), "y");
+
+    const attachment = Buffer.concat([
+        Buffer.alloc(65536, 255),
+        Buffer.from([0, 13, 10])
+    ]);
+
+    await fs.writeFile(path.join(root, "café.bin"), attachment);
 
     await until(
-        () => [...docs.values()].some((doc) => doc.path === "other.md"),
+        () =>
+            [...docs.values()].some(
+                (doc) =>
+                    doc.path === "café.bin" &&
+                    doc.contentSize === attachment.length
+            ),
         diagnostic
     );
 

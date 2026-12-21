@@ -18,10 +18,6 @@ Docs
 - [ ] remove smol references
 - [ ] Back up the server -> or use btrfs
 
-Sync alg:
-
-- [ ] why do we need first_content_after?
-
 UI:
 
 - [ ] the pause button takes a long time to actually succeed, what could we do to fix it?

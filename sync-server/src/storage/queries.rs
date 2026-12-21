@@ -1,12 +1,10 @@
 use anyhow::Result;
 
 use super::{EMPTY_STATE_TAG, VaultHead, VaultRead};
-use crate::{
-    vault::document::{DocumentVersionWithoutContent, VaultDocument, VaultSnapshot},
-    vault::{
-        ids::{DocumentId, VaultUpdateId},
-        portable_path::paths_conflict,
-    },
+use crate::vault::{
+    document::{DocumentVersionWithoutContent, UploadStatus, VaultDocument},
+    ids::{DocumentId, VaultUpdateId},
+    portable_path::paths_conflict,
 };
 
 impl VaultRead<'_> {
@@ -172,22 +170,39 @@ impl VaultRead<'_> {
         .await?)
     }
 
-    pub async fn first_content_after(
-        &mut self,
-        id: &DocumentId,
-        after: VaultUpdateId,
-        through: VaultUpdateId,
-    ) -> Result<Option<VaultUpdateId>> {
+    pub async fn get_current_documents(&mut self) -> Result<Vec<VaultDocument>> {
         let Some(tx) = self.0.as_deref_mut() else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
 
-        Ok(sqlx::query_scalar(
-            "SELECT MIN(vault_update_id) FROM documents
-             WHERE document_id = ? AND vault_update_id > ? AND vault_update_id <= ?",
+        Ok(sqlx::query_as::<_, VaultDocument>(
+            "SELECT * FROM live_document_metadata ORDER BY version",
         )
+        .fetch_all(tx)
+        .await?)
+    }
+
+    // Bound both lookups to the snapshot so a later create cannot be
+    // mistaken for a document that was already deleted at that point.
+    pub async fn get_upload_status(
+        &mut self,
+        id: &DocumentId,
+        request_id: uuid::Uuid,
+        through: VaultUpdateId,
+    ) -> Result<UploadStatus> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(UploadStatus::default());
+        };
+
+        Ok(sqlx::query_as(
+            "SELECT
+                (SELECT event_id FROM events JOIN documents ON vault_update_id = event_id
+                 WHERE request_id = ?1 AND document_id = ?2 AND event_id <= ?3) AS version,
+                EXISTS(SELECT 1 FROM documents
+                       WHERE document_id = ?2 AND vault_update_id <= ?3) AS has_history",
+        )
+        .bind(request_id.hyphenated())
         .bind(id.hyphenated())
-        .bind(after)
         .bind(through)
         .fetch_one(tx)
         .await?)
@@ -273,34 +288,5 @@ impl VaultRead<'_> {
         }
 
         Ok(Some(out))
-    }
-
-    pub async fn get_vault_snapshot_with_head(
-        &mut self,
-        head: VaultHead,
-        history_reset: Option<bool>,
-    ) -> Result<VaultSnapshot> {
-        let documents = if let Some(tx) = self.0.as_deref_mut() {
-            sqlx::query_as::<_, VaultDocument>(
-                "SELECT * FROM live_document_metadata ORDER BY version",
-            )
-            .fetch_all(tx)
-            .await?
-        } else {
-            Vec::new()
-        };
-
-        Ok(VaultSnapshot {
-            head_event_id: head.event_id,
-            state_tag: head.state_tag,
-            history_reset,
-            documents,
-        })
-    }
-
-    #[cfg(test)]
-    pub async fn get_vault_snapshot(&mut self) -> Result<VaultSnapshot> {
-        let head = self.get_vault_head().await?;
-        self.get_vault_snapshot_with_head(head, None).await
     }
 }

@@ -58,5 +58,5 @@ export type {
     Download,
     StagedFile
 } from "./file-operations/streams";
-export type { HttpTransport } from "./services/sync-service";
+export type { DocumentBody, HttpTransport } from "./services/sync-service";
 export { MERGE_LIMIT } from "./sync-operations/content";

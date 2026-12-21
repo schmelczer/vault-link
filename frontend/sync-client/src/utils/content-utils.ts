@@ -6,7 +6,7 @@ export interface FileSnapshot {
 }
 
 export interface HashedSnapshot {
-    content: Uint8Array;
+    content: Uint8Array<ArrayBuffer>;
     hash: string;
 }
 

@@ -47,14 +47,20 @@ test("uploads distinguish empty bytes from a rename without content", async () =
         async (_, options) => {
             assert.equal(options?.method, "PUT");
 
-            const headers = new Headers(options.headers);
-
+            assert.ok(options.body instanceof FormData);
             assert.equal(
-                headers.get("content-type"),
-                "application/octet-stream"
+                new Headers(options.headers).has("content-type"),
+                false
             );
 
-            bodies.push([headers.has("vaultlink-sha256"), options.body]);
+            const file = options.body.get("file");
+            assert.ok(file === null || file instanceof File);
+
+            bodies.push([
+                options.body.has("sha256"),
+                file && new Uint8Array(await file.arrayBuffer())
+            ]);
+
             return Response.json({ type: "Conflict", headEventId: 1 });
         }
     );
@@ -74,7 +80,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
     assert.deepEqual(bodies, [
         [true, new Uint8Array()],
         [true, new Uint8Array([0, 255, 13, 10])],
-        [false, new Uint8Array()]
+        [false, null]
     ]);
 });
 
@@ -487,7 +493,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
     }
 });
 
-test("a large snapshot uses binary HTTP with separate UTF-8 metadata and digest", async () => {
+test("a multipart upload preserves UTF-8 metadata, binary content and the digest", async () => {
     const bytes = new Uint8Array(65537).fill(255);
     const request = {
         path: "été.md",
@@ -500,23 +506,18 @@ test("a large snapshot uses binary HTTP with separate UTF-8 metadata and digest"
         "device",
         getSettings,
         async (_, options) => {
-            const headers = new Headers(options?.headers);
+            assert.ok(options?.body instanceof FormData);
 
+            const form = options.body;
+            const metadata = form.get("metadata");
+            const file = form.get("file");
+
+            assert.ok(typeof metadata === "string");
+            assert.deepEqual(JSON.parse(metadata), request);
+            assert.ok(file instanceof File);
+            assert.deepEqual(new Uint8Array(await file.arrayBuffer()), bytes);
             assert.equal(
-                headers.get("content-type"),
-                "application/octet-stream"
-            );
-
-            const metadata = headers.get("vaultlink-metadata");
-
-            assert.ok(metadata !== null);
-            assert.deepEqual(
-                JSON.parse(Buffer.from(metadata, "base64").toString("utf8")),
-                request
-            );
-            assert.deepEqual(options?.body, bytes);
-            assert.equal(
-                headers.get("vaultlink-sha256"),
+                form.get("sha256"),
                 Buffer.from(
                     await crypto.subtle.digest("SHA-256", bytes)
                 ).toString("hex")

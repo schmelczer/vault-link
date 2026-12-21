@@ -12,8 +12,8 @@ use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
 The document PUT extractor acquires a permit before reading the body. It
-stages binary uploads in anonymous files on the database volume, checking
-size and SHA-256 as the body arrives. The writer rechecks
+streams each file into an anonymous file on the database volume, checks its
+size and SHA-256 digest, and validates the complete form. The writer rechecks
 preconditions and commits the version, chunks, event and receipt in a single
 transaction. The server publishes the vault head only after commit.
 
@@ -71,7 +71,7 @@ With the former 12-connection SQLite pool, the kernel OOM-killed the server in b
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v6
+## API v7
 
 Every content download requires a checkpoint, including previews, restores
 and merge bases.
@@ -87,7 +87,7 @@ authenticates its first message.
 | `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
 | `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
 | `GET /documents/:document_id/history`                                       | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
-| `GET /documents/:document_id/history/first?after=N&baseStateTag=TAG`        | Find the first content version after N through the given checkpoint for upload recovery.   |
+| `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a content upload committed by the given checkpoint.                          |
 | `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                       |
 | `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                                 |
 
@@ -104,18 +104,25 @@ version. A missing tag returns HTTP 400. A stale or earlier tag returns
 HTTP 409 (`HistoryReset`). Refresh the snapshot or history before retrying,
 since a restore can assign the same numeric version to different bytes.
 
-For a lost upload response, `history/first` returns the earliest content
-version ID greater than `after` and at most the checkpoint's event ID.
-It returns JSON `null` if none exists, including for a new document ID.
-The query includes deleted documents and rejects stale checkpoints with
-HTTP 409. Use the same checkpoint to download the candidate bytes.
+### Recovering a lost upload response
+
+Call `upload-status` with the original `requestId` and pass the snapshot's
+`stateTag` as `baseStateTag`. The response contains two fields, both evaluated
+at that checkpoint. A stale checkpoint returns HTTP 409 (`HistoryReset`).
+
+- `version` is the content version committed by that request for this document,
+  even after later edits or deletion. It is `null` if no such upload committed.
+- `hasHistory` is true if any upload created this document by the checkpoint.
+  If the document is missing from the snapshot, this distinguishes a deleted
+  document from an unused ID.
 
 ### Unified document updates
 
-`PUT /documents/:document_id` handles create, edit, edit+rename, rename-only,
-and delete in one atomic transaction. Use `Content-Type: application/octet-stream`
-for every PUT. Set `VaultLink-Metadata` to standard base64 of the following
-UTF-8 JSON object, with a maximum encoded header size of 16 KiB.
+`PUT /documents/:document_id` accepts `multipart/form-data`. Each request
+commits one document update atomically. Send each field at most once, in
+any order. The server rejects unknown fields.
+
+The required `metadata` field contains up to 16 KiB of UTF-8 JSON.
 
 ```json
 {
@@ -126,14 +133,16 @@ UTF-8 JSON object, with a maximum encoded header size of 16 KiB.
 }
 ```
 
-| Operation                    | `parentVersionId` | `path`      | Body       | `VaultLink-SHA256` |
-| ---------------------------- | ----------------- | ----------- | ---------- | ------------------ |
-| Create                       | `null`            | New path    | File bytes | Hex digest         |
-| Edit, optionally with rename | Current version   | Target path | File bytes | Hex digest         |
-| Rename                       | Current version   | New path    | Empty      | Omitted            |
-| Delete                       | Current version   | `null`      | Empty      | Omitted            |
+| Operation                    | `parentVersionId` | `path`      | `file`     | `sha256`   |
+| ---------------------------- | ----------------- | ----------- | ---------- | ---------- |
+| Create                       | `null`            | New path    | File bytes | Hex digest |
+| Edit, optionally with rename | Current version   | Target path | File bytes | Hex digest |
+| Rename                       | Current version   | New path    | Omitted    | Omitted    |
+| Delete                       | Current version   | `null`      | Omitted    | Omitted    |
 
-Include the digest even for an empty file. Failed or incomplete transfers
+Send the original bytes in `file` and their 64-character hexadecimal SHA-256
+digest in `sha256`. Include both fields even for a zero-byte file. Only
+`metadata.path` determines the destination. Failed or incomplete transfers
 publish no version. A rename advances `version` and keeps `contentVersion`
 and `contentSize` unchanged. Both `path` and `parentVersionId` are required,
 even when null. Omitting either returns HTTP 422.
@@ -213,7 +222,8 @@ online backup API for a single vault).
 
 ## Transfer limits
 
-`server.max_body_size_mb` (default `512`) bounds raw uploads in MiB.
+`server.max_body_size_mb` (default `512`) limits the file size in MiB.
+The whole request may use up to 64 KiB more for metadata and multipart framing.
 `server.max_concurrent_transfers` (default `1`) limits the total number
 of simultaneous uploads and downloads across all vaults. Each vault uses up
 to two SQLite connections by default. Allow disk space for staging, SQLite

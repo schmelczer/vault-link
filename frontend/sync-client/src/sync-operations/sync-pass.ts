@@ -124,8 +124,7 @@ export async function runSyncPass(
             remoteDocs,
             snapshot.stateTag,
             service,
-            excluded,
-            fs.streams
+            excluded
         );
     }
 

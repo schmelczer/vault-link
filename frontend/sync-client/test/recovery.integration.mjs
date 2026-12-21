@@ -131,17 +131,25 @@ async function vault(t, files = {}, settings = {}) {
     });
 
     const peer = async (path, metadata, text) => {
+        const form = new FormData();
+
+        if (metadata) {
+            form.set("metadata", JSON.stringify(metadata));
+
+            if (text !== undefined) {
+                const hash = createHash("sha256").update(text).digest("hex");
+
+                form.set("sha256", hash);
+                form.set("file", new Blob([text]), "file");
+            }
+        }
+
         const response = await fetch(prefix + path, {
             headers: {
                 Authorization: "Bearer " + token,
-                "Device-Id": "peer",
-                ...(metadata && {
-                    "Content-Type": "application/octet-stream",
-                    "VaultLink-Metadata": Buffer.from(JSON.stringify(metadata)).toString("base64"),
-                    ...(text !== undefined && {"VaultLink-SHA256":createHash("sha256").update(text).digest("hex")})
-                })
+                "Device-Id": "peer"
             },
-            ...(metadata ? { method: "PUT", body: text ?? "" } : {})
+            ...(metadata && { method: "PUT", body: form })
         });
 
         assert.ok(response.ok, "Peer request failed, HTTP " + response.status);
@@ -190,7 +198,8 @@ async function vault(t, files = {}, settings = {}) {
             await create();
             await v.client.start();
         },
-        historyRequests: [],
+        statusRequests: [],
+        contentRequests: [],
         failReadOf: undefined,
         dropNextReply: false
     };
@@ -201,8 +210,13 @@ async function vault(t, files = {}, settings = {}) {
             persistence,
             webSocket: PassiveSocket,
             fetch: async (url, options) => {
-                if (url.includes("/history"))
-                    v.historyRequests.push(new URL(url));
+                if (url.includes("/upload-status")) {
+                    v.statusRequests.push(new URL(url));
+                }
+
+                if (url.includes("/versions/")) {
+                    v.contentRequests.push(new URL(url).pathname);
+                }
 
                 if (
                     v.failReadOf &&
@@ -213,7 +227,7 @@ async function vault(t, files = {}, settings = {}) {
                 const isPut = options.method === "PUT";
 
                 if (isPut) {
-                    writes.push(JSON.parse(Buffer.from(options.headers["VaultLink-Metadata"],"base64").toString()).path);
+                    writes.push(JSON.parse(options.body.get("metadata")).path);
 
                     if (writes.length > 10)
                         throw Error(
@@ -503,11 +517,11 @@ for (const fail of [false, true]) {
     );
 }
 
-test("a create that collides with a deleted UUID retries with a new ID", async (t) => {
+test("a create that collides with a deleted UUID keeps identical bytes under a new ID", async (t) => {
     const v = await vault(t);
     const deleted = randomUUID();
 
-    await v.put(deleted, "x.md", "first");
+    await v.put(deleted, "x.md", "local edit");
     await v.put(deleted, null);
     await v.client.start();
     await v.client.destroy();
@@ -526,14 +540,17 @@ test("a create that collides with a deleted UUID retries with a new ID", async (
     assert.deepEqual(v.writes, ["x.md", "x.md"]);
 });
 
-test("recovery needs one checkpointed lookup per attempt regardless of history length", async (t) => {
+test("recovery checks the request once and downloads only the latest edit, even after a failed download", async (t) => {
     const v = await vault(t, { "x.md": "Due Monday" });
     await v.client.start();
 
     const id = await v.id("x.md");
     v.edit("x.md", "Due Friday");
     v.dropNextReply = true;
+
     await assert.rejects(v.sync(), /Injected lost reply/);
+
+    const { requestId } = (await v.persistence.load()).sync.inFlight[id];
 
     for (let i = 0; i < 65; i++) {
         await v.put(id, "x.md", "Revision " + i);
@@ -541,7 +558,9 @@ test("recovery needs one checkpointed lookup per attempt regardless of history l
 
     await v.put(id, "x.md", "Due Tuesday");
 
-    const { stateTag } = await v.snapshot();
+    const { stateTag, documents } = await v.snapshot();
+    const latest = `/documents/${id}/versions/${documents[0].contentVersion}/content`;
+
     v.failReadOf = id;
     await assert.rejects(v.restart(), /Injected read failure/);
 
@@ -550,11 +569,16 @@ test("recovery needs one checkpointed lookup per attempt regardless of history l
 
     assert.equal(v.read("x.md"), "Due Tuesday");
     assert.equal(v.writes.length, 2);
-    assert.equal(v.historyRequests.length, 2);
+    assert.equal(v.statusRequests.length, 1);
+    assert.equal(v.contentRequests.length, 2);
 
-    for (const request of v.historyRequests) {
-        assert.ok(request.pathname.endsWith(`/documents/${id}/history/first`));
-        assert.equal(request.searchParams.get("after"), "1");
-        assert.equal(request.searchParams.get("baseStateTag"), stateTag);
+    for (const path of v.contentRequests) {
+        assert.ok(path.endsWith(latest));
     }
+
+    const [request] = v.statusRequests;
+
+    assert.ok(request.pathname.endsWith(`/documents/${id}/upload-status`));
+    assert.equal(request.searchParams.get("requestId"), requestId);
+    assert.equal(request.searchParams.get("baseStateTag"), stateTag);
 });

@@ -53,8 +53,8 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             get(endpoints::document_history::document_history),
         )
         .route(
-            "/documents/{document_id}/history/first",
-            get(endpoints::document_history::first_content_after),
+            "/documents/{document_id}/upload-status",
+            get(endpoints::document_history::upload_status),
         )
         .route(
             "/documents/{document_id}/versions/{vault_update_id}/content",

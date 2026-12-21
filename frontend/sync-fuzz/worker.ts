@@ -220,16 +220,28 @@ const transport: typeof fetch = async (url, options = {}) => {
     const label = "http " + options.method + " " + path;
     let put: CapturedWrite | undefined;
 
-    if (options.method === "PUT") {
-        const headers = new Headers(options.headers);
-        const metadata = headers.get("VaultLink-Metadata");
+    // Capture the connection at dispatch so reconnecting cannot revive an old request.
+    const signal = AbortSignal.any(
+        options.signal
+            ? [options.signal, connection.signal]
+            : [connection.signal]
+    );
 
-        assert(metadata && options.body instanceof Uint8Array);
+    if (options.method === "PUT") {
+        assert(options.body instanceof FormData);
+
+        const metadata = options.body.get("metadata");
+        const file = options.body.get("file");
+
+        assert(typeof metadata === "string");
+        assert(file === null || file instanceof File);
 
         put = {
-            ...JSON.parse(Buffer.from(metadata, "base64").toString("utf8")),
-            ...(headers.has("VaultLink-SHA256") && {
-                content: Buffer.from(options.body).toString("base64")
+            ...JSON.parse(metadata),
+            ...(file && {
+                content: Buffer.from(await file.arrayBuffer()).toString(
+                    "base64"
+                )
             })
         };
     }
@@ -246,13 +258,6 @@ const transport: typeof fetch = async (url, options = {}) => {
 
         return phase + " " + label + " " + digest;
     };
-
-    // Capture the connection at dispatch so reconnecting cannot revive an old request.
-    const signal = AbortSignal.any(
-        options.signal
-            ? [options.signal, connection.signal]
-            : [connection.signal]
-    );
 
     const before = await point(
         "before " + label,

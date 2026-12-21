@@ -10,7 +10,10 @@ use headers::{ETag, Header, HeaderMapExt as _, IfNoneMatch};
 use serde::Deserialize;
 use tracing::debug;
 
-use crate::{app_state::AppState, errors::SyncServerError, server::auth::VaultContext};
+use crate::{
+    app_state::AppState, errors::SyncServerError, server::auth::VaultContext,
+    vault::document::VaultSnapshot,
+};
 
 #[derive(Debug, Deserialize, FromRequestParts)]
 #[from_request(via(Query), rejection(SyncServerError))]
@@ -32,13 +35,14 @@ pub async fn vault_snapshot(
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
-    let head = tx.queries().get_vault_head().await?;
+    let mut read = tx.queries();
+    let head = read.get_vault_head().await?;
+
     let etag = format!("\"{}\"", head.state_tag)
         .parse::<ETag>()
         .map_err(anyhow::Error::from)?;
     let unchanged = if_none_match_matches(&headers, &etag);
     let mut response_headers = HeaderMap::new();
-
     response_headers.typed_insert(etag);
 
     if unchanged {
@@ -46,16 +50,19 @@ pub async fn vault_snapshot(
     }
 
     let history_reset = match query.base_state_tag {
-        Some(base) => Some(
-            base != head.state_tag && tx.queries().resolve_state_tag(&base, 0).await?.is_none(),
-        ),
+        Some(base) => {
+            Some(base != head.state_tag && read.resolve_state_tag(&base, 0).await?.is_none())
+        }
         None => None,
     };
 
-    let snapshot = tx
-        .queries()
-        .get_vault_snapshot_with_head(head, history_reset)
-        .await?;
+    let snapshot = VaultSnapshot {
+        head_event_id: head.event_id,
+        state_tag: head.state_tag,
+        history_reset,
+        documents: read.get_current_documents().await?,
+    };
+
     drop(tx);
 
     Ok((response_headers, Json(snapshot)).into_response())
