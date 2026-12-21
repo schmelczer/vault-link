@@ -27,7 +27,7 @@ Every device edits its own files. The Obsidian plugin and the CLI share a sync c
     </div>
 </figure>
 
-A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. All clients send new and edited files as raw bytes. The CLI streams these bytes, and the server stores them in 64 KiB chunks. Renames and deletions send no file bytes. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
+A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. For new and edited files, clients send a multipart form with metadata, a SHA-256 digest and the file bytes. The CLI streams the file, and the server stores it in 64 KiB chunks. Renames and deletions send only metadata. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
 
 Vault API routes sit under `/vaults/{vault}`. The client checks API compatibility and access with `GET /config`. It sends a bearer token on data requests and authenticates its WebSocket with a token and device ID. Use HTTPS across a network. The server can read the vault contents.
 
@@ -47,9 +47,7 @@ The vault's latest event, **41**, saved `draft.md`. Both devices have that copy.
     <figcaption>The phone moves its local copy. It already has the bytes for version 41. An offline phone picks up the same rename when it reconnects.</figcaption>
 </figure>
 
-The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket.
-
-A snapshot lists live document IDs, paths and versions. The client sends its last `stateTag` in `If-None-Match` and reuses its saved list on `304 Not Modified`. For file bytes, it requests `GET /documents/{id}/versions/{version}/content?baseStateTag={tag}`. The tag comes from the snapshot or a specific history entry. If a restore invalidates that checkpoint, the server returns HTTP 409 and the client refreshes its view before retrying.
+The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket. If the acknowledgement gets lost, the request ID and a fingerprint of the write let the server recognise a retry.
 
 ## What SQLite stores
 
@@ -74,22 +72,40 @@ A document ID follows a file across renames. An event ID counts changes across t
 
 Creating or editing a file adds a content row and sets both live version fields to the new event ID. Deleting it records an event and removes its live row. Earlier content versions remain available through the document history and content endpoints.
 
-<details>
-<summary>Table columns and keys</summary>
+## Why the vault needs a state tag
 
-| Table               | Columns                                                                                                                                                                |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `events`            | `event_id` (primary key), `event_token`, `request_id` (unique), `request_fingerprint`                                                                                  |
-| `documents`         | `vault_update_id` (primary key, references `events.event_id`), `document_id`, `updated_date`, `user_id`, `device_id`, `content`                                        |
-| `current_documents` | `document_id` (primary key), `path` and `path_key` (each unique), `version` (references `events.event_id`), `content_version` (references `documents.vault_update_id`) |
+A snapshot lists live document IDs, paths and versions. Its `stateTag` pairs the latest event ID with a random token the server generates for that event. After the rename, the phone saves `42:<token>` with the list, even though the text of `plan.md` still comes from version **41**.
 
-The latest event ID and its random token form the vault's `stateTag`. The request ID and fingerprint let the server recognise a retried write. Cursor updates expire in memory and leave the event ID unchanged.
+On the next `GET /vault-snapshot`, the phone uses the same tag to ask two questions.
 
-</details>
+- **Is the list still current?** If the tag in `If-None-Match` matches the latest event, the server returns `304 Not Modified` and the phone reuses its saved list.
+- **Is the rename still in the vault's history?** If the list has changed, the server checks `baseStateTag` against the stored events. The phone can use the new list and keep its sync history as long as event 42 still has the same token.
+
+Suppose you restore a backup taken at event **41**. The next edit can become event **42** again, but it gets a different token. The server returns a fresh snapshot with `historyReset` set to `true`. The phone rebuilds its sync metadata by comparing its local files with the restored vault.
+
+The client also sends `baseStateTag` with writes and file downloads. For `GET /documents/{id}/versions/{version}/content?baseStateTag={tag}`, the tag comes from a snapshot or a history entry. If a restore invalidates the tag, the server rejects the download with HTTP 409 or the write with `Conflict`. The client refreshes its snapshot before retrying.
 
 ## When two devices edit the same file
 
-If another write has already changed the parent version, the server returns `Conflict`. The client fetches the current snapshot and reconciles again.
+After the rename, both devices have `plan.md` at version **42**. Its text, `Due Monday`, still comes from version **41**. The laptop changes the deadline to Tuesday and the phone changes it to Friday. Both start syncing before either sees the other's edit.
+
+<figure class="arch-figure arch-sequence" aria-label="Message sequence for two edits to the same deadline">
+    <div class="arch-actors" aria-hidden="true"><strong>Laptop</strong><strong>Server</strong><strong>Phone</strong></div>
+    <ol class="arch-trace" role="list">
+        <li class="arch-hop"><span class="visually-hidden">Laptop to server.</span><strong>Upload the edit</strong><span><code>Due Tuesday</code><br>Parent version 42</span></li>
+        <li class="arch-commit"><strong>Server commits event 43</strong></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the edit</strong><span><code>Due Friday</code><br>Parent version 42</span></li>
+        <li class="arch-hop arch-right"><span class="visually-hidden">Server to phone.</span><strong>Reject the upload</strong><span><code>Conflict</code> · head 43</span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Refresh the file list</strong><span><code>GET /vault-snapshot</code></span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Fetch both versions</strong><span>Latest text 43 · shared text 41</span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the merged text</strong><span><code>Due Friday Tuesday</code><br>Parent version 43</span></li>
+        <li class="arch-commit"><strong>Server commits event 44</strong></li>
+        <li class="arch-hop arch-back"><span class="visually-hidden">Server to laptop.</span><strong>Announce the change</strong><span><code>vaultChanged</code> · head 44</span></li>
+    </ol>
+    <figcaption>The phone compares both edits with <code>Due Monday</code> and keeps both replacements. The writers still need to agree on a deadline.</figcaption>
+</figure>
+
+The server returns `Conflict` without writing an event because the phone's parent version, 42, is out of date. If the phone sees version 43 in its first snapshot, it can merge the edits before uploading.
 
 | Concurrent change                                           | Outcome                                                                                                                                                  |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -98,5 +114,24 @@ If another write has already changed the parent version, the server returns `Con
 | Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                        |
 
 By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. If the local, remote or common version exceeds 16 KiB, the client preserves concurrent edits in separate files. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
+
+## How a cursor reaches another device
+
+You select `Friday` in `plan.md` on the phone. The `cursorPositions` message reaches the laptop over WebSocket while it's still downloading version **44**. In version **43**, the same offsets would highlight part of `Tuesday`.
+
+<figure class="arch-figure arch-sequence" aria-label="Message sequence for a selection that arrives before the text it refers to">
+    <div class="arch-actors" aria-hidden="true"><strong>Laptop</strong><strong>Server</strong><strong>Phone</strong></div>
+    <ol class="arch-trace" role="list">
+        <li class="arch-hop"><span class="visually-hidden">Laptop to server.</span><strong>Request the merged note</strong><span>HTTP · content 44</span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Send the selection</strong><span>WebSocket · content 44<br>Start 4 · end 10</span></li>
+        <li class="arch-hop arch-back"><span class="visually-hidden">Server to laptop.</span><strong>Relay the selection</strong><span>WebSocket · user name and device ID</span></li>
+        <li class="arch-hop arch-back"><span class="visually-hidden">Server to laptop.</span><strong>Finish the download</strong><span>HTTP · content 44</span></li>
+    </ol>
+    <figcaption>The laptop holds the selection until it applies version 44. Obsidian then highlights <code>Friday</code> without waiting for the phone to send another update.</figcaption>
+</figure>
+
+The client matches cursors by document ID, so they follow a rename. A cursor with no selection has equal start and end offsets. The sender puts the content version in `vaultUpdateId`, or `null` if it has unsynced edits. The receiver treats the position as approximate if either copy has unsynced edits or its own copy is newer.
+
+The server keeps cursors in memory and relays them to other devices in the same vault. Moving a cursor leaves the vault at event **44**. The phone refreshes active cursors every 15 seconds. The server clears them on disconnect or after a minute without an update. [Configure the cursor timeout](../config/server#common-settings)
 
 <style src="./diagrams.css"></style>

@@ -4,7 +4,7 @@ Run the CLI on a machine where you want a local copy of the vault. It watches th
 
 ## Install the Linux ARM64 package
 
-If you built the ARM64 package with `scripts/release/build.sh`, copy `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from `release/` to your Raspberry Pi running 64-bit Raspberry Pi OS. If the Pi will also run the server, copy `sync-server-linux-aarch64` into the same directory. Verify the files before extracting the client.
+For 64-bit Raspberry Pi OS, you can use the package built by `scripts/release/build.sh`. Copy `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from `release/` to the Pi. If the Pi will also run the server, copy `sync-server-linux-aarch64` into the same directory. Verify the files before extracting the client.
 
 ```sh
 sha256sum --check --ignore-missing SHA256SUMS
