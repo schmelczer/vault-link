@@ -44,20 +44,16 @@ jobs:
         id: registry
         env:
           IMAGE_SUFFIX: ${{ matrix.suffix }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          host=${GITHUB_SERVER_URL#*://}
-          host=${host%%/*}
-          echo "host=$host" >> "$GITHUB_OUTPUT"
-          echo "image=$host/$GITHUB_REPOSITORY$IMAGE_SUFFIX" >> "$GITHUB_OUTPUT"
+        run: scripts/release/registry.sh
 
       - uses: docker/setup-qemu-action@v3
         with:
           platforms: ${{ matrix.emulators }}
+          cache-image: false
 
       - uses: docker/setup-buildx-action@v3
+        with:
+          cache-binary: false
 
       - name: Log into container registry
         if: env.PUBLISH_IMAGE == 'true'
@@ -82,5 +78,4 @@ jobs:
           push: ${{ env.PUBLISH_IMAGE }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=${{ steps.registry.outputs.image }}:buildcache
-          cache-to: ${{ env.PUBLISH_IMAGE == 'true' && format('type=registry,ref={0}:buildcache,mode=max', steps.registry.outputs.image) || '' }}
+          no-cache: true
