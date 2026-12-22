@@ -10,7 +10,7 @@ use tracing::debug;
 
 use crate::{
     app_state::AppState,
-    consts::{DEFAULT_HISTORY_PAGE_SIZE, MAX_HISTORY_PAGE_SIZE},
+    consts::MAX_HISTORY_PAGE_SIZE,
     errors::{ErrorKind, SyncServerError},
     server::{auth::VaultContext, extractors::DocumentParam},
     vault::{
@@ -24,7 +24,7 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct HistoryQuery {
     before: Option<VaultUpdateId>,
-    page_size: Option<usize>,
+    page_size: usize,
 }
 
 #[axum::debug_handler]
@@ -38,8 +38,7 @@ pub async fn document_history(
         return Err(ErrorKind::ClientError.error(anyhow!("before must be nonnegative")));
     }
 
-    let page_size = query.page_size.unwrap_or(DEFAULT_HISTORY_PAGE_SIZE);
-    if !(1..=MAX_HISTORY_PAGE_SIZE).contains(&page_size) {
+    if !(1..=MAX_HISTORY_PAGE_SIZE).contains(&query.page_size) {
         return Err(ErrorKind::ClientError.error(anyhow!(
             "page_size must be between 1 and {MAX_HISTORY_PAGE_SIZE}"
         )));
@@ -56,7 +55,7 @@ pub async fn document_history(
         .await?;
     let versions = tx
         .queries()
-        .get_document_history(&document_id, query.before, page_size)
+        .get_document_history(&document_id, query.before, query.page_size)
         .await?;
 
     if versions.is_empty()

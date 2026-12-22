@@ -51,7 +51,7 @@ impl SocketClose {
     }
 
     fn from_recv_error(error: axum::Error) -> Self {
-        use tungstenite::error::{Error, ProtocolError};
+        use tokio_tungstenite::tungstenite::error::{Error, ProtocolError};
 
         let inner = error.into_inner();
         let frame = match inner.downcast_ref::<Error>() {
@@ -92,12 +92,6 @@ impl CursorRateLimiter {
     }
 }
 
-enum IncomingFrame {
-    Text(Utf8Bytes),
-    Control,
-    Binary,
-}
-
 struct SocketIo {
     socket: WebSocket,
     send_timeout: Duration,
@@ -113,38 +107,27 @@ impl SocketIo {
         }
     }
 
-    async fn recv_raw(&mut self) -> Option<Result<Message, axum::Error>> {
-        self.socket.recv().await
-    }
-
-    async fn process_frame(
-        &mut self,
-        incoming: Option<Result<Message, axum::Error>>,
-    ) -> Result<Option<IncomingFrame>, SocketClose> {
-        match incoming {
-            Some(Ok(Message::Text(text))) => Ok(Some(IncomingFrame::Text(text))),
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => Ok(Some(IncomingFrame::Control)),
-            Some(Ok(Message::Binary(_))) => Ok(Some(IncomingFrame::Binary)),
-            Some(Ok(Message::Close(_))) => {
-                self.flush_control_reply().await?;
-                Ok(None)
-            }
-            Some(Err(error)) => Err(SocketClose::from_recv_error(error)),
-            None => Ok(None),
-        }
-    }
-
     async fn handshake_text(&mut self) -> Result<Option<Utf8Bytes>, SocketClose> {
         loop {
-            let raw = self.recv_raw().await;
-            match self.process_frame(raw).await? {
-                Some(IncomingFrame::Text(text)) => return Ok(Some(text)),
-                Some(IncomingFrame::Control) => {}
-                Some(IncomingFrame::Binary) => {
+            let incoming = self
+                .socket
+                .recv()
+                .await
+                .transpose()
+                .map_err(SocketClose::from_recv_error)?;
+
+            match incoming {
+                Some(Message::Text(text)) => return Ok(Some(text)),
+                Some(Message::Ping(_) | Message::Pong(_)) => {}
+                Some(Message::Binary(_)) => {
                     return Err(SocketClose::policy(
                         "Expected text handshake",
                         anyhow!("Expected a text handshake"),
                     ));
+                }
+                Some(Message::Close(_)) => {
+                    self.flush_control_reply().await?;
+                    return Ok(None);
                 }
                 None => return Ok(None),
             }
@@ -208,7 +191,7 @@ pub async fn serve_connection(
     connection: VaultConnection,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let mut io = SocketIo::new(socket, state.config.websocket_send_timeout);
+    let mut io = SocketIo::new(socket, state.config.websocket_timeout);
 
     if let Err(close) = run_connection(&state, &mut io, vault, connection, &mut shutdown).await {
         if let Some((code, reason)) = close.frame {
@@ -272,7 +255,7 @@ async fn authenticate_handshake(
             io.close_for_shutdown().await;
             return Ok(None);
         }
-        result = tokio::time::timeout(state.config.websocket_handshake_timeout, io.handshake_text()) => {
+        result = tokio::time::timeout(state.config.websocket_timeout, io.handshake_text()) => {
             result.map_err(|_| SocketClose::policy(
                 "Handshake timeout",
                 anyhow!("WebSocket handshake deadline expired"),
@@ -343,11 +326,8 @@ impl SocketSession<'_> {
 
         let mut last_sent_head = initial_head;
 
-        let ping_interval_duration = self.config.websocket_ping_interval;
-        let mut ping_interval = tokio::time::interval_at(
-            Instant::now() + ping_interval_duration,
-            ping_interval_duration,
-        );
+        let timeout = self.config.websocket_timeout;
+        let mut ping_interval = tokio::time::interval_at(Instant::now() + timeout, timeout);
 
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut awaiting_pong = false;
@@ -391,10 +371,25 @@ impl SocketSession<'_> {
                     self.io.send_ping().await?;
                     awaiting_pong = true;
                 }
-                incoming = self.io.recv_raw() => {
+                incoming = self.io.socket.recv() => {
                     awaiting_pong = false;
-                    let Some(frame) = self.io.process_frame(incoming).await? else { break };
-                    self.handle_frame(frame).await?;
+
+                    match incoming.transpose().map_err(SocketClose::from_recv_error)? {
+                        Some(Message::Text(text)) => self.handle_text(&text).await?,
+                        Some(Message::Ping(_) | Message::Pong(_)) => {}
+                        Some(Message::Binary(_)) => {
+                            return Err(SocketClose::with_frame(
+                                close_code::UNSUPPORTED,
+                                "Binary frames are not supported",
+                                anyhow!("Unexpected binary frame"),
+                            ));
+                        }
+                        Some(Message::Close(_)) => {
+                            self.io.flush_control_reply().await?;
+                            break;
+                        }
+                        None => break,
+                    }
                 }
             }
         }
@@ -402,20 +397,8 @@ impl SocketSession<'_> {
         Ok(())
     }
 
-    async fn handle_frame(&mut self, frame: IncomingFrame) -> Result<(), SocketClose> {
-        let text = match frame {
-            IncomingFrame::Text(text) => text,
-            IncomingFrame::Control => return Ok(()),
-            IncomingFrame::Binary => {
-                return Err(SocketClose::with_frame(
-                    close_code::UNSUPPORTED,
-                    "Binary frames are not supported",
-                    anyhow!("Unexpected binary frame"),
-                ));
-            }
-        };
-
-        let message = parse_client_message(&text)
+    async fn handle_text(&mut self, text: &str) -> Result<(), SocketClose> {
+        let message = parse_client_message(text)
             .map_err(|error| SocketClose::policy("Invalid client message", error))?;
 
         match message {

@@ -1,10 +1,12 @@
 use anyhow::Result;
 
 use super::{EMPTY_STATE_TAG, VaultHead, VaultRead};
-use crate::vault::{
-    document::{DocumentVersionWithoutContent, UploadStatus, VaultDocument},
-    ids::{DocumentId, VaultUpdateId},
-    portable_path::paths_conflict,
+use crate::{
+    utils::portable_path::paths_conflict,
+    vault::{
+        document::{DocumentVersionWithoutContent, UploadStatus, VaultDocument},
+        ids::{DocumentId, VaultUpdateId},
+    },
 };
 
 impl VaultRead<'_> {
@@ -107,29 +109,6 @@ impl VaultRead<'_> {
             .fetch_optional(tx)
             .await?,
         )
-    }
-
-    // A content event creates both versions. Its original path comes from
-    // the fingerprint-verified request, independent of later moves or deletes.
-    pub async fn replay_content_write(
-        &mut self,
-        version: VaultUpdateId,
-        path: &str,
-    ) -> Result<Option<VaultDocument>> {
-        let Some(tx) = self.0.as_deref_mut() else {
-            return Ok(None);
-        };
-
-        Ok(sqlx::query_as::<_, VaultDocument>(
-            "SELECT document_id, ? AS path, vault_update_id AS version,
-                    vault_update_id AS content_version, updated_date, user_id, device_id,
-                    content_size
-             FROM documents WHERE vault_update_id = ?",
-        )
-        .bind(path)
-        .bind(version)
-        .fetch_optional(tx)
-        .await?)
     }
 
     pub async fn has_document_history(&mut self, id: &DocumentId) -> Result<bool> {

@@ -16,20 +16,20 @@ use crate::{
 const WRITEBACK_INTERVAL: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
-pub struct StagedContent {
+pub(super) struct StagedContent {
     pub(super) file: tokio::fs::File,
     pub(super) size: usize,
     hash: [u8; 32],
 }
 
 impl StagedContent {
-    pub fn hash(&self) -> [u8; 32] {
+    pub(super) fn hash(&self) -> [u8; 32] {
         self.hash
     }
 
     /// Hash bytes before taking the writer lock. Dropping or cancelling the
     /// request closes the anonymous file on the database volume.
-    pub async fn receive(
+    pub(super) async fn receive(
         dir: &Path,
         mut stream: impl Stream<Item = Result<Bytes, SyncServerError>> + Unpin,
         limit: usize,

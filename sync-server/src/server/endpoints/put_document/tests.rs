@@ -1,13 +1,9 @@
-use std::sync::Arc;
-
 use futures_util::stream;
 
 use super::*;
 use crate::{
     config::DatabaseConfig,
-    protocol::http::DocumentUpdateResponse,
-    vault::document::VaultDocument,
-    vault::ids::{UserId, VaultId},
+    vault::{document::VaultDocument, ids::VaultId},
 };
 
 struct Push {
@@ -15,7 +11,6 @@ struct Push {
     body: PutDocument,
     content: Option<Vec<u8>>,
     user_id: UserId,
-    device_id: DeviceId,
 }
 
 impl Push {
@@ -112,14 +107,7 @@ impl TestVault {
             None
         };
 
-        Upload::new(
-            push.body,
-            content,
-            push.document_id,
-            push.user_id,
-            push.device_id,
-            permit,
-        )
+        Upload::new(push.body, content, push.document_id, push.user_id, permit)
     }
 
     async fn send_at_head(&self, push: Push) -> DocumentUpdateResponse {
@@ -181,9 +169,9 @@ fn push(
     Push {
         document_id,
         user_id: UserId::from("user"),
-        device_id: "device".to_owned(),
         body: PutDocument {
             request_id: uuid::Uuid::new_v4(),
+            device_id: "device".to_owned(),
             base_state_tag: crate::storage::EMPTY_STATE_TAG.into(),
             parent_version_id,
             path: path.map(str::to_owned),
@@ -262,6 +250,7 @@ async fn binary_snapshot_preserves_bytes() {
     let create = push(document, None, Some("bin.dat"), Some(content.to_vec()));
 
     accepted(vault.send_at_head(create).await);
+
     assert_eq!(vault.latest_content(document).await, content);
 }
 
@@ -316,7 +305,10 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
     let create = snapshot(document, None, "base.md", "base");
     let request_id = create.body.request_id;
 
-    let (base, _) = accepted(vault.send_at_head(create).await);
+    let (base, base_tag) = accepted(vault.send_at_head(create).await);
+    let other = snapshot(uuid::Uuid::new_v4(), None, "other.md", "other");
+    let (head, _) = accepted(vault.send_at_head(other).await);
+
     let writer = vault
         .database
         .create_write_transaction(&vault.vault)
@@ -327,15 +319,16 @@ async fn receipts_conflicts_and_validation_do_not_wait_for_the_writer() {
         let mut retry = snapshot(document, None, "base.md", "base");
         retry.body.request_id = request_id;
 
-        assert_eq!(
-            accepted(vault.send_at_head(retry).await).0.version,
-            base.version
-        );
+        let (replayed, tag) = accepted(vault.send_at_head(retry).await);
+
+        assert_eq!(replayed.version, base.version);
+        assert_eq!(tag, base_tag);
+
         assert!(matches!(
             vault
                 .send_at_head(snapshot(document, None, "base.md", "stale"))
                 .await,
-            DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == base.version
+            DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == head.version
         ));
 
         let mut invalid = snapshot(document, Some(base.version), "base.md", "");
@@ -408,12 +401,12 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
     let create = snapshot(document, None, "a.md", "created");
     let create_id = create.body.request_id;
 
-    let (base, base_tag) = accepted(vault.send_at_head(create).await);
+    let (base, _) = accepted(vault.send_at_head(create).await);
 
     let update = snapshot(document, Some(base.version), "a.md", "updated");
     let update_id = update.body.request_id;
 
-    let (updated, updated_tag) = accepted(vault.send_at_head(update).await);
+    let (updated, _) = accepted(vault.send_at_head(update).await);
 
     // Case-only rename keeps contentVersion unchanged.
     let rename_req = rename(document, updated.version, "A.md");
@@ -427,28 +420,21 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
 
     let reopened = vault.reopen().await;
 
-    for (request_id, parent, path, text, original, tag) in [
-        (create_id, None, "a.md", "created", &base, &base_tag),
-        (
-            update_id,
-            Some(base.version),
-            "a.md",
-            "updated",
-            &updated,
-            &updated_tag,
-        ),
+    // The rename supersedes the edit even though its content is still live.
+    for (request_id, parent, text) in [
+        (create_id, None, "created"),
+        (update_id, Some(base.version), "updated"),
     ] {
-        let mut retry = snapshot(document, parent, path, text);
+        let mut retry = snapshot(document, parent, "a.md", text);
         retry.body.request_id = request_id;
-        retry.device_id = "new-session-after-restart".to_owned();
+        retry.body.device_id = "new-session-after-restart".to_owned();
 
-        let (acknowledged, ack_tag) = accepted(retry.send_at_head(&reopened).await.unwrap());
+        let reply = reopened.send_at_head(retry).await;
 
-        assert_eq!(
-            serde_json::to_value(acknowledged).unwrap(),
-            serde_json::to_value(original).unwrap()
-        );
-        assert_eq!(&ack_tag, tag);
+        assert!(matches!(
+            reply,
+            DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == renamed.version
+        ));
     }
 
     // Replay of latest rename returns Accepted with exact tag.
@@ -492,14 +478,22 @@ async fn acknowledgements_survive_reopening_and_support_rename_and_delete() {
         })
     );
 
-    // Superseded rename replay after delete returns Conflict.
-    let mut old_rename_retry = rename(document, updated.version, "A.md");
-    old_rename_retry.body.request_id = rename_id;
+    for (request_id, mut retry) in [
+        (
+            update_id,
+            snapshot(document, Some(base.version), "a.md", "updated"),
+        ),
+        (rename_id, rename(document, updated.version, "A.md")),
+    ] {
+        retry.body.request_id = request_id;
 
-    assert!(matches!(
-        old_rename_retry.send_at_head(&reopened).await.unwrap(),
-        DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == vault_update_id
-    ));
+        let reply = reopened.send_at_head(retry).await;
+
+        assert!(matches!(
+            reply,
+            DocumentUpdateResponse::Conflict { head_event_id } if head_event_id == vault_update_id
+        ));
+    }
 
     // Reusing a request ID with different document or payload is rejected.
     let mut reused = snapshot(uuid::Uuid::new_v4(), None, "a.md", "created");
@@ -535,7 +529,7 @@ async fn concurrent_retries_return_the_same_acknowledgement_and_append_one_event
     let mut retry = snapshot(document, None, "c.md", "created");
 
     retry.body.request_id = request_id;
-    retry.device_id = "reconnected-device".to_owned();
+    retry.body.device_id = "reconnected-device".to_owned();
 
     let (left, right) = tokio::join!(vault.send_at_head(original), vault.send_at_head(retry));
 
@@ -589,6 +583,7 @@ async fn failed_normalized_event_write_rolls_back_and_allows_retrying_the_reques
     retry.body.request_id = request_id;
 
     let (doc, _) = accepted(vault.send_at_head(retry).await);
+
     assert_eq!(doc.version, 1);
 
     vault.assert_snapshot(1, 1).await;

@@ -30,6 +30,7 @@ async fn upload_admission_precedes_reading_the_body() {
 
         Ok::<_, std::convert::Infallible>(document_form(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "deviceId": "test",
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "a.md",
@@ -41,7 +42,6 @@ async fn upload_admission_precedes_reading_the_body() {
         .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::CONTENT_TYPE, MULTIPART)
-        .header("device-id", "test")
         .body(body)
         .unwrap();
 
@@ -77,6 +77,7 @@ async fn document_download_holds_slot_until_body_is_consumed_or_dropped() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "deviceId": "test",
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "hello.md",
@@ -137,7 +138,6 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .method(Method::PUT)
             .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header("Device-Id", "test")
             .body(Body::from("{}"))
             .unwrap(),
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -152,7 +152,6 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, MULTIPART)
-            .header("Device-Id", "test")
             .body(Body::empty())
             .unwrap(),
         StatusCode::BAD_REQUEST,
@@ -180,7 +179,6 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
             .uri(&doc_uri)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, MULTIPART)
-            .header("Device-Id", "test")
             .body(Body::empty())
             .unwrap(),
         StatusCode::REQUEST_TIMEOUT,
@@ -208,6 +206,7 @@ async fn stalled_download_times_out_and_releases_slot() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "deviceId": "test",
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "big.bin",
@@ -294,6 +293,7 @@ async fn shutdown_bounds_stalled_http() {
         &token,
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "deviceId": "test",
             "baseStateTag": "0:empty",
             "parentVersionId": null,
             "path": "stalled.bin",
@@ -388,7 +388,6 @@ async fn invalid_content_types_are_rejected_before_waiting_for_a_transfer_slot()
             .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
             .header(header::CONTENT_TYPE, content_type)
-            .header("Device-Id", "test")
             .body(Body::empty())
             .unwrap();
 
@@ -411,6 +410,7 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
     let metadata = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "deviceId": "test",
         "path": "café.bin",
         "parentVersionId": null,
         "baseStateTag": "0:empty"
@@ -423,7 +423,6 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
                 .method(Method::PUT)
                 .uri(&path)
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
-                .header("Device-Id", "test")
                 .header(header::CONTENT_TYPE, MULTIPART)
                 .body(body)
                 .unwrap(),
@@ -526,6 +525,7 @@ async fn multipart_validates_the_entire_form_before_accepting_an_empty_file() {
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
     let metadata = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "deviceId": "test",
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "empty.bin"
@@ -540,7 +540,6 @@ async fn multipart_validates_the_entire_form_before_accepting_an_empty_file() {
             .method(Method::PUT)
             .uri(&path)
             .header(header::AUTHORIZATION, "Bearer admin")
-            .header("Device-Id", "test")
             .header(header::CONTENT_TYPE, MULTIPART)
             .body(Body::from(body))
             .unwrap()

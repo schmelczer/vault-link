@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::vault::{
     document::VaultDocument,
-    ids::{DocumentId, VaultUpdateId, deserialize_uuid},
+    ids::{DeviceId, DocumentId, VaultUpdateId, deserialize_uuid},
 };
 
 #[derive(Debug, Deserialize)]
@@ -12,6 +12,7 @@ use crate::vault::{
 pub struct PutDocument {
     #[serde(deserialize_with = "deserialize_uuid")]
     pub request_id: uuid::Uuid,
+    pub device_id: DeviceId,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub parent_version_id: Option<VaultUpdateId>,
     pub base_state_tag: String,
@@ -37,8 +38,8 @@ pub enum DocumentUpdateResponse {
         state_tag: String,
     },
 
-    /// Nothing was written (stale parentVersionId or path collision).
-    /// The client should fetch `/vault-snapshot` and reconcile before retrying.
+    /// This attempt wrote nothing. Fetch a fresh snapshot and reconcile.
+    /// For content retries, use upload-status to check for a superseded commit.
     Conflict { head_event_id: VaultUpdateId },
 }
 

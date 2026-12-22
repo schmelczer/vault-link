@@ -41,6 +41,7 @@ async fn websocket_control_frames_and_initial_watermark() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": name,
@@ -104,6 +105,7 @@ async fn websocket_control_frames_and_initial_watermark() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "three.md",
@@ -126,6 +128,45 @@ async fn websocket_control_frames_and_initial_watermark() {
     })
     .await
     .unwrap();
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn binary_frames_use_the_close_code_for_the_current_handshake_phase() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = app_state(&directory).await;
+    let (url, server) = start_server(build_router(state), "test").await;
+
+    for (authenticated, code, reason) in [
+        (false, CloseCode::Policy, "Expected text handshake"),
+        (
+            true,
+            CloseCode::Unsupported,
+            "Binary frames are not supported",
+        ),
+    ] {
+        let (mut socket, _) = connect_async(&url).await.unwrap();
+
+        if authenticated {
+            socket
+                .send(Message::text(
+                    r#"{"type":"handshake","deviceId":"desktop","token":"admin"}"#,
+                ))
+                .await
+                .unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+        }
+
+        socket.send(Message::binary(vec![1])).await.unwrap();
+
+        let Message::Close(Some(frame)) = socket.next().await.unwrap().unwrap() else {
+            panic!("expected close frame after binary message");
+        };
+
+        assert_eq!(frame.code, code);
+        assert_eq!(frame.reason, reason);
+    }
 
     server.abort();
 }

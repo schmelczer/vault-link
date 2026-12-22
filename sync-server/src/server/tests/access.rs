@@ -66,6 +66,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     let decomposed = format!("/vaults/cafe%CC%81/documents/{document}");
     let push = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "deviceId": "test",
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
@@ -82,7 +83,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     assert_eq!(
         request(
             reopened.clone(),
-            &format!("{composed}/history"),
+            &format!("{composed}/history?page_size=1"),
             "decomposed",
             None
         )
@@ -93,7 +94,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
     assert_eq!(
         request(
             reopened.clone(),
-            &format!("{decomposed}/history"),
+            &format!("{decomposed}/history?page_size=1"),
             "decomposed",
             None
         )
@@ -104,7 +105,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
 
     let (status, history) = request(
         reopened.clone(),
-        &format!("{composed}/history"),
+        &format!("{composed}/history?page_size=1"),
         "composed",
         None,
     )
@@ -200,7 +201,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
                 .header("Access-Control-Request-Method", "PUT")
                 .header(
                     "Access-Control-Request-Headers",
-                    "authorization,content-type,device-id,if-none-match",
+                    "authorization,content-type,if-none-match",
                 )
                 .body(Body::empty())
                 .unwrap(),
@@ -221,23 +222,22 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
             .any(|s| s.trim() == "PUT")
     );
 
-    for header_name in [
-        "authorization",
-        "content-type",
-        "device-id",
-        "if-none-match",
-    ] {
-        assert!(
-            headers["access-control-allow-headers"]
-                .to_str()
-                .unwrap()
-                .split(',')
-                .any(|s| s.trim() == header_name)
-        );
-    }
+    let mut allowed_headers: Vec<_> = headers["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .split(',')
+        .map(str::trim)
+        .collect();
+    allowed_headers.sort_unstable();
+
+    assert_eq!(
+        allowed_headers,
+        ["authorization", "content-type", "if-none-match"]
+    );
 
     let body = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "deviceId": "browser",
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
@@ -249,8 +249,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
             Request::builder()
                 .uri(&path)
                 .header("Origin", origin)
-                .header("Authorization", "Bearer admin")
-                .header("Device-Id", "browser"),
+                .header("Authorization", "Bearer admin"),
             body,
         ))
         .await
@@ -269,6 +268,7 @@ async fn browser_preflight_and_authenticated_put_use_the_production_router() {
         serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
 
     assert_eq!(body["type"], "Accepted");
+    assert_eq!(body["document"]["deviceId"], "browser");
     assert_eq!(body["document"]["version"], 1);
 }
 
@@ -330,7 +330,7 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
 }
 
 #[tokio::test]
-async fn missing_auth_or_device_id_returns_structured_errors() {
+async fn missing_auth_returns_structured_errors() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
 
@@ -374,8 +374,14 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
 
         assert_eq!(body["errorType"], "Unauthenticated");
     }
+}
 
-    let push = json!({
+#[tokio::test]
+async fn uploads_require_a_nonblank_device_id_in_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let mut push = json!({
         "requestId": uuid::Uuid::new_v4(),
         "baseStateTag": "0:empty",
         "parentVersionId": null,
@@ -383,22 +389,19 @@ async fn missing_auth_or_device_id_returns_structured_errors() {
         "content": ""
     });
 
-    let missing_device = router
-        .oneshot(super::put(
-            Request::builder()
-                .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
-                .header(http::header::AUTHORIZATION, "Bearer admin"),
-            push,
-        ))
-        .await
-        .unwrap();
+    let (status, body) = request(router.clone(), &path, "admin", Some(push.clone())).await;
 
-    assert_eq!(missing_device.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["errorType"], "UnprocessableEntity");
 
-    let body: Value =
-        serde_json::from_slice(&to_bytes(missing_device.into_body(), 1024).await.unwrap()).unwrap();
+    for id in ["", "  \t"] {
+        push["deviceId"] = json!(id);
 
-    assert_eq!(body["errorType"], "ClientError");
+        let (status, body) = request(router.clone(), &path, "admin", Some(push.clone())).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errorType"], "ClientError");
+    }
 }
 
 #[tokio::test]
@@ -413,6 +416,7 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
         "admin",
         Some(json!({
             "requestId": uuid::Uuid::new_v4(),
+            "deviceId": "test",
             "baseStateTag": "0:empty",
             "parentVersionId": -1,
             "path": "a.md",
@@ -441,15 +445,20 @@ async fn rejects_duplicate_protocol_headers_and_negative_parents() {
 
     assert_json_error(
         router,
-        Request::builder()
-            .method(Method::PUT)
-            .uri(format!("/vaults/test/documents/{doc}"))
-            .header(header::AUTHORIZATION, "Bearer admin")
-            .header(header::CONTENT_TYPE, super::MULTIPART)
-            .header("Device-Id", "one")
-            .header("Device-Id", "two")
-            .body(Body::empty())
-            .unwrap(),
+        super::put(
+            Request::builder()
+                .uri(format!("/vaults/test/documents/{doc}"))
+                .header(header::AUTHORIZATION, "Bearer admin")
+                .header(header::CONTENT_TYPE, super::MULTIPART),
+            json!({
+                "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
+                "baseStateTag": "0:empty",
+                "parentVersionId": null,
+                "path": "a.md",
+                "content": ""
+            }),
+        ),
         StatusCode::BAD_REQUEST,
         "ClientError",
     )
@@ -496,7 +505,7 @@ async fn every_protected_route_authenticates_before_validating_inputs() {
 
     for (method, path) in [
         (Method::GET, "vault-snapshot?bad=1"),
-        (Method::GET, "documents/invalid/history?limit=bad"),
+        (Method::GET, "documents/invalid/history?page_size=bad"),
         (Method::GET, "documents/invalid/upload-status?requestId=bad"),
         (Method::GET, "documents/invalid/versions/bad/content"),
         (Method::PUT, "documents/invalid"),

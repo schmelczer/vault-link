@@ -1,4 +1,4 @@
-use super::{app, request, request_with_device};
+use super::{app, request};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -35,6 +35,7 @@ async fn snapshot_etag_matches_transaction_and_supports_304_not_modified() {
                         "admin",
                         Some(json!({
                             "requestId": uuid::Uuid::new_v4(),
+                            "deviceId": "test",
                             "baseStateTag": "0:empty",
                             "parentVersionId": null,
                             "path": "first.md",
@@ -114,29 +115,24 @@ async fn document_attribution_survives_retries_and_restart() {
     let doc = uuid::Uuid::new_v4();
     let doc_path = format!("/vaults/myvault/documents/{doc}");
     let snapshot_path = "/vaults/myvault/vault-snapshot";
-    let push = json!({
+    let mut push = json!({
         "requestId": uuid::Uuid::new_v4(),
+        "deviceId": "laptop",
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "hello.md",
         "content": "hello"
     });
 
-    let (status, body) =
-        request_with_device(router.clone(), &doc_path, "admin", "", Some(push.clone())).await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["errorType"], "ClientError");
-
-    let (status, accepted) =
-        request_with_device(router, &doc_path, "mixed", "laptop", Some(push.clone())).await;
+    let (status, accepted) = request(router, &doc_path, "mixed", Some(push.clone())).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(accepted["type"], "Accepted");
 
     let reopened = app(&directory).await;
-    let (status, retry) =
-        request_with_device(reopened.clone(), &doc_path, "admin", "phone", Some(push)).await;
+    push["deviceId"] = json!("phone");
+
+    let (status, retry) = request(reopened.clone(), &doc_path, "admin", Some(push)).await;
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retry, accepted);
@@ -157,7 +153,10 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
     let router = app(&directory).await;
     let id = "12345678-1234-1234-1234-abcdef123456";
     let path = format!("/vaults/test/documents/{id}");
-    let alias_path = format!("/vaults/test/documents/{}/history", id.to_ascii_uppercase());
+    let alias_path = format!(
+        "/vaults/test/documents/{}/history?page_size=1",
+        id.to_ascii_uppercase()
+    );
 
     let (bad_path_status, bad_path_body) =
         request(router.clone(), &alias_path, "admin", None).await;
@@ -167,6 +166,7 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
 
     let push = json!({
         "requestId": id.replace('-', ""),
+        "deviceId": "test",
         "baseStateTag": "0:empty",
         "parentVersionId": null,
         "path": "a.md",
@@ -198,6 +198,7 @@ async fn upload_status_matches_only_this_documents_content_writes_at_the_checkpo
     ] {
         let mut body = json!({
             "requestId": request_id, "baseStateTag": tag,
+            "deviceId": "test",
             "parentVersionId": parent, "path": destination
         });
 
@@ -275,6 +276,7 @@ async fn uploads_require_an_explicit_parent_and_reject_inline_content() {
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
     let mut body = json!({
         "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+        "deviceId": "test",
         "path": "note.md", "content": ""
     });
 
@@ -327,7 +329,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
 
     let (status, body) = request(
         router.clone(),
-        &format!("/vaults/test/documents/{missing}/history"),
+        &format!("/vaults/test/documents/{missing}/history?page_size=2"),
         "admin",
         None,
     )
@@ -347,6 +349,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
             "admin",
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
                 "baseStateTag": base_tag,
                 "parentVersionId": parent,
                 "path": "note.md",
@@ -364,9 +367,12 @@ async fn document_history_paginates_versions_and_validates_queries() {
     }
 
     for bad_query in [
-        "?before=-1",
-        "?before=abc",
-        "?befor=1",
+        "",
+        "?before=1",
+        "?before=-1&page_size=2",
+        "?before=abc&page_size=2",
+        "?befor=1&page_size=2",
+        "?page_size=abc",
         "?page_size=0",
         "?page_size=257",
     ] {
@@ -378,7 +384,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
         )
         .await;
 
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "query: {bad_query:?}");
         assert_eq!(body["errorType"], "ClientError");
     }
 
@@ -414,7 +420,7 @@ async fn document_history_paginates_versions_and_validates_queries() {
     assert_eq!(version_ids_of(&second_page), [version_ids[0]]);
 
     let empty_uri = format!(
-        "/vaults/test/documents/{doc}/history?before={}",
+        "/vaults/test/documents/{doc}/history?before={}&page_size=2",
         version_ids[0]
     );
 
@@ -438,7 +444,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             StatusCode::OK,
         ),
         (
-            format!("/vaults/ghost/documents/{doc}/history"),
+            format!("/vaults/ghost/documents/{doc}/history?page_size=1"),
             None,
             StatusCode::NOT_FOUND,
         ),
@@ -458,6 +464,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             format!("/vaults/ghost/documents/{doc}"),
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
                 "baseStateTag": "0:empty",
                 "parentVersionId": 1,
                 "path": "a.md",
@@ -469,6 +476,7 @@ async fn read_endpoints_and_rejected_writes_do_not_create_missing_vault_database
             format!("/vaults/ghost/documents/{doc}"),
             Some(json!({
                 "requestId": uuid::Uuid::new_v4(),
+                "deviceId": "test",
                 "baseStateTag": "0:empty",
                 "parentVersionId": null,
                 "path": "../bad",
@@ -506,6 +514,7 @@ async fn missing_path_is_rejected_and_explicit_null_deletes() {
         "admin",
         Some(json!({
             "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+            "deviceId": "test",
             "parentVersionId": null, "path": "note.md", "content": "a"
         })),
     )
@@ -513,6 +522,7 @@ async fn missing_path_is_rejected_and_explicit_null_deletes() {
 
     let mut delete = json!({
         "requestId": uuid::Uuid::new_v4(), "baseStateTag": created["stateTag"],
+        "deviceId": "test",
         "parentVersionId": created["document"]["version"]
     });
 
@@ -588,7 +598,9 @@ async fn check_restored_downloads(
         assert_eq!(error["errorType"], "HistoryReset");
     }
 
-    let (_, history) = request(restored.clone(), &format!("{path}/history"), "admin", None).await;
+    let history_url = format!("{path}/history?page_size=2");
+
+    let (_, history) = request(restored.clone(), &history_url, "admin", None).await;
 
     assert_eq!(history[0]["stateTag"], live["stateTag"]);
     assert_eq!(history[1]["stateTag"], *common);
@@ -630,6 +642,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
     let write = |base: &Value, parent: Option<i64>, text: &str| {
         json!({
             "requestId": uuid::Uuid::new_v4(), "baseStateTag": base, "parentVersionId": parent,
+            "deviceId": "test",
             "path": "note.md", "content": text
         })
     };
@@ -676,6 +689,7 @@ async fn restored_branch_rejects_reads_and_writes_based_on_reused_versions() {
         stale["parentVersionId"] = json!(2);
         stale["baseStateTag"] = old["stateTag"].clone();
         stale["requestId"] = json!(uuid::Uuid::new_v4());
+        stale["deviceId"] = json!("test");
 
         let (status, reply) = request(restored.clone(), &path, "admin", Some(stale)).await;
 
@@ -743,7 +757,7 @@ async fn portable_collisions_match_client_in_both_insertion_orders() {
     }
 
     let cases: Vec<Case> =
-        serde_json::from_str(include_str!("../../vault/portable_path/collisions.json")).unwrap();
+        serde_json::from_str(include_str!("../../utils/portable_path/collisions.json")).unwrap();
     let directory = tempfile::tempdir().unwrap();
 
     let router = app(&directory).await;
@@ -768,6 +782,7 @@ async fn portable_collisions_match_client_in_both_insertion_orders() {
                     "admin",
                     Some(json!({
                         "requestId": uuid::Uuid::new_v4(), "baseStateTag": "0:empty",
+                        "deviceId": "test",
                         "parentVersionId": null, "path": path, "content": ""
                     })),
                 )

@@ -9,11 +9,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use jiff::fmt::serde::unsigned_duration::friendly::compact::required as config_duration;
 use origins::CorsAllowedOrigins;
 use rand::distr::{Alphanumeric, SampleString as _};
-use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::{
@@ -36,7 +36,6 @@ struct ConfigFile {
     database: DatabaseConfig,
     #[serde(default)]
     server: ServerConfig,
-    #[serde(deserialize_with = "validate_users")]
     users: Vec<UserConfig>,
 }
 
@@ -49,6 +48,8 @@ impl TryFrom<ConfigFile> for Config {
             server,
             users,
         } = file;
+
+        validate_users(&users)?;
 
         ensure!(
             database.max_connections_per_vault > 0,
@@ -68,18 +69,7 @@ impl TryFrom<ConfigFile> for Config {
         for (key, duration) in [
             ("server.cursor_timeout", server.cursor_timeout),
             ("server.response_timeout", server.response_timeout),
-            (
-                "server.websocket_send_timeout",
-                server.websocket_send_timeout,
-            ),
-            (
-                "server.websocket_handshake_timeout",
-                server.websocket_handshake_timeout,
-            ),
-            (
-                "server.websocket_ping_interval",
-                server.websocket_ping_interval,
-            ),
+            ("server.websocket_timeout", server.websocket_timeout),
         ] {
             ensure!(!duration.is_zero(), "{key} must be positive");
             ensure!(
@@ -140,11 +130,7 @@ pub struct ServerConfig {
     #[serde(with = "config_duration")]
     pub response_timeout: Duration,
     #[serde(with = "config_duration")]
-    pub websocket_send_timeout: Duration,
-    #[serde(with = "config_duration")]
-    pub websocket_handshake_timeout: Duration,
-    #[serde(with = "config_duration")]
-    pub websocket_ping_interval: Duration,
+    pub websocket_timeout: Duration,
     pub cors_allowed_origins: CorsAllowedOrigins,
     pub mergeable_file_extensions: Vec<String>,
 }
@@ -165,9 +151,7 @@ impl Default for ServerConfig {
             max_clients_per_vault: 256,
             cursor_timeout: Duration::from_mins(1),
             response_timeout: Duration::from_mins(30),
-            websocket_send_timeout: Duration::from_secs(10),
-            websocket_handshake_timeout: Duration::from_secs(5),
-            websocket_ping_interval: Duration::from_secs(30),
+            websocket_timeout: Duration::from_secs(10),
             cors_allowed_origins: CorsAllowedOrigins::Any,
             mergeable_file_extensions: vec![
                 "md".to_owned(),
@@ -216,16 +200,9 @@ impl Config {
     /// Load an existing configuration file or atomically initialize a default one.
     /// Returns `(config, created)`.
     pub fn load_or_create(path: &Path) -> Result<(Self, bool)> {
-        match Self::load_optional(path)? {
-            Some(config) => Ok((config, false)),
-            None => Self::initialize_default(path),
-        }
-    }
-
-    pub fn load_optional(path: &Path) -> Result<Option<Self>> {
         match fs::read_to_string(path) {
-            Ok(contents) => Ok(Some(Self::parse(&contents)?)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Ok(contents) => Ok((Self::parse(&contents)?, false)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::initialize_default(path),
             Err(error) => Err(error).with_context(|| format!("Cannot read {}", path.display())),
         }
     }
@@ -262,57 +239,44 @@ impl Config {
     }
 }
 
-fn validate_users<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<UserConfig>, D::Error> {
-    let users = Vec::<UserConfig>::deserialize(deserializer)?;
-
+fn validate_users(users: &[UserConfig]) -> Result<()> {
     let mut names = HashSet::with_capacity(users.len());
     let mut tokens = HashMap::with_capacity(users.len());
 
-    for user in &users {
+    for user in users {
         let name = user.name.as_ref();
-        if name.trim().is_empty() || name.chars().any(char::is_control) {
-            return Err(D::Error::custom(
-                "User name must not be blank or contain control characters",
-            ));
+        ensure!(
+            !name.trim().is_empty() && !name.chars().any(char::is_control),
+            "User name must not be blank or contain control characters"
+        );
+
+        let token = user.token.trim();
+        ensure!(
+            !token.is_empty(),
+            "Token for user `{name}` must not be blank"
+        );
+        ensure!(
+            token == user.token,
+            "Token for user `{name}` has surrounding whitespace"
+        );
+        ensure!(
+            token.bytes().all(|byte| (b' '..=b'~').contains(&byte)),
+            "Token for user `{name}` must use printable ASCII for HTTP authentication"
+        );
+
+        if let Some(existing_name) = tokens.insert(token, name) {
+            bail!(
+                "Duplicate user token found for users `{existing_name}` and `{name}`. User tokens must be unique."
+            );
         }
 
-        if user.token.trim().is_empty() {
-            return Err(D::Error::custom(format!(
-                "Token for user `{}` must not be blank",
-                user.name
-            )));
-        }
-
-        if user.token != user.token.trim() {
-            return Err(D::Error::custom(format!(
-                "Token for user `{}` has surrounding whitespace",
-                user.name
-            )));
-        }
-
-        if !user.token.bytes().all(|byte| (b' '..=b'~').contains(&byte)) {
-            return Err(D::Error::custom(format!(
-                "Token for user `{}` must use printable ASCII for HTTP authentication",
-                user.name
-            )));
-        }
-
-        if let Some(existing_name) = tokens.insert(user.token.as_str(), &user.name) {
-            return Err(D::Error::custom(format!(
-                "Duplicate user token found for users `{existing_name}` and `{}`. User tokens must be unique.",
-                user.name
-            )));
-        }
-
-        if !names.insert(&user.name) {
-            return Err(D::Error::custom(format!(
-                "Duplicate user name found: `{}`. User names must be unique.",
-                user.name
-            )));
-        }
+        ensure!(
+            names.insert(name),
+            "Duplicate user name found: `{name}`. User names must be unique."
+        );
     }
 
-    Ok(users)
+    Ok(())
 }
 
 fn random_token() -> String {
@@ -398,18 +362,7 @@ mod tests {
             assert_eq!(config.server.max_concurrent_transfers, 1);
             assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
-            assert_eq!(
-                config.server.websocket_send_timeout,
-                Duration::from_secs(10)
-            );
-            assert_eq!(
-                config.server.websocket_handshake_timeout,
-                Duration::from_secs(5)
-            );
-            assert_eq!(
-                config.server.websocket_ping_interval,
-                Duration::from_secs(30)
-            );
+            assert_eq!(config.server.websocket_timeout, Duration::from_secs(10));
             assert_eq!(config.server.host, defaults.host);
             assert_eq!(config.server.port, defaults.port);
             assert_eq!(config.server.max_body_size_mb, None);
@@ -437,8 +390,7 @@ mod tests {
         let config = Config::parse(
             "database: { max_connections_per_vault: 3 }\n\
              server: { max_body_size_mb: 512, cursor_timeout: 2m, response_timeout: 4m,
-                       websocket_send_timeout: 250ms, websocket_handshake_timeout: 2s,
-                       websocket_ping_interval: 15s }\n\
+                       websocket_timeout: 250ms }\n\
              users: []",
         )
         .unwrap();
@@ -447,18 +399,7 @@ mod tests {
         assert_eq!(config.server.max_body_bytes(), 512 * 1024 * 1024);
         assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
-        assert_eq!(
-            config.server.websocket_send_timeout,
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            config.server.websocket_handshake_timeout,
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            config.server.websocket_ping_interval,
-            Duration::from_secs(15)
-        );
+        assert_eq!(config.server.websocket_timeout, Duration::from_millis(250));
     }
 
     #[test]
@@ -474,13 +415,9 @@ mod tests {
             "server: { max_concurrent_transfers: 0 }",
             "server: { response_timeout: 0s }",
             "server: { response_timeout: 18446744073709551615s }",
-            "server: { websocket_send_timeout: 0s }",
-            "server: { websocket_send_timeout: 18446744073709551615s }",
-            "server: { websocket_handshake_timeout: 0s }",
-            "server: { websocket_handshake_timeout: 18446744073709551615s }",
-            "server: { websocket_ping_interval: 0s }",
-            "server: { websocket_ping_interval: 18446744073709551615s }",
-            "server: { websocket_send_timeout: tomorrow }",
+            "server: { websocket_timeout: 0s }",
+            "server: { websocket_timeout: 18446744073709551615s }",
+            "server: { websocket_timeout: tomorrow }",
         ] {
             assert!(
                 Config::parse(&format!("{settings}\nusers: []")).is_err(),
@@ -620,6 +557,18 @@ mod tests {
 
         assert!(dup_token.contains("Duplicate user token found"));
         assert!(!dup_token.contains("token1"));
+    }
+
+    #[test]
+    fn bind_host_accepts_ipv6_with_or_without_brackets() {
+        for host in ["::", "[::]", "::1", "[::1]", "2001:db8::1", "[2001:db8::1]"] {
+            let server = ServerConfig {
+                host: host.to_owned(),
+                ..ServerConfig::default()
+            };
+
+            assert_eq!(server.bind_host(), host.trim_matches(['[', ']']));
+        }
     }
 
     #[test]

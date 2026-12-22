@@ -3,8 +3,6 @@ use axum::http::{HeaderMap, HeaderValue, Method, Uri, header};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-use crate::consts::DEVICE_ID_HEADER_NAME;
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CorsAllowedOrigins {
     #[default]
@@ -62,7 +60,6 @@ impl CorsAllowedOrigins {
             .allow_headers([
                 header::CONTENT_TYPE,
                 header::AUTHORIZATION,
-                DEVICE_ID_HEADER_NAME,
                 header::IF_NONE_MATCH,
             ])
             .expose_headers([header::ETAG])

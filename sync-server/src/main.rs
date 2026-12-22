@@ -3,7 +3,6 @@ mod app_state;
 mod config;
 mod consts;
 mod errors;
-mod healthcheck;
 mod presence;
 mod protocol;
 mod server;
@@ -21,12 +20,12 @@ use tracing_subscriber::{
     EnvFilter, filter::LevelFilter, fmt::format, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
-use crate::{config::Config, consts::DEFAULT_CONFIG_PATH, server::create_server};
+use crate::{config::Config, server::create_server};
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Args {
-    #[arg(index = 1, env = "VAULT_LINK_CONFIG", default_value = DEFAULT_CONFIG_PATH)]
+    #[arg(index = 1, env = "VAULT_LINK_CONFIG", default_value = "config.yml")]
     config_path: PathBuf,
 
     #[arg(
@@ -38,10 +37,6 @@ struct Args {
         value_enum
     )]
     color: ColorWhen,
-
-    /// Probe the configured server's health endpoint and exit 0 if healthy.
-    #[arg(long)]
-    healthcheck: bool,
 }
 
 #[derive(ValueEnum, Copy, Clone, Debug, PartialEq, Eq)]
@@ -64,17 +59,9 @@ impl ColorWhen {
     }
 }
 
-fn main() -> ExitCode {
-    let args = Args::parse();
-    let result = if args.healthcheck {
-        healthcheck::run(&args.config_path)
-    } else {
-        tokio::runtime::Runtime::new()
-            .context("Failed to start async runtime")
-            .and_then(|runtime| runtime.block_on(run(args)))
-    };
-
-    match result {
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Error: {error:#}");

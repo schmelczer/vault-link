@@ -9,7 +9,6 @@ use crate::{
     presence::VaultHubs,
     shutdown::ShutdownCoordinator,
     storage::Database,
-    vault::document_update::DocumentWriter,
 };
 
 #[derive(Debug)]
@@ -37,13 +36,5 @@ impl AppState {
             transfer_slots,
             shutdown: ShutdownCoordinator::new(),
         }))
-    }
-
-    pub fn document_writer(&self) -> DocumentWriter<'_> {
-        DocumentWriter {
-            database: &self.database,
-            shutdown: &self.shutdown,
-            hubs: &self.vault_hubs,
-        }
     }
 }

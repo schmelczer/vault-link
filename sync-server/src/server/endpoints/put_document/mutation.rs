@@ -24,7 +24,7 @@ enum WriteOutcome {
 }
 
 impl DocumentWriter<'_> {
-    pub async fn apply_document_update(
+    pub(super) async fn apply_document_update(
         self,
         vault: VaultId,
         upload: Upload,
@@ -165,22 +165,7 @@ impl Upload {
                 vault_update_id: event.event_id,
                 state_tag: event.state_tag,
             },
-            Action::Write(destination, _) => {
-                let document = tx
-                    .replay_content_write(event.event_id, &destination.path)
-                    .await?
-                    .ok_or_else(|| {
-                        ErrorKind::ServerError.error(anyhow!(
-                            "Stored event does not match document content request"
-                        ))
-                    })?;
-
-                DocumentUpdateResponse::Accepted {
-                    document,
-                    state_tag: event.state_tag,
-                }
-            }
-            Action::Rename(..) => {
+            Action::Write(..) | Action::Rename(..) => {
                 if let Some(current) = tx.get_current_document(&self.request.document_id).await?
                     && current.version == event.event_id
                 {

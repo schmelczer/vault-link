@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
-    vault::document::VaultDocument,
+    utils::portable_path::path_sort_key,
     vault::{
+        document::VaultDocument,
         ids::{DocumentId, UserId},
-        portable_path::path_sort_key,
     },
 };
 

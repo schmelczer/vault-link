@@ -35,20 +35,10 @@ async fn app_state(directory: &tempfile::TempDir) -> Arc<AppState> {
 }
 
 async fn request(app: Router, path: &str, token: &str, body: Option<Value>) -> (StatusCode, Value) {
-    request_with_device(app, path, token, "test", body).await
-}
-
-async fn request_with_device(
-    app: Router,
-    path: &str,
-    token: &str,
-    device: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
     let builder = Request::builder()
         .uri(path)
-        .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-        .header("Device-Id", device);
+        .header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+
     let request = if let Some(metadata) = body {
         put(builder, metadata)
     } else {
