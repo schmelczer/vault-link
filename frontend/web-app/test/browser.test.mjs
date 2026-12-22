@@ -2902,12 +2902,27 @@ test("saved pixel widths migrate to ch and the text column scales with the edito
     });
     const spacing = page.getByRole("slider", { name: /Line spacing/u });
 
-    async function textWidth() {
-        return page.getByLabel("Note body").evaluate(async (el) => {
-            await document.fonts.ready;
+    async function textWidth(size) {
+        const dimensions = await page.getByLabel("Note body").evaluate(async (el) => {
+            const column = el.closest(".document-column");
+            const ruler = document.createElement("span");
+            ruler.style.cssText = "position: absolute; visibility: hidden; width: 70ch";
+            column.append(ruler);
 
-            return el.getBoundingClientRect().width;
+            await document.fonts.ready;
+            const fontSize = getComputedStyle(column).fontSize;
+            const expected = ruler.getBoundingClientRect().width;
+            const width = el.getBoundingClientRect().width;
+
+            ruler.remove();
+
+            return { fontSize, expected, width };
         });
+
+        assert.equal(dimensions.fontSize, size);
+        assert.ok(Math.abs(dimensions.width - dimensions.expected) < 2);
+
+        return dimensions.width;
     }
 
     await createNote(page, "Line width");
@@ -2919,7 +2934,7 @@ test("saved pixel widths migrate to ch and the text column scales with the edito
     });
 
     await page.reload();
-    const initial = await textWidth();
+    const initial = await textWidth("16px");
 
     await exactButton(page, "Workspace settings").click();
     await page.getByText("Editor layout", { exact: true }).click();
@@ -2930,9 +2945,9 @@ test("saved pixel widths migrate to ch and the text column scales with the edito
     await page.getByRole("slider", { name: /Font size/u }).press("End");
     await exactButton(page, "Close dialog").click();
     await page.reload();
-    const enlarged = await textWidth();
+    const enlarged = await textWidth("24px");
 
-    assert.ok(Math.abs(enlarged - initial * 24 / 16) < 2);
+    assert.ok(enlarged > initial);
     assert.equal((await page.locator(".editor-foot").boundingBox()).width, enlarged);
 
     await page.setViewportSize({ width: 320, height: 780 });

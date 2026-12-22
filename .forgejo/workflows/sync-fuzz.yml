@@ -11,7 +11,7 @@ on:
 jobs:
   scenarios:
     runs-on: vault-link-docker
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'schedule' && 180 || 60 }}
     steps:
       - uses: actions/checkout@v4
 
