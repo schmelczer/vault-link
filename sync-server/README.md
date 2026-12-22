@@ -11,19 +11,22 @@ extractor runs first on protected HTTP routes. It and the WebSocket handshake
 use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
-The document PUT extractor acquires a permit before reading the body. It
-streams each file into an anonymous file on the database volume, checks its
-size and SHA-256 digest, and validates the complete form. The writer rechecks
-preconditions and commits the version, chunks, event and receipt in a single
-transaction. The server publishes the vault head only after commit.
+The document PUT handler lives in `src/server/endpoints/put_document.rs`.
+Its submodules handle multipart parsing, file staging and database writes.
+The extractor acquires a permit before reading the body, streams each file
+into an anonymous file on the database volume, checks its size and SHA-256
+digest, and validates the complete form. To recognize retries, the handler
+hashes the document ID, parent version, path and verified file digest.
+The writer rechecks preconditions and commits the version, chunks, event and
+receipt in a single transaction. The server publishes the vault head only
+after commit.
 
 `src/storage.rs` manages per-vault SQLite pools. Reads and writes live in
 `src/storage/queries.rs` and `src/storage/mutations.rs`. SQLx initializes new
 vaults from `src/storage/migrations/` and verifies the checksum on reopen.
 `src/vault/document.rs` defines shared document metadata and snapshots.
-`src/vault/document_update.rs` hashes the document ID, parent version, path
-and verified file digest to recognize retries. The identifier and portable-path
-rules live in `src/vault/ids.rs` and `src/vault/portable_path.rs`.
+The identifier and portable-path rules live in `src/vault/ids.rs` and
+`src/utils/portable_path.rs`.
 
 HTTP payloads and WebSocket messages live in `src/protocol/`.
 `src/presence.rs` manages connection admission, change notifications, and
@@ -36,7 +39,7 @@ Run `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- 
 and `cargo test --locked` in this package. Run `bash scripts/update-api-types.sh`
 at the repository root to regenerate the client protocol types and Unicode
 tables. The server and client tests use the same cases in
-`src/vault/portable_path/collisions.json`. Check existing database keys for
+`src/utils/portable_path/collisions.json`. Check existing database keys for
 compatibility before changing the Rust toolchain or Unicode tables.
 
 ## Sync fault and recovery tests
@@ -71,25 +74,24 @@ With the former 12-connection SQLite pool, the kernel OOM-killed the server in b
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v7
+## API v8
 
 Every content download requires a checkpoint, including previews, restores
 and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
-authentication. Send a nonempty `Device-Id` header on `PUT /documents/:document_id`. The
-public `GET /config` reports the server version, API version, mergeable
-extensions, and whether the token grants access to the vault. The WebSocket
-authenticates its first message.
+authentication. The public `GET /config` reports the server version, API version,
+mergeable extensions, and whether the token grants access to the vault. The
+WebSocket authenticates its first message.
 
-| Endpoint                                                                    | Purpose                                                                                    |
-| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).                 |
-| `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`.       |
-| `GET /documents/:document_id/history`                                       | Page through historical content version metadata for a document (`?before=N&page_size=S`). |
-| `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a content upload committed by the given checkpoint.                          |
-| `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                       |
-| `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                                 |
+| Endpoint                                                                    | Purpose                                                                              |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).           |
+| `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`. |
+| `GET /documents/:document_id/history?page_size=S`                           | Read version metadata. `S` is required (1–256). Add `&before=N` for older versions.  |
+| `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a content upload committed by the given checkpoint.                    |
+| `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                 |
+| `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                           |
 
 Document IDs and request IDs use lowercase, hyphenated UUIDs in the `8-4-4-4-12`
 format.
@@ -123,10 +125,13 @@ commits one document update atomically. Send each field at most once, in
 any order. The server rejects unknown fields.
 
 The required `metadata` field contains up to 16 KiB of UTF-8 JSON.
+Include a nonblank `deviceId` string on every update. The server records it
+with each new content version and preserves the original ID on retries.
 
 ```json
 {
   "requestId": "2e3ac3fe-a8d2-49ef-bdba-30ab5b7336f1",
+  "deviceId": "laptop",
   "parentVersionId": null,
   "baseStateTag": "0:empty",
   "path": "notes/hello.md"
@@ -162,15 +167,19 @@ reconcile.
 
 ### Concurrent updates, snapshots, and retries
 
-`PUT /documents/:document_id` returns tagged `Accepted` or `Deleted`
-with the new `stateTag`, or `Conflict { headEventId }` on CAS mismatch or path
-collision. An accepted request stores its UUID and payload fingerprint in
-`events`. An exact retry of a content write or delete returns its original
-acknowledgement, including after a restart. A rename retry returns its original
-acknowledgement while that rename is the document’s current version. Once another
-change supersedes it, the retry returns `Conflict` with the current vault head.
+`PUT /documents/:document_id` returns `Accepted` or `Deleted` with the new
+`stateTag`, or `Conflict { headEventId }` on a stale checkpoint, parent mismatch,
+or path collision. The server stores each accepted request's UUID and payload
+fingerprint in `events` so it can recognize retries after a restart.
 Reusing a request ID with a different payload or operation returns HTTP 400
 (`ClientError`).
+
+An exact retry of a create, edit, or rename returns the original `Accepted`
+response while that version is current for the document. A later edit, rename,
+or deletion of the same document makes the retry return `Conflict` with the
+current vault head. To find out whether the original upload committed, fetch a
+fresh snapshot and [check `upload-status`](#recovering-a-lost-upload-response).
+An exact delete retry returns the original `Deleted` response.
 
 `GET /vault-snapshot` returns `ETag: "<stateTag>"` (either `0:empty` or
 `<headEventId>:<eventToken>`). Sending `If-None-Match` with the current tag
@@ -233,12 +242,15 @@ history and its write-ahead log.
 
 ## Configuration and logging
 
-Pass an optional config file path as the single positional CLI argument (default
-`config.yml`), or `--healthcheck` to probe the configured server's `/config`
-endpoint. On first start, the server writes generated admin credentials to a
-private temporary file (`0600` on Unix), syncs it, and publishes it atomically
-without clobbering a concurrently created file. Unknown configuration fields are
-rejected on startup.
+Pass the config file path as the single positional CLI argument or set
+`VAULT_LINK_CONFIG`. The default is `config.yml`. On first start, the server
+writes generated admin credentials to a private temporary file (`0600` on Unix),
+syncs it, and publishes it atomically without clobbering a concurrently created
+file. Unknown configuration fields are rejected on startup.
+
+Docker runs `curl` against `http://localhost:3000/vaults/healthcheck/config`
+every 30 seconds and expects HTTP 200. If the server listens on a different
+address inside the container, [override the health check](../docs/guide/server-setup.md#start-with-docker).
 
 The standalone default for `server.host` is `127.0.0.1`. The Docker image sets
 `VAULT_LINK_DEFAULT_HOST=0.0.0.0` so published ports work on first start. An
@@ -257,9 +269,7 @@ server:
   max_concurrent_transfers: 1
   max_clients_per_vault: 256
   response_timeout: 30m
-  websocket_send_timeout: 10s
-  websocket_handshake_timeout: 5s
-  websocket_ping_interval: 30s
+  websocket_timeout: 10s
   cors_allowed_origins:
     - "*"
   mergeable_file_extensions:
@@ -278,11 +288,13 @@ users:
 
 Each vault's SQLite pool can open up to `database.max_connections_per_vault`
 connections (at least one). Durations accept units such as `250ms`, `5s`, or
-`1m`. The HTTP response deadline is `server.response_timeout`. Each WebSocket
-write uses `server.websocket_send_timeout`, and the first authentication message
-must arrive within `server.websocket_handshake_timeout` of the upgrade. The
-server sends keepalive pings every `server.websocket_ping_interval` (a positive
-duration) and closes the socket if it receives nothing by the next ping.
+`1m`. The HTTP response deadline is `server.response_timeout`.
+
+`server.websocket_timeout` (default `10s`) sets the time allowed for the first
+authentication message after upgrade and for each WebSocket write. The server
+sends keepalive pings at this same interval and closes the socket if it receives
+no frame by the next ping. When upgrading, replace the separate WebSocket send,
+handshake, and ping settings with this single positive duration.
 
 `server.cursor_timeout` sets how long a device's cursors remain visible
 without an update. It defaults to one minute.

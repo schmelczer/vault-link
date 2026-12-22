@@ -307,37 +307,46 @@ export function recordPutReply(
     const id = reply.request.requestId;
     const previous = ledger.acks.get(id);
 
-    if ("ack" in reply) {
-        if (previous) {
-            assert.deepEqual(
-                reply,
-                previous,
-                "same request produced different acceptance"
-            );
+    if (!previous) {
+        if ("ack" in reply) {
+            ledger.acks.set(id, reply);
         }
 
-        ledger.acks.set(id, reply);
-    } else if (previous) {
+        return;
+    }
+
+    // A restarted worker has a new device ID. The original receipt must
+    // still attribute the write to the device that committed it.
+    assert.deepEqual(
+        reply.request,
+        { ...previous.request, deviceId: reply.request.deviceId },
+        "retry changed its payload"
+    );
+    assert.equal(
+        reply.documentId,
+        previous.documentId,
+        "retry changed its document"
+    );
+
+    if ("ack" in reply) {
         assert.deepEqual(
-            reply.request,
-            previous.request,
-            "retry changed its payload"
-        );
-        assert.equal(
-            reply.documentId,
-            previous.documentId,
-            "retry changed its document"
-        );
-        assert(
-            previous.ack.type === "Accepted" &&
-                previous.request.content === undefined &&
-                reply.conflictHead !== undefined &&
-                reply.conflictHead > eventId(previous),
-            "retry lost its acknowledgement: " + id
+            reply.ack,
+            previous.ack,
+            "same request produced different acceptance"
         );
 
-        (ledger.renameConflicts ??= []).push({ id, head: reply.conflictHead });
+        return;
     }
+
+    assert(
+        previous.ack.type === "Accepted" &&
+            reply.status === 200 &&
+            reply.conflictHead !== undefined &&
+            reply.conflictHead > eventId(previous),
+        "retry lost its acknowledgement: " + id
+    );
+
+    (ledger.retryConflicts ??= []).push({ id, head: reply.conflictHead });
 }
 
 export function checkIdentities(
@@ -633,29 +642,29 @@ export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
         ledger.snapshot ? [ledger.snapshot, snapshot] : [snapshot]
     );
 
-    for (const conflict of ledger.renameConflicts ?? []) {
-        assert(conflict.head <= head, "rename conflict reported a future head");
+    for (const conflict of ledger.retryConflicts ?? []) {
+        assert(conflict.head <= head, "retry conflict reported a future head");
 
-        const rename = ledger.acks.get(conflict.id)!;
-        const version = eventId(rename);
+        const original = ledger.acks.get(conflict.id)!;
+        const version = eventId(original);
         const subsequent = writes.filter(
             (w) => eventId(w) > version && eventId(w) <= conflict.head
         );
 
         // A gap may contain a superseding change. In a fully observed interval
-        // another document advancing the head cannot supersede this rename.
+        // another document advancing the head cannot supersede this write.
         if (subsequent.length === conflict.head - version) {
             assert(
-                subsequent.some((w) => w.documentId === rename.documentId),
-                "unsuperseded rename lost its receipt"
+                subsequent.some((w) => w.documentId === original.documentId),
+                "current document version lost its receipt"
             );
         }
 
-        const current = live.get(rename.documentId);
+        const current = live.get(original.documentId);
 
         assert(
             !current || current.version > version,
-            "unsuperseded rename lost its receipt"
+            "current document version lost its receipt"
         );
     }
 

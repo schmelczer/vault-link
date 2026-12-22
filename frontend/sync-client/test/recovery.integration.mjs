@@ -134,7 +134,10 @@ async function vault(t, files = {}, settings = {}) {
         const form = new FormData();
 
         if (metadata) {
-            form.set("metadata", JSON.stringify(metadata));
+            form.set(
+                "metadata",
+                JSON.stringify({ ...metadata, deviceId: "peer" })
+            );
 
             if (text !== undefined) {
                 const hash = createHash("sha256").update(text).digest("hex");
@@ -145,10 +148,7 @@ async function vault(t, files = {}, settings = {}) {
         }
 
         const response = await fetch(prefix + path, {
-            headers: {
-                Authorization: "Bearer " + token,
-                "Device-Id": "peer"
-            },
+            headers: { Authorization: "Bearer " + token },
             ...(metadata && { method: "PUT", body: form })
         });
 
@@ -200,6 +200,7 @@ async function vault(t, files = {}, settings = {}) {
         },
         statusRequests: [],
         contentRequests: [],
+        beforePut: undefined,
         failReadOf: undefined,
         dropNextReply: false
     };
@@ -234,6 +235,8 @@ async function vault(t, files = {}, settings = {}) {
                             "Stopped after 10 client PUTs. Targets were " +
                                 JSON.stringify(writes.slice(0, 10))
                         );
+
+                    await v.beforePut?.(url, options);
                 }
 
                 const response = await fetch(url, options);
@@ -339,6 +342,44 @@ test("a later peer edit supersedes an accepted edit whose reply was lost", async
 
     assert.equal(v.read("a.md"), "Due Tuesday");
     assert.equal(v.writes.length, 2);
+});
+
+test("a conflicted retry recovers an edit that committed after the retry snapshot", async (t) => {
+    const v = await vault(t, { "a.md": "Due Monday" });
+    await v.client.start();
+
+    const id = await v.id("a.md");
+    let deliverOriginal;
+
+    v.edit("a.md", "Due Friday");
+    v.beforePut = (url, options) => {
+        deliverOriginal = () => fetch(url, options);
+        throw Error("Injected timeout");
+    };
+
+    await assert.rejects(v.sync(), /Injected timeout/);
+
+    const { requestId } = (await v.persistence.load()).sync.inFlight[id];
+
+    // The retry sees the original parent. Both edits land before its PUT.
+    v.beforePut = async () => {
+        v.beforePut = undefined;
+
+        const response = await deliverOriginal();
+
+        assert.equal((await response.json()).type, "Accepted");
+
+        await v.put(id, "a.md", "Due Tuesday");
+    };
+
+    await v.sync();
+
+    assert.equal(v.statusRequests.length, 1);
+    assert.equal(v.statusRequests[0].searchParams.get("requestId"), requestId);
+    assert.equal(v.writes.length, 3);
+    assert.equal(v.read("a.md"), "Due Tuesday");
+    assert.equal((await v.snapshot()).headEventId, 3);
+    assert.equal((await v.persistence.load()).sync.inFlight, undefined);
 });
 
 for (const edit of [false, true]) {

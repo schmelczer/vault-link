@@ -6,7 +6,7 @@ type Draft = () => string;
 type EditState =
     | { kind: "clean" }
     | { kind: "dirty" | "saving"; read: Draft }
-    | { kind: "conflicted" | "failed"; read: Draft; problem: string };
+    | { kind: "failed"; read: Draft; problem: string };
 
 /** The snapshot always pairs the committed contents with their own revision. */
 export class DocumentSession {
@@ -196,9 +196,7 @@ export class DocumentSession {
                 }
             } catch (error) {
                 this.state = {
-                    kind: this.isCurrent(this.snapshot)
-                        ? "failed"
-                        : "conflicted",
+                    kind: "failed",
                     read: "read" in this.state ? this.state.read : read,
                     problem: message(error)
                 };

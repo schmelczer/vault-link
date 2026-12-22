@@ -1,4 +1,5 @@
 /* eslint-disable @typescript-eslint/no-extraneous-class -- Obsidian uses these constructors as runtime type identifiers. */
+import { StateField } from "@codemirror/state";
 import type { App } from "obsidian";
 
 // Host classes needed to load the plugin in Node. Each test supplies its workspace.
@@ -23,3 +24,12 @@ export class MarkdownView {}
 export class ItemView {}
 
 export class PluginSettingTab {}
+
+export function setIcon(element: HTMLElement, icon: string): void {
+    element.dataset.icon = icon;
+}
+
+export const editorInfoField = StateField.define<{ file: { path: string } }>({
+    create: () => ({ file: { path: "" } }),
+    update: (value) => value
+});

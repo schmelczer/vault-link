@@ -7,24 +7,9 @@ import {
 import { posix } from "path";
 
 export const encoder = new TextEncoder();
-export const decoder = new TextDecoder("utf-8", {
-    fatal: true,
-    ignoreBOM: true
-});
+export { tryDecodeText as decodeNote } from "sync-client";
 
 const ignored = createIgnoreMatcher([]);
-
-export function decodeNote(bytes: Uint8Array): string | undefined {
-    if (bytes.includes(0)) {
-        return undefined;
-    }
-
-    try {
-        return decoder.decode(bytes);
-    } catch {
-        return undefined;
-    }
-}
 
 export const isMarkdown = (path: string): boolean =>
     /\.(md|markdown)$/iu.test(path);

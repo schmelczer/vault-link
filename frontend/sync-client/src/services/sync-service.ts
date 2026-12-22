@@ -143,16 +143,17 @@ export class SyncService {
 
     public async putDocument(
         id: DocumentId,
-        metadata: PutDocument,
+        metadata: Omit<PutDocument, "deviceId">,
         content?: DocumentBody["file"] | Uint8Array
     ): Promise<DocumentUpdateResponse> {
+        const upload: PutDocument = { ...metadata, deviceId: this.deviceId };
         const file =
             content instanceof Uint8Array
                 ? await toHashedSnapshot({ content })
                 : content;
 
         return this.request(`/documents/${id}`, {
-            body: { metadata: JSON.stringify(metadata), file }
+            body: { metadata: JSON.stringify(upload), file }
         });
     }
 
@@ -284,8 +285,7 @@ export class SyncService {
             const response = await this.transport(url, {
                 headers: {
                     ...headers,
-                    Authorization: `Bearer ${token}`,
-                    "Device-Id": this.deviceId
+                    Authorization: `Bearer ${token}`
                 },
                 signal,
                 body,

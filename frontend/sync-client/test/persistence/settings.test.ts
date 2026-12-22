@@ -113,6 +113,10 @@ it("publishes saved settings and allows listeners to update them again", async (
 
     await saved;
 
+    const snapshot = client.settings;
+    snapshot.maxFileSizeMB = 20;
+    snapshot.ignorePatterns.push("reader mutation");
+
     assert.deepEqual(notifications, [9, 10]);
     assert.equal(client.settings.maxFileSizeMB, 10);
     assert.deepEqual(client.settings.ignorePatterns, ["private/**"]);

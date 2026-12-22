@@ -7,7 +7,7 @@ const source = revision ? `${repository}/src/commit/${revision}` : repository
 export default defineConfig({
     title: "VaultLink",
     description: "Set up a self-hosted VaultLink server and sync your Obsidian vault or a local folder.",
-    base: "/vault-link/",
+    sitemap: { hostname: "https://vault-link.schmelczer.dev" },
     srcExclude: ["README.md"],
 
     themeConfig: {
@@ -42,5 +42,5 @@ export default defineConfig({
         search: { provider: "local" }
     },
 
-    head: [["link", { rel: "icon", type: "image/svg+xml", href: "/vault-link/logo.svg" }]]
+    head: [["link", { rel: "icon", type: "image/svg+xml", href: "/logo.svg" }]]
 })

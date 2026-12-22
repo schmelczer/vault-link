@@ -2,20 +2,17 @@ import "./status-description.scss";
 
 import {
     SyncAttemptStatus,
-    type HistoryStats,
     type NetworkConnectionStatus,
     type SyncClient
 } from "sync-client";
 
 export class StatusDescription {
-    private lastHistoryStats: HistoryStats | undefined;
     private lastConnectionState: NetworkConnectionStatus | undefined;
 
-    private readonly statusChangeListeners = new Set<() => unknown>();
+    private container: HTMLElement | undefined;
 
     public constructor(private readonly syncClient: SyncClient) {
-        syncClient.history.onHistoryUpdated.add((status) => {
-            this.lastHistoryStats = status;
+        syncClient.history.onHistoryUpdated.add(() => {
             this.updateDescription();
         });
 
@@ -47,15 +44,18 @@ export class StatusDescription {
         return result;
     }
 
-    public addStatusChangeListener(listener: () => unknown): void {
-        this.statusChangeListeners.add(listener);
+    public display(container: HTMLElement | undefined): void {
+        this.container = container;
+        this.updateDescription();
     }
 
-    public removeStatusChangeListener(listener: () => unknown): void {
-        this.statusChangeListeners.delete(listener);
-    }
+    private updateDescription(): void {
+        const { container } = this;
 
-    public renderStatusDescription(container: HTMLElement): void {
+        if (!container) {
+            return;
+        }
+
         container.empty();
         container.addClass("status-description");
 
@@ -131,13 +131,15 @@ export class StatusDescription {
             });
         }
 
-        if (!this.lastHistoryStats) {
+        const { success, error } = this.syncClient.history.stats;
+
+        if (success === 0 && error === 0) {
             return;
         }
 
         container.createSpan({ text: "File operations have succeeded " });
         container.createSpan({
-            text: `${this.lastHistoryStats.success}`,
+            text: `${success}`,
             cls: ["number", "good"]
         });
 
@@ -145,18 +147,12 @@ export class StatusDescription {
             text: " times and failed "
         });
         container.createSpan({
-            text: `${this.lastHistoryStats.error}`,
+            text: `${error}`,
             cls: ["number", "bad"]
         });
 
         container.createSpan({
             text: " times."
-        });
-    }
-
-    private updateDescription(): void {
-        this.statusChangeListeners.forEach((listener) => {
-            listener();
         });
     }
 }

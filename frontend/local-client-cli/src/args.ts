@@ -1,7 +1,13 @@
 import { Command, Option } from "commander";
-import { DEFAULT_SETTINGS, LogLevel } from "sync-client";
+import {
+    DEFAULT_SETTINGS,
+    LogLevel,
+    parseServerUrl,
+    isValidVaultName
+} from "sync-client";
 import {
     loadClientConfig,
+    isIgnorePatternList,
     parseFileSize,
     healthPort,
     parseRetryInterval,
@@ -9,35 +15,17 @@ import {
 } from "./config";
 import packageJson from "../package.json";
 
-interface Options {
-    localPath: string;
-    remoteUri: string;
-    vaultName: string;
-    token: string;
-    maxFileSizeMb: number;
-    websocketRetryIntervalMs: number;
-    ignorePattern: string[];
-    quiet: boolean;
+interface Options
+    extends Required<Omit<ClientOptions, "logLevel" | "healthPort">> {
     logLevel: LogLevel;
     healthPort: number | undefined;
     configPath?: string;
 }
 
 function baseUrl(value: string): string {
-    if (!URL.canParse(value)) {
-        throw Error("Invalid --remote-uri");
-    }
+    const url = parseServerUrl(value);
 
-    const url = new URL(value);
-
-    if (
-        !/^https?:\/\/[^/\s]/iu.test(value) ||
-        !["http:", "https:"].includes(url.protocol) ||
-        !url.hostname ||
-        url.username ||
-        url.password ||
-        /[?#\\\p{Cc}]/u.test(value)
-    ) {
+    if (!url) {
         throw Error(
             "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
@@ -48,7 +36,8 @@ function baseUrl(value: string): string {
 
 function vaultName(value: string): string {
     const name = value.trim().toLowerCase();
-    if (!name || name === "." || name === ".." || /[/\\\p{Cc}]/u.test(value)) {
+
+    if (!isValidVaultName(name)) {
         throw Error("Invalid --vault-name");
     }
 
@@ -141,13 +130,7 @@ export function parseArgs(argv: string[]): Options {
             /* validated below */
         }
 
-        if (
-            !Array.isArray(globs) ||
-            !globs.every(
-                (p: unknown): p is string =>
-                    typeof p === "string" && p.length > 0
-            )
-        ) {
+        if (!isIgnorePatternList(globs)) {
             throw Error(
                 "VAULTLINK_IGNORE_PATTERNS requires a JSON array of glob strings"
             );

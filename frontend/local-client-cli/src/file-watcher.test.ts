@@ -23,7 +23,7 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
             requestSync: () => {
                 scans++;
             },
-            syncLocallyUpdatedFile: async () => undefined
+            syncLocallyUpdatedFile: () => undefined
         },
         [],
         (ready) => {

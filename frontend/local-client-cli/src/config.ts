@@ -32,30 +32,47 @@ export function parseFileSize(value: string): number {
     return mb;
 }
 
-export function parseRetryInterval(value: string): number {
-    const ms = Number(value);
+function positiveInteger(value: string, max: number, message: string): number {
+    const number = Number(value);
 
-    if (
-        !/^\d+$/u.test(value) ||
-        !Number.isSafeInteger(ms) ||
-        ms < 1 ||
-        ms > 2_147_483_647
-    ) {
-        throw new Error(
-            "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
-        );
+    if (!/^\d+$/u.test(value) || number < 1 || number > max) {
+        throw new Error(message);
     }
 
-    return ms;
+    return number;
 }
 
-export function parseHealthPort(value: string): number {
-    const port = Number(value);
-    if (!/^\d+$/u.test(value) || port < 1 || port > 65535) {
-        throw new Error("health_port must be between 1 and 65535");
+export function parseRetryInterval(value: string): number {
+    return positiveInteger(
+        value,
+        2_147_483_647,
+        "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
+    );
+}
+
+function parseHealthPort(value: string): number {
+    return positiveInteger(
+        value,
+        65535,
+        "health_port must be between 1 and 65535"
+    );
+}
+
+export function isIgnorePatternList(value: unknown): value is string[] {
+    return (
+        Array.isArray(value) &&
+        value.every(
+            (item: unknown) => typeof item === "string" && item.length > 0
+        )
+    );
+}
+
+function numericOption(value: unknown, key: string): string {
+    if (typeof value !== "number") {
+        throw new Error(`${key} must be a number`);
     }
 
-    return port;
+    return String(value);
 }
 
 export function healthPort(configPort?: number): number | undefined {
@@ -102,10 +119,7 @@ export function loadClientConfig(file: string): ClientOptions {
                 break;
 
             case "health_port":
-                if (typeof value !== "number") {
-                    throw new Error(`${key} must be a number`);
-                }
-                options.healthPort = parseHealthPort(String(value));
+                options.healthPort = parseHealthPort(numericOption(value, key));
                 break;
 
             case "remote_uri":
@@ -125,29 +139,19 @@ export function loadClientConfig(file: string): ClientOptions {
                 break;
 
             case "max_file_size_mb":
-                if (typeof value !== "number") {
-                    throw new Error(`${key} must be a number`);
-                }
-                options.maxFileSizeMb = parseFileSize(String(value));
+                options.maxFileSizeMb = parseFileSize(
+                    numericOption(value, key)
+                );
                 break;
 
             case "websocket_retry_interval_ms":
-                if (typeof value !== "number") {
-                    throw new Error(`${key} must be a number`);
-                }
                 options.websocketRetryIntervalMs = parseRetryInterval(
-                    String(value)
+                    numericOption(value, key)
                 );
                 break;
 
             case "ignore_patterns":
-                if (
-                    !Array.isArray(value) ||
-                    !value.every(
-                        (item: unknown): item is string =>
-                            typeof item === "string" && item.length > 0
-                    )
-                ) {
+                if (!isIgnorePatternList(value)) {
                     throw new Error(`${key} must be a list of strings`);
                 }
                 options.ignorePattern = value;

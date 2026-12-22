@@ -5,7 +5,7 @@
     import Monitor from "@lucide/svelte/icons/monitor";
     import Moon from "@lucide/svelte/icons/moon";
     import Sun from "@lucide/svelte/icons/sun";
-    import type { SyncClient } from "sync-client";
+    import { isValidVaultName, type SyncClient } from "sync-client";
     import { serverURL } from "./endpoint";
     import ReadingSettings from "./ReadingSettings.svelte";
     import { theme, setTheme } from "./theme";
@@ -58,7 +58,8 @@
                 await client.setSetting("isSyncEnabled", false);
             } else {
                 const name = connection.vaultName.trim();
-                if (!name || name === "." || name === ".." || /[\/\\\p{Cc}]/u.test(name)) {
+
+                if (!isValidVaultName(name)) {
                     throw new Error(
                         "Enter a vault name without path separators or control characters."
                     );

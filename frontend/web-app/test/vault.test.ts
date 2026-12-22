@@ -5,7 +5,6 @@ import { openDB } from "idb";
 import { FileKind } from "sync-client";
 import { Vault, type Schema } from "../src/storage";
 import {
-    decoder,
     encoder,
     pathForSegment,
     pathForTitle,
@@ -15,6 +14,8 @@ import {
 } from "../src/files";
 import { attachmentLink, linkedPaths, WikiIndex } from "../src/links";
 import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
+
+const decoder = new TextDecoder();
 
 function present<T>(value: T | undefined): T {
     assert.ok(value !== undefined, "Expected the entry to exist");

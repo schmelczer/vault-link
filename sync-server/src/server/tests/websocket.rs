@@ -155,6 +155,7 @@ async fn binary_frames_use_the_close_code_for_the_current_handshake_phase() {
                 ))
                 .await
                 .unwrap();
+
             assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
         }
 

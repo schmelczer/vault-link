@@ -4,17 +4,16 @@ import { reconcile } from "reconcile-text";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
 import {
     forkLocalDocument,
-    type ClientStore,
     type DocumentId,
-    type RelativePath,
-    type SyncState
+    type RelativePath
 } from "../persistence/store";
 import { decodeText, hash } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 import { planMoves } from "../sync-operations/moves";
-import type {
-    DownloadPlan,
-    PlannedContentWrite
+import {
+    prepareDownload,
+    type FilePlan,
+    type PlannedContentWrite
 } from "../sync-operations/content";
 import { FileJournal } from "./file-journal";
 import {
@@ -23,8 +22,6 @@ import {
     removeEmptyParents,
     resolveDestination
 } from "./file-paths";
-
-export type PrepareContentWrite = () => Promise<DownloadPlan>;
 
 interface PendingMove {
     id: DocumentId;
@@ -37,17 +34,27 @@ interface PendingMove {
  * Takes ownership of the reconciled state and prepares one content write at a time.
  */
 export async function applyFilePlan(
-    fs: FileSystemOperations,
-    store: ClientStore,
-    result: SyncState,
-    writes: ReadonlyMap<DocumentId, PrepareContentWrite> = new Map(),
+    plan: FilePlan,
     onPathsChanged?: () => void,
     deferred?: Map<DocumentId, RelativePath>
 ): Promise<ReadonlySet<DocumentId>> {
+    const { fs, store, result, excluded } = plan;
     const current = store.state;
     const journal = new FileJournal(store, result.stateTag);
     let changedDisk = false;
     const written = new Set<DocumentId>();
+
+    function needsDownload(id: DocumentId, existing: boolean): boolean {
+        const doc = result.docs[id];
+        const remote = result.remoteDocs[id];
+
+        return (
+            doc?.path !== undefined &&
+            remote !== undefined &&
+            !excluded.has(id) &&
+            (!existing || doc.baseContent?.version !== remote.contentVersion)
+        );
+    }
 
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
     async function contentIO<T>(
@@ -74,7 +81,6 @@ export async function applyFilePlan(
     async function applyContent(
         id: DocumentId,
         path: RelativePath,
-        prepare: PrepareContentWrite,
         existing: boolean
     ): Promise<void> {
         const doc = result.docs[id];
@@ -82,12 +88,15 @@ export async function applyFilePlan(
             return;
         }
 
-        const plan = await contentIO(id, path, prepare);
-        if (!plan) {
+        const download = await contentIO(id, path, async () =>
+            prepareDownload(plan, id, existing ? path : undefined)
+        );
+
+        if (!download) {
             return;
         }
 
-        const { write, baseContent, baseVersion, observedHash } = plan;
+        const { write, baseContent, baseVersion, observedHash } = download;
 
         if (write) {
             try {
@@ -171,11 +180,7 @@ export async function applyFilePlan(
     try {
         // Validate existing materialized files before touching disk.
         const pendingMoves: PendingMove[] = [];
-        const existingWrites: {
-            id: DocumentId;
-            path: RelativePath;
-            prepare: PrepareContentWrite;
-        }[] = [];
+        const existingWrites: { id: DocumentId; path: RelativePath }[] = [];
 
         for (const [id, currentDoc] of Object.entries(current.docs)) {
             const from =
@@ -183,14 +188,15 @@ export async function applyFilePlan(
                     ? currentDoc.path
                     : undefined;
             const to = result.docs[id]?.path;
-            const prepare = writes.get(id);
 
             if (from === undefined) {
                 continue;
             }
 
             const needsMove = to !== undefined && from !== to;
-            if (!needsMove && prepare === undefined) {
+            const download = needsDownload(id, true);
+
+            if (!needsMove && !download) {
                 continue;
             }
 
@@ -200,7 +206,7 @@ export async function applyFilePlan(
             }
 
             if (store.isProtected(from, info.size)) {
-                if (prepare !== undefined) {
+                if (download) {
                     throw new LocalChangesDuringReconciliation(from);
                 }
 
@@ -208,8 +214,8 @@ export async function applyFilePlan(
                 continue;
             }
 
-            if (prepare !== undefined) {
-                existingWrites.push({ id, path: from, prepare });
+            if (download) {
+                existingWrites.push({ id, path: from });
             }
 
             if (needsMove) {
@@ -218,8 +224,8 @@ export async function applyFilePlan(
         }
 
         // Phase 1: Load and update one existing file at its current path.
-        for (const { id, path, prepare } of existingWrites) {
-            await applyContent(id, path, prepare, true);
+        for (const { id, path } of existingWrites) {
+            await applyContent(id, path, true);
         }
 
         // Phase 2: Delete removed files.
@@ -349,7 +355,7 @@ export async function applyFilePlan(
         }
 
         // Phase 4: Download and create new files one at a time.
-        for (const [id, prepare] of writes) {
+        for (const [id, doc] of Object.entries(result.docs)) {
             const before = current.docs[id];
 
             if (
@@ -359,12 +365,9 @@ export async function applyFilePlan(
                 continue;
             }
 
-            const doc = result.docs[id];
-            if (doc?.path === undefined) {
-                continue;
+            if (doc.path !== undefined && needsDownload(id, false)) {
+                await applyContent(id, doc.path, false);
             }
-
-            await applyContent(id, doc.path, prepare, false);
         }
 
         if (changedDisk || !equal(current, result)) {

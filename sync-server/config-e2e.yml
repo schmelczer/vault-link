@@ -7,9 +7,7 @@ server:
   max_body_size_mb: 8192
   max_clients_per_vault: 256
   response_timeout: 30m
-  websocket_send_timeout: 10s
-  websocket_handshake_timeout: 5s
-  websocket_ping_interval: 30s
+  websocket_timeout: 10s
   mergeable_file_extensions:
     - md
     - markdown

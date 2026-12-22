@@ -103,7 +103,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
             send({
                 serverVersion: "test",
-                supportedApiVersion: 7,
+                supportedApiVersion: 8,
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
@@ -160,6 +160,9 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                     typeof body === "object" &&
                     "requestId" in body &&
                     typeof body.requestId === "string" &&
+                    "deviceId" in body &&
+                    typeof body.deviceId === "string" &&
+                    body.deviceId.length > 0 &&
                     "path" in body &&
                     (body.path === null || typeof body.path === "string")
             );

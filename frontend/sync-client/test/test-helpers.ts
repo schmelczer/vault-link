@@ -8,10 +8,13 @@ import {
 import { hash, type FileSnapshot } from "../src/utils/content-utils";
 import {
     createEmptySyncState,
+    type ClientStore,
+    type SyncState,
     getVaultKey,
     type MetadataPersistenceProvider,
     type StoredClient
 } from "../src/persistence/store";
+import type { FilePlan } from "../src/sync-operations/content";
 import { SyncClient } from "../src/sync-client";
 import { SUPPORTED_API_VERSION } from "../src/consts";
 import { isInternalPath } from "../src/utils/portable-path";
@@ -327,6 +330,37 @@ export interface ClientFixture {
     client: SyncClient;
     emitVaultChanged: (headEventId: number) => void;
     recreateClient: () => Promise<SyncClient>;
+}
+
+export function filePlan(
+    fs: FileSystemOperations,
+    store: ClientStore,
+    result: SyncState,
+    versions: Record<number, Uint8Array> = {}
+): FilePlan {
+    return {
+        fs,
+        store,
+        result,
+        excluded: new Set(),
+        mergeableFileExtensions: ["md"],
+        service: {
+            getDocumentVersionContent: async ({
+                vaultUpdateId
+            }): Promise<Uint8Array> => {
+                const content = versions[vaultUpdateId];
+
+                assert.ok(
+                    content,
+                    `Unexpected download of version ${vaultUpdateId}`
+                );
+
+                return content;
+            },
+            streamDocument: async () =>
+                assert.fail("Unexpected streamed download")
+        }
+    };
 }
 
 export function vaultDoc(

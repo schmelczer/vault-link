@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import type { App, PluginManifest } from "obsidian";
 import { EditorState } from "@codemirror/state";
 import type { ViewUpdate } from "@codemirror/view";
-import { MarkdownView } from "../test-support/obsidian-host";
+import { editorInfoField } from "../test-support/obsidian-host";
 
 const hostUrl = pathToFileURL(
     require.resolve("../test-support/obsidian-host")
@@ -74,68 +74,208 @@ test("unloading cancels queued startup and disposes a client created after unloa
     }
 });
 
-test("remote selections map once in each split and stay fixed in other notes", async () => {
-    const { RemoteCursorsPluginValue } = await import(
+test("remote selections map once per split, survive stale updates and clear on disconnect", async () => {
+    const { remoteCursors, refreshCursors } = await import(
         "./views/cursors/remote-cursors-plugin"
     );
-    const initial = EditorState.create({ doc: "hello there" });
-    const views = ["A.md", "B.md", "B.md"].map((path) =>
-        Object.assign(new MarkdownView(), {
-            file: { path },
-            editor: { cm: { dispatch: () => undefined } }
-        })
-    );
-    const leaves = views.map((view) => ({ view }));
-    const workspace = {
-        getLeavesOfType: (): typeof leaves => leaves
-    };
-    const app = { workspace } as unknown as App;
-
-    RemoteCursorsPluginValue.setCursors(
-        [
+    const peer = {
+        deviceId: "remote",
+        userName: "user",
+        isOutdated: false,
+        documentsWithCursors: [
             {
-                deviceId: "remote",
-                userName: "user",
-                isOutdated: false,
-                documentsWithCursors: [
-                    {
-                        documentId: "doc-b",
-                        relativePath: "B.md",
-                        vaultUpdateId: 1,
-                        cursors: [{ start: 4, end: 5 }]
-                    }
-                ]
+                documentId: "doc-b",
+                relativePath: "B.md",
+                vaultUpdateId: 1,
+                cursors: [{ start: 4, end: 5 }]
             }
-        ],
-        app
-    );
+        ]
+    };
+    const clients = [peer];
+    const field = remoteCursors(() => clients);
 
-    const plugins = views.map(() => new RemoteCursorsPluginValue());
-
-    function update(index: number, insert = ""): [number, number] | undefined {
-        const tx = initial.update({ changes: { from: 0, insert } });
-
-        const plugin = plugins[index];
-        const view = views[index];
-        assert.ok(plugin && view);
-
-        plugin.update({
-            view: view.editor.cm,
-            startState: initial,
-            state: tx.state,
-            changes: tx.changes
-        } as unknown as ViewUpdate);
-
-        const mark = plugin.decorations.iter();
-        return mark.value ? [mark.from, mark.to] : undefined;
+    function split(path: string): EditorState {
+        return EditorState.create({
+            doc: "hello there",
+            extensions: [
+                editorInfoField.init(() => ({ file: { path } })),
+                field
+            ]
+        });
     }
 
-    assert.deepEqual(update(1), [4, 5]);
-    assert.deepEqual(update(2), [4, 5]);
-    assert.equal(update(0, "xxx"), undefined);
-    assert.deepEqual(update(1), [4, 5]);
-    assert.deepEqual(update(1, "xxx"), [7, 8]);
-    assert.deepEqual(update(2, "xxx"), [7, 8]);
+    function selection(state: EditorState): number[] | undefined {
+        const mark = state.field(field).devices.get("remote")?.iter();
+        return mark?.value ? [mark.from, mark.to] : undefined;
+    }
 
-    RemoteCursorsPluginValue.setCursors([], app);
+    const first = split("B.md");
+    const second = split("B.md");
+    const other = split("A.md");
+    const edit = { changes: { from: 0, insert: "xxx" } };
+    const changed = first.update(edit).state;
+
+    assert.deepEqual(selection(changed), [7, 8]);
+    assert.deepEqual(selection(second), [4, 5]);
+    assert.equal(selection(other.update(edit).state), undefined);
+    assert.deepEqual(selection(second.update(edit).state), [7, 8]);
+
+    peer.isOutdated = true;
+    const refresh = { effects: refreshCursors.of(null) };
+    const stale = changed.update(refresh).state;
+
+    assert.deepEqual(selection(stale), [7, 8]);
+
+    clients.pop();
+
+    assert.equal(selection(stale.update(refresh).state), undefined);
+});
+
+test("explorer badges group users by exact path and ancestors", async () => {
+    const { usersByPath } = await import("./views/cursors/file-explorer");
+    const documentsWithCursors = ["notes-old/a.md", "notes-old/b.md"].map(
+        (relativePath) => ({
+            relativePath,
+            documentId: relativePath,
+            vaultUpdateId: 1,
+            cursors: [{ start: 1, end: 1 }]
+        })
+    );
+
+    const users = usersByPath(
+        ["phone", "desktop"].map((deviceId) => ({
+            userName: "Alice",
+            deviceId,
+            isOutdated: false,
+            documentsWithCursors
+        }))
+    );
+
+    assert.equal(users.has("notes"), false);
+    assert.deepEqual(users.get("notes-old"), new Set(["Alice"]));
+    assert.equal(users.size, 3);
+});
+
+test("local cursor and badge updates follow the focused split and stop on unload", async (context) => {
+    const { default: VaultLink } = await import("./vault-link-plugin");
+    const { registerEditorSync } = await import("./views/editor-sync");
+    const { DocumentSyncStatus } = await import("sync-client");
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const events = { on: (): void => undefined };
+    const plugin = new VaultLink(
+        { workspace: events, vault: events } as unknown as App,
+        {} as PluginManifest
+    );
+
+    interface Extension {
+        create: (view: unknown) => {
+            update: (update: Partial<ViewUpdate>) => void;
+            destroy: () => void;
+        };
+    }
+
+    const extensions: Extension[] = [];
+    Object.assign(plugin, {
+        registerEvent: () => undefined,
+        registerEditorExtension: (extension: Extension): void => {
+            extensions.push(extension);
+        }
+    });
+
+    const refresh = new Set<() => void>();
+    const changes = {
+        add(callback: () => void): () => void {
+            refresh.add(callback);
+
+            return () => {
+                refresh.delete(callback);
+            };
+        }
+    };
+
+    const sent: unknown[] = [];
+    let syncing = true;
+
+    registerEditorSync(plugin, {
+        onRemoteCursorsUpdated: changes,
+        onSettingsChanged: changes,
+        onSyncStateChanged: changes,
+        onSyncAttemptStatusChanged: changes,
+        getDocumentSyncingStatus: () =>
+            syncing
+                ? DocumentSyncStatus.SYNCING
+                : DocumentSyncStatus.UP_TO_DATE,
+        updateLocalCursors: (value: unknown) => {
+            sent.push(value);
+        }
+    } as unknown as Parameters<typeof registerEditorSync>[1]);
+
+    function split(
+        from: number,
+        hasFocus: boolean
+    ): {
+        icon: { dataset: { icon: string } };
+        range: { from: number; to: number };
+        editor: ReturnType<Extension["create"]>;
+    } {
+        const icon = { dataset: { icon: "" } };
+        const badge = {
+            createSpan: (): void => undefined,
+            createDiv: (): typeof icon => icon,
+            classList: { toggle: (): void => undefined },
+            remove: (): void => undefined
+        };
+        const range = { from, to: from + 1 };
+        const file = { path: "note.md" };
+        const view = {
+            hasFocus,
+            dom: { createDiv: (): typeof badge => badge },
+            state: {
+                field: (): { file: typeof file } => ({ file }),
+                selection: { ranges: [range] }
+            }
+        };
+
+        const [extension] = extensions;
+        assert.ok(extension);
+
+        return { icon, range, editor: extension.create(view) };
+    }
+
+    const first = split(2, false);
+    const second = split(7, true);
+    context.mock.timers.tick(50);
+
+    assert.deepEqual(sent, [{ "note.md": [{ start: 7, end: 8 }] }]);
+    assert.equal(first.icon.dataset.icon, "loader");
+    assert.equal(second.icon.dataset.icon, "loader");
+
+    syncing = false;
+    refresh.forEach((update) => {
+        update();
+    });
+    context.mock.timers.tick(1_000);
+
+    assert.equal(first.icon.dataset.icon, "circle-check");
+    assert.equal(second.icon.dataset.icon, "circle-check");
+    assert.equal(sent.length, 1);
+
+    second.range.to = 12;
+    second.editor.update({ selectionSet: true });
+    context.mock.timers.tick(50);
+
+    assert.deepEqual(sent.at(-1), { "note.md": [{ start: 7, end: 12 }] });
+
+    second.editor.destroy();
+    context.mock.timers.tick(50);
+
+    assert.deepEqual(sent.at(-1), { "note.md": [{ start: 2, end: 3 }] });
+
+    first.editor.destroy();
+    plugin.unload();
+    context.mock.timers.tick(50);
+
+    assert.equal(sent.length, 3);
+    assert.equal(refresh.size, 0);
 });

@@ -1,5 +1,6 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
+    import { appendSuffix, getPathKey } from "sync-client";
     import { Workspace } from "./workspace.svelte";
     import { coordinateWriter } from "./workspace-writer";
     import { Imports, requestPersistence } from "./imports";
@@ -40,6 +41,7 @@
         basename,
         downloadFile,
         folderChain,
+        folderOf,
         isBase,
         inFolder,
         formatBytes,
@@ -48,18 +50,11 @@
     } from "./files";
 
     type Modal =
-        | "new"
-        | "delete"
-        | "rename"
-        | "activity"
-        | "settings"
-        | "search"
-        | "link"
-        | "new-folder"
-        | "edit-folder"
-        | "delete-folder"
-        | "history"
-        | null;
+        | { kind: "new"; folder: string; initial: string }
+        | { kind: "rename" | "delete"; file: Entry }
+        | { kind: "new-folder" | "edit-folder"; path: string }
+        | { kind: "delete-folder"; snapshot: FolderSnapshot }
+        | { kind: "activity" | "settings" | "search" | "link" | "history" };
 
     let Document = $state.raw<typeof DocumentView>();
 
@@ -82,7 +77,7 @@
     const { progress } = imports;
 
     let { ready, db, current, currentFile, folder, folders, files, sync } = $derived(workspace);
-    let selectedPath = $derived(currentFile?.path ?? folder);
+    let selectedPath = $derived(workspace.selectedPath);
     let origin = $derived(workspace.rowOrigin);
     let table = $derived(origin ?? (workspace.table || (currentFile && isBase(currentFile.path))
         ? { folder, base: currentFile?.id } : undefined));
@@ -93,7 +88,6 @@
     let fatal = $state("");
     let waiting = $state("");
     let paused: HTMLDialogElement;
-    let actionFile = $state.raw<Entry>();
     let menu: ItemMenu;
     let preview = $state<QuickLook>();
     let browser = $state<FileBrowser>();
@@ -103,19 +97,15 @@
         preview?.show(id, list.some(file => file.id === id) ? list : files);
     }
 
-    let deleteFolder = $state.raw<FolderSnapshot>();
-    let actionPath = $state("");
-
     let doc = $state<DocumentView>(),
         mobileNav = $state(false),
         collapsed = $state(false);
     let scrolled = $state(false);
 
-    let modal = $state<Modal>(null),
-        dialog: HTMLDialogElement;
+    let modal = $state.raw<Modal>();
+    let dialog: HTMLDialogElement;
     let pressedBackdrop = false;
-    let input = $state(""),
-        sort = $state("name");
+    let sort = $state("name");
     const form = new Submission();
 
     let toast = $state(""),
@@ -292,9 +282,7 @@
     function closeModal() {
         pressedBackdrop = false;
         dialog?.close();
-        modal = null;
-        actionFile = undefined;
-        deleteFolder = undefined;
+        modal = undefined;
     }
 
     function onBackdrop(event: MouseEvent) {
@@ -310,6 +298,21 @@
 
     function showMenu(event: MouseEvent, item: BrowserItem) {
         void menu.show(event, item);
+    }
+
+    function suggestPath(path: string, suffix = "") {
+        const occupied = new Set([...workspace.treeFiles.map(file => file.path), ...folders].map(getPathKey));
+        const parent = folderOf(path);
+        const filename = basename(path);
+
+        for (let n = 1; ; n++) {
+            const name = appendSuffix(filename, n === 1 ? suffix : `${suffix} ${n}`);
+            const candidate = inFolder(parent, name);
+
+            if (!occupied.has(getPathKey(candidate))) {
+                return candidate;
+            }
+        }
     }
 
     async function runCommand(command: MenuCommand, item: BrowserItem) {
@@ -360,15 +363,7 @@
                 return;
             }
 
-            const stem = withoutExtension(file.path);
-            const extension = file.path.slice(stem.length);
-            const taken = new Set([...files.map(entry => entry.path), ...folders].map(p => p.toLowerCase()));
-            let next = stem + " copy" + extension;
-
-            for (let n = 2; taken.has(next.toLowerCase()); n++) {
-                next = stem + " copy " + n + extension;
-            }
-
+            const next = suggestPath(file.path, " copy");
             const copy = await db.create(next, snapshot.blob);
             offer({message: "Created " + basename(next), run: () => db.deleteSelection([copy], false)});
 
@@ -378,7 +373,7 @@
         await openModal(command, item.path, file);
     }
 
-    async function openModal(next: Exclude<Modal, null>, path = folder, file = currentFile) {
+    async function openModal(next: Modal["kind"], path = folder, file = currentFile) {
         if (!ready || paused.open || form.busy) {
             return;
         }
@@ -402,36 +397,31 @@
             }
 
             if (next === "delete-folder") {
-                deleteFolder = db.folderSnapshot(path);
+                modal = { kind: next, snapshot: db.folderSnapshot(path) };
             } else {
-                actionFile = file && db.entry(file.id);
+                const target = file && db.entry(file.id);
 
-                if (!actionFile || actionFile.path !== file?.path) {
+                if (!target || target.path !== file?.path) {
                     report("The file has moved or was deleted.");
                     return;
                 }
-            }
-        }
 
-        actionPath = path;
+                modal = { kind: next, file: target };
+            }
+        } else if (next === "new") {
+            const initial = titleOf(suggestPath(inFolder(path, "Untitled.md")));
+            modal = { kind: next, folder: path, initial };
+        } else if (next === "new-folder" || next === "edit-folder") {
+            modal = { kind: next, path };
+        } else {
+            modal = { kind: next };
+        }
 
         if (next === "settings") {
             void refreshStorage();
         }
 
-        if (next === "new") {
-            const occupied = new Set(
-                [...files.map((f) => f.path), ...folders].map((path) => path.toLowerCase())
-            );
-            input = "Untitled";
-
-            for (let n = 2; occupied.has(inFolder(actionPath, input + ".md").toLowerCase()); n++) {
-                input = "Untitled " + n;
-            }
-        }
-
         form.error = "";
-        modal = next;
         mobileNav = false;
 
         await tick();
@@ -445,31 +435,40 @@
         }
     }
 
-    async function saveFolderAction(path: string) {
-        const source = actionPath;
+    async function saveAction(path: string) {
+        const action = modal;
 
-        if (modal === "new-folder") {
-            requestPersistence();
-            await db.createFolder(path);
-            await openFolder(path);
-        } else if (modal === "edit-folder") {
-            await workspace.moveFolder(source, path);
-        } else if (modal === "delete-folder" && deleteFolder) {
-            await db.deleteFolder(source, deleteFolder);
-        }
-    }
+        switch (action?.kind) {
+            case "new": {
+                await current?.flush();
+                requestPersistence();
 
-    async function saveFile(path: string) {
-        if (modal === "new") {
-            await current?.flush();
-            requestPersistence();
+                const file = await db.create(path, new Uint8Array());
+                await openFile(file.id, true);
+                break;
+            }
 
-            const file = await db.create(path, new Uint8Array());
-            await openFile(file.id, true);
-        } else if (modal === "delete" && actionFile) {
-            await db.deleteFile(actionFile.path, "local", actionFile);
-        } else if (modal === "rename" && actionFile) {
-            await db.rename(actionFile.path, path, "local", actionFile.id);
+            case "delete":
+                await db.deleteFile(action.file.path, "local", action.file);
+                break;
+
+            case "rename":
+                await db.rename(action.file.path, path, "local", action.file.id);
+                break;
+
+            case "new-folder":
+                requestPersistence();
+                await db.createFolder(path);
+                await openFolder(path);
+                break;
+
+            case "edit-folder":
+                await workspace.moveFolder(action.path, path);
+                break;
+
+            case "delete-folder":
+                await db.deleteFolder(action.snapshot.path, action.snapshot);
+                break;
         }
     }
 
@@ -583,22 +582,18 @@
     </small>
 {/snippet}
 
-{#snippet fileRow(f: Entry, detail?: string, select: (id: string) => void = openFile, activate?: (event: MouseEvent, file: Entry) => void, selection?: () => Entry[])}
-    <button class="file-row" data-file-id={detail === undefined ? f.id : undefined} {...(detail === undefined ? drag.item(f, selection) : {})}
-        oncontextmenu={detail === undefined ? event => showMenu(event, f) : undefined}
-        onclick={(e) => activate ? activate(e, f) : select(f.id)}>
-        <span class="tile small sage"><FileIcon {workspace} id={f.id} path={f.path} size={19} /></span>
-        <span class="row-copy"
-            ><strong>{titleOf(f.path)}</strong><small>{detail ?? formatBytes(f.size)}</small></span
-        >
-        {#if f.starred}<Star size={13} class="starred" />{/if}
-        {#if detail !== undefined}
-            <small class="row-date">{date(f.modified)}</small>
-            <ChevronRight size={15} />
-        {:else}
-            {@render modification(f)}
-        {/if}
-    </button>
+{#snippet fileDetails(file: Entry, detail?: string)}
+    <span class="tile small sage"><FileIcon {workspace} id={file.id} path={file.path} size={19} /></span>
+    <span class="row-copy">
+        <strong>{titleOf(file.path)}</strong><small>{detail ?? formatBytes(file.size)}</small>
+    </span>
+    {#if file.starred}<Star size={13} class="starred" />{/if}
+    {#if detail !== undefined}
+        <small class="row-date">{date(file.modified)}</small>
+        <ChevronRight size={15} />
+    {:else}
+        {@render modification(file)}
+    {/if}
 {/snippet}
 
 <div class="app" style:--sidebar-width={sidebarWidth + "px"} class:collapsed class:drawer={mobileNav}>
@@ -648,18 +643,7 @@
         <div class="sidebar-scroll">
             <div class="nav-group">
 
-                <FileTree
-                    files={workspace.treeFiles}
-                    {folders}
-                    {folder}
-                    {selectedPath}
-                    {ready}
-                    {openFolder}
-                    {openFile}
-                    {workspace}
-                    {drag}
-                    {showMenu}
-                />
+                <FileTree {workspace} {drag} {showMenu} />
             </div>
             {@render shortcuts("Starred files", workspace.starred)}
             {@render shortcuts("Recent files", workspace.recentFive)}
@@ -797,24 +781,21 @@
                 </section>
             {:else if !ready}<section class="canvas" role="status">{waiting || "Opening workspace…"}</section>
             {:else if !current}
-                {#key folder}<FileBrowser bind:this={browser} {db} {report} {look} openFile={openFile}
-                        path={folder}
+                {#key folder}
+                    <FileBrowser
+                        bind:this={browser}
                         bind:sort
-                        {folders}
-                        recent={workspace.recent}
+                        {workspace}
+                        {imports}
+                        {openModal}
+                        {report}
+                        {look}
                         {modification}
-                        row={fileRow}
-                        open={openFolder}
-                        create={() => openModal("new")}
-                        importFiles={() => imports.pick()}
-                        importFolder={() => imports.pick("folder")}
-                        newFolder={() => openModal("new-folder")}
-                        openTable={() => workspace.openTable(folder)}
-                        editFolder={() => openModal("edit-folder")}
-                        deleteFolder={() => openModal("delete-folder")}
+                        {fileDetails}
                         {drag}
                         {showMenu}
-                    />{/key}
+                    />
+                {/key}
             {:else if Document}
                 {#key current.id}<Document
                         bind:this={doc}
@@ -857,7 +838,7 @@
 {#if ready}<QuickLook bind:this={preview} {db} open={openFile} {current} />{/if}
 <ItemMenu bind:this={menu} {workspace} run={(command, target) => runCommand(command, target).catch(report)} />
 <dialog
-    class:history-dialog={modal === "history"}
+    class:history-dialog={modal?.kind === "history"}
     aria-labelledby="dialog-title"
     bind:this={dialog}
     oncancel={(e) => {
@@ -883,14 +864,14 @@
                     settings: "Workspace settings",
                     search: "Search workspace",
                     link: "Link a file"
-                }[modal]}
+                }[modal.kind]}
             </h2>
             <button class="icon" aria-label="Close dialog" disabled={form.busy} onclick={closeModal}
                 ><X size={19} /></button
             >
         </div>
-        {#if modal === "link" || modal === "search"}
-            {#if modal === "link"}
+        {#if modal.kind === "link" || modal.kind === "search"}
+            {#if modal.kind === "link"}
                 <button
                     class="secondary"
                     onclick={() => {
@@ -904,13 +885,13 @@
             <SearchFiles
                 vault={db}
                 recent={workspace.recent}
-                folders={modal === "search" ? folders : []}
-                placeholder={modal === "search" ? "Search files, folders and note text" : "Search files and note text"}
-                openFolder={modal === "search" ? openFolder : undefined}
-                row={fileRow}
-                open={modal === "link" ? linkFile : openFile}
+                folders={modal.kind === "search" ? folders : []}
+                placeholder={modal.kind === "search" ? "Search files, folders and note text" : "Search files and note text"}
+                openFolder={modal.kind === "search" ? openFolder : undefined}
+                {fileDetails}
+                open={modal.kind === "link" ? linkFile : openFile}
             />
-        {:else if modal === "history"}
+        {:else if modal.kind === "history"}
             {#if !sync.enabled || !client}
                 <p>Connect this workspace to a sync server to see file history.</p>
             {:else if !online}
@@ -929,9 +910,9 @@
             {:else}
                 <p>History will appear after this file syncs to the server.</p>
             {/if}
-        {:else if modal === "activity"}
+        {:else if modal.kind === "activity"}
             <SyncActivity {workspace} settings={() => openModal("settings")} />
-        {:else if modal === "settings"}
+        {:else if modal.kind === "settings"}
             <SettingsForm
                 {client}
                 bound={sync.bound}
@@ -943,22 +924,22 @@
                 close={closeModal}
                 {form}
             />
-        {:else if modal === "new-folder" || modal === "edit-folder" || modal === "delete-folder"}
+        {:else if modal.kind === "new-folder" || modal.kind === "edit-folder" || modal.kind === "delete-folder"}
             <FolderForm
-                kind={modal}
-                source={actionPath}
+                kind={modal.kind}
+                source={modal.kind === "delete-folder" ? modal.snapshot.path : modal.path}
                 {folders}
-                fileCount={deleteFolder?.files.length ?? 0}
-                save={saveFolderAction}
+                fileCount={modal.kind === "delete-folder" ? modal.snapshot.files.length : 0}
+                save={saveAction}
                 close={closeModal}
                 {form}
             />
-        {:else}
+        {:else if modal.kind === "new" || "file" in modal}
             <FileForm
-                kind={modal}
-                folder={actionPath}
-                initial={actionFile?.path ?? input}
-                save={saveFile}
+                kind={modal.kind}
+                folder={modal.kind === "new" ? modal.folder : ""}
+                initial={modal.kind === "new" ? modal.initial : modal.file.path}
+                save={saveAction}
                 close={closeModal}
                 {form}
             />

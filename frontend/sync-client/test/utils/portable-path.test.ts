@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import collisions from "../../../../sync-server/src/vault/portable_path/collisions.json" with { type: "json" };
+import collisions from "../../../../sync-server/src/utils/portable_path/collisions.json" with { type: "json" };
 import { ConflictingPathError } from "../../src/errors/errors";
 import {
     allocatePortablePath,

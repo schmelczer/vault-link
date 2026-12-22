@@ -1,155 +1,105 @@
-import type { Range } from "@codemirror/state";
-import { RangeSet, StateEffect } from "@codemirror/state";
-import { ViewPlugin, Decoration } from "@codemirror/view";
-
-import type {
-    PluginValue,
-    DecorationSet,
-    EditorView,
-    ViewUpdate
-} from "@codemirror/view";
-import { RemoteCursorWidget } from "./remote-cursor-widget";
-import type { RelativePath, UserId } from "sync-client";
-import type { CursorSpan, MaybeOutdatedClientCursors } from "sync-client";
+import { StateEffect, StateField, type Range } from "@codemirror/state";
+import { Decoration, EditorView, type DecorationSet } from "@codemirror/view";
+import { editorInfoField } from "obsidian";
+import type { MaybeOutdatedClientCursors } from "sync-client";
 import { getRandomColor } from "../../utils/editor-utils";
-import type { App } from "obsidian";
-import { MarkdownView } from "obsidian";
+import { RemoteCursorWidget } from "./remote-cursor-widget";
 
-const forceUpdate = StateEffect.define();
+export const refreshCursors = StateEffect.define();
 
-interface RemoteCursor {
-    name: UserId;
-    path: string;
-    span: CursorSpan;
-    deviceId: string;
+interface RemoteSelections {
+    path: string | undefined;
+    devices: Map<string, DecorationSet>;
 }
 
-export class RemoteCursorsPluginValue implements PluginValue {
-    private static cursors: RemoteCursor[] = [];
-    private static app?: App;
+function selections(
+    clients: readonly MaybeOutdatedClientCursors[],
+    path: string | undefined,
+    length: number,
+    previous?: Map<string, DecorationSet>
+): RemoteSelections {
+    const devices = new Map<string, DecorationSet>();
 
-    public decorations: DecorationSet = RangeSet.of([]);
+    for (const client of clients) {
+        const doc = client.documentsWithCursors.find(
+            (item) => item.relativePath === path
+        );
 
-    // Each split receives its own CodeMirror transactions for the same file.
-    private positions = new Map<RemoteCursor, CursorSpan>();
-    private path: string | undefined;
-
-    public static setCursors(
-        clients: MaybeOutdatedClientCursors[],
-        app: App
-    ): void {
-        RemoteCursorsPluginValue.app = app;
-
-        RemoteCursorsPluginValue.cursors = [
-            ...RemoteCursorsPluginValue.cursors.filter(({ deviceId }) =>
-                clients.some(
-                    (client) =>
-                        client.deviceId === deviceId && client.isOutdated
-                )
-            ),
-            ...clients
-                .filter(
-                    ({ isOutdated, deviceId }) =>
-                        !isOutdated ||
-                        RemoteCursorsPluginValue.cursors.every(
-                            (c) => deviceId !== c.deviceId
-                        )
-                )
-                .flatMap((client) => {
-                    const clientCursors = client.documentsWithCursors;
-
-                    return clientCursors.flatMap((cursor) =>
-                        cursor.cursors.map((span) => ({
-                            name: client.userName,
-                            path: cursor.relativePath,
-                            deviceId: client.deviceId,
-                            span: { ...span }
-                        }))
-                    );
-                })
-        ];
-
-        app.workspace
-            .getLeavesOfType("markdown")
-            .map((leaf) => leaf.view)
-            .filter((view) => view instanceof MarkdownView)
-            .forEach((view) => {
-                // @ts-expect-error, not typed
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                const editor = view.editor.cm as EditorView;
-
-                editor.dispatch({
-                    effects: [forceUpdate.of(null)]
-                });
-            });
-    }
-
-    private static findFileForEditor(
-        editor: EditorView
-    ): RelativePath | undefined {
-        for (const leaf of RemoteCursorsPluginValue.app?.workspace.getLeavesOfType(
-            "markdown"
-        ) ?? []) {
-            const { view } = leaf;
-
-            // @ts-expect-error Obsidian exposes the CodeMirror view on the editor.
-            if (view instanceof MarkdownView && view.editor.cm === editor) {
-                return view.file?.path;
-            }
+        if (!doc || doc.cursors.length === 0) {
+            continue;
         }
 
-        return undefined;
-    }
+        // Keep this split's mapped positions while its version diverges.
+        const mapped = previous?.get(client.deviceId);
 
-    public update(update: ViewUpdate): void {
-        const path = RemoteCursorsPluginValue.findFileForEditor(update.view);
-        const positions = new Map<RemoteCursor, CursorSpan>();
-        const decorations: Range<Decoration>[] = [];
+        if (client.isOutdated && mapped && mapped.size > 0) {
+            devices.set(client.deviceId, mapped);
+            continue;
+        }
 
-        for (const cursor of RemoteCursorsPluginValue.cursors) {
-            if (cursor.path !== path) {
-                continue;
-            }
+        const color = getRandomColor(client.userName);
+        const widget = new RemoteCursorWidget(color, client.userName);
+        const ranges: Range<Decoration>[] = [];
 
-            const previous =
-                this.path === path ? this.positions.get(cursor) : undefined;
-            const { length } = update.state.doc;
-            const start = previous
-                ? update.changes.mapPos(previous.start, 1)
-                : Math.min(cursor.span.start, length);
-            const end = previous
-                ? update.changes.mapPos(previous.end, 1)
-                : Math.min(cursor.span.end, length);
-
-            positions.set(cursor, { start, end });
-
-            const color = getRandomColor(cursor.name);
+        for (const span of doc.cursors) {
+            const start = Math.min(span.start, length);
+            const end = Math.min(span.end, length);
 
             if (start < end) {
-                decorations.push(
+                ranges.push(
                     Decoration.mark({
+                        inclusiveEnd: true,
                         attributes: { style: `background-color: ${color};` }
                     }).range(start, end)
                 );
             }
 
-            decorations.push(
-                Decoration.widget({
-                    side: end > start ? -1 : 1,
-                    widget: new RemoteCursorWidget(color, cursor.name)
-                }).range(end)
-            );
+            ranges.push(Decoration.widget({ side: 1, widget }).range(end));
         }
 
-        this.path = path;
-        this.positions = positions;
-        this.decorations = Decoration.set(decorations, true);
+        devices.set(client.deviceId, Decoration.set(ranges, true));
     }
+
+    return { path, devices };
 }
 
-export const remoteCursorsPlugin = ViewPlugin.fromClass(
-    RemoteCursorsPluginValue,
-    {
-        decorations: (v) => v.decorations
-    }
-);
+export function remoteCursors(
+    clients: () => readonly MaybeOutdatedClientCursors[]
+): StateField<RemoteSelections> {
+    return StateField.define<RemoteSelections>({
+        create(state) {
+            return selections(
+                clients(),
+                state.field(editorInfoField, false)?.file?.path,
+                state.doc.length
+            );
+        },
+
+        update(value, tr) {
+            const path = tr.state.field(editorInfoField, false)?.file?.path;
+
+            if (path !== value.path) {
+                return selections(clients(), path, tr.newDoc.length);
+            }
+
+            if (tr.docChanged && value.devices.size) {
+                const devices = new Map<string, DecorationSet>();
+
+                for (const [id, set] of value.devices) {
+                    devices.set(id, set.map(tr.changes));
+                }
+
+                value = { path, devices };
+            }
+
+            return tr.effects.some((effect) => effect.is(refreshCursors))
+                ? selections(clients(), path, tr.newDoc.length, value.devices)
+                : value;
+        },
+
+        provide: (field) =>
+            EditorView.decorations.computeN([field], (state) =>
+                Array.from(state.field(field).devices.values())
+            )
+    });
+}

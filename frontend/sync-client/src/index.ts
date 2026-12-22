@@ -5,7 +5,8 @@ export {
     type HistoryEntry,
     type SyncDetails
 } from "./tracing/sync-history";
-export { Logger, LogLevel, LogLine } from "./tracing/logger";
+export { isValidVaultName, parseServerUrl } from "./utils/connection";
+export { Logger, LogLevel, LogLine, meetsLogLevel } from "./tracing/logger";
 
 export {
     CLIENT_DATA_FILENAME,
@@ -22,7 +23,11 @@ export {
     type FileStat,
     type FileSystemOperations
 } from "./file-operations/filesystem-operations";
-export type { FileSnapshot } from "./utils/content-utils";
+export {
+    decodeText,
+    tryDecodeText,
+    type FileSnapshot
+} from "./utils/content-utils";
 export type { CursorSpan } from "./services/types/CursorSpan";
 export type { ClientCursors } from "./services/types/ClientCursors";
 export type { UserId } from "./services/types/UserId";
@@ -39,6 +44,7 @@ export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
 
 export {
+    getPathKey,
     normalizePath,
     pathsConflict,
     appendSuffix,
@@ -46,6 +52,7 @@ export {
 } from "./utils/portable-path";
 
 export {
+    isPermanentFailure,
     AuthenticationError,
     PermanentSyncError,
     ServerVersionMismatchError,

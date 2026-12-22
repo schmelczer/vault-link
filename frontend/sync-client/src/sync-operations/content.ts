@@ -1,13 +1,13 @@
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import { reconcile } from "reconcile-text";
-import type {
-    ClientStore,
-    DocState,
-    DocumentId,
-    ContentBase,
-    RelativePath,
-    RemoteDocMeta,
-    VaultUpdateId
+import {
+    requireStateTag,
+    type ClientStore,
+    type DocumentId,
+    type ContentBase,
+    type RelativePath,
+    type SyncState,
+    type VaultUpdateId
 } from "../persistence/store";
 import {
     inspectFile,
@@ -120,27 +120,35 @@ export async function planContentWrite(
     };
 }
 
+export interface FilePlan {
+    fs: FileSystemOperations;
+    store: ClientStore;
+    service: Pick<SyncService, "getDocumentVersionContent" | "streamDocument">;
+    mergeableFileExtensions: string[];
+    result: SyncState;
+    excluded: ReadonlySet<DocumentId>;
+}
+
 export async function prepareDownload(
-    service: Pick<
-        SyncService,
-        "getConfig" | "getDocumentVersionContent" | "streamDocument"
-    >,
-    fs: Pick<FileSystemOperations, "read" | "streams" | "stat">,
-    store: Pick<ClientStore, "isOversized">,
+    { fs, store, service, result, mergeableFileExtensions }: FilePlan,
     id: DocumentId,
-    path: RelativePath,
-    currentPath: RelativePath | undefined,
-    doc: Readonly<DocState>,
-    remote: RemoteDocMeta,
-    stateTag: string
+    currentPath: RelativePath | undefined
 ): Promise<DownloadPlan> {
+    const doc = result.docs[id];
+    const remote = result.remoteDocs[id];
+
+    if (doc?.path === undefined || !remote) {
+        throw new Error(`Missing download target for ${id}`);
+    }
+
+    const { path } = doc;
+    const stateTag = requireStateTag(result);
     const version = {
         documentId: id,
         vaultUpdateId: remote.contentVersion,
         stateTag
     };
 
-    const { mergeableFileExtensions } = await service.getConfig();
     const forMerge =
         fs.streams !== undefined &&
         currentPath !== undefined &&

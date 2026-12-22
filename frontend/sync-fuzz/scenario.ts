@@ -626,7 +626,7 @@ export async function replay(
 
             const view = await inspect(server, {
                 ...ledger,
-                renameConflicts: ledger.renameConflicts?.slice() ?? [],
+                retryConflicts: ledger.retryConflicts?.slice() ?? [],
                 acks
             });
 

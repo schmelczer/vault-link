@@ -1,6 +1,5 @@
-import type { DocumentId, RelativePath } from "../persistence/store";
+import type { DocumentId, RelativePath, SyncState } from "../persistence/store";
 import type { UserId } from "../services/types/UserId";
-import type { FileManifestEntries } from "../sync-operations/manifest";
 import type { Logger } from "./logger";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 
@@ -41,18 +40,28 @@ export interface HistoryStats {
     error: number;
 }
 
-export class SyncHistory {
-    public timeoutForMergingHistoryEntriesInSeconds = 60;
-    public maxHistoryEntryCount = 5000;
+const MERGE_INTERVAL_MS = 60_000;
 
+export class SyncHistory {
     public readonly onHistoryUpdated = new EventListeners<
-        [status: HistoryStats]
+        [
+            status: HistoryStats,
+            added: HistoryEntry | undefined,
+            removed: HistoryEntry | undefined
+        ]
     >();
 
     private readonly _entries: HistoryEntry[] = [];
-    private readonly stats: HistoryStats = { success: 0, error: 0 };
+    private readonly totals: HistoryStats = { success: 0, error: 0 };
 
-    public constructor(private readonly logger: Logger) {}
+    public constructor(
+        private readonly logger: Logger,
+        private readonly limit = 5000
+    ) {}
+
+    public get stats(): Readonly<HistoryStats> {
+        return this.totals;
+    }
 
     public get entries(): readonly HistoryEntry[] {
         return this._entries;
@@ -66,6 +75,8 @@ export class SyncHistory {
             timestamp: entry.timestamp ?? new Date()
         };
 
+        let removed: HistoryEntry | undefined = undefined;
+
         if (historyEntry.details.type === SyncType.UPDATE) {
             const existingIndex = this._entries.findIndex(
                 (item, index) =>
@@ -73,50 +84,47 @@ export class SyncHistory {
                     item.details.relativePath ===
                         historyEntry.details.relativePath &&
                     (index === 0 ||
-                        item.timestamp.getTime() +
-                            this.timeoutForMergingHistoryEntriesInSeconds *
-                                1000 >
+                        item.timestamp.getTime() + MERGE_INTERVAL_MS >
                             historyEntry.timestamp.getTime())
             );
 
             if (existingIndex !== -1) {
-                this._entries.splice(existingIndex, 1);
+                [removed] = this._entries.splice(existingIndex, 1);
             }
         }
 
-        if (this.maxHistoryEntryCount > 0) {
+        if (this.limit > 0) {
             this._entries.unshift(historyEntry);
-        }
 
-        if (this._entries.length > this.maxHistoryEntryCount) {
-            this._entries.splice(Math.max(0, this.maxHistoryEntryCount));
+            if (this._entries.length > this.limit) {
+                removed = this._entries.pop();
+            }
         }
 
         const label = `${historyEntry.details.relativePath} - ${historyEntry.message} (${historyEntry.details.type.toLocaleLowerCase()})`;
 
         if (historyEntry.status === SyncStatus.SUCCESS) {
-            this.stats.success++;
+            this.totals.success++;
             this.logger.info(`History entry: ${label}`);
         } else {
-            this.stats.error++;
+            this.totals.error++;
             this.logger.error(`Cannot sync file: ${label}`);
         }
 
-        this.onHistoryUpdated.trigger(this.stats);
+        this.onHistoryUpdated.trigger(this.stats, this._entries[0], removed);
     }
 
     public recordManifestApplication(
-        before: Readonly<FileManifestEntries>,
-        after: Readonly<FileManifestEntries>,
-        written: ReadonlySet<DocumentId>,
-        message: string
+        before: Readonly<SyncState["docs"]>,
+        after: Readonly<SyncState["docs"]>,
+        written: ReadonlySet<DocumentId>
     ): void {
         for (const id of new Set([
             ...Object.keys(before),
             ...Object.keys(after)
         ])) {
-            const from = before[id];
-            const to = after[id];
+            const from = before[id]?.path;
+            const to = after[id]?.path;
 
             if (from === to && !written.has(id)) {
                 continue;
@@ -132,7 +140,7 @@ export class SyncHistory {
             if (details) {
                 this.addHistoryEntry({
                     status: SyncStatus.SUCCESS,
-                    message,
+                    message: "Remote change applied",
                     details
                 });
             }

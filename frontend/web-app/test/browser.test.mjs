@@ -476,10 +476,7 @@ async function syncServer(t, additionalUsers = []) {
     });
 
     const url = "http://127.0.0.1:" + port;
-    const headers = {
-        Authorization: "Bearer " + token,
-        "Device-Id": "fixture"
-    };
+    const headers = { Authorization: "Bearer " + token };
 
     async function snapshot() {
         const res = await fetch(url + "/vaults/default/vault-snapshot", {
@@ -506,6 +503,7 @@ async function syncServer(t, additionalUsers = []) {
 
         const metadata = {
             requestId: crypto.randomUUID(),
+            deviceId: "fixture",
             baseStateTag: state.stateTag,
             parentVersionId:
                 state.documents.find((doc) => doc.documentId === id)
@@ -631,7 +629,8 @@ test("file history follows a rename and restoring an older page appends an attri
     }
 
     const url = `${server.url}/vaults/default/documents/${id}`;
-    const history = async () => (await fetch(url + "/history", { headers: server.headers })).json();
+    const history = async () => (await fetch(url + "/history?page_size=256", { headers: server.headers })).json();
+
     const previous = await history();
     const oldest = previous.at(-1).vaultUpdateId;
 
@@ -730,7 +729,9 @@ test("restoring binary content preserves the bytes and rejects a concurrent edit
     await restore.click();
     await page.getByRole("alert").filter({ hasText: "The file changed" }).waitFor();
 
-    assert.equal((await (await fetch(url + "/history", { headers: server.headers })).json()).length, 3);
+    const history = await fetch(url + "/history?page_size=256", { headers: server.headers });
+
+    assert.equal((await history.json()).length, 3);
 
     const held = Promise.withResolvers();
     const release = Promise.withResolvers();
@@ -1810,6 +1811,34 @@ test("undecodable Markdown can be downloaded intact and import retries skip dupl
     assert.deepEqual(await readFile(await (await download).path()), bytes);
 });
 
+test("a note text search opens the matching revision and reflects subsequent edits", async (t) => {
+    const { page } = await workspace(t);
+    const dialog = page.getByRole("dialog");
+    const query = dialog.getByRole("textbox");
+
+    await importFiles(page, [["Memo.md", "Buy tomatoes"]]);
+    await page.getByRole("treeitem", { name: "Memo" }).waitFor();
+
+    await page.locator(".searchbox").click();
+    await query.fill("tomatoes");
+    await dialog.getByText("Buy tomatoes").click();
+
+    const body = page.getByLabel("Note body");
+    await body.getByText("Buy tomatoes").waitFor();
+
+    await body.focus();
+    await page.keyboard.press("ControlOrMeta+a");
+    await typeNote(page, "Buy carrots");
+    await page.locator(".searchbox").click();
+    await query.fill("tomatoes");
+
+    await dialog.getByText("No matching files.").waitFor();
+
+    await query.fill("carrots");
+
+    await dialog.getByText("Buy carrots").waitFor();
+});
+
 test("workspace search opens empty folders, but link search only offers files", async (t) => {
     const { page } = await workspace(t);
 
@@ -2341,6 +2370,34 @@ test("folder drag moves nested contents and keeps the active path and note", asy
 
     await exactButton(nav,"Work").click();
     await row("Empty").waitFor();
+});
+
+test("suggested names skip occupied folders and portable filename aliases", async (t) => {
+    const { page } = await workspace(t);
+    const item = name => page.getByRole("treeitem", { name, exact: true });
+
+    await exactButton(page, "New folder").click();
+    await page.getByLabel("Folder name").fill("Untitled.md");
+    await exactButton(page, "Create folder").click();
+    await page.getByRole("heading", { name: "Untitled.md", exact: true }).waitFor();
+    await exactButton(page, "Workspace root").click();
+    await importFiles(page, [
+        ["UNTITLED 2.md", "taken"],
+        ["Straße.md", "original"],
+        ["Strasse copy.md", "existing"]
+    ]);
+    await item("Strasse copy").waitFor();
+
+    await exactButton(page, "New note").click();
+
+    assert.equal(await page.getByLabel("Note name").inputValue(), "Untitled 3");
+
+    await exactButton(page.getByRole("dialog"), "Cancel").click();
+    await item("Straße").click({ button: "right" });
+    await page.getByRole("menuitem", { name: "Duplicate" }).click();
+    await item("Straße copy 2").click();
+
+    await page.getByLabel("Note body").getByText("original").waitFor();
 });
 
 test("file and folder menus act on the selected item, including keyboard and touch triggers", async (t) => {

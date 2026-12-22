@@ -8,7 +8,7 @@ import type {
 import type { VaultDocument } from "../services/types/VaultDocument";
 import { PathIndex } from "../utils/portable-path";
 
-export type FileManifestEntries = Record<DocumentId, RelativePath>;
+type FileManifestEntries = Record<DocumentId, RelativePath>;
 
 export function remoteDocMeta({
     path,
@@ -18,20 +18,6 @@ export function remoteDocMeta({
     userId
 }: VaultDocument): RemoteDocMeta {
     return { path, version, contentVersion, contentSize, userId };
-}
-
-export function documentPaths(
-    docs: Readonly<Record<DocumentId, { path?: RelativePath }>>
-): FileManifestEntries {
-    const entries: FileManifestEntries = {};
-
-    for (const [id, doc] of Object.entries(docs)) {
-        if (doc.path !== undefined) {
-            entries[id] = doc.path;
-        }
-    }
-
-    return entries;
 }
 
 // Freeze both sides of an excluded document for this entire pass. In particular,
@@ -87,40 +73,6 @@ export function documentExclusions(
     }
 
     return excluded;
-}
-
-export function isDocumentUpToDate(
-    state: Readonly<SyncState>,
-    path: RelativePath,
-    id: DocumentId | undefined,
-    isPathDirty: (path: RelativePath) => boolean,
-    ignoredFiles: ReadonlySet<RelativePath> | undefined,
-    isIgnored: (path: RelativePath) => boolean
-): boolean {
-    if (
-        id === undefined ||
-        state.headEventId === undefined ||
-        state.pendingStateTag !== undefined ||
-        ignoredFiles === undefined ||
-        isPathDirty(path) ||
-        ignoredFiles.has(path) ||
-        isIgnored(path)
-    ) {
-        return false;
-    }
-
-    const doc = state.docs[id];
-    const remote = state.remoteDocs[id];
-
-    return (
-        doc?.path === path &&
-        remote?.path === path &&
-        doc.baseVersion === remote.version &&
-        doc.baseContent?.version === remote.contentVersion &&
-        doc.observedHash !== undefined &&
-        doc.observedHash === doc.baseContent.hash &&
-        state.inFlight?.[id] === undefined
-    );
 }
 
 export function resolvePaths(

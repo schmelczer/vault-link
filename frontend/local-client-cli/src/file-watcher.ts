@@ -41,11 +41,7 @@ export function watchVault(
 
         active.on("all", (_event: string, name: string) => {
             if (watcher === active) {
-                void client
-                    .syncLocallyUpdatedFile({ relativePath: relative(name) })
-                    .catch((error: unknown) => {
-                        client.logger.error(String(error));
-                    });
+                client.syncLocallyUpdatedFile({ relativePath: relative(name) });
             }
         });
 

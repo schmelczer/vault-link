@@ -1,24 +1,15 @@
-import { FileKind, LocalChangesDuringReconciliation } from "sync-client";
+import {
+    decodeText,
+    FileKind,
+    LocalChangesDuringReconciliation,
+    tryDecodeText
+} from "sync-client";
 import type { Editor, EditorPosition } from "obsidian";
 import type {
     FileSystemOperations,
     FileSnapshot,
     TextWithCursors
 } from "sync-client";
-
-const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-
-function fileText(content: Uint8Array): string | undefined {
-    if (content.includes(0)) {
-        return undefined;
-    }
-
-    try {
-        return decoder.decode(content);
-    } catch {
-        return undefined;
-    }
-}
 
 type NoteEditor = Pick<
     Editor,
@@ -126,8 +117,8 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         const note = this.findOpenNote(path);
 
         if (note) {
-            const original = expected && fileText(expected);
-            const updated = fileText(snapshot.content);
+            const original = expected && tryDecodeText(expected);
+            const updated = tryDecodeText(snapshot.content);
 
             if (original !== undefined && updated !== undefined) {
                 await this.atomicUpdateText(path, (live) => {
@@ -224,7 +215,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         const entry = await this.disk.stat(path);
         const note =
             entry?.kind === FileKind.File ? this.findOpenNote(path) : undefined;
-        const text = note && fileText(snapshot.content);
+        const text = note && tryDecodeText(snapshot.content);
 
         if (!note || text === undefined) {
             return this.disk.write(path, snapshot);
@@ -271,7 +262,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             throw new Error(`Missing text file: ${path}`);
         }
 
-        const text = decoder.decode(snapshot.content);
+        const text = decodeText(snapshot.content);
         const result = updater({ text, cursors: [] });
 
         if (result.text !== text) {
@@ -288,7 +279,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         note: OpenNote,
         expected: Uint8Array | undefined
     ): Promise<void> {
-        const original = expected && fileText(expected);
+        const original = expected && tryDecodeText(expected);
         if (original !== this.editorText(path, note)) {
             throw new LocalChangesDuringReconciliation(path);
         }
@@ -351,7 +342,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
         const snapshot = await this.disk.read(path);
 
         if (snapshot) {
-            let saved = fileText(snapshot.content);
+            let saved = tryDecodeText(snapshot.content);
 
             if (
                 saved !== undefined &&

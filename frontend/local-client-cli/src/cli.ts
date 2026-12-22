@@ -2,11 +2,9 @@ import { mkdir, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { Command, CommanderError, Option } from "commander";
 import {
-    AuthenticationError,
+    isPermanentFailure,
     DEFAULT_SETTINGS,
     Logger,
-    PermanentSyncError,
-    ServerVersionMismatchError,
     SyncAttemptStatus,
     SyncClient
 } from "sync-client";
@@ -218,11 +216,7 @@ async function run(): Promise<void> {
     );
 
     void client.start().catch((error: unknown) => {
-        if (
-            error instanceof AuthenticationError ||
-            error instanceof ServerVersionMismatchError ||
-            error instanceof PermanentSyncError
-        ) {
+        if (isPermanentFailure(error)) {
             stopped.reject(error);
         }
         // The sync engine schedules retries for transient failures.

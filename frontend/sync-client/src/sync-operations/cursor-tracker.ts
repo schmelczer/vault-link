@@ -74,11 +74,12 @@ export class CursorTracker {
     ): void {
         this.localCursors = structuredClone(documentToCursors);
 
+        if (!this.webSocketManager.isWebSocketConnected) {
+            return;
+        }
+
         if (this.hasLocalCursors()) {
-            if (
-                this.webSocketManager.isWebSocketConnected &&
-                this.cancelHeartbeat === undefined
-            ) {
+            if (this.cancelHeartbeat === undefined) {
                 this.startHeartbeat();
             }
         } else {
@@ -94,7 +95,7 @@ export class CursorTracker {
             this.hasLocalCursors() &&
             this.webSocketManager.isWebSocketConnected
         ) {
-            this.publishLocalCursors(true);
+            this.publishLocalCursors(false);
         }
 
         if (

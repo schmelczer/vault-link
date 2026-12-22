@@ -1,4 +1,5 @@
 import { Minimatch } from "minimatch";
+import { PermanentSyncError } from "../errors/errors";
 import type { VaultDocument } from "../services/types/VaultDocument";
 import type { Logger } from "../tracing/logger";
 import {
@@ -224,6 +225,14 @@ export function createIgnoreMatcher(
     };
 }
 
+export function requireStateTag(state: SyncState): string {
+    if (state.stateTag === undefined) {
+        throw new PermanentSyncError("Missing vault snapshot checkpoint");
+    }
+
+    return state.stateTag;
+}
+
 export function createEmptySyncState(vaultKey: string): SyncState {
     return {
         vaultKey,
@@ -283,6 +292,7 @@ export class ClientStore {
 
     private readonly lock = new Lock();
     private currentSettings: SyncSettings;
+    private readonly metadataKey: string | undefined;
     private matchesIgnore: (path: RelativePath) => boolean;
     private syncState: SyncState;
     private owners: Map<RelativePath, DocumentId>;
@@ -292,6 +302,12 @@ export class ClientStore {
         private readonly persistence: MetadataPersistenceProvider,
         private readonly logger?: Logger
     ) {
+        const { vaultRelativePath } = persistence;
+        this.metadataKey =
+            vaultRelativePath === undefined
+                ? undefined
+                : getPathKey(vaultRelativePath);
+
         this.currentSettings = resolveSettings(stored.settings);
         this.matchesIgnore = createIgnoreMatcher(
             this.currentSettings.ignorePatterns,
@@ -313,11 +329,8 @@ export class ClientStore {
         return this.syncState;
     }
 
-    public get settings(): SyncSettings {
-        return {
-            ...this.currentSettings,
-            ignorePatterns: [...this.currentSettings.ignorePatterns]
-        };
+    public get settings(): Readonly<SyncSettings> {
+        return this.currentSettings;
     }
 
     public get documentCount(): number {
@@ -332,12 +345,18 @@ export class ClientStore {
         return new ClientStore(stored, persistence, logger);
     }
 
-    public isIgnored(path: RelativePath): boolean {
-        const metadata = this.persistence.vaultRelativePath;
+    public settingsSnapshot(): SyncSettings {
+        return {
+            ...this.currentSettings,
+            ignorePatterns: [...this.currentSettings.ignorePatterns]
+        };
+    }
 
-        if (metadata !== undefined) {
+    public isIgnored(path: RelativePath): boolean {
+        const file = this.metadataKey;
+
+        if (file !== undefined) {
             const candidate = getPathKey(path);
-            const file = getPathKey(metadata);
 
             if (
                 candidate === file ||
@@ -373,7 +392,7 @@ export class ClientStore {
         const update = structuredClone(change);
 
         return this.lock.withLock(async () => {
-            const previous = this.settings;
+            const previous = this.settingsSnapshot();
             const nextSettings: SyncSettings = {
                 ...this.currentSettings,
                 ...update,
@@ -403,7 +422,7 @@ export class ClientStore {
                 `Updated settings: ${JSON.stringify(redactSettings(nextSettings))}`
             );
 
-            return { current: this.settings, previous };
+            return { current: this.settingsSnapshot(), previous };
         });
     }
 

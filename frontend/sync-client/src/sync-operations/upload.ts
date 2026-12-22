@@ -1,13 +1,14 @@
 import { inspectFile, type LocalFile } from "../file-operations/streams";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import type {
-    ClientStore,
-    DocumentId,
-    InFlightDoc,
-    RelativePath,
-    RemoteDocMeta,
-    SyncState,
-    VaultUpdateId
+import {
+    requireStateTag,
+    type ClientStore,
+    type DocumentId,
+    type InFlightDoc,
+    type RelativePath,
+    type RemoteDocMeta,
+    type SyncState,
+    type VaultUpdateId
 } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
 import type { DocumentUpdateResponse } from "../services/types/DocumentUpdateResponse";
@@ -135,13 +136,13 @@ export async function uploadChanges(
 
         changed.add(id);
 
-        if (reply.type !== "Conflict" || spec.parentVersion !== null) {
+        // A conflicted upload may have committed before a later edit, move
+        // or deletion. Keep its receipt for upload-status on the next pass.
+        if (reply.type !== "Conflict" || snapshot === undefined) {
             delete next.inFlight?.[id];
         }
 
         if (reply.type === "Conflict") {
-            // Reconcile a rejected create against history too. A deleted
-            // document can have no live entry even at the same snapshot head.
             next.pendingStateTag = requireStateTag(next);
             await commitProgress();
         }
@@ -291,14 +292,6 @@ export async function uploadChanges(
     await commitProgress();
 
     return false;
-}
-
-export function requireStateTag(state: SyncState): string {
-    if (state.stateTag === undefined) {
-        throw new PermanentSyncError("Missing vault snapshot checkpoint");
-    }
-
-    return state.stateTag;
 }
 
 function planUploads(

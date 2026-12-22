@@ -260,7 +260,7 @@ export class Vault implements FileSystemOperations {
             return this.fileStat(file);
         }
 
-        if (this.explicitFolders.has(path) || this.hasChildren(path)) {
+        if (this.hasFolder(path)) {
             return { kind: FileKind.Directory, size: 0 };
         }
 
@@ -361,11 +361,7 @@ export class Vault implements FileSystemOperations {
     public async removeEmptyDirectory(path: string): Promise<boolean> {
         await this.tail;
 
-        return (
-            !this.explicitFolders.has(path) &&
-            !this.hasChildren(path) &&
-            !this.entries.has(path)
-        );
+        return !this.hasFolder(path) && !this.entries.has(path);
     }
 
     public async write(path: string, snapshot: FileSnapshot): Promise<void> {
@@ -521,7 +517,7 @@ export class Vault implements FileSystemOperations {
         return this.serialize(async () => {
             this.checkSelection(files);
 
-            if (folder && !this.folders.includes(folder)) {
+            if (folder && !this.hasFolder(folder)) {
                 throw new Error(
                     "The destination folder has moved or was deleted."
                 );
@@ -554,9 +550,7 @@ export class Vault implements FileSystemOperations {
 
     public async moveFolder(from: string, to: string): Promise<void> {
         return this.serialize(async () => {
-            const { folders } = this;
-
-            if (!folders.includes(from)) {
+            if (!this.hasFolder(from)) {
                 throw new Error("The folder has moved or was deleted.");
             }
 
@@ -578,7 +572,7 @@ export class Vault implements FileSystemOperations {
                 throw new Error("A folder cannot be moved inside itself.");
             }
 
-            if (folders.includes(to)) {
+            if (this.hasFolder(to)) {
                 throw new Error("A folder with that name already exists.");
             }
 
@@ -745,10 +739,7 @@ export class Vault implements FileSystemOperations {
     }
 
     public async star(path: string): Promise<void> {
-        const file = this.entries.get(path);
-        if (!file) {
-            throw new Error("The file has moved or was deleted.");
-        }
+        const file = this.existing(path);
 
         return this.starSelection([file], !file.starred);
     }
@@ -797,9 +788,10 @@ export class Vault implements FileSystemOperations {
         }
     }
 
-    private existing(path: string): Entry {
+    private existing(path: string, expectedId?: string): Entry {
         const file = this.entries.get(path);
-        if (!file) {
+
+        if (!file || (expectedId !== undefined && file.id !== expectedId)) {
             throw new Error("The file has moved or was deleted.");
         }
 
@@ -901,8 +893,23 @@ export class Vault implements FileSystemOperations {
         };
     }
 
-    private hasChildren(path: string): boolean {
-        return this.files.some((file) => file.path.startsWith(path + "/"));
+    private hasFolder(path: string): boolean {
+        return this.explicitFolders.has(path) || this.hasChildren(path);
+    }
+
+    private hasChildren(
+        path: string,
+        except?: ReadonlyMap<string, string>
+    ): boolean {
+        const prefix = path + "/";
+
+        for (const file of this.entries.keys()) {
+            if (file.startsWith(prefix) && except?.has(file) !== true) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private async contents(file: Entry): Promise<Blob> {
@@ -1075,10 +1082,7 @@ export class Vault implements FileSystemOperations {
         origin: Origin,
         expectedId?: string
     ): Promise<void> {
-        const file = this.entries.get(from);
-        if (!file || (expectedId !== undefined && file.id !== expectedId)) {
-            throw new Error("The file has moved or was deleted.");
-        }
+        this.existing(from, expectedId);
 
         if (from === to) {
             return;
@@ -1106,14 +1110,10 @@ export class Vault implements FileSystemOperations {
             add: folders.remove.filter((path) => this.explicitFolders.has(path))
         };
 
-        const moved = Array.from(moves, ([from, path]) => {
-            const entry = this.entries.get(from);
-            if (!entry) {
-                throw new Error("The file has moved or was deleted.");
-            }
-
-            return { ...entry, path };
-        });
+        const moved = Array.from(moves, ([from, path]) => ({
+            ...this.existing(from),
+            path
+        }));
 
         const originals = new Map<string, { revision: string; blob: Blob }>();
         let updates: ContentUpdate[] = [];
@@ -1213,13 +1213,9 @@ export class Vault implements FileSystemOperations {
 
                         if (
                             folder &&
-                            (!this.folders.includes(folder.to) ||
-                                this.folders.includes(folder.from) ||
-                                this.files.some(
-                                    (file) =>
-                                        file.path.startsWith(folder.to + "/") &&
-                                        !reverse.has(file.path)
-                                ) ||
+                            (!this.hasFolder(folder.to) ||
+                                this.hasFolder(folder.from) ||
+                                this.hasChildren(folder.to, reverse) ||
                                 [...this.explicitFolders].some(
                                     (dir) =>
                                         dir.startsWith(folder.to + "/") &&
@@ -1317,10 +1313,7 @@ export class Vault implements FileSystemOperations {
                     (folder !== undefined ? basename(folder) : describe(files)),
                 run: async () =>
                     this.serialize(async () => {
-                        if (
-                            folder !== undefined &&
-                            this.folders.includes(folder)
-                        ) {
+                        if (folder !== undefined && this.hasFolder(folder)) {
                             throw new Error(
                                 "A folder with that name now exists."
                             );

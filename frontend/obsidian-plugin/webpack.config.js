@@ -1,7 +1,7 @@
-const path = require("path");
+const fs = require("node:fs/promises");
+const path = require("node:path");
 const TerserPlugin = require("terser-webpack-plugin");
 const MiniCssExtractPlugin = require("mini-css-extract-plugin");
-const fs = require("fs-extra");
 
 module.exports = (env, argv) => ({
     devtool: argv.mode === "development" ? "inline-source-map" : false,
@@ -50,27 +50,31 @@ module.exports = (env, argv) => ({
                     return;
                 }
 
-                compiler.hooks.done.tap("Copy Files Plugin", (stats) => {
-                    const source = path.resolve(__dirname, "dist");
-                    const destinations = [
-                        "/volumes/syncthing/Desktop/test/test/.obsidian/plugins/vault-link",
-                        "/volumes/syncthing/Desktop/test/test2/.obsidian/plugins/vault-link"
-                    ];
+                const destinations = (
+                    process.env.VAULTLINK_OBSIDIAN_PLUGIN_DIRS ?? ""
+                )
+                    .split(path.delimiter)
+                    .map((dir) => dir.trim())
+                    .filter(Boolean);
 
-                    destinations.forEach((destination) => {
-                        fs.copy(source, destination)
-                            .then(() =>
-                                console.log(
-                                    "Files copied successfully after build!"
-                                )
-                            )
-                            .catch((err) =>
-                                console.error("Error copying files:", err)
+                compiler.hooks.done.tapPromise(
+                    "Copy VaultLink",
+                    async (stats) => {
+                        if (stats.hasErrors()) {
+                            return;
+                        }
+
+                        for (const destination of destinations) {
+                            await fs.cp(compiler.outputPath, destination, {
+                                recursive: true
+                            });
+                            await fs.appendFile(
+                                path.join(destination, ".hotreload"),
+                                ""
                             );
-
-                        fs.createFile(path.join(destination, ".hotreload"));
-                    });
-                });
+                        }
+                    }
+                );
             }
         }
     ],
@@ -86,17 +90,7 @@ module.exports = (env, argv) => ({
             },
             {
                 test: /\.scss$/i,
-                use: [
-                    MiniCssExtractPlugin.loader,
-                    "css-loader",
-                    "resolve-url-loader",
-                    {
-                        loader: "sass-loader",
-                        options: {
-                            sourceMap: true // required by resolve-url-loader
-                        }
-                    }
-                ]
+                use: [MiniCssExtractPlugin.loader, "css-loader", "sass-loader"]
             },
             {
                 test: /\.ts$/,

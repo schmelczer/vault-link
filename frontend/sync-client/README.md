@@ -1,4 +1,4 @@
-# Sync client (API v7)
+# Sync client (API v8)
 
 `SyncClient` is the public entry point. It connects host and WebSocket events
 to an internal `Syncer`, whose serialized reconciliation loop synchronizes
@@ -10,9 +10,10 @@ inference preserves identities across local moves, while WebSocket
 `vaultChanged` notifications and optional polling wake the loop.
 
 The CLI supplies `FileStreams` and an HTTP transport to hash, transfer and
-stage content incrementally. Each PUT uses `multipart/form-data` with JSON
-in `metadata`. Creates and edits include the binary `file` and its `sha256`
-digest, even when the file is empty. Renames and deletions send only `metadata`.
+stage content incrementally. Each PUT uses `multipart/form-data` with the
+client's `deviceId` in the JSON `metadata` field. Creates and edits include the
+binary `file` and its `sha256` digest, even when the file is empty. Renames and
+deletions send only `metadata`.
 Concurrent text edits are merged only when each input fits in 16 KiB.
 An oversized local file, remote version or common ancestor causes the
 client to keep both conflicting edits under separate names.
@@ -29,6 +30,9 @@ Use `setSettings(change, { waitForSync: false })` to return after the settings
 are saved and listeners have run. Ignore patterns and size limits trigger a
 rescan while keeping the current connection. Timeout and interval changes
 apply without starting another pass.
+
+`syncLocallyUpdatedFile(change)` and `updateLocalCursors(cursors)` are
+synchronous notifications. They return immediately without waiting for I/O.
 
 Hosts with a live file index can listen to `onSyncStateChanged` and call
 `getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and
@@ -53,8 +57,10 @@ revisions. Revisions must match the fingerprints reported by the adapter.
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The file journal records each completed change before the next operation.
 After a restart, the scanner verifies pending disk writes by hash.
+The client keeps the upload receipt on `Conflict` because a later change can
+supersede a committed upload before its retry arrives.
 [Upload recovery](src/sync-operations/recovery.ts) checks the saved request ID
-against the current snapshot. If the server committed the upload, the client
+with `upload-status` at the new snapshot. If the upload committed, the client
 uses the returned version and the saved upload hash as its merge base without
 downloading the uploaded bytes. For a missing file, the server also reports
 whether the document ID has any history so the client can retry a new create

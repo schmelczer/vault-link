@@ -652,7 +652,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 const notify = async () => {
                     await point("before watcher notify " + a);
 
-                    await activeClient().syncLocallyUpdatedFile({
+                    activeClient().syncLocallyUpdatedFile({
                         relativePath: a,
                         ...(b !== undefined && { oldPath: b })
                     });
@@ -688,7 +688,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             break;
 
         case "cursor":
-            await activeClient().updateLocalCursors(a);
+            activeClient().updateLocalCursors(a);
             break;
 
         case "message":

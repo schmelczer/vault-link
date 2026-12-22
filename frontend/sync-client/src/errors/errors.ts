@@ -49,3 +49,11 @@ export class LocalChangesDuringReconciliation extends Error {
         super(path);
     }
 }
+
+export function isPermanentFailure(error: unknown): boolean {
+    return (
+        error instanceof PermanentSyncError ||
+        error instanceof AuthenticationError ||
+        error instanceof ServerVersionMismatchError
+    );
+}

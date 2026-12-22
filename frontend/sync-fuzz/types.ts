@@ -154,7 +154,7 @@ export type WorkerReply =
 export interface Ledger {
     acks: Map<string, AcceptedWrite>;
     snapshot?: VaultSnapshot;
-    renameConflicts?: { id: string; head: number }[];
+    retryConflicts?: { id: string; head: number }[];
 }
 
 export type Observation =

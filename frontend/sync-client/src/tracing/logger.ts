@@ -55,11 +55,9 @@ export class Logger {
         this.pushMessage(message, LogLevel.ERROR);
     }
 
-    public getMessages(mininumSeverity: LogLevel): LogLine[] {
-        return this.messages.filter(
-            (message) =>
-                LOG_LEVEL_ORDER[message.level] >=
-                LOG_LEVEL_ORDER[mininumSeverity]
+    public getMessages(minimum: LogLevel): LogLine[] {
+        return this.messages.filter((message) =>
+            meetsLogLevel(message.level, minimum)
         );
     }
 

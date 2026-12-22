@@ -19,9 +19,11 @@ curl -fsS http://127.0.0.1:3000/vaults/notes/config
 docker exec vaultlink cat /data/config.yml
 ```
 
-Look for `"supportedApiVersion":7` in the response. An unauthenticated request returns `"isAuthenticated":false`. Use `notes` as the vault name on each client. Open `http://127.0.0.1:3000/` to use the bundled VaultLink web app.
+Look for `"supportedApiVersion":8` in the response. An unauthenticated request returns `"isAuthenticated":false`. Use `notes` as the vault name on each client. Open `http://127.0.0.1:3000/` to use the bundled VaultLink web app.
 
-To use a different config file in the image, mount it and set `VAULT_LINK_CONFIG` to its container path. Both the server and the Docker health check read that setting.
+To use a different config file in the image, mount it and set `VAULT_LINK_CONFIG` to its container path.
+
+Docker checks `http://localhost:3000/vaults/healthcheck/config` inside the container. To publish a different host port, use a mapping such as `-p 127.0.0.1:4000:3000`. If you change the server's listening address or port inside the container, use `docker run --health-cmd` to override the check.
 
 ## Connect your devices
 

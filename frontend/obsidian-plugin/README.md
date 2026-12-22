@@ -14,6 +14,16 @@ npm run test -w vault-link-obsidian-plugin
 The production bundle is in `obsidian-plugin/dist`: `main.js`, `manifest.json`
 and `styles.css`. Copy those files into the vault's plugin directory to install.
 
+For development, run `npm run dev` from `frontend` to watch the client and plugin.
+Set `VAULTLINK_OBSIDIAN_PLUGIN_DIRS` to one or more plugin directories to copy
+successful development builds there and create a `.hotreload` marker. Separate
+directories with `:` on macOS and Linux or `;` on Windows. By default, builds
+stay in `dist`.
+
+```sh
+VAULTLINK_OBSIDIAN_PLUGIN_DIRS="$HOME/Notes/.obsidian/plugins/vault-link" npm run dev
+```
+
 Desktop Obsidian shares the CLI's Node filesystem and atomic metadata adapters.
 The plugin's `data.json` stores settings, document versions, the server snapshot
 checkpoint and pending upload receipts.

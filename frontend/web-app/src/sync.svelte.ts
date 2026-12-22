@@ -182,9 +182,7 @@ export class VaultSync {
             this.timer = undefined;
 
             for (const relativePath of this.changedPaths) {
-                void this.client
-                    ?.syncLocallyUpdatedFile({ relativePath })
-                    .catch(this.report);
+                this.client?.syncLocallyUpdatedFile({ relativePath });
             }
 
             this.changedPaths.clear();

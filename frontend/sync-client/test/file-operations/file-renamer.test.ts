@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { MemoryDisk, MemoryPersistence } from "../test-helpers";
+import { filePlan, MemoryDisk, MemoryPersistence } from "../test-helpers";
 import {
     ClientStore,
     createEmptySyncState,
@@ -39,7 +39,7 @@ test("a path swap uses a conflict path only as a temporary destination", async (
     next.docs.a.path = "b.md";
     next.docs.b.path = "a.md";
 
-    await applyFilePlan(disk, store, next);
+    await applyFilePlan(filePlan(disk, store, next));
 
     assert.deepEqual(renames, [
         "b.md->b (conflict b).md",
@@ -86,7 +86,7 @@ test("a case-only remote move retains its spelling when the source occupies the 
     assert.ok(next.docs.one);
 
     next.docs.one.path = "Note.md";
-    await applyFilePlan(disk, store, next);
+    await applyFilePlan(filePlan(disk, store, next));
 
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
     assert.equal(store.state.docs.one?.path, "Note.md");

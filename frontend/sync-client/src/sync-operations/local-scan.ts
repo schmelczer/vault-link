@@ -13,7 +13,6 @@ import type {
 import { inspectFile } from "../file-operations/streams";
 import { EMPTY_HASH } from "../utils/content-utils";
 import { getPathKey, isInternalPath } from "../utils/portable-path";
-import type { FileManifestEntries } from "./manifest";
 
 interface FileObservation {
     hash: string;
@@ -32,7 +31,7 @@ export async function scanLocal(
     policy: Pick<ClientStore, "isIgnored" | "isOversized">,
     baseState: Readonly<SyncState>,
     dirtyPaths?: ReadonlySet<RelativePath>,
-    initialEntries?: FileManifestEntries,
+    initialRemote?: Readonly<SyncState["remoteDocs"]>,
     createId: () => DocumentId = () => crypto.randomUUID()
 ): Promise<{
     state: SyncState;
@@ -203,7 +202,7 @@ export async function scanLocal(
         files,
         isIgnored,
         createId,
-        initialEntries
+        initialRemote
     );
 
     for (const [id, doc] of Object.entries(next.docs)) {
@@ -265,17 +264,16 @@ function assignFileIdentities(
     files: ReadonlyMap<RelativePath, FileObservation>,
     isIgnored: (path: RelativePath) => boolean,
     createId: () => DocumentId,
-    initialEntries?: FileManifestEntries
+    initialRemote?: Readonly<SyncState["remoteDocs"]>
 ): void {
     const missing = new Map<DocumentId, DocState>();
     const missingByHash = new Map<string, DocumentId | undefined>();
     const unknown = new Map(files);
-    const initialByPath = new Map(
-        Object.entries(initialEntries ?? {}).map(([id, path]) => [
-            getPathKey(path),
-            id
-        ])
-    );
+    const initialByPath = new Map<string, DocumentId>();
+
+    for (const [id, { path }] of Object.entries(initialRemote ?? {})) {
+        initialByPath.set(getPathKey(path), id);
+    }
 
     for (const [id, doc] of Object.entries(next.docs)) {
         if (doc.path === undefined) {

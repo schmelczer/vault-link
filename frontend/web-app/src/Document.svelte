@@ -254,13 +254,13 @@
                 const spans = selection.ranges.map(({ from, to }) => ({
                     start: from + offset, end: to + offset
                 }));
-                void sync.updateLocalCursors({ [path]: spans }).catch(report);
+                sync.updateLocalCursors({ [path]: spans });
             }, 60);
         });
 
         return () => {
             clearTimeout(timer);
-            void sync.updateLocalCursors({}).catch(report);
+            sync.updateLocalCursors({});
         };
     });
 

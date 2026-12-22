@@ -46,7 +46,7 @@ LABEL org.opencontainers.image.authors="andras@schmelczer.dev"
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
-    ca-certificates && \
+    ca-certificates curl && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --system --gid 10001 vaultlink && \
@@ -63,6 +63,6 @@ WORKDIR /data
 USER vaultlink
 
 HEALTHCHECK --interval=30s --timeout=5s \
-    CMD ["/app/sync_server", "--healthcheck"]
+    CMD test "$(curl -fsS --noproxy '*' -o /dev/null -w '%{http_code}' http://localhost:3000/vaults/healthcheck/config)" = 200
 
 ENTRYPOINT ["/app/sync_server"]

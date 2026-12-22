@@ -48,9 +48,9 @@ test("uploads distinguish empty bytes from a rename without content", async () =
             assert.equal(options?.method, "PUT");
 
             assert.ok(options.body instanceof FormData);
-            assert.equal(
-                new Headers(options.headers).has("content-type"),
-                false
+            assert.deepEqual(
+                [...new Headers(options.headers).keys()],
+                ["authorization"]
             );
 
             const file = options.body.get("file");
@@ -244,10 +244,17 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
         "device",
         getSettings,
         async (input, init) => {
-            const header = new Headers(init?.headers).get("If-None-Match");
+            const headers = new Headers(init?.headers);
+            const header = headers.get("If-None-Match");
             const url = new URL(input instanceof Request ? input.url : input);
 
             assert.equal(url.pathname, "/vaults/test/vault-snapshot");
+            assert.deepEqual(
+                [...headers.keys()],
+                header === null
+                    ? ["authorization"]
+                    : ["authorization", "if-none-match"]
+            );
             assert.equal(
                 url.searchParams.get("baseStateTag"),
                 header === null ? null : "2:tag"
@@ -513,7 +520,10 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
             const file = form.get("file");
 
             assert.ok(typeof metadata === "string");
-            assert.deepEqual(JSON.parse(metadata), request);
+            assert.deepEqual(JSON.parse(metadata), {
+                ...request,
+                deviceId: "device"
+            });
             assert.ok(file instanceof File);
             assert.deepEqual(new Uint8Array(await file.arrayBuffer()), bytes);
             assert.equal(

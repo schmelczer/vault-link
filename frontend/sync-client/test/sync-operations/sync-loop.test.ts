@@ -5,8 +5,7 @@ import {
     bytes,
     vaultDoc
 } from "../test-helpers";
-import { isDocumentUpToDate } from "../../src/sync-operations/manifest";
-import { createEmptySyncState } from "../../src/persistence/store";
+import { SyncService } from "../../src/services/sync-service";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
@@ -72,7 +71,7 @@ describe("SyncClient sync loop", () => {
         await assert.rejects(client.start(), /already been started/u);
 
         await disk.userWrite("a.md", bytes("new"));
-        await client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        client.syncLocallyUpdatedFile({ relativePath: "a.md" });
         await client.waitUntilFinished();
 
         assert.equal(client.documentCount, 0);
@@ -256,7 +255,7 @@ describe("SyncClient sync loop", () => {
         };
 
         await f.disk.userWrite("a.md", bytes("v2"));
-        await f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
         await f.client.waitUntilFinished();
 
         assert.equal(notModifiedResponses >= 1, true);
@@ -474,7 +473,11 @@ describe("SyncClient sync loop", () => {
         );
         context.after(async () => f.client.destroy());
 
+        const config = context.mock.method(SyncService.prototype, "getConfig");
+
         await assert.rejects(f.client.start(), /second download failed/u);
+
+        assert.equal(config.mock.callCount(), 1);
         assert.deepEqual(downloads, ["a", "b"]);
         assert.equal(f.persistence.snapshot().sync?.docs.a?.path, "a.md");
 
@@ -483,6 +486,7 @@ describe("SyncClient sync loop", () => {
 
         await f.client.waitUntilFinished();
 
+        assert.equal(config.mock.callCount(), 2);
         assert.deepEqual(downloads, ["a", "b", "b"]);
         assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("beta"));
         assert.deepEqual(
@@ -598,7 +602,7 @@ describe("SyncClient sync loop", () => {
             }
         };
 
-        await f.client.syncLocallyUpdatedFile({ relativePath: path });
+        f.client.syncLocallyUpdatedFile({ relativePath: path });
 
         await assert.rejects(
             f.client.waitUntilFinished(),
@@ -698,7 +702,7 @@ describe("SyncClient sync loop", () => {
             }
         };
 
-        await f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
 
         await assert.rejects(
             f.client.waitUntilFinished(),
@@ -746,12 +750,12 @@ describe("SyncClient sync loop", () => {
                 );
 
                 await f.disk.userWrite("a.md", bytes("v3"));
-                await f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+                f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
             }
         };
 
         await f.disk.userWrite("a.md", bytes("v2"));
-        await f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
         await f.client.waitUntilFinished();
 
         assert.equal(
@@ -767,7 +771,7 @@ describe("SyncClient sync loop", () => {
         await f.client.start();
 
         await f.disk.userWrite("new.md", bytes("v1"));
-        await f.client.syncLocallyUpdatedFile({ relativePath: "new.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "new.md" });
         await f.client.waitUntilFinished();
 
         const savedAfterCreate = f.persistence.snapshot().sync;
@@ -782,7 +786,7 @@ describe("SyncClient sync loop", () => {
         // Pure local rename -> single rename-only PUT (no content payload).
         await f.disk.userRename("new.md", "moved.md");
 
-        await f.client.syncLocallyUpdatedFile({
+        f.client.syncLocallyUpdatedFile({
             oldPath: "new.md",
             relativePath: "moved.md"
         });
@@ -797,7 +801,7 @@ describe("SyncClient sync loop", () => {
 
         // Local edit -> single PUT advancing contentVersion.
         await f.disk.userWrite("moved.md", bytes("v2"));
-        await f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
         await f.client.waitUntilFinished();
 
         assert.equal(f.persistence.snapshot().sync?.headEventId, 3);
@@ -808,7 +812,7 @@ describe("SyncClient sync loop", () => {
 
         // Local delete -> single delete PUT clearing remoteDocs.
         await f.disk.userDelete("moved.md");
-        await f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
+        f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
         await f.client.waitUntilFinished();
 
         assert.equal(f.persistence.snapshot().sync?.headEventId, 4);
@@ -1046,48 +1050,38 @@ describe("SyncClient sync loop", () => {
         });
     }
 
-    it("reports isDocumentUpToDate false while an inFlight receipt exists for the doc", () => {
-        const state = createEmptySyncState("test");
-        state.headEventId = 2;
+    it("reports a matching document as syncing until its upload receipt clears", async (context) => {
+        const { client } = await fixture({ "a.md": "hello" }, {}, (state) => {
+            state.headEventId = 2;
+            state.stateTag = "2:h";
+            state.remoteDocs.a = vaultDoc("a", "a.md", 2, "hello");
+            const doc = state.docs.a;
+            assert.ok(doc?.observedHash !== undefined);
 
-        state.remoteDocs.a = {
-            path: "a.md",
-            version: 2,
-            contentVersion: 2,
-            userId: "u",
-            contentSize: 5
-        };
+            doc.basePath = "a.md";
+            doc.baseVersion = 2;
+            doc.baseContent = { version: 2, hash: doc.observedHash };
+            state.inFlight = {
+                a: {
+                    kind: "upload",
+                    baseStateTag: "2:h",
+                    requestId: "r1",
+                    parentVersion: 2,
+                    path: "a.md"
+                }
+            };
+        });
+        context.after(async () => client.destroy());
 
-        state.docs.a = {
-            basePath: "a.md",
-            baseVersion: 2,
-            path: "a.md",
-            observedHash: "h1",
-            baseContent: { version: 2, hash: "h1" }
-        };
+        const statuses: DocumentSyncStatus[] = [];
+        client.onSyncStateChanged.add(() => {
+            statuses.push(client.getDocumentSyncingStatus("a.md"));
+        });
 
-        const clean = (): boolean => false;
-        const ignoredFiles = new Set<string>();
+        await client.start();
 
-        assert.equal(
-            isDocumentUpToDate(state, "a.md", "a", clean, ignoredFiles, clean),
-            true
-        );
-
-        state.inFlight = {
-            a: {
-                kind: "upload",
-                baseStateTag: "2:h",
-                requestId: "r1",
-                parentVersion: 2,
-                path: "a.md"
-            }
-        };
-
-        assert.equal(
-            isDocumentUpToDate(state, "a.md", "a", clean, ignoredFiles, clean),
-            false
-        );
+        assert.equal(statuses[0], DocumentSyncStatus.SYNCING);
+        assert.equal(statuses.at(-1), DocumentSyncStatus.UP_TO_DATE);
     });
 
     it("retries the original request ID and checkpoint after unrelated commits", async (context) => {

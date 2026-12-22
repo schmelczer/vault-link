@@ -1,23 +1,14 @@
-import type { Editor, MarkdownFileInfo, TAbstractFile } from "obsidian";
-import {
-    Notice,
-    Plugin,
-    TFile,
-    MarkdownView,
-    FileSystemAdapter
-} from "obsidian";
+import { Notice, Plugin, MarkdownView, FileSystemAdapter } from "obsidian";
 import "../manifest.json";
 import { HistoryView } from "./views/history/history-view";
 import { StatusBar } from "./views/status-bar/status-bar";
 import { LogsView } from "./views/logs/logs-view";
-import { StatusDescription } from "./views/status-description/status-description";
 import {
     SyncClient,
     CLIENT_DATA_FILENAME,
     type FileSystemOperations,
     type MetadataPersistenceProvider
 } from "sync-client";
-import { rateLimit } from "./utils/editor-utils";
 import { logToConsole } from "./utils/debugging";
 import {
     ObsidianFileSystemOperations,
@@ -25,24 +16,11 @@ import {
 } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
 import { SyncSettingsTab } from "./views/settings/settings-tab";
-import { EditorStatusDisplayManager } from "./views/editor-status-display-manager/editor-status-display-manager";
-import { remoteCursorsTheme } from "./views/cursors/remote-cursor-theme";
-import {
-    remoteCursorsPlugin,
-    RemoteCursorsPluginValue
-} from "./views/cursors/remote-cursors-plugin";
-import { LocalCursorUpdateListener } from "./views/cursors/local-cursor-update-listener";
-import { renderCursorsInFileExplorer } from "./views/cursors/file-explorer";
+import { registerEditorSync } from "./views/editor-sync";
 
-const MIN_WAIT_BETWEEN_UPDATES_IN_MS = 250;
 const IS_DEBUG_BUILD = process.env.NODE_ENV === "development";
 
 export default class VaultLinkPlugin extends Plugin {
-    private readonly rateLimitedUpdatesPerFile = new Map<
-        string,
-        () => Promise<unknown>
-    >();
-
     private syncClient: SyncClient | undefined;
     private settingsTab: SyncSettingsTab | undefined;
 
@@ -142,13 +120,11 @@ export default class VaultLinkPlugin extends Plugin {
 
         this.register(async () => {
             this.syncClient = undefined;
-            this.rateLimitedUpdatesPerFile.clear();
 
             await client.destroy();
         });
 
         this.registerObsidianExtensions(client);
-        this.registerEditorEvents(client);
 
         await client.start();
     }
@@ -273,56 +249,20 @@ export default class VaultLinkPlugin extends Plugin {
     }
 
     private registerObsidianExtensions(client: SyncClient): void {
-        const statusDescription = new StatusDescription(client);
-
-        this.settingsTab = new SyncSettingsTab({
-            app: this.app,
-            plugin: this,
-            syncClient: client,
-            statusDescription
-        });
+        this.settingsTab = new SyncSettingsTab(this, client);
         this.addSettingTab(this.settingsTab);
 
         new StatusBar(this, client);
 
-        this.registerView(HistoryView.TYPE, (leaf) => {
-            const view = new HistoryView(client, leaf);
-            this.register(async () => view.onClose());
-
-            return view;
-        });
-
+        this.registerView(
+            HistoryView.TYPE,
+            (leaf) => new HistoryView(client, leaf)
+        );
         this.registerView(LogsView.TYPE, (leaf) => new LogsView(client, leaf));
 
-        this.registerEditorExtension([remoteCursorsTheme, remoteCursorsPlugin]);
-
-        client.onRemoteCursorsUpdated.add((cursors) => {
-            RemoteCursorsPluginValue.setCursors(cursors, this.app);
-            renderCursorsInFileExplorer(cursors, this.app);
-        });
-
-        const cursorListener = new LocalCursorUpdateListener(
-            client,
-            this.app.workspace
-        );
-
-        this.register(() => {
-            cursorListener.dispose();
-        });
-
+        registerEditorSync(this, client);
         this.app.workspace.updateOptions();
-
         this.addRibbonIcons();
-
-        const editorStatusDisplayManager = new EditorStatusDisplayManager(
-            this,
-            this.app.workspace,
-            client
-        );
-
-        this.register(() => {
-            editorStatusDisplayManager.dispose();
-        });
     }
 
     private addRibbonIcons(): void {
@@ -337,68 +277,5 @@ export default class VaultLinkPlugin extends Plugin {
             "Open VaultLink logs",
             async (_: MouseEvent) => this.activateView(LogsView.TYPE)
         );
-    }
-
-    private registerEditorEvents(client: SyncClient): void {
-        [
-            this.app.workspace.on(
-                "editor-change",
-                async (
-                    _editor: Editor,
-                    info: MarkdownView | MarkdownFileInfo
-                ) => {
-                    const { file } = info;
-
-                    if (file) {
-                        await this.rateLimitedUpdate(file.path, client);
-                    }
-                }
-            ),
-            this.app.vault.on("create", (file: TAbstractFile) => {
-                void this.rateLimitedUpdate(file.path, client);
-            }),
-            this.app.vault.on("modify", async (file: TAbstractFile) => {
-                if (file instanceof TFile) {
-                    await this.rateLimitedUpdate(file.path, client);
-                }
-            }),
-            this.app.vault.on("delete", (file: TAbstractFile) => {
-                void this.rateLimitedUpdate(file.path, client);
-            }),
-            // Both user and sync moves can wake a fresh scan.
-            this.app.vault.on(
-                "rename",
-                (file: TAbstractFile, oldPath: string) => {
-                    void client.syncLocallyUpdatedFile({
-                        oldPath,
-                        relativePath: file.path
-                    });
-                }
-            )
-        ].forEach((event) => {
-            this.registerEvent(event);
-        });
-    }
-
-    private async rateLimitedUpdate(
-        path: string,
-        client: SyncClient
-    ): Promise<void> {
-        if (!this.rateLimitedUpdatesPerFile.has(path)) {
-            this.rateLimitedUpdatesPerFile.set(
-                path,
-                rateLimit(async () => {
-                    if (this.syncClient !== client) {
-                        return;
-                    }
-
-                    await client.syncLocallyUpdatedFile({
-                        relativePath: path
-                    });
-                }, MIN_WAIT_BETWEEN_UPDATES_IN_MS)
-            );
-        }
-
-        await this.rateLimitedUpdatesPerFile.get(path)?.();
     }
 }

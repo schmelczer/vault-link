@@ -11,7 +11,9 @@
     import Upload from "@lucide/svelte/icons/upload";
     import Search from "@lucide/svelte/icons/search";
     import { basename, folderOf, titleOf } from "./files";
-    import type { Entry, Vault } from "./storage";
+    import type { Entry } from "./storage";
+    import type { Workspace } from "./workspace.svelte";
+    import type { Imports } from "./imports";
     import { SvelteSet } from "svelte/reactivity";
     import { Submission } from "./forms.svelte";
     import Star from "@lucide/svelte/icons/star";
@@ -21,45 +23,23 @@
     import Eye from "@lucide/svelte/icons/eye";
 
     let {
-        path, db, report, openFile, look,
-        folders,
-        recent,
-        modification,
-        row,
-        open,
-        create,
-        importFiles,
-        importFolder,
-        newFolder,
-        openTable,
-        editFolder,
-        deleteFolder,
-        drag,
-        showMenu,
+        workspace, imports, openModal, report, look,
+        modification, fileDetails, drag, showMenu,
         sort = $bindable("name")
     }: {
-        path: string;
-        db: Vault;
-        openFile: (id: string) => void;
+        workspace: Workspace;
+        imports: Imports;
+        openModal: (kind: "new" | "new-folder" | "edit-folder" | "delete-folder") => void;
         look: (id: string) => void;
         report: (e: unknown) => void;
-        folders: string[];
-        recent: Entry[];
         modification: Snippet<[Entry]>;
-        row: Snippet<[Entry, undefined, undefined, (event: MouseEvent, file: Entry) => void, () => Entry[]]>;
-        open: (path: string) => void;
-        create: () => void;
-        importFiles: () => void;
-        importFolder: () => void;
-        newFolder: () => void;
-        openTable: () => void;
-        editFolder: () => void;
-        deleteFolder: () => void;
+        fileDetails: Snippet<[Entry]>;
         drag: FileDrag;
         showMenu: (event: MouseEvent, item: BrowserItem) => void;
         sort?: string;
     } = $props();
 
+    let { folder: path, db, folders, recent } = $derived(workspace);
     let filter = $state("");
     let query = $derived(filter.trim().toLowerCase());
 
@@ -146,7 +126,7 @@
     function activate(e: MouseEvent, file: Entry) {
         if (e.metaKey || e.ctrlKey || e.shiftKey || selectedFiles.length) {
             toggle(file, e.shiftKey);
-        } else { openFile(file.id); }
+        } else { void workspace.openFile(file.id); }
     }
 
     function selectAll() {
@@ -210,17 +190,17 @@
 
 <section class="canvas folders">
     <div class="folder-actions">
-        <button class="primary" onclick={create}><Plus size={16} />New note</button>
-        <button class="secondary" onclick={newFolder}><FolderPlus size={16} />New folder</button>
-        <button class="secondary" onclick={importFiles}><Upload size={16} />Import files</button>
-        <button class="secondary" onclick={importFolder}><Folder size={16} />Import folder</button>
-        <button class="secondary" onclick={openTable}><Table size={16} />View as table</button>
+        <button class="primary" onclick={() => openModal("new")}><Plus size={16} />New note</button>
+        <button class="secondary" onclick={() => openModal("new-folder")}><FolderPlus size={16} />New folder</button>
+        <button class="secondary" onclick={() => imports.pick()}><Upload size={16} />Import files</button>
+        <button class="secondary" onclick={() => imports.pick("folder")}><Folder size={16} />Import folder</button>
+        <button class="secondary" onclick={() => workspace.openTable(path)}><Table size={16} />View as table</button>
         {#if path}
             <div class="heading-actions">
                 <button class="icon" title="Rename or move folder" aria-label="Rename or move folder"
-                    onclick={editFolder}><Pencil size={17} /></button>
+                    onclick={() => openModal("edit-folder")}><Pencil size={17} /></button>
                 <button class="icon" title="Delete folder" aria-label="Delete folder"
-                    onclick={deleteFolder}><Trash2 size={17} /></button>
+                    onclick={() => openModal("delete-folder")}><Trash2 size={17} /></button>
             </div>
         {/if}
     </div>
@@ -265,7 +245,7 @@
                 <div class="browser-row">
                     <button class="file-row" {...drag.item({path: folder})} {...drag.folder(folder)}
                         aria-label={basename(folder)} aria-describedby={newest && "modified-" + newest.id}
-                        oncontextmenu={event => showMenu(event, { path: folder })} onclick={() => open(folder)}>
+                        oncontextmenu={event => showMenu(event, { path: folder })} onclick={() => workspace.openFolder(folder)}>
                         <span class="tile small ochre"><Folder size={19} /></span>
                         <span class="row-copy"><strong>{basename(folder)}</strong></span>
                         {#if newest}{@render modification(newest)}{/if}
@@ -277,7 +257,10 @@
                 <div class="browser-row" class:chosen={selected.has(file.id)}>
                     <input class="pick" type="checkbox" aria-label={"Select " + basename(file.path)}
                         checked={selected.has(file.id)} onclick={e => toggle(file, e.shiftKey)} />
-                    {@render row(file, undefined, undefined, activate, () => selectedFiles)}
+                    <button class="file-row" data-file-id={file.id} {...drag.item(file, () => selectedFiles)}
+                        oncontextmenu={event => showMenu(event, file)} onclick={event => activate(event, file)}>
+                        {@render fileDetails(file)}
+                    </button>
                     {@render more(file)}
                 </div>
             {/each}
@@ -342,7 +325,6 @@
     .chosen { background: var(--light-coral); }
 
     .browser-row:has(.ochre) { padding-left: 29px; }
-    .browser-row :global(.file-row) { min-width: 0; }
 
     @media(max-width: 530px) { .selection .flex-space {flex-basis: 100%;} }
 
@@ -360,7 +342,7 @@
         border-bottom: 1px solid var(--line);
     }
 
-    .browser-row :global(.file-row) { flex: 1; border: none; }
+    .browser-row .file-row { min-width: 0; flex: 1; border: none; }
     .more { margin-right: 4px; }
     .heading-actions { margin-left: auto; }
 </style>

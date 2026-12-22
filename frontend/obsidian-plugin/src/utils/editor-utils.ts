@@ -10,84 +10,40 @@ export function getRandomColor(name: string): string {
     return `oklch(0.58 0.15 ${Math.round(Math.abs(normalised * 360))})`;
 }
 
-export function lineAndColumnToPosition(
-    text: string,
-    line: number,
-    column: number
-): number {
-    const lines = text.replaceAll("\r", "").split("\n");
+// Send the first edit immediately and coalesce further changes in each window.
+export class FileChanges {
+    private readonly pending = new Set<string>();
+    private timer: ReturnType<typeof setTimeout> | undefined;
 
-    const selectedLine = lines[line];
-    if (selectedLine === undefined) {
-        throw new Error(`Line number ${line} is out of range.`);
+    public constructor(private readonly notify: (paths: string[]) => void) {}
+
+    public add(path: string): void {
+        this.pending.add(path);
+
+        if (this.timer === undefined) {
+            this.flush();
+        }
     }
 
-    if (column > selectedLine.length) {
-        throw new Error(`Column number ${column} is out of range.`);
+    public dispose(): void {
+        clearTimeout(this.timer);
+        this.timer = undefined;
+        this.pending.clear();
     }
 
-    let position = 0;
+    private flush(): void {
+        this.timer = undefined;
 
-    for (const precedingLine of lines.slice(0, line)) {
-        position += precedingLine.length + 1;
-    }
-
-    return position + column;
-}
-
-export function positionToLineAndColumn(
-    text: string,
-    position: number
-): { line: number; column: number } {
-    if (position < 0) {
-        throw new Error("Position cannot be negative");
-    }
-
-    const normalized = text.replaceAll("\r", "");
-    if (position > normalized.length) {
-        throw new Error(
-            `Position ${position} exceeds text length ${normalized.length}`
-        );
-    }
-
-    const lines = normalized.substring(0, position).split("\n");
-
-    return {
-        line: lines.length - 1,
-        column: (lines.at(-1) ?? "").length
-    };
-}
-
-// Coalesce calls during each interval; the first waiter runs the latest arguments.
-export function rateLimit<Args extends unknown[], R>(
-    fn: (...args: Args) => Promise<R>,
-    minIntervalMs: number | (() => number)
-): (...args: Args) => Promise<R | undefined> {
-    let pending: Args | undefined = undefined;
-    let cooldown: Promise<void> | undefined = undefined;
-
-    return async (...args: Args): Promise<R | undefined> => {
-        if (cooldown) {
-            pending = args;
-            await cooldown;
-
-            // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- Other calls mutate pending while awaiting the cooldown.
-            if (pending === undefined) {
-                return;
-            }
-
-            args = pending;
-            pending = undefined;
+        if (this.pending.size === 0) {
+            return;
         }
 
-        const interval =
-            typeof minIntervalMs === "function"
-                ? minIntervalMs()
-                : minIntervalMs;
-        cooldown = new Promise((resolve) => {
-            setTimeout(resolve, interval);
-        });
+        this.timer = setTimeout(() => {
+            this.flush();
+        }, 250);
 
-        return fn(...args);
-    };
+        const paths = [...this.pending];
+        this.pending.clear();
+        this.notify(paths);
+    }
 }

@@ -1,576 +1,370 @@
 import "./settings-tab.scss";
 
-import type { App } from "obsidian";
-import { Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+    Notice,
+    PluginSettingTab,
+    Setting,
+    type TextAreaComponent,
+    type TextComponent
+} from "obsidian";
 import type VaultLinkPlugin from "../../vault-link-plugin";
 import {
     DEFAULT_SETTINGS,
+    isValidVaultName,
+    parseServerUrl,
     type SyncClient,
     type SyncSettings
 } from "sync-client";
 import { HistoryView } from "../history/history-view";
 import { LogsView } from "../logs/logs-view";
-import type { StatusDescription } from "../status-description/status-description";
+import { StatusDescription } from "../status-description/status-description";
+
+type ConnectionKey = "remoteUri" | "token" | "vaultName";
+type NumericKey =
+    | "maxFileSizeMB"
+    | "requestTimeoutMs"
+    | "networkRetryIntervalMs"
+    | "syncIntervalMs";
+
+function formatNumber(value: number | undefined): string {
+    return value !== undefined && Number.isFinite(value) ? String(value) : "";
+}
 
 export class SyncSettingsTab extends PluginSettingTab {
-    private editedServerUri: string;
-    private editedToken: string;
-    private editedVaultName: string;
+    private readonly draft: Pick<SyncSettings, ConnectionKey>;
+    private readonly status: StatusDescription;
 
-    private _isApplyingChanges = false;
-    private syncEnabledOverride: boolean | undefined = undefined;
+    public constructor(
+        private readonly plugin: VaultLinkPlugin,
+        private readonly client: SyncClient
+    ) {
+        super(plugin.app, plugin);
+        this.status = new StatusDescription(client);
 
-    private readonly plugin: VaultLinkPlugin;
-    private readonly syncClient: SyncClient;
-    private readonly statusDescription: StatusDescription;
-    private statusDescriptionSubscription: (() => unknown) | undefined;
-
-    public constructor({
-        app,
-        plugin,
-        syncClient,
-        statusDescription
-    }: {
-        app: App;
-        plugin: VaultLinkPlugin;
-        syncClient: SyncClient;
-        statusDescription: StatusDescription;
-    }) {
-        super(app, plugin);
-        this.plugin = plugin;
-        this.syncClient = syncClient;
-        this.statusDescription = statusDescription;
-
-        this.editedServerUri = this.syncClient.settings.remoteUri;
-        this.editedToken = this.syncClient.settings.token;
-        this.editedVaultName = this.syncClient.settings.vaultName;
-
-        this.syncClient.onSettingsChanged.add((newSettings, oldSettings) => {
-            let hasChanged = false;
-
-            if (newSettings.remoteUri !== oldSettings.remoteUri) {
-                this.editedServerUri = newSettings.remoteUri;
-                hasChanged = true;
-            }
-
-            if (newSettings.token !== oldSettings.token) {
-                this.editedToken = newSettings.token;
-                hasChanged = true;
-            }
-
-            if (newSettings.vaultName !== oldSettings.vaultName) {
-                this.editedVaultName = newSettings.vaultName;
-                hasChanged = true;
-            }
-
-            if (hasChanged) {
-                this.display();
-            }
-        });
-    }
-
-    private get isApplyingChanges(): boolean {
-        return this._isApplyingChanges;
-    }
-
-    private set isApplyingChanges(value: boolean) {
-        this._isApplyingChanges = value;
-        this.display();
+        const { remoteUri, token, vaultName } = client.settings;
+        this.draft = { remoteUri, token, vaultName };
     }
 
     public display(): void {
         const { containerEl } = this;
         containerEl.empty();
         containerEl.addClass("vault-link-settings");
-        containerEl.parentElement?.addClass("vault-link-settings-container");
 
-        if (this.isApplyingChanges) {
-            containerEl.addClass("applying-changes");
-        } else {
-            containerEl.removeClass("applying-changes");
-        }
-
-        this.renderApplyingChanges(containerEl);
-        this.renderSettingsHeader(containerEl);
-        this.renderConnectionSettings(containerEl);
-        this.renderSyncSettings(containerEl);
-        this.renderMiscSettings(containerEl);
-    }
-
-    public override hide(): void {
-        super.hide();
-        this.setStatusDescriptionSubscription();
-    }
-
-    private renderApplyingChanges(containerEl: HTMLElement): void {
-        if (this.isApplyingChanges) {
-            const overlay = containerEl.createDiv({
-                cls: "applying-changes-overlay"
-            });
-
-            const spinnerContainer = overlay.createDiv({
-                cls: "spinner-container"
-            });
-
-            spinnerContainer.createDiv({
-                cls: "spinner"
-            });
-
-            spinnerContainer.createDiv({
-                text: "Applying changes...",
-                cls: "spinner-text"
-            });
-        }
-    }
-
-    private renderSettingsHeader(containerEl: HTMLElement): void {
         containerEl.createEl("h2", { text: "VaultLink" }).createSpan({
             text: this.plugin.manifest.version,
             cls: "version"
         });
 
-        containerEl.createDiv(
-            {
-                cls: "description"
-            },
-            (descriptionContainer) => {
-                this.setStatusDescriptionSubscription(
-                    this.statusDescription.renderStatusDescription.bind(
-                        this.statusDescription,
-                        descriptionContainer
-                    )
-                );
-            }
-        );
+        this.status.display(containerEl.createDiv({ cls: "description" }));
+        const buttons = containerEl.createDiv({ cls: "button-container" });
 
-        containerEl.createDiv(
-            {
-                cls: "button-container"
-            },
-            (buttonContainer) => {
-                buttonContainer.createEl(
-                    "button",
-                    {
-                        text: "Show history"
-                    },
-                    (button) => {
-                        button.onclick = async (): Promise<void> => {
-                            this.plugin.closeSettings();
-                            await this.plugin.activateView(HistoryView.TYPE);
-                        };
-                    }
-                );
-
-                buttonContainer.createEl(
-                    "button",
-                    {
-                        text: "Show logs"
-                    },
-                    (button) => {
-                        button.onclick = async (): Promise<void> => {
-                            this.plugin.closeSettings();
-                            await this.plugin.activateView(LogsView.TYPE);
-                        };
-                    }
-                );
-            }
-        );
-    }
-
-    private renderConnectionSettings(containerEl: HTMLElement): void {
-        containerEl.createEl("h3", { text: "Connection" });
-
-        const [title, updateTitle] = this.unsavedAwareSettingName(
-            "Server address",
-            "remoteUri"
-        );
-
-        new Setting(containerEl)
-            .setName(title)
-            .setDesc(
-                "The HTTP or HTTPS base URL of your VaultLink server, including any path prefix."
-            )
-            .setTooltip("This is the URL of the server you want to sync with.")
-            .addText((text) =>
-                text
-                    .setPlaceholder("https://example.com:3000")
-                    .setValue(this.editedServerUri)
-                    .onChange((value) => {
-                        this.editedServerUri = value.trim();
-                        updateTitle(this.editedServerUri);
-                    })
-            );
-
-        const [tokenTitle, updateTokenTitle] = this.unsavedAwareSettingName(
-            "Access token",
-            "token"
-        );
-
-        new Setting(containerEl)
-            .setName(tokenTitle)
-            .setClass("sync-settings-access-token")
-            .setDesc("Enter the access token issued by your VaultLink server.")
-            .addTextArea((text) =>
-                text
-                    .setPlaceholder("ey...")
-                    .setValue(this.editedToken.trim())
-                    .onChange((value) => {
-                        this.editedToken = value.trim();
-                        updateTokenTitle(value.trim());
-                    })
-            );
-
-        const [vaultNameTitle, updateVaultNameTitle] =
-            this.unsavedAwareSettingName("Vault name", "vaultName");
-
-        new Setting(containerEl)
-            .setName(vaultNameTitle)
-            .setDesc(
-                "Set the name of the remote vault that you want to sync with"
-            )
-            .addText((text) =>
-                text
-                    .setPlaceholder("My Obsidian Vault")
-                    .setValue(this.editedVaultName.toLowerCase().trim())
-                    .onChange((value) => {
-                        this.editedVaultName = value.toLowerCase().trim();
-                        updateVaultNameTitle(value.toLowerCase().trim());
-                    })
-            );
-
-        new Setting(containerEl).addButton((button) =>
-            button
-                .setButtonText("Apply & test connection")
-                .setDisabled(this.isApplyingChanges)
-                .setTooltip(
-                    this.isApplyingChanges
-                        ? "Waiting for applying changes to finish..."
-                        : "Apply the changes made to the connection settings and test the connection to the server."
-                )
-                .onClick(async () => this.applyAndTestConnection())
-        );
-    }
-
-    private async applyAndTestConnection(): Promise<void> {
-        const changed = this.areThereUnsavedChanges();
-        this.isApplyingChanges = true;
-
-        try {
-            if (changed) {
-                await this.syncClient.setSettings(
-                    {
-                        vaultName: this.editedVaultName,
-                        remoteUri: this.editedServerUri,
-                        token: this.editedToken
-                    },
-                    { waitForSync: false }
-                );
-            }
-
-            const result = await this.statusDescription.testConnection(changed);
-            new Notice(result.serverMessage);
-        } catch (error) {
-            new Notice(`Could not apply connection settings. ${String(error)}`);
-        } finally {
-            this.isApplyingChanges = false;
+        for (const [text, type] of [
+            ["Show history", HistoryView.TYPE],
+            ["Show logs", LogsView.TYPE]
+        ] as const) {
+            buttons.createEl("button", { text }).onclick =
+                async (): Promise<void> => {
+                    this.plugin.closeSettings();
+                    await this.plugin.activateView(type);
+                };
         }
-    }
 
-    private areThereUnsavedChanges(): boolean {
-        return (
-            this.editedServerUri !== this.syncClient.settings.remoteUri ||
-            this.editedToken !== this.syncClient.settings.token ||
-            this.editedVaultName !== this.syncClient.settings.vaultName
+        this.renderConnectionSettings();
+        this.renderSyncSettings();
+
+        containerEl.createEl("h3", { text: "Advanced" });
+
+        this.numberSetting(
+            "requestTimeoutMs",
+            "Request timeout (ms)",
+            "The maximum time to wait for a server request."
+        );
+        this.numberSetting(
+            "networkRetryIntervalMs",
+            "Network retry interval (ms)",
+            "The time to wait before retrying a failed request."
+        );
+        this.numberSetting(
+            "syncIntervalMs",
+            "Sync interval (ms)",
+            "How often to reconcile when no changes are detected. Leave blank to rely on change notifications.",
+            "Disabled"
         );
     }
 
-    private renderSyncSettings(containerEl: HTMLElement): void {
+    public override hide(): void {
+        const active = this.containerEl.ownerDocument.activeElement;
+
+        if (
+            active instanceof HTMLElement &&
+            this.containerEl.contains(active)
+        ) {
+            active.blur();
+        }
+
+        this.status.display(undefined);
+        super.hide();
+    }
+
+    private renderConnectionSettings(): void {
+        this.containerEl.createEl("h3", { text: "Connection" });
+        const refreshLabels: (() => void)[] = [];
+
+        const field = (
+            key: ConnectionKey,
+            name: string,
+            description: string,
+            placeholder: string
+        ): void => {
+            const setting = new Setting(this.containerEl).setDesc(description);
+            const refresh = (): void => {
+                setting.setName(
+                    this.draft[key] === this.client.settings[key]
+                        ? name
+                        : `${name} (unsaved)`
+                );
+            };
+
+            refresh();
+            refreshLabels.push(refresh);
+
+            const configure = (
+                input: TextComponent | TextAreaComponent
+            ): void => {
+                input
+                    .setPlaceholder(placeholder)
+                    .setValue(this.draft[key])
+                    .onChange((raw) => {
+                        this.draft[key] =
+                            key === "vaultName"
+                                ? raw.trim().toLowerCase()
+                                : raw.trim();
+                        refresh();
+                    });
+            };
+
+            if (key === "token") {
+                setting
+                    .setClass("sync-settings-access-token")
+                    .addTextArea(configure);
+            } else {
+                setting.addText(configure);
+            }
+        };
+
+        field(
+            "remoteUri",
+            "Server address",
+            "The HTTP or HTTPS base URL of your VaultLink server, including any path prefix.",
+            "https://example.com:3000"
+        );
+        field(
+            "token",
+            "Access token",
+            "Enter the access token issued by your VaultLink server.",
+            "ey..."
+        );
+        field(
+            "vaultName",
+            "Vault name",
+            "The name of the remote vault to sync with.",
+            "My Obsidian Vault"
+        );
+
+        new Setting(this.containerEl).addButton((button) => {
+            const label = "Apply & test connection";
+
+            button.setButtonText(label).onClick(async () => {
+                if (!parseServerUrl(this.draft.remoteUri)) {
+                    new Notice(
+                        "Enter the HTTP or HTTPS server address without credentials, a query or a fragment."
+                    );
+                    return;
+                }
+
+                if (!isValidVaultName(this.draft.vaultName)) {
+                    new Notice(
+                        "Enter a vault name without path separators or control characters."
+                    );
+                    return;
+                }
+
+                const saved = this.client.settings;
+                const changed = (
+                    ["remoteUri", "token", "vaultName"] as const
+                ).some((key) => this.draft[key] !== saved[key]);
+
+                button.setDisabled(true).setButtonText("Checking…");
+
+                try {
+                    if (changed) {
+                        await this.client.setSettings(this.draft, {
+                            waitForSync: false
+                        });
+
+                        for (const refresh of refreshLabels) {
+                            refresh();
+                        }
+                    }
+
+                    const result = await this.status.testConnection(changed);
+                    new Notice(result.serverMessage);
+                } catch (error) {
+                    new Notice(
+                        `Could not apply connection settings. ${String(error)}`
+                    );
+                } finally {
+                    button.setDisabled(false).setButtonText(label);
+                }
+            });
+        });
+    }
+
+    private renderSyncSettings(): void {
+        const { containerEl, client } = this;
         containerEl.createEl("h3", { text: "Sync" });
 
-        new Setting(containerEl)
+        const enable = new Setting(containerEl)
             .setName("Enable sync")
             .setDesc(
                 "Sync local files with the remote vault. The first sync compares files on both sides."
-            )
-            .setTooltip(
-                "Enable pulling and pushing changes to the remote server."
-            )
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(
-                        this.syncEnabledOverride ??
-                            this.syncClient.settings.isSyncEnabled
-                    )
-                    .setDisabled(this.isApplyingChanges)
-                    .setTooltip(
-                        this.isApplyingChanges
-                            ? "Waiting for applying changes to finish..."
-                            : "Enable or disable syncing."
-                    )
-                    .onChange(
-                        (value) =>
-                            void (async (): Promise<void> => {
-                                this.syncEnabledOverride = value;
-                                this.isApplyingChanges = true;
-
-                                try {
-                                    await this.syncClient.setSettings(
-                                        { isSyncEnabled: value },
-                                        { waitForSync: false }
-                                    );
-                                } finally {
-                                    this.syncEnabledOverride = undefined;
-                                    this.isApplyingChanges = false;
-                                }
-                            })()
-                    )
             );
 
         new Setting(containerEl)
             .setName("Ignore patterns")
             .setDesc(
-                "Patterns to ignore when syncing. Each line is a separate glob pattern. Patterns are matched against the relative path of the file. For example, to ignore all files in a folder named 'ignore', enter 'ignore/*'. To ignore all files with the extension '.log', enter '*.log'."
+                "Enter one glob pattern per line, relative to the vault. For example, use 'ignore/*' or '*.log'."
             )
-            .addTextArea((text) =>
-                text
-                    .setValue(
-                        this.syncClient.settings.ignorePatterns.join("\n")
-                    )
-                    .setPlaceholder("Enter patterns to ignore, one per line")
-                    .onChange(async (value) => {
-                        const patterns = value
-                            .split("\n")
-                            .map((pattern) => pattern.trim())
-                            .filter((pattern) => pattern.length > 0);
-
-                        return this.syncClient.setSetting(
-                            "ignorePatterns",
-                            patterns
-                        );
-                    })
-            );
-
-        new Setting(containerEl)
-            .setName("Maximum file size (MiB)")
-            .setDesc(
-                "Skip files larger than this size. Leave blank for no limit."
-            )
-            .addText((input) => {
-                const currentLimit = (): string => {
-                    const limit = this.syncClient.settings.maxFileSizeMB;
-
-                    return Number.isFinite(limit) ? limit.toString() : "";
-                };
+            .addTextArea((input) => {
+                const current = (): string =>
+                    client.settings.ignorePatterns.join("\n");
 
                 input
-                    .setPlaceholder("Unlimited")
-                    .setValue(currentLimit())
-                    .onChange(async (value) => {
-                        if (value.trim() === "") {
-                            return this.syncClient.setSetting(
-                                "maxFileSizeMB",
-                                DEFAULT_SETTINGS.maxFileSizeMB
-                            );
-                        }
+                    .setValue(current())
+                    .setPlaceholder("Enter patterns to ignore, one per line");
 
-                        const parsedValue = Number(value);
-                        if (!Number.isFinite(parsedValue) || parsedValue < 0) {
-                            input.setValue(currentLimit());
-                            return;
-                        }
+                input.inputEl.addEventListener("change", () => {
+                    const ignorePatterns = input
+                        .getValue()
+                        .split("\n")
+                        .map((line) => line.trim())
+                        .filter(Boolean);
+                    input.setValue(ignorePatterns.join("\n"));
 
-                        return this.syncClient.setSetting(
-                            "maxFileSizeMB",
-                            parsedValue
-                        );
-                    });
+                    if (input.getValue() !== current()) {
+                        void this.save({ ignorePatterns }, () => {
+                            input.setValue(current());
+                        });
+                    }
+                });
             });
 
-        new Setting(containerEl)
+        this.numberSetting(
+            "maxFileSizeMB",
+            "Maximum file size (MiB)",
+            "Skip files larger than this size. Leave blank for no limit.",
+            "Unlimited"
+        );
+
+        const restart = new Setting(containerEl)
             .setName("Restart sync")
             .setDesc(
                 "Reconnect to the server and check for changes using the saved sync state."
             )
-            .addButton((button) =>
+            .addButton((button) => {
+                const label = "Restart sync";
                 button
-                    .setDisabled(
-                        this.isApplyingChanges ||
-                            !this.syncClient.settings.isSyncEnabled
-                    )
-                    .setTooltip(
-                        this.isApplyingChanges
-                            ? "Waiting for applying changes to finish..."
-                            : "Reconnect and sync now"
-                    )
-                    .setButtonText("Restart sync")
+                    .setDisabled(!client.settings.isSyncEnabled)
+                    .setButtonText(label)
                     .onClick(async () => {
+                        button.setDisabled(true).setButtonText("Restarting…");
+
                         try {
-                            await this.syncClient.reset();
+                            await client.reset();
                             new Notice("Sync restarted");
                         } catch (error) {
                             new Notice(
-                                `Could not restart sync: ${String(error)}`
+                                `Could not restart sync. ${String(error)}`
                             );
+                        } finally {
+                            button
+                                .setDisabled(!client.settings.isSyncEnabled)
+                                .setButtonText(label);
                         }
-                    })
-            );
-    }
+                    });
+            });
 
-    private renderMiscSettings(containerEl: HTMLElement): void {
-        containerEl.createEl("h3", { text: "Advanced" });
+        enable.addToggle((toggle) => {
+            toggle
+                .setValue(client.settings.isSyncEnabled)
+                .onChange(async (isSyncEnabled) => {
+                    toggle.setDisabled(true);
+                    restart.setDisabled(true);
 
-        new Setting(containerEl)
-            .setName("Request timeout (ms)")
-            .setDesc(
-                "The maximum time to wait for a server request, in milliseconds."
-            )
-            .addText((input) =>
-                input
-                    .setValue(
-                        this.syncClient.settings.requestTimeoutMs.toString()
-                    )
-                    .onChange(async (value) => {
-                        if (value === "") {
-                            return;
-                        }
+                    await this.save({ isSyncEnabled }, () => {
+                        toggle.setValue(client.settings.isSyncEnabled);
+                    });
 
-                        let parsedValue = Number(value);
-
-                        if (
-                            !Number.isSafeInteger(parsedValue) ||
-                            parsedValue <= 0
-                        ) {
-                            parsedValue =
-                                this.syncClient.settings.requestTimeoutMs;
-                        }
-
-                        if (value !== parsedValue.toString()) {
-                            input.setValue(parsedValue.toString());
-                        }
-
-                        return this.syncClient.setSetting(
-                            "requestTimeoutMs",
-                            parsedValue
-                        );
-                    })
-            );
-
-        new Setting(containerEl)
-            .setName("Network retry interval (ms)")
-            .setDesc(
-                "The time to wait between retrying failed network requests, in milliseconds."
-            )
-            .addText((input) =>
-                input
-                    .setValue(
-                        this.syncClient.settings.networkRetryIntervalMs.toString()
-                    )
-                    .onChange(async (value) => {
-                        if (value === "") {
-                            return;
-                        }
-
-                        let parsedValue = Number.parseInt(value, 10);
-                        if (Number.isNaN(parsedValue) || parsedValue < 0) {
-                            parsedValue =
-                                this.syncClient.settings.networkRetryIntervalMs;
-                        }
-
-                        if (value !== parsedValue.toString()) {
-                            input.setValue(parsedValue.toString());
-                        }
-
-                        return this.syncClient.setSetting(
-                            "networkRetryIntervalMs",
-                            parsedValue
-                        );
-                    })
-            );
-
-        new Setting(containerEl)
-            .setName("Sync interval (ms)")
-            .setDesc(
-                "How often to reconcile when no changes are detected. Leave blank to rely on change notifications."
-            )
-            .addText((input) =>
-                input
-                    .setPlaceholder("Disabled")
-                    .setValue(
-                        this.syncClient.settings.syncIntervalMs?.toString() ??
-                            ""
-                    )
-                    .onChange(async (value) => {
-                        if (value === "") {
-                            return this.syncClient.setSetting(
-                                "syncIntervalMs",
-                                undefined
-                            );
-                        }
-
-                        const parsedValue = Number(value);
-
-                        if (
-                            !Number.isSafeInteger(parsedValue) ||
-                            parsedValue <= 0
-                        ) {
-                            input.setValue(
-                                this.syncClient.settings.syncIntervalMs?.toString() ??
-                                    ""
-                            );
-
-                            return;
-                        }
-
-                        return this.syncClient.setSetting(
-                            "syncIntervalMs",
-                            parsedValue
-                        );
-                    })
-            );
-    }
-
-    private setStatusDescriptionSubscription(
-        newSubscription?: () => unknown
-    ): void {
-        if (this.statusDescriptionSubscription) {
-            this.statusDescription.removeStatusChangeListener(
-                this.statusDescriptionSubscription
-            );
-        }
-
-        this.statusDescriptionSubscription = newSubscription;
-
-        if (this.statusDescriptionSubscription) {
-            this.statusDescriptionSubscription();
-            this.statusDescription.addStatusChangeListener(
-                this.statusDescriptionSubscription
-            );
-        }
-    }
-
-    private unsavedAwareSettingName(
-        name: string,
-        settingName: keyof SyncSettings
-    ): [
-        DocumentFragment,
-        (newValue: SyncSettings[keyof SyncSettings]) => unknown
-    ] {
-        const titleContainer = document.createDocumentFragment();
-        const title = titleContainer.createEl("div", {
-            text: name,
-            cls: "setting-item-name"
+                    toggle.setDisabled(false);
+                    restart.setDisabled(!client.settings.isSyncEnabled);
+                });
         });
+    }
 
-        const updateTitle = (
-            currentValue: SyncSettings[keyof SyncSettings]
-        ): void => {
-            title.innerText = `${name}${
-                currentValue !== this.syncClient.settings[settingName]
-                    ? " (unsaved)"
-                    : ""
-            }`;
-        };
+    private numberSetting(
+        key: NumericKey,
+        name: string,
+        description: string,
+        placeholder = ""
+    ): void {
+        new Setting(this.containerEl)
+            .setName(name)
+            .setDesc(description)
+            .addText((input) => {
+                const reset = (): void => {
+                    input.setValue(formatNumber(this.client.settings[key]));
+                };
 
-        return [titleContainer, updateTitle];
+                input.setPlaceholder(placeholder);
+                reset();
+
+                input.inputEl.addEventListener("change", () => {
+                    const raw = input.getValue().trim();
+                    const value = Number(raw);
+                    const valid =
+                        key === "maxFileSizeMB"
+                            ? Number.isFinite(value) && value >= 0
+                            : Number.isSafeInteger(value) &&
+                              value >=
+                                  (key === "networkRetryIntervalMs" ? 0 : 1);
+
+                    const optional =
+                        key === "maxFileSizeMB" || key === "syncIntervalMs";
+
+                    if (raw === "" ? !optional : !valid) {
+                        reset();
+                        return;
+                    }
+
+                    const next = raw === "" ? DEFAULT_SETTINGS[key] : value;
+                    input.setValue(formatNumber(next));
+
+                    if (next !== this.client.settings[key]) {
+                        void this.save({ [key]: next }, reset);
+                    }
+                });
+            });
+    }
+
+    private async save(
+        change: Partial<SyncSettings>,
+        reset: () => void
+    ): Promise<void> {
+        try {
+            await this.client.setSettings(change, { waitForSync: false });
+        } catch (error) {
+            reset();
+            new Notice(`Could not save sync settings. ${String(error)}`);
+        }
     }
 }

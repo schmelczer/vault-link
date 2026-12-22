@@ -6,17 +6,24 @@ import { intlFormatDistance } from "date-fns";
 import type { HistoryEntry, SyncClient } from "sync-client";
 import { SyncType } from "sync-client";
 
+interface HistoryCard {
+    card: HTMLElement;
+    time: HTMLTimeElement;
+}
+
 export class HistoryView extends ItemView {
     public static readonly TYPE = "history-view";
     public static readonly ICON = "square-stack";
 
-    private timer: NodeJS.Timeout | null = null;
+    private static readonly icons: Record<SyncType, IconName> = {
+        [SyncType.CREATE]: "file-plus",
+        [SyncType.DELETE]: "trash-2",
+        [SyncType.UPDATE]: "file-pen-line",
+        [SyncType.MOVE]: "move-right",
+        [SyncType.SKIPPED]: "circle-slash"
+    };
 
-    private historyContainer: HTMLElement | undefined;
-    private readonly historyEntryToElement = new Map<
-        HistoryEntry,
-        HTMLElement
-    >();
+    private cleanup: (() => void) | undefined;
 
     public constructor(
         private readonly client: SyncClient,
@@ -24,46 +31,13 @@ export class HistoryView extends ItemView {
     ) {
         super(leaf);
         this.icon = HistoryView.ICON;
-
-        this.client.history.onHistoryUpdated.add(async () =>
-            this.updateView().catch((error: unknown) => {
-                this.client.logger.error(
-                    `Failed to update history view: ${error}`
-                );
-            })
-        );
-    }
-
-    private static getSyncTypeIcon(type: SyncType | undefined): IconName {
-        switch (type) {
-            case SyncType.CREATE:
-                return "file-plus";
-
-            case SyncType.DELETE:
-                return "trash-2";
-
-            case SyncType.UPDATE:
-                return "file-pen-line";
-
-            case SyncType.MOVE:
-                return "move-right";
-
-            case SyncType.SKIPPED:
-                return "circle-slash";
-            case undefined:
-            default:
-                return "";
-        }
     }
 
     private static renderSyncItemTitle(
         element: HTMLElement,
         entry: HistoryEntry
     ): void {
-        const syncTypeIcon = HistoryView.getSyncTypeIcon(entry.details.type);
-        if (syncTypeIcon) {
-            setIcon(element.createDiv(), syncTypeIcon);
-        }
+        setIcon(element.createDiv(), HistoryView.icons[entry.details.type]);
 
         let fileName = entry.details.relativePath.split("/").pop() ?? "";
         fileName = fileName.replace(/\.md$/, "");
@@ -76,30 +50,6 @@ export class HistoryView extends ItemView {
         });
     }
 
-    private static updateTimeSince(
-        element: HTMLElement,
-        entry: HistoryEntry
-    ): void {
-        const timestampElement = element.querySelector(
-            ".history-card-timestamp"
-        );
-
-        if (timestampElement != null) {
-            timestampElement.textContent =
-                HistoryView.getTimestampAndAuthor(entry);
-        }
-    }
-
-    private static getTimestampAndAuthor(entry: HistoryEntry): string {
-        let content = intlFormatDistance(entry.timestamp, new Date());
-
-        if (entry.author !== undefined) {
-            content += ` by ${entry.author}`;
-        }
-
-        return content;
-    }
-
     public getViewType(): string {
         return HistoryView.TYPE;
     }
@@ -109,141 +59,130 @@ export class HistoryView extends ItemView {
     }
 
     public override async onOpen(): Promise<void> {
-        const container = this.contentEl;
-        container.createEl("h4", { text: "VaultLink history" });
+        this.contentEl.empty();
+        this.contentEl.createEl("h4", { text: "VaultLink history" });
+        const container = this.contentEl.createDiv({ cls: "logs-container" });
+        const cards = new Map<HistoryEntry, HistoryCard>();
+        const visible = new Set<Element>();
 
-        this.historyContainer = container.createDiv({ cls: "logs-container" });
+        function refreshTime(time: Element): void {
+            const date = new Date(time.getAttribute("datetime") ?? "");
+            time.textContent = intlFormatDistance(date, new Date());
+        }
 
-        await this.updateView();
-        this.clearTimer();
+        const observer = new IntersectionObserver((changes) => {
+            for (const { target, isIntersecting } of changes) {
+                if (isIntersecting && target.isConnected) {
+                    visible.add(target);
+                    refreshTime(target);
+                } else {
+                    visible.delete(target);
+                }
+            }
+        });
 
-        this.timer = setInterval(
-            () =>
-                void this.updateView().catch((error: unknown) => {
-                    this.client.logger.error(
-                        `Failed to update history view: ${error}`
-                    );
-                }),
-            1000
+        const add = (entry: HistoryEntry): HTMLElement => {
+            const row = this.createHistoryCard(container, entry);
+            cards.set(entry, row);
+            observer.observe(row.time);
+
+            return row.card;
+        };
+
+        for (const entry of this.client.history.entries) {
+            add(entry);
+        }
+
+        const empty = cards.size
+            ? undefined
+            : container.createEl("p", {
+                  text: "No update has happened yet."
+              });
+
+        const unsubscribe = this.client.history.onHistoryUpdated.add(
+            (_, entry, removed) => {
+                if (!entry) {
+                    return;
+                }
+
+                empty?.remove();
+
+                if (removed) {
+                    const old = cards.get(removed);
+
+                    if (old) {
+                        visible.delete(old.time);
+                        observer.unobserve(old.time);
+                        old.card.remove();
+                        cards.delete(removed);
+                    }
+                }
+
+                container.prepend(add(entry));
+            }
         );
+
+        const timer = setInterval(() => {
+            visible.forEach(refreshTime);
+        }, 15_000);
+
+        this.cleanup = (): void => {
+            unsubscribe();
+            clearInterval(timer);
+            observer.disconnect();
+        };
     }
 
     public override async onClose(): Promise<void> {
-        this.clearTimer();
-    }
-
-    private clearTimer(): void {
-        if (this.timer) {
-            clearInterval(this.timer);
-            this.timer = null;
-        }
-    }
-
-    private async updateView(): Promise<void> {
-        const container = this.historyContainer;
-        if (container === undefined) {
-            return;
-        }
-
-        // entries are newest first, but we prepend new ones
-        const entries = this.client.history.entries.toReversed();
-
-        if (this.historyEntryToElement.size === 0 && entries.length > 0) {
-            // Clear the "No update has happened yet" message
-            container.empty();
-        }
-
-        entries.forEach((entry) => {
-            const element = this.historyEntryToElement.get(entry);
-            if (element !== undefined) {
-                HistoryView.updateTimeSince(element, entry);
-                return;
-            }
-
-            const newElement = this.createHistoryCard(container, entry);
-            container.prepend(newElement);
-            this.historyEntryToElement.set(entry, newElement);
-        });
-
-        const newEntries = new Set(entries);
-
-        for (const [entry, element] of this.historyEntryToElement) {
-            if (!newEntries.has(entry)) {
-                element.remove();
-                this.historyEntryToElement.delete(entry);
-            }
-        }
-
-        if (entries.length === 0) {
-            container.empty();
-            container.createEl("p", {
-                text: "No update has happened yet."
-            });
-        }
+        this.cleanup?.();
+        this.cleanup = undefined;
     }
 
     private createHistoryCard(
         container: HTMLElement,
         entry: HistoryEntry
-    ): HTMLElement {
-        return container.createDiv(
-            {
-                cls: ["history-card", entry.status.toLocaleLowerCase()]
-            },
-            (card) => {
-                if (
-                    this.app.vault.getFileByPath(entry.details.relativePath) !=
-                    null
-                ) {
-                    card.addEventListener("click", () => {
-                        this.app.workspace
-                            .openLinkText(
-                                entry.details.relativePath,
-                                entry.details.relativePath,
-                                false
-                            )
-                            .catch((error: unknown) => {
-                                this.client.logger.error(
-                                    `Failed to open link for ${entry.details.relativePath}: ${error}`
-                                );
-                            });
-                    });
+    ): HistoryCard {
+        const { details, message, author } = entry;
+        const { relativePath } = details;
+        const card = container.createDiv({
+            cls: ["history-card", entry.status.toLowerCase()]
+        });
 
-                    card.addClass("clickable");
-                }
-
-                card.createDiv(
-                    {
-                        cls: "history-card-header"
-                    },
-                    (header) => {
-                        header.createEl(
-                            "h5",
-                            {
-                                cls: "history-card-title"
-                            },
-                            (title) => {
-                                HistoryView.renderSyncItemTitle(title, entry);
-                            }
+        if (this.app.vault.getFileByPath(relativePath)) {
+            card.addClass("clickable");
+            card.addEventListener("click", () => {
+                this.app.workspace
+                    .openLinkText(relativePath, relativePath, false)
+                    .catch((error: unknown) => {
+                        this.client.logger.error(
+                            `Failed to open link for ${relativePath}: ${error}`
                         );
+                    });
+            });
+        }
 
-                        header.createSpan({
-                            text: HistoryView.getTimestampAndAuthor(entry),
-                            cls: "history-card-timestamp"
-                        });
-                    }
-                );
+        const header = card.createDiv({ cls: "history-card-header" });
+        const title = header.createEl("h5", { cls: "history-card-title" });
+        HistoryView.renderSyncItemTitle(title, entry);
 
-                const body =
-                    entry.details.type === SyncType.MOVE
-                        ? `${entry.message}. Moved from '${entry.details.movedFrom}' to '${entry.details.relativePath}'`
-                        : `${entry.message}.`;
+        const timestamp = header.createSpan({ cls: "history-card-timestamp" });
+        const time = timestamp.createEl("time", {
+            text: entry.timestamp.toTimeString().slice(0, 8)
+        });
+        time.dateTime = entry.timestamp.toISOString();
 
-                card.createEl("p", {
-                    text: body,
-                    cls: "history-card-message"
-                });
-            }
-        );
+        if (author !== undefined) {
+            timestamp.appendText(` by ${author}`);
+        }
+
+        card.createEl("p", {
+            cls: "history-card-message",
+            text:
+                details.type === SyncType.MOVE
+                    ? `${message}. Moved from '${details.movedFrom}' to '${relativePath}'`
+                    : `${message}.`
+        });
+
+        return { card, time };
     }
 }

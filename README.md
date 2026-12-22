@@ -84,7 +84,7 @@ Use `npm run check --workspaces --if-present` and `npm run check:fuzz` from `fro
 
 #### Before pushing
 
-Run `scripts/check.sh` for the same server, frontend and browser checks as CI. Pass `server`, `frontend` or `browser` to run one suite. Use `--fix` before the suite name to apply available lint and formatting fixes.
+Run `scripts/check.sh` for all three suites. To run one suite, use `scripts/check-server.sh`, `scripts/check-frontend.sh` or `scripts/check-browser.sh`. The full, server and frontend checks accept `--fix` to apply lint and formatting fixes.
 
 ```sh
 scripts/check.sh --fix
@@ -98,7 +98,7 @@ scripts/update-api-types.sh
 
 #### Build and test a release
 
-On Linux, install the cross-compilers and QEMU packages listed in the [release workflow](./.forgejo/workflows/publish-plugin.yml). Then run the same build and smoke test as CI.
+On Debian or Ubuntu, run [scripts/release/install-tools.sh](./scripts/release/install-tools.sh) to install the cross-compilers and QEMU. Then run the same build and smoke test as CI.
 
 ```sh
 npm ci --prefix frontend
@@ -117,10 +117,6 @@ From a clean checkout, choose `patch`, `minor` or `major`. This command commits 
 ```sh
 scripts/release/bump-version.sh patch
 ```
-
-#### Fuzz sync and crash recovery
-
-Replay client and server failures, check user edits against an independent model, and enforce a 32 MB server memory budget with the [sync fault scenario runner](./frontend/sync-fuzz/README.md).
 
 #### Measure CLI and server memory under load
 
@@ -145,12 +141,14 @@ scripts/load-test.py --conflicts
 
 Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets both file limits to fit the case and keeps the [default memory settings](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). File counts and concurrent clients can still increase memory usage.
 
-#### Run E2E tests
+#### Run E2E tests and replay sync failures
 
-With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run one generated sync scenario per worker. The runner prints its artifact directory and seed range. Set `E2E_SEED` to repeat a run and `E2E_ITERATIONS` to choose the number of edit and fault rounds per scenario.
+The [E2E workflow](./.forgejo/workflows/e2e.yml) checks memory use, replays known failures, exercises race schedules and runs one generated scenario per worker. Nightly runs also sweep crash boundaries and generate new cases for eight hours. The [sync fault scenario runner](./frontend/sync-fuzz/README.md) explains how to replay a failure from the `e2e-logs` artifact.
+
+With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run the generated scenarios locally. Set `E2E_SEED` to repeat a run, `E2E_ITERATIONS` to choose the number of rounds per case or `E2E_DURATION_SECONDS=28800` for the nightly duration. Each worker finishes its last case before exiting.
 
 ```sh
-(cd frontend && npm ci --workspace sync-client --workspace local-client-cli)
+scripts/install-frontend.sh --workspace sync-client --workspace local-client-cli
 E2E_WORKERS=8 scripts/e2e.sh
 ```
 

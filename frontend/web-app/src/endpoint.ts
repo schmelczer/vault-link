@@ -1,13 +1,9 @@
-export function serverURL(value: string): string {
-    const uri = new URL(value.trim());
+import { parseServerUrl } from "sync-client";
 
-    if (
-        uri.username ||
-        uri.password ||
-        uri.search ||
-        uri.hash ||
-        !["https:", "http:"].includes(uri.protocol)
-    ) {
+export function serverURL(value: string): string {
+    const uri = parseServerUrl(value.trim());
+
+    if (!uri) {
         throw new Error("Enter the server’s HTTP or HTTPS base URL.");
     }
 

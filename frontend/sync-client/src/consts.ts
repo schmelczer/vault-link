@@ -1,4 +1,4 @@
-export const SUPPORTED_API_VERSION = 7;
+export const SUPPORTED_API_VERSION = 8;
 
 export const CURSOR_HEARTBEAT_INTERVAL_MS = 15_000;
 export const WEBSOCKET_PING_INTERVAL_MS = 15_000;

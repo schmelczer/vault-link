@@ -3,13 +3,22 @@ import { folderOf } from "./files";
 import { Vault, type Entry } from "./storage";
 import { VaultSync } from "./sync.svelte";
 
+interface RowOrigin {
+    folder: string;
+    base?: string;
+}
+
+type NavigationTarget =
+    | { kind: "file"; id: string; focus?: boolean; rowOrigin?: RowOrigin }
+    | { kind: "folder" | "table"; path: string };
+
 export class Workspace {
     public current = $state.raw<DocumentSession>();
     public focusBody = $state(false);
 
     public folder = $state("");
     public table = $state(false);
-    public rowOrigin = $state.raw<{ folder: string; base?: string }>();
+    public rowOrigin = $state.raw<RowOrigin>();
 
     public generation = 0;
     public sync: VaultSync;
@@ -38,6 +47,8 @@ export class Workspace {
     public starred = $derived(this.recent.filter((entry) => entry.starred));
     public recentFive = $derived(this.recent.slice(0, 5));
     public currentFile = $derived(this.current && this.file(this.current.id));
+
+    public selectedPath = $derived(this.currentFile?.path ?? this.folder);
 
     private vault = $state.raw<Vault>();
     private structure = $state(0);
@@ -166,22 +177,26 @@ export class Workspace {
     }
 
     public openFolder = async (path: string, push = true): Promise<void> =>
-        this.transition(undefined, false, push, path);
+        this.transition({ kind: "folder", path }, push);
 
     public openTable = async (path: string, push = true): Promise<void> =>
-        this.transition(undefined, false, push, path, true);
+        this.transition({ kind: "table", path }, push);
 
     public openRow = async (id: string): Promise<void> =>
-        this.transition(id, false, true, "", false, {
-            folder: this.folder,
-            ...(this.current && { base: this.current.id })
+        this.transition({
+            kind: "file",
+            id,
+            rowOrigin: {
+                folder: this.folder,
+                ...(this.current && { base: this.current.id })
+            }
         });
 
     public openFile = async (
         id: string,
         focus = false,
         push = true
-    ): Promise<void> => this.transition(id, focus, push);
+    ): Promise<void> => this.transition({ kind: "file", id, focus }, push);
 
     public restoreRoute = async (): Promise<void> => {
         if (!this.ready) {
@@ -248,13 +263,10 @@ export class Workspace {
     }
 
     private async transition(
-        id: string | undefined,
-        focus: boolean,
-        push: boolean,
-        nextFolder = "",
-        table = false,
-        rowOrigin?: { folder: string; base?: string }
+        target: NavigationTarget,
+        push = true
     ): Promise<void> {
+        const id = target.kind === "file" ? target.id : undefined;
         const request = ++this.generation;
 
         try {
@@ -294,12 +306,14 @@ export class Workspace {
             }
 
             this.current = id !== undefined ? destination : undefined;
-            this.table = table;
-            this.rowOrigin = rowOrigin;
-            this.folder = this.currentFile
-                ? folderOf(this.currentFile.path)
-                : this.existingFolder(nextFolder);
-            this.focusBody = focus;
+            this.table = target.kind === "table";
+            this.rowOrigin =
+                target.kind === "file" ? target.rowOrigin : undefined;
+            this.folder =
+                target.kind === "file"
+                    ? folderOf(this.currentFile?.path ?? "")
+                    : this.existingFolder(target.path);
+            this.focusBody = target.kind === "file" && target.focus === true;
 
             this.recordRoute(push);
             this.dismiss();

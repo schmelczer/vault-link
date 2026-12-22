@@ -10,33 +10,14 @@
     import Folder from "@lucide/svelte/icons/folder";
     import FolderOpen from "@lucide/svelte/icons/folder-open";
     import { basename, folderChain, folderOf, titleOf, withoutExtension } from "./files";
-    import type { Entry } from "./storage";
 
-    let {
-        files,
-        folders,
-        folder,
-        selectedPath,
-        ready,
-        openFolder,
-        openFile,
-        workspace,
-        drag,
-        showMenu
-    }: {
-        files: Pick<Entry, "path" | "id">[];
-        folders: string[];
-        folder: string;
-        selectedPath: string;
-        ready: boolean;
-        openFolder: (path: string) => void;
-        openFile: (id: string) => void;
+    let { workspace, drag, showMenu }: {
         workspace: Workspace;
         drag: FileDrag;
         showMenu: (event: MouseEvent, item: BrowserItem) => void;
     } = $props();
 
-    type Item = BrowserItem;
+    let { treeFiles: files, folders, folder, selectedPath, ready } = $derived(workspace);
 
     const expanded = new SvelteSet<string>();
     let focusedPath = $state("");
@@ -44,7 +25,7 @@
 
     // Vault folders include the parents of every file, as well as empty folders.
     let children = $derived.by(() => {
-        const byParent = new Map<string, Item[]>([["", []]]);
+        const byParent = new Map<string, BrowserItem[]>([["", []]]);
 
         for (const path of folders) {
             byParent.set(path, []);
@@ -62,9 +43,9 @@
     });
 
     let rows = $derived.by(() => {
-        const result: { item: Item; level: number; position: number; siblings: number }[] = [];
+        const result: { item: BrowserItem; level: number; position: number; siblings: number }[] = [];
 
-        function visit(items: Item[], level: number) {
+        function visit(items: BrowserItem[], level: number) {
             for (const [index, item] of items.entries()) {
                 result.push({ item, level, position: index + 1, siblings: items.length });
 
@@ -122,9 +103,9 @@
         }
     }
 
-    function activate(event: MouseEvent, item: Item) {
+    function activate(event: MouseEvent, item: BrowserItem) {
         if (item.id) {
-            openFile(item.id);
+            void workspace.openFile(item.id);
         } else if (
             children.get(item.path)?.length &&
             ((event.target instanceof Element && event.target.closest(".disclosure")) ||
@@ -133,7 +114,7 @@
             toggle(item.path);
         } else {
             expanded.add(item.path);
-            openFolder(item.path);
+            void workspace.openFolder(item.path);
         }
     }
 

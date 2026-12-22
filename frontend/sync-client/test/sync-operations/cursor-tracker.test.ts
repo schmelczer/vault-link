@@ -135,8 +135,12 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
         }[];
     }[] = [];
 
+    let connected = false;
     const websocket: CursorTransport = {
-        isWebSocketConnected: true,
+        get isWebSocketConnected(): boolean {
+            return connected;
+        },
+
         onWebSocketStatusChanged: new EventListeners(),
         onRemoteCursorsUpdateReceived: new EventListeners(),
         updateLocalCursors: (value: (typeof sent)[number]) => {
@@ -151,6 +155,11 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
             "note.md": [{ start: 1, end: 2 }]
         });
 
+        assert.equal(sent.at(0), undefined);
+
+        connected = true;
+        websocket.onWebSocketStatusChanged.trigger(true);
+
         assert.equal(sent.length, 1);
         assert.equal(sent[0]?.documentsWithCursors[0]?.vaultUpdateId, 1);
 
@@ -158,6 +167,13 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
         tracker.sendLocalCursorsToServer({
             "note.md": [{ start: 1, end: 2 }]
         });
+
+        assert.equal(sent.length, 1);
+
+        // Unrelated file notifications must not force duplicate cursor messages.
+        for (let i = 0; i < 100; i++) {
+            tracker.refresh();
+        }
 
         assert.equal(sent.length, 1);
 

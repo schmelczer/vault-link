@@ -1,9 +1,6 @@
 import equal from "fast-deep-equal";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import {
-    applyFilePlan,
-    type PrepareContentWrite
-} from "../file-operations/file-apply";
+import { applyFilePlan } from "../file-operations/file-apply";
 import {
     createEmptySyncState,
     forkLocalDocument,
@@ -17,26 +14,21 @@ import {
 import type { SyncService } from "../services/sync-service";
 import type { Logger } from "../tracing/logger";
 import type { SyncHistory } from "../tracing/sync-history";
-import { prepareDownload } from "./content";
 import { recoverFileMoves } from "../file-operations/file-journal";
 import { recoverUploads } from "./recovery";
 import { scanLocal } from "./local-scan";
 import {
-    isDocumentUpToDate,
     documentExclusions,
-    documentPaths,
     reconcileManifest,
     remoteDocMeta
 } from "./manifest";
-import { requireStateTag, uploadChanges } from "./upload";
+import { uploadChanges } from "./upload";
 import { isInternalPath, validatePortablePaths } from "../utils/portable-path";
 import { systemClock, type SyncClock } from "../services/clock";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import {
-    AuthenticationError,
+    isPermanentFailure,
     LocalChangesDuringReconciliation,
-    PermanentSyncError,
-    ServerVersionMismatchError,
     SyncResetError
 } from "../errors/errors";
 
@@ -180,16 +172,7 @@ export class Syncer {
             return DocumentSyncStatus.SYNCING_IS_DISABLED;
         }
 
-        const upToDate = isDocumentUpToDate(
-            this.store.state,
-            path,
-            this.store.findDocumentId(path),
-            (candidate) => this.isPathDirty(candidate),
-            this.ignoredFiles,
-            (candidate) => this.store.isIgnored(candidate)
-        );
-
-        return upToDate
+        return this.isDocumentUpToDate(path)
             ? DocumentSyncStatus.UP_TO_DATE
             : DocumentSyncStatus.SYNCING;
     }
@@ -211,9 +194,7 @@ export class Syncer {
         if (
             !this.active ||
             this.activeAttempt !== undefined ||
-            this.failure instanceof PermanentSyncError ||
-            this.failure instanceof AuthenticationError ||
-            this.failure instanceof ServerVersionMismatchError
+            isPermanentFailure(this.failure)
         ) {
             return;
         }
@@ -229,6 +210,36 @@ export class Syncer {
                 this.requestSync();
             });
         }
+    }
+
+    private isDocumentUpToDate(path: RelativePath): boolean {
+        const { state } = this.store;
+        const id = this.store.findDocumentId(path);
+
+        if (
+            id === undefined ||
+            state.headEventId === undefined ||
+            state.pendingStateTag !== undefined ||
+            this.ignoredFiles === undefined ||
+            this.isPathDirty(path) ||
+            this.ignoredFiles.has(path) ||
+            this.store.isIgnored(path)
+        ) {
+            return false;
+        }
+
+        const doc = state.docs[id];
+        const remote = state.remoteDocs[id];
+
+        return (
+            doc?.path === path &&
+            remote?.path === path &&
+            doc.baseVersion === remote.version &&
+            doc.baseContent?.version === remote.contentVersion &&
+            doc.observedHash !== undefined &&
+            doc.observedHash === doc.baseContent.hash &&
+            state.inFlight?.[id] === undefined
+        );
     }
 
     private finishAttempt(): void {
@@ -252,7 +263,7 @@ export class Syncer {
 
     private async runAttempt(): Promise<void> {
         this.configRequest = this.service.getConfig();
-        await this.configRequest;
+        const { mergeableFileExtensions } = await this.configRequest;
 
         if (this.active) {
             this.hooks.onServerConfigReady();
@@ -262,17 +273,20 @@ export class Syncer {
             const paths = this.pendingPaths;
             this.pendingPaths = undefined;
 
-            if (await this.executePass(paths)) {
+            if (await this.executePass(paths, mergeableFileExtensions)) {
                 this.requestSync();
             }
         }
     }
 
-    private async executePass(paths: Set<RelativePath>): Promise<boolean> {
+    private async executePass(
+        paths: Set<RelativePath>,
+        mergeableFileExtensions: string[]
+    ): Promise<boolean> {
         this.scanningPaths = paths;
 
         try {
-            return await this.runSyncPass(paths);
+            return await this.runSyncPass(paths, mergeableFileExtensions);
         } catch (error) {
             if (
                 error instanceof LocalChangesDuringReconciliation &&
@@ -293,7 +307,8 @@ export class Syncer {
     }
 
     private async runSyncPass(
-        dirtyPaths: ReadonlySet<RelativePath>
+        dirtyPaths: ReadonlySet<RelativePath>,
+        mergeableFileExtensions: string[]
     ): Promise<boolean> {
         const { fs, store, service, history, logger } = this;
         const isStopped = (): boolean => !this.active;
@@ -348,7 +363,7 @@ export class Syncer {
             store,
             baseState,
             dirtyPaths,
-            initial ? documentPaths(remoteDocs) : undefined
+            initial ? remoteDocs : undefined
         );
 
         if (isStopped()) {
@@ -402,7 +417,6 @@ export class Syncer {
             }
         }
 
-        const beforeEntries = documentPaths(scan.state.docs);
         const next = reconcileManifest(
             scan.state,
             remoteDocs,
@@ -416,40 +430,6 @@ export class Syncer {
             delete next.pendingStateTag;
         }
 
-        const writes = new Map<DocumentId, PrepareContentWrite>();
-
-        for (const [id, doc] of Object.entries(next.docs)) {
-            const { path } = doc;
-            const remote = next.remoteDocs[id];
-            const scanned = scan.state.docs[id];
-            const currentPath =
-                scanned?.observedHash === undefined ? undefined : scanned.path;
-
-            if (
-                path === undefined ||
-                remote === undefined ||
-                (currentPath !== undefined &&
-                    doc.baseContent?.version === remote.contentVersion) ||
-                excluded.has(id)
-            ) {
-                continue;
-            }
-
-            writes.set(id, async () =>
-                prepareDownload(
-                    service,
-                    fs,
-                    store,
-                    id,
-                    path,
-                    currentPath,
-                    doc,
-                    remote,
-                    requireStateTag(next)
-                )
-            );
-        }
-
         if (initial || !equal(scan.state, store.state)) {
             await store.commitSync(scan.state);
         }
@@ -457,19 +437,22 @@ export class Syncer {
         const deferred = new Map<DocumentId, string>();
 
         const written = await applyFilePlan(
-            fs,
-            store,
-            next,
-            writes,
+            {
+                fs,
+                store,
+                service,
+                result: next,
+                excluded,
+                mergeableFileExtensions
+            },
             this.hooks.onPathsChanged,
             deferred
         );
 
         history.recordManifestApplication(
-            beforeEntries,
-            documentPaths(store.state.docs),
-            written,
-            "Remote change applied"
+            scan.state.docs,
+            store.state.docs,
+            written
         );
 
         if (isStopped()) {

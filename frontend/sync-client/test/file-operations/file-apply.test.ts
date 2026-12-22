@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { MemoryDisk, MemoryPersistence } from "../test-helpers";
+import {
+    filePlan,
+    MemoryDisk,
+    MemoryPersistence,
+    vaultDoc
+} from "../test-helpers";
 import {
     ClientStore,
     createEmptySyncState,
@@ -8,7 +13,6 @@ import {
 } from "../../src/persistence/store";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
-import type { DownloadPlan } from "../../src/sync-operations/content";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
@@ -59,10 +63,13 @@ describe("applyFilePlan", () => {
 
         const target = store.cloneSync();
         target.headEventId = 2;
-        assert.ok(target.docs.a);
-
-        target.docs.a.baseVersion = 2;
-        target.docs.a.baseContent = { version: 2, hash: remote.hash };
+        target.stateTag = "2:remote";
+        target.remoteDocs.a = vaultDoc(
+            "a",
+            "note.md",
+            2,
+            "line1\nmiddle\nREMOTE\n"
+        );
 
         // The selection has moved since the local snapshot was planned.
         await disk.write("note.md", {
@@ -71,24 +78,10 @@ describe("applyFilePlan", () => {
         });
 
         await applyFilePlan(
-            disk,
-            store,
-            target,
-            new Map([
-                [
-                    "a",
-                    async (): Promise<DownloadPlan> => ({
-                        write: {
-                            expected: local,
-                            replacement: merged,
-                            mergeableText: true
-                        },
-                        baseVersion: 2,
-                        baseContent: { version: 2, hash: remote.hash },
-                        observedHash: merged.hash
-                    })
-                ]
-            ])
+            filePlan(disk, store, target, {
+                1: base.content,
+                2: remote.content
+            })
         );
 
         assert.deepEqual((await disk.read("note.md"))?.cursors, [
@@ -137,33 +130,22 @@ describe("applyFilePlan", () => {
         };
 
         const target = store.cloneSync();
-        assert.ok(target.docs.a);
-
-        target.docs.a.baseContent = { version: 2, hash: remote.hash };
+        target.stateTag = "2:remote";
+        target.remoteDocs.a = vaultDoc("a", "note.md", 2, "hello\nremote\n");
 
         const apply = async (): Promise<ReadonlySet<string>> =>
             applyFilePlan(
-                minimalFs,
-                store,
-                target,
-                new Map([
-                    [
-                        "a",
-                        async (): Promise<DownloadPlan> => ({
-                            write: {
-                                expected: base,
-                                replacement: remote,
-                                mergeableText: true
-                            },
-                            baseVersion: 2,
-                            baseContent: { version: 2, hash: remote.hash },
-                            observedHash: remote.hash
-                        })
-                    ]
-                ])
+                filePlan(minimalFs, store, target, { 2: remote.content })
             );
 
-        await disk.userWrite("note.md", bytes("new local edit"));
+        // Edit between the download's local read and publication.
+        let reads = 0;
+
+        disk.boundary = async (label): Promise<void> => {
+            if (label === "read:snapshot:note.md" && ++reads === 2) {
+                await disk.userWrite("note.md", bytes("new local edit"));
+            }
+        };
 
         await assert.rejects(apply(), LocalChangesDuringReconciliation);
         assert.deepEqual(
@@ -221,26 +203,12 @@ describe("applyFilePlan", () => {
         target.headEventId = 2;
         Reflect.deleteProperty(target.docs, "del");
 
+        target.stateTag = "2:remote";
+        target.remoteDocs.note = vaultDoc("note", "note.md", 2, "remote");
+
         await assert.rejects(
             applyFilePlan(
-                disk,
-                store,
-                target,
-                new Map([
-                    [
-                        "note",
-                        async (): Promise<DownloadPlan> => ({
-                            write: {
-                                expected: oldNote,
-                                replacement: remoteNote,
-                                mergeableText: true
-                            },
-                            baseVersion: 2,
-                            baseContent: { version: 2, hash: remoteNote.hash },
-                            observedHash: remoteNote.hash
-                        })
-                    ]
-                ])
+                filePlan(disk, store, target, { 2: remoteNote.content })
             ),
             LocalChangesDuringReconciliation
         );

@@ -3,7 +3,7 @@
     import type { Snippet } from "svelte";
     import Folder from "@lucide/svelte/icons/folder";
     import Search from "@lucide/svelte/icons/search";
-    import { basename, decodeNote, folderOf, isNote } from "./files";
+    import { basename, folderOf, isNote } from "./files";
     import type { Entry, Vault } from "./storage";
 
     let {
@@ -11,7 +11,7 @@
         recent,
         folders,
         openFolder,
-        row,
+        fileDetails,
         open,
         placeholder = "Search files and note text"
     }: {
@@ -19,7 +19,7 @@
         recent: Entry[];
         folders: string[];
         openFolder: ((path: string) => void) | undefined;
-        row: Snippet<[Entry, string, (id: string) => void]>;
+        fileDetails: Snippet<[Entry, string]>;
         open: (id: string) => void;
         placeholder?: string;
     } = $props();
@@ -61,13 +61,11 @@
             return hit;
         }
 
-        const data = await vault.read(file.path);
-        const text = data && decodeNote(data.content);
+        const text = await vault.readText(file.id, file.revision);
 
         if (
             text !== undefined &&
             text.length <= 2_000_000 &&
-            vault.entry(file.id)?.revision === file.revision &&
             !cache.has(file.revision)
         ) {
             while (cache.size && (cachedChars + text.length > 2_000_000 || cache.size >= 512)) {
@@ -162,6 +160,12 @@
     });
 </script>
 
+{#snippet resultRow(file: Entry, detail: string)}
+    <button class="file-row" onclick={() => open(file.id)}>
+        {@render fileDetails(file, detail)}
+    </button>
+{/snippet}
+
 <div class="inline-search">
     <Search size={17} /><input
         bind:value={query}
@@ -188,16 +192,12 @@
             <span class="row-copy"><strong>{basename(path)}</strong><small>Folder · {folderOf(path) || "Workspace"}</small></span>
         </button>
     {/each}
-    {#each names as file (file.id)}{@render row(
-            file,
-            folderOf(file.path) || "Workspace",
-            open
-        )}{/each}
-    {#each snippets as result (result.file.id)}{@render row(
-            result.file,
-            result.snippet,
-            open
-        )}{/each}
+    {#each names as file (file.id)}
+        {@render resultRow(file, folderOf(file.path) || "Workspace")}
+    {/each}
+    {#each snippets as result (result.file.id)}
+        {@render resultRow(result.file, result.snippet)}
+    {/each}
     {#if directories.length + names.length + snippets.length === limit && folders.length + recent.length > limit}
         <button class="secondary" onclick={() => (limit += 50)}>{openFolder ? "Show more results" : "Show more files"}</button>
     {/if}

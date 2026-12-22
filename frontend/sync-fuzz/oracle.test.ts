@@ -99,6 +99,7 @@ const mutations = [
         request: {
             baseStateTag: "0:empty",
             requestId: "create",
+            deviceId: first.deviceId,
             path: first.path,
             parentVersionId: null,
             content: "YQ=="
@@ -110,6 +111,7 @@ const mutations = [
         request: {
             baseStateTag: "one",
             requestId: "rename",
+            deviceId: first.deviceId,
             path: renamed.path,
             parentVersionId: 1
         },
@@ -120,6 +122,7 @@ const mutations = [
         request: {
             baseStateTag: "two",
             requestId: "edit",
+            deviceId: first.deviceId,
             path: edited.path,
             parentVersionId: 2,
             content: "YWI="
@@ -131,6 +134,7 @@ const mutations = [
         request: {
             baseStateTag: "three",
             requestId: "delete",
+            deviceId: first.deviceId,
             path: null,
             parentVersionId: 3
         },
@@ -332,50 +336,56 @@ test("every observed commit has a portable, exclusive file namespace", async () 
     }
 });
 
-test("the receipt ledger catches rejected real retries across workers and distinguishes a superseded rename", async () => {
-    const ledger = receipts([mutations[0], mutations[1]]);
+test("the receipt ledger rejects lost acknowledgements and conflicts on delete retries", () => {
+    const ledger = receipts(mutations);
 
     for (const rejected of [
-        { status: 503 },
-        { status: 200, conflictHead: 2 }
+        { request: mutations[0].request, status: 503 },
+        { request: mutations[0].request, status: 200, conflictHead: 1 },
+        { request: mutations[3].request, status: 200, conflictHead: 5 }
     ]) {
         assert.throws(
-            () =>
-                recordPutReply(ledger, {
-                    documentId: "d",
-                    request: mutations[0].request,
-                    ...rejected
-                }),
+            () => recordPutReply(ledger, { documentId: "d", ...rejected }),
             /lost its acknowledgement/
         );
     }
+});
 
-    recordPutReply(ledger, structuredClone(mutations[0]));
-    recordPutReply(ledger, {
-        documentId: "d",
-        request: mutations[1].request,
-        status: 200,
-        conflictHead: 3
-    });
+test("only superseded creates, renames and edits may conflict on retry", async () => {
+    for (const [original, next] of [
+        [mutations[0], mutations[1]],
+        [mutations[1], mutations[2]],
+        [mutations[2], mutations[3]]
+    ] as const) {
+        const version = original.ack.document.version;
+        const ledger = receipts(mutations.slice(0, version));
+        const request = { ...original.request, deviceId: "reconnected" };
 
-    await assert.rejects(
-        inspect(
-            makeServer({
-                headEventId: 3,
-                stateTag: "three",
-                documents: [renamed]
-            }),
-            ledger
-        ),
-        /unsuperseded rename/
-    );
+        recordPutReply(ledger, { ...original, request });
+        recordPutReply(ledger, {
+            documentId: "d",
+            request,
+            status: 200,
+            conflictHead: version + 1
+        });
 
-    recordPutReply(ledger, mutations[2]);
+        const head = { headEventId: version + 1, stateTag: next.ack.stateTag };
 
-    await inspect(
-        makeServer({ headEventId: 3, stateTag: "three", documents: [edited] }),
-        ledger
-    );
+        await assert.rejects(
+            inspect(
+                makeServer({ ...head, documents: [original.ack.document] }),
+                ledger
+            ),
+            /current document version lost its receipt/
+        );
+
+        recordPutReply(ledger, next);
+
+        const documents =
+            next.ack.type === "Deleted" ? [] : [next.ack.document];
+
+        await inspect(makeServer({ ...head, documents }), ledger);
+    }
 });
 
 test("settled recovery metadata is anchored to each live identity, path, version and bytes", () => {

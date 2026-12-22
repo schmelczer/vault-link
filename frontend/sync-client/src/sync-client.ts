@@ -141,7 +141,7 @@ export class SyncClient {
     }
 
     public get settings(): SyncSettings {
-        return this.store.settings;
+        return this.store.settingsSnapshot();
     }
 
     private get running(): boolean {
@@ -189,11 +189,7 @@ export class SyncClient {
             webSocket,
             clock
         );
-        const history = new SyncHistory(logger);
-
-        if (historyLimit !== undefined) {
-            history.maxHistoryEntryCount = historyLimit;
-        }
+        const history = new SyncHistory(logger, historyLimit);
 
         return new SyncClient(
             logger,
@@ -329,17 +325,17 @@ export class SyncClient {
         this.syncer.requestSync();
     }
 
-    public async syncLocallyUpdatedFile(change: {
+    public syncLocallyUpdatedFile(change: {
         oldPath?: RelativePath;
         relativePath: RelativePath;
-    }): Promise<void> {
+    }): void {
         this.assertNotDestroyed();
         this.syncer.localFileChanged(change.relativePath, change.oldPath);
     }
 
-    public async updateLocalCursors(
+    public updateLocalCursors(
         cursors: Record<RelativePath, CursorSpan[]>
-    ): Promise<void> {
+    ): void {
         this.assertNotDestroyed();
         this.cursorTracker.sendLocalCursorsToServer(cursors);
     }

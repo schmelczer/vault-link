@@ -1,16 +1,10 @@
 import "./status-bar.scss";
 
-import {
-    SyncAttemptStatus,
-    type HistoryStats,
-    type SyncClient
-} from "sync-client";
+import { SyncAttemptStatus, type SyncClient } from "sync-client";
 import type VaultLinkPlugin from "../../vault-link-plugin";
 
 export class StatusBar {
     private readonly statusBarItem: HTMLElement;
-
-    private lastHistoryStats: HistoryStats | undefined;
 
     public constructor(
         private readonly plugin: VaultLinkPlugin,
@@ -18,20 +12,15 @@ export class StatusBar {
     ) {
         this.statusBarItem = plugin.addStatusBarItem();
 
-        this.syncClient.history.onHistoryUpdated.add((status) => {
-            this.lastHistoryStats = status;
+        const refresh = (): void => {
             this.updateStatus();
-        });
+        };
 
-        this.syncClient.onSyncAttemptStatusChanged.add(() => {
-            this.updateStatus();
-        });
+        syncClient.history.onHistoryUpdated.add(refresh);
+        syncClient.onSyncAttemptStatusChanged.add(refresh);
+        syncClient.onSettingsChanged.add(refresh);
 
-        this.syncClient.onSettingsChanged.add(() => {
-            this.updateStatus();
-        });
-
-        this.updateStatus();
+        refresh();
     }
 
     private updateStatus(): void {
@@ -51,12 +40,9 @@ export class StatusBar {
             return;
         }
 
-        let hasShownMessage = false;
-
         const status = this.syncClient.syncAttemptStatus;
 
         if (status !== SyncAttemptStatus.IDLE) {
-            hasShownMessage = true;
             container.createSpan({
                 text:
                     status === SyncAttemptStatus.SYNCING
@@ -65,21 +51,21 @@ export class StatusBar {
             });
         }
 
-        if ((this.lastHistoryStats?.success ?? 0) > 0) {
-            hasShownMessage = true;
+        const { success, error } = this.syncClient.history.stats;
+
+        if (success > 0) {
             container.createSpan({
-                text: `${this.lastHistoryStats?.success ?? 0} ✅`
+                text: `${success} ✅`
             });
         }
 
-        if ((this.lastHistoryStats?.error ?? 0) > 0) {
-            hasShownMessage = true;
+        if (error > 0) {
             container.createSpan({
-                text: `${this.lastHistoryStats?.error ?? 0} ❌`
+                text: `${error} ❌`
             });
         }
 
-        if (!hasShownMessage) {
+        if (!container.childElementCount) {
             container.createSpan({ text: "VaultLink is idle" });
         }
     }
