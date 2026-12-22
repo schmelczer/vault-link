@@ -35,7 +35,7 @@ Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI sett
 | `-r, --remote-uri`              | `VAULTLINK_REMOTE_URI`                  | HTTP(S) base URL, optionally with a path prefix                                                   |
 | `-t, --token`                   | `VAULTLINK_TOKEN`                       | Server access token                                                                               |
 | `-v, --vault-name`              | `VAULTLINK_VAULT_NAME`                  | Trimmed, case-insensitive server vault name                                                       |
-| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size in MiB, unlimited by default                                                     |
+| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size in MiB, unlimited by default                                                    |
 | `--ignore-pattern`              | `VAULTLINK_IGNORE_PATTERNS`             | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
 | `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms                                                                  |
 | `--log-level`                   | `VAULTLINK_LOG_LEVEL`                   | DEBUG, INFO, WARNING, ERROR. Default INFO                                                         |

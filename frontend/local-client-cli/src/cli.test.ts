@@ -71,6 +71,10 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         }
     >();
     const deletes: string[] = [];
+    const attachmentReply = Promise.withResolvers<undefined>();
+    let attachmentUpload: { id: string; requestId: string } | undefined =
+        undefined;
+    let recoveredUpload = false;
 
     async function handle(
         req: IncomingMessage,
@@ -87,7 +91,9 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             return;
         }
 
-        if (req.url?.endsWith("/config") ?? false) {
+        const url = new URL(req.url ?? "/", "http://localhost");
+
+        if (url.pathname.endsWith("/config")) {
             configs++;
 
             if (!online) {
@@ -101,12 +107,26 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
-        } else if (req.url?.includes("/vault-snapshot") ?? false) {
+        } else if (url.pathname.endsWith("/vault-snapshot")) {
             send({
                 headEventId: head,
                 stateTag: head + ":test",
                 documents: [...docs.values()]
             });
+        } else if (url.pathname.endsWith("/upload-status")) {
+            assert.ok(attachmentUpload);
+            assert.equal(
+                url.pathname,
+                `/vaults/notes/documents/${attachmentUpload.id}/upload-status`
+            );
+            assert.equal(
+                url.searchParams.get("requestId"),
+                attachmentUpload.requestId
+            );
+            assert.equal(url.searchParams.get("baseStateTag"), head + ":test");
+
+            recoveredUpload = true;
+            send({ version: head, hasHistory: true });
         } else if (req.method === "PUT") {
             const type = req.headers["content-type"];
 
@@ -138,6 +158,8 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             assert.ok(
                 body !== null &&
                     typeof body === "object" &&
+                    "requestId" in body &&
+                    typeof body.requestId === "string" &&
                     "path" in body &&
                     (body.path === null || typeof body.path === "string")
             );
@@ -170,6 +192,14 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 };
 
                 docs.set(id, document);
+
+                // Lose the mount after the server commits, before the CLI can
+                // persist the acknowledgement. Restart must recover this write.
+                if (body.path === "café.bin") {
+                    attachmentUpload = { id, requestId: body.requestId };
+                    await attachmentReply.promise;
+                }
+
                 send({ type: "Accepted", document, stateTag: head + ":test" });
             }
         } else {
@@ -308,6 +338,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
     await fs.rename(root, root + "-saved");
     await fs.mkdir(root);
+    attachmentReply.resolve(undefined);
 
     for (const socket of sockets.clients) {
         socket.send(
@@ -343,6 +374,10 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 return false;
             }
         }, diagnostic);
+
+        assert.ok(recoveredUpload);
+        assert.equal(head, 2);
+        assert.deepEqual(deletes, []);
 
         restarted.kill("SIGINT");
         assert.deepEqual(await ended, [0, null]);
