@@ -1,9 +1,57 @@
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{BufWriter, Write},
+    path::PathBuf,
+};
+
+use unicode_normalization::{
+    UnicodeNormalization,
+    char::{canonical_combining_class, compose, decompose_canonical},
+};
+
+#[test]
+#[ignore = "run by the sync-client test:unicode script"]
+fn export_path_unicode_cases() -> anyhow::Result<()> {
+    let file = fs::File::create_new(env::var("PATH_UNICODE_CASES")?)?;
+    let mut output = BufWriter::new(file);
+
+    let mut emit = |input: &str| -> anyhow::Result<()> {
+        let nfc: String = input.nfc().collect();
+        let key = super::get_path_key(input);
+
+        serde_json::to_writer(&mut output, &[input, &nfc, &key])?;
+        writeln!(output)?;
+
+        Ok(())
+    };
+
+    for c in char::MIN..=char::MAX {
+        let scalar = c.to_string();
+        emit(&scalar)?;
+
+        let decomposed: String = scalar.nfd().collect();
+        if decomposed != scalar {
+            emit(&decomposed)?;
+            emit(&format!("{c}\u{0301}\u{0327}"))?;
+        }
+
+        // Exercise composition blocking, reordering before casing and leading marks.
+        if canonical_combining_class(c) != 0 {
+            emit(&format!("a{c}\u{0301}"))?;
+            emit(&format!("a\u{0315}{c}"))?;
+            emit(&format!("α\u{0345}{c}"))?;
+            emit(&format!("{c}\u{0327}a"))?;
+        }
+    }
+
+    output.flush()?;
+
+    Ok(())
+}
+
 // Generated alongside the wire types so the existing --check job detects
 // changes from either the Rust toolchain or unicode-normalization.
-use std::{collections::BTreeMap, env, fs, path::PathBuf};
-
-use unicode_normalization::char::{canonical_combining_class, compose, decompose_canonical};
-
 #[test]
 fn export_bindings_path_unicode() {
     let mut casing = BTreeMap::new();

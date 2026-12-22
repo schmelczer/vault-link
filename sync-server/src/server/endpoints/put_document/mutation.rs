@@ -41,10 +41,7 @@ impl DocumentWriter<'_> {
             }
 
             drop(read);
-            debug!(
-                "Prepared document update {} for commit",
-                upload.request.request_id
-            );
+            debug!("Prepared document update {} for commit", upload.request_id);
 
             self.database.create_write_transaction(&vault).await?
         };
@@ -102,10 +99,8 @@ impl Upload {
         &self,
         mut tx: VaultRead<'_>,
     ) -> Result<Precondition, SyncServerError> {
-        let request = &self.request;
-
         if tx
-            .resolve_state_tag(&request.base_state_tag, self.parent.unwrap_or(0))
+            .resolve_state_tag(&self.base_state_tag, self.parent.unwrap_or(0))
             .await?
             .is_none()
         {
@@ -117,7 +112,7 @@ impl Upload {
         }
 
         let current = if let Some(parent) = self.parent {
-            let current = tx.get_current_document(&request.document_id).await?;
+            let current = tx.get_current_document(&self.document_id).await?;
 
             if current.as_ref().is_none_or(|doc| doc.version != parent) {
                 return conflict(&mut tx).await;
@@ -126,7 +121,7 @@ impl Upload {
             current
         } else {
             // Every live or deleted document has a creation in its history.
-            if tx.has_document_history(&request.document_id).await? {
+            if tx.has_document_history(&self.document_id).await? {
                 return conflict(&mut tx).await;
             }
 
@@ -135,7 +130,7 @@ impl Upload {
 
         if let Action::Write(dest, _) | Action::Rename(dest) = &self.action
             && !tx
-                .path_available(&dest.path, &dest.key, &request.document_id)
+                .path_available(&dest.path, &dest.key, &self.document_id)
                 .await?
         {
             return conflict(&mut tx).await;
@@ -148,25 +143,23 @@ impl Upload {
         &self,
         tx: &mut VaultRead<'_>,
     ) -> Result<Option<DocumentUpdateResponse>, SyncServerError> {
-        let Some((event, fingerprint)) =
-            tx.find_event_by_request_id(self.request.request_id).await?
-        else {
+        let Some((event, fingerprint)) = tx.find_event_by_request_id(self.request_id).await? else {
             return Ok(None);
         };
 
-        if fingerprint != self.request.fingerprint {
+        if fingerprint != self.fingerprint {
             return Err(ErrorKind::ClientError
                 .error(anyhow!("Request ID was reused with a different payload")));
         }
 
         let reply = match &self.action {
             Action::Delete => DocumentUpdateResponse::Deleted {
-                document_id: self.request.document_id,
+                document_id: self.document_id,
                 vault_update_id: event.event_id,
                 state_tag: event.state_tag,
             },
             Action::Write(..) | Action::Rename(..) => {
-                if let Some(current) = tx.get_current_document(&self.request.document_id).await?
+                if let Some(current) = tx.get_current_document(&self.document_id).await?
                     && current.version == event.event_id
                 {
                     DocumentUpdateResponse::Accepted {
@@ -195,7 +188,7 @@ impl Upload {
         };
 
         let event = tx
-            .allocate_event(self.request.request_id, &self.request.fingerprint)
+            .allocate_event(self.request_id, &self.fingerprint)
             .await?;
         let vault_update_id = event.event_id;
         let state_tag = event.state_tag;
@@ -203,13 +196,13 @@ impl Upload {
         let (document, path_key) = match self.action {
             Action::Write(destination, content) => {
                 let document = VaultDocument {
-                    document_id: self.request.document_id,
+                    document_id: self.document_id,
                     path: destination.path,
                     version: vault_update_id,
                     content_version: vault_update_id,
                     updated_date: time::OffsetDateTime::now_utc(),
-                    user_id: self.request.user_id,
-                    device_id: self.request.device_id,
+                    user_id: self.user_id,
+                    device_id: self.device_id,
                     content_size: content.size,
                 };
 
@@ -224,13 +217,12 @@ impl Upload {
                 (current, destination.key)
             }
             Action::Delete => {
-                tx.delete_current_document(&self.request.document_id)
-                    .await?;
+                tx.delete_current_document(&self.document_id).await?;
 
                 return Ok(WriteOutcome::Commit {
                     head: vault_update_id,
                     reply: DocumentUpdateResponse::Deleted {
-                        document_id: self.request.document_id,
+                        document_id: self.document_id,
                         vault_update_id,
                         state_tag,
                     },

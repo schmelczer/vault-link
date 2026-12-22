@@ -79,18 +79,13 @@ enum Action {
 struct Upload {
     action: Action,
     parent: Option<VaultUpdateId>,
-    request: Request,
-    _permit: OwnedSemaphorePermit,
-}
-
-#[derive(Debug)]
-struct Request {
     document_id: DocumentId,
     request_id: uuid::Uuid,
     fingerprint: [u8; 32],
     base_state_tag: String,
     user_id: UserId,
     device_id: DeviceId,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl Upload {
@@ -137,14 +132,12 @@ impl Upload {
         Ok(Self {
             action,
             parent,
-            request: Request {
-                document_id,
-                request_id,
-                fingerprint: Sha256::digest(operation).into(),
-                base_state_tag,
-                user_id,
-                device_id,
-            },
+            document_id,
+            request_id,
+            fingerprint: Sha256::digest(operation).into(),
+            base_state_tag,
+            user_id,
+            device_id,
             _permit: permit,
         })
     }

@@ -17,9 +17,9 @@ use crate::{
     presence::{AuthenticatedConnection, VaultConnection, VaultSubscriptions},
     protocol::websocket::{
         CursorPositionFromClient, CursorPositionFromServer, WebSocketClientMessage,
-        WebSocketHandshake, WebSocketServerMessage, parse_client_message,
+        WebSocketServerMessage, parse_client_message,
     },
-    vault::ids::{UserId, VaultId, VaultUpdateId},
+    vault::ids::{DeviceId, UserId, VaultId, VaultUpdateId},
 };
 
 struct SocketClose {
@@ -214,12 +214,12 @@ async fn run_connection(
         return Ok(());
     }
 
-    let Some((handshake, user_name)) = authenticate_handshake(state, &vault, io, shutdown).await?
+    let Some((device_id, user_name)) = authenticate_handshake(state, &vault, io, shutdown).await?
     else {
         return Ok(());
     };
 
-    let (connection, subscriptions) = connection.authenticate(handshake.device_id);
+    let (connection, subscriptions) = connection.authenticate(device_id);
     info!("WebSocket connected to vault {vault}");
 
     let initial_head = read_initial_head(state, &vault)
@@ -249,7 +249,7 @@ async fn authenticate_handshake(
     vault_id: &VaultId,
     io: &mut SocketIo,
     shutdown: &mut watch::Receiver<bool>,
-) -> Result<Option<(WebSocketHandshake, UserId)>, SocketClose> {
+) -> Result<Option<(DeviceId, UserId)>, SocketClose> {
     let text = tokio::select! {
         () = wait_for_shutdown(shutdown) => {
             io.close_for_shutdown().await;
@@ -282,7 +282,7 @@ async fn authenticate_handshake(
                     SocketClose::policy(reason, err)
                 })?;
 
-            Ok(Some((handshake, user_name.clone())))
+            Ok(Some((handshake.device_id, user_name.clone())))
         }
         WebSocketClientMessage::CursorPositions(_) | WebSocketClientMessage::Ping {} => {
             Err(SocketClose::policy(
