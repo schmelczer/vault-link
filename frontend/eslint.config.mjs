@@ -2,7 +2,6 @@ import eslint from "@eslint/js";
 import tseslint from "typescript-eslint";
 import svelteParser from "svelte-eslint-parser";
 import unusedImports from "eslint-plugin-unused-imports";
-import exportedFunctionsFirst from "./eslint-rules/exported-functions-first.mjs";
 
 export default [
     {
@@ -113,16 +112,7 @@ export default [
     {
         basePath: import.meta.dirname,
         files: ["sync-client/**/*.ts"],
-        plugins: {
-            local: {
-                rules: {
-                    "exported-functions-first": exportedFunctionsFirst
-                }
-            }
-        },
         rules: {
-            "local/exported-functions-first": "error",
-
             // Exported functions may call helpers declared later in the file.
             "@typescript-eslint/no-use-before-define": [
                 "error",

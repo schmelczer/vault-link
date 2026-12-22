@@ -14,3 +14,7 @@ and check the spacing before finishing.
   decorators attached to the code they describe.
 - Preserve whitespace inside literals and other whitespace-sensitive content.
   Leave generated files to their generators.
+
+In `frontend/*`, put exported top-level functions before non-exported
+helpers. This includes functions assigned to variables and functions exported
+through a separate export list.
