@@ -11,6 +11,10 @@ use crate::{
     errors::{ErrorKind, SyncServerError},
 };
 
+// Dirty pages count against the same cgroup budget as the server. Let the
+// kernel reclaim staged data even when the upload outpaces disk writeback.
+const WRITEBACK_INTERVAL: usize = 8 * 1024 * 1024;
+
 #[derive(Debug)]
 pub struct StagedContent {
     pub(super) file: tokio::fs::File,
@@ -34,6 +38,7 @@ impl StagedContent {
         let mut file = tokio::fs::File::from_std(file);
         let mut digest = Sha256::new();
         let mut size = 0;
+        let mut pending = 0;
 
         while let Some(frame) = stream.next().await {
             let bytes = frame?;
@@ -47,6 +52,12 @@ impl StagedContent {
 
             for chunk in bytes.chunks(CHUNK_SIZE) {
                 file.write_all(chunk).await.map_err(anyhow::Error::from)?;
+                pending += chunk.len();
+
+                if pending >= WRITEBACK_INTERVAL {
+                    file.sync_data().await.map_err(anyhow::Error::from)?;
+                    pending = 0;
+                }
             }
         }
 
