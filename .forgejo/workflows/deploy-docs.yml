@@ -1,4 +1,4 @@
-name: Build documentation
+name: Deploy documentation to Pages
 
 on:
   push:
@@ -7,11 +7,17 @@ on:
     branches: ["main"]
   workflow_dispatch:
 
+env:
+  CI: "true"
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -20,9 +26,11 @@ jobs:
       - name: Build docs
         run: scripts/build-docs.sh
 
-      - name: Upload static site
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+      - name: Publish vault-link.schmelczer.dev to Pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: https://github.com/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
         with:
-          name: docs
+          name: pages-build-0
           path: docs/.vitepress/dist
           if-no-files-found: error
+          retention-days: 1

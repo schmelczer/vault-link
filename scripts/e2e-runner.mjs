@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 export function parseOptions(env = process.env) {
     const workers = positive(env.E2E_WORKERS ?? "1", "E2E_WORKERS");
@@ -33,13 +34,42 @@ export function parseOptions(env = process.env) {
     if (iterations > 10000)
         throw new Error("E2E_ITERATIONS must be at most 10000");
 
+    const duration = env.E2E_DURATION_SECONDS
+        ? positive(env.E2E_DURATION_SECONDS, "E2E_DURATION_SECONDS")
+        : 0;
+
+    if (duration > 7 * 86400)
+        throw new Error("E2E_DURATION_SECONDS must be at most 7 days");
+
+    // Timed campaigns finish the last scenario and save its replay before exiting.
+    const timeout = positive(
+        env.E2E_TIMEOUT_SECONDS ?? duration + 900,
+        "E2E_TIMEOUT_SECONDS",
+    );
+
+    if (timeout <= duration)
+        throw new Error("E2E_TIMEOUT_SECONDS must exceed E2E_DURATION_SECONDS");
+
+    return { workers, seed, iterations, duration, timeout: timeout * 1000 };
+}
+
+export function workerPlan({ seed, workers, iterations, duration }, index) {
+    // Timed workers increment their seed after each case. Space their starting
+    // points across the uint32 range so they don't replay each other's cases.
+    const stride = duration ? Math.floor(0x100000000 / workers) : 1;
+    const firstSeed = (seed + index * stride) >>> 0;
+
     return {
-        workers,
-        seed,
-        iterations,
-        timeout:
-            positive(env.E2E_TIMEOUT_SECONDS ?? "900", "E2E_TIMEOUT_SECONDS") *
-            1000,
+        name: `fuzz-${firstSeed}`,
+        args: [
+            "--seed",
+            String(firstSeed),
+            "--rounds",
+            String(iterations),
+            ...(duration
+                ? ["--duration-seconds", String(duration)]
+                : ["--cases", "1"]),
+        ],
     };
 }
 
@@ -143,6 +173,9 @@ function positive(value, label) {
 }
 
 async function main() {
+    const { values } = parseArgs({
+        options: { prebuilt: { type: "boolean" } },
+    });
     const options = parseOptions();
     const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
     const artifacts = process.env.E2E_ARTIFACTS
@@ -152,7 +185,7 @@ async function main() {
     mkdirSync(artifacts, { recursive: true });
     console.log(`Artifacts: ${artifacts}`);
     console.log(
-        `Seeds: ${options.seed}..${options.seed + options.workers - 1}; iterations: ${options.iterations}`,
+        `Seed: ${options.seed}, workers: ${options.workers}, rounds per case: ${options.iterations}`,
     );
 
     const active = new Set();
@@ -201,6 +234,7 @@ async function main() {
     const frontend = join(root, "frontend");
 
     if (
+        !values.prebuilt &&
         !(await run(
             "build-client",
             "npm",
@@ -237,20 +271,14 @@ async function main() {
 
     await Promise.all(
         Array.from({ length: options.workers }, (_, i) => {
-            const seed = options.seed + i;
-            const name = `fuzz-${seed}`;
+            const { name, args } = workerPlan(options, i);
 
             return run(
                 name,
                 process.execPath,
                 [
                     join(frontend, "sync-fuzz/run.ts"),
-                    "--seed",
-                    String(seed),
-                    "--cases",
-                    "1",
-                    "--rounds",
-                    String(options.iterations),
+                    ...args,
                     "--artifacts",
                     join(artifacts, name),
                 ],

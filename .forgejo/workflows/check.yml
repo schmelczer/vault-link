@@ -5,14 +5,18 @@ on:
   workflow_dispatch:
 
 env:
+  CI: "true"
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
   server:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
@@ -20,33 +24,33 @@ jobs:
           components: clippy, rustfmt
 
       - name: Check server and generated API bindings
-        run: scripts/check.sh server
+        run: scripts/check-server.sh
 
       - name: Audit Rust dependencies
-        working-directory: sync-server
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          cargo install cargo-audit --locked --version 0.23.0
-          cargo audit
+        run: scripts/audit-server.sh
 
   frontend:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
 
       - name: Build, test and lint frontend workspaces
-        run: scripts/check.sh frontend
+        run: scripts/check-frontend.sh
 
   browser:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -57,4 +61,4 @@ jobs:
           toolchain: "1.100.1"
 
       - name: Test web app in Chromium and WebKit
-        run: scripts/check.sh browser
+        run: scripts/check-browser.sh

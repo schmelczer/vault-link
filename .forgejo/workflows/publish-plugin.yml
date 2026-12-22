@@ -2,42 +2,35 @@ name: Draft VaultLink release
 
 on:
   push:
-    tags:
-      - "*"
+    tags: ["*"]
 
 env:
+  CI: "true"
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-Dwarnings"
 
 jobs:
   publish-plugin:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
 
       - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci
+        run: scripts/install-frontend.sh
 
       - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
         with:
           toolchain: "1.100.1"
 
       - name: Install cross-compilation and smoke-test tools
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          apt=(apt-get)
-          if (( EUID != 0 )); then apt=(sudo apt-get); fi
-          "${apt[@]}" update
-          "${apt[@]}" install -y \
-            gcc-aarch64-linux-gnu libc6-dev-arm64-cross libstdc++6-arm64-cross \
-            gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-            musl-tools gcc-mingw-w64-x86-64 qemu-user curl jq
+        run: scripts/release/install-tools.sh
 
       - name: Build plugin, server binaries and Linux ARM64 CLI
         run: scripts/release/build.sh
@@ -48,17 +41,4 @@ jobs:
       - name: Create draft release and upload assets
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          releases="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/releases"
-          auth="Authorization: token $GITHUB_TOKEN"
-          payload=$(jq -n --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, name: $tag, draft: true}')
-          id=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' --data "$payload" "$releases" | jq -er '.id')
-          for file in release/*; do
-            curl -fsS -H "$auth" -F "attachment=@$file" "$releases/$id/assets?name=${file##*/}"
-          done
-        if: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
-    if: ${{ (github.ref == 'refs/heads/main' || github.ref_type == 'tag') }}
-    enable-openid-connect: true
+        run: scripts/release/publish.sh

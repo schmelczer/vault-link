@@ -2,62 +2,61 @@ name: E2E tests
 
 on:
   push:
+  pull_request:
   schedule:
-    - cron: 0 * * * *
+    - cron: "23 2 * * *"
   workflow_dispatch:
 
 concurrency:
-  group: e2e-tests-${{ github.event_name }}-${{ github.ref }}
+  group: e2e-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:
+  CI: "true"
   E2E_ARTIFACTS: logs/e2e
   E2E_WORKERS: 8
 
 jobs:
   campaigns:
     runs-on: vault-link-docker
+    timeout-minutes: ${{ github.event_name == 'schedule' && 600 || 90 }}
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: Setup Node.js environment
-        uses: https://github.com/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+      - uses: actions/setup-node@v4
         with:
           node-version-file: .nvmrc
 
-      - name: Install frontend dependencies
-        working-directory: frontend
-        run: npm ci --workspace sync-client --workspace local-client-cli
+      - name: Build sync client and CLI
+        run: scripts/e2e/build-clients.sh
+
+      - name: Build server image
+        run: scripts/e2e/build-server.sh
+
+      - name: Check scenario runner and storage fault simulation
+        run: scripts/e2e/check-runner.sh
 
       - name: Check combined server and CLI memory
-        shell: bash
-        run: |
-          set -euo pipefail
+        run: scripts/e2e/check-memory.sh
 
-          (cd frontend && npm run build -w sync-client -w local-client-cli)
-          image=$(docker build -q -f sync-server/Dockerfile .)
-          echo "SYNC_FUZZ_IMAGE=$image" >> "$GITHUB_ENV"
-          scripts/load-test.py --cgroup "$image" --conflicts --timeout 600 \
-            1x0 1x4096 1x16777216 1x268435457 1x1073741824
+      - name: Replay corpus and exercise race schedules
+        run: scripts/e2e/replay.sh
 
-      - name: Expand scheduled fuzz campaigns
+      - name: Sweep crash boundaries and larger cases
         if: github.event_name == 'schedule'
-        shell: bash
-        run: |
-          set -euo pipefail
+        run: scripts/e2e/sweep.sh
 
-          echo "E2E_ITERATIONS=500" >> "$GITHUB_ENV"
-          echo "E2E_TIMEOUT_SECONDS=10800" >> "$GITHUB_ENV"
+      - name: Run generated sync scenarios
+        env:
+          E2E_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '28800' || '' }}
+        run: scripts/e2e.sh --prebuilt
 
-      - name: E2E tests
-        run: scripts/e2e.sh
-
-      - name: Upload e2e logs
+      - name: Upload E2E logs and replay traces
         if: always()
-        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
+        uses: https://github.com/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
         with:
           name: e2e-logs
           path: ${{ env.E2E_ARTIFACTS }}

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, readFileSync, symlinkSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseOptions, runCommand } from "./e2e-runner.mjs";
+import { parseOptions, runCommand, workerPlan } from "./e2e-runner.mjs";
 
 test("the clean-install lockfile includes every workspace and its declared dependencies", () => {
     const frontend = new URL("../frontend/", import.meta.url);
@@ -47,7 +47,7 @@ test("the clean-install lockfile includes every workspace and its declared depen
     }
 });
 
-test("CI installs dependencies before E2E and uploads the runner's artifacts on failure", () => {
+test("CI builds once, runs nightly campaigns and collects replay artifacts on failure", () => {
     const workflow = readFileSync(
         new URL("../.forgejo/workflows/e2e.yml", import.meta.url),
         "utf8",
@@ -56,15 +56,23 @@ test("CI installs dependencies before E2E and uploads the runner's artifacts on 
     // Guard the workflow/runner contract without requiring a CI service or
     // installing dependencies just to run the runner's own tests.
     const steps = workflow.split(/^      - /m);
-    const install = steps.findIndex((step) =>
-        /run: npm ci\b[^\n]*$/m.test(step),
-    );
-    const e2e = steps.findIndex((step) =>
-        /run: scripts\/e2e\.sh\s*$/m.test(step),
-    );
+    const stepFor = (script) =>
+        steps.findIndex((step) => step.includes(`run: scripts/${script}`));
+    const replay = stepFor("e2e/replay.sh");
+    const sweep = stepFor("e2e/sweep.sh");
+    const e2e = stepFor("e2e.sh --prebuilt");
 
-    assert(install > 0 && install < e2e, "npm ci must precede the E2E build");
-    assert.match(steps[install], /working-directory: frontend\s*$/m);
+    for (const script of ["e2e/build-clients.sh", "e2e/build-server.sh"]) {
+        const build = stepFor(script);
+
+        assert(build > 0 && build < replay && build < sweep && build < e2e);
+    }
+
+    assert.match(steps[sweep], /if: github.event_name == 'schedule'/);
+    assert.match(
+        steps[e2e],
+        /E2E_DURATION_SECONDS: .*github.event_name == 'schedule' && '28800' \|\| ''/,
+    );
     assert.match(workflow, /^  E2E_ARTIFACTS: logs\/e2e\s*$/m);
     assert.match(workflow, /^  E2E_WORKERS: 8\s*$/m);
 
@@ -142,10 +150,9 @@ test("e2e observes exit codes, spawn errors, logs and bounded timeout", async ()
 
 test("campaigns support replayable explicit seeds and fresh default seeds", () => {
     const explicit = parseOptions({ E2E_SEED: "42", E2E_WORKERS: "8" });
-    assert.equal(explicit.seed, 42);
-
     const fresh = parseOptions({ E2E_WORKERS: "8" });
 
+    assert.equal(explicit.seed, 42);
     assert(
         Number.isInteger(fresh.seed) &&
             fresh.seed >= 0 &&
@@ -160,18 +167,49 @@ test("campaigns support replayable explicit seeds and fresh default seeds", () =
         () => parseOptions({ E2E_ITERATIONS: "10001" }),
         /at most 10000/,
     );
+});
 
-    const workflow = readFileSync(
-        new URL("../.forgejo/workflows/e2e.yml", import.meta.url),
-        "utf8",
-    );
-    const scheduledIterations = /E2E_ITERATIONS=(\d+)/.exec(workflow);
+test("short runs generate one case per worker with adjacent seeds", () => {
+    const options = parseOptions({
+        E2E_SEED: "42",
+        E2E_WORKERS: "8",
+        E2E_DURATION_SECONDS: "",
+    });
 
-    assert(
-        scheduledIterations,
-        "Scheduled campaigns must configure an iteration count",
+    const { args } = workerPlan(options, 1);
+
+    assert.deepEqual(args, ["--seed", "43", "--rounds", "25", "--cases", "1"]);
+    assert.equal(options.timeout, 900_000);
+});
+
+test("timed workers get distinct seed ranges and time to finish the last case", () => {
+    const env = {
+        E2E_SEED: "4294967288",
+        E2E_WORKERS: "8",
+        E2E_DURATION_SECONDS: "28800",
+    };
+    const options = parseOptions(env);
+
+    const plans = Array.from({ length: 8 }, (_, i) => workerPlan(options, i));
+
+    assert.equal(new Set(plans.map((plan) => plan.name)).size, 8);
+    assert.deepEqual(plans[1].args, [
+        "--seed",
+        "536870904",
+        "--rounds",
+        "25",
+        "--duration-seconds",
+        "28800",
+    ]);
+    assert(options.timeout > 8 * 60 * 60 * 1000);
+    assert.throws(
+        () => parseOptions({ ...env, E2E_TIMEOUT_SECONDS: "28800" }),
+        /must exceed/,
     );
-    assert(Number(scheduledIterations[1]) > parseOptions({}).iterations);
+    assert.throws(
+        () => parseOptions({ E2E_DURATION_SECONDS: "0" }),
+        /positive integer/,
+    );
 });
 
 test("invoking the runner through a symlink propagates startup failures", () => {
