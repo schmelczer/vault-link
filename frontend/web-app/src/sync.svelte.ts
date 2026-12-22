@@ -4,6 +4,7 @@ import {
     SyncClient,
     SyncAttemptStatus,
     DocumentSyncStatus,
+    Logger,
     LogLevel,
     type MaybeOutdatedClientCursors
 } from "sync-client";
@@ -112,7 +113,9 @@ export class VaultSync {
         try {
             const client = await SyncClient.create({
                 fs: db,
-                persistence: db.persistence
+                persistence: db.persistence,
+                logger: new Logger(0, LogLevel.ERROR),
+                historyLimit: 50
             });
 
             if (client.settings.isSyncEnabled) {

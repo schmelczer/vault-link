@@ -109,18 +109,6 @@ impl VaultRead<'_> {
         )
     }
 
-    pub async fn get_latest_event_id(&mut self) -> Result<VaultUpdateId> {
-        let Some(tx) = self.0.as_deref_mut() else {
-            return Ok(0);
-        };
-
-        Ok(
-            sqlx::query_scalar("SELECT COALESCE(MAX(event_id), 0) FROM events")
-                .fetch_one(tx)
-                .await?,
-        )
-    }
-
     // A content event creates both versions. Its original path comes from
     // the fingerprint-verified request, independent of later moves or deletes.
     pub async fn replay_content_write(

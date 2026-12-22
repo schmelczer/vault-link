@@ -8,17 +8,15 @@ use anyhow::anyhow;
 pub use content::StagedContent;
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedSemaphorePermit;
-use tracing::debug;
 
 use crate::{
     errors::{ErrorKind, SyncServerError},
     presence::VaultHubs,
-    protocol::http::{DocumentUpdateResponse, PutDocument},
+    protocol::http::PutDocument,
     shutdown::ShutdownCoordinator,
     storage::Database,
     vault::{
-        document::VaultDocument,
-        ids::{DeviceId, DocumentId, UserId, VaultId, VaultUpdateId},
+        ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
         portable_path::{path_sort_key, validate_path},
     },
 };
@@ -72,11 +70,6 @@ struct Request {
     device_id: DeviceId,
 }
 
-enum Precondition {
-    Reply(DocumentUpdateResponse),
-    Ready(Option<VaultDocument>),
-}
-
 impl Upload {
     pub fn new(
         push: PutDocument,
@@ -126,28 +119,5 @@ impl Upload {
             },
             _permit: permit,
         })
-    }
-}
-
-impl DocumentWriter<'_> {
-    pub async fn apply_document_update(
-        self,
-        vault: VaultId,
-        upload: Upload,
-    ) -> Result<DocumentUpdateResponse, SyncServerError> {
-        let mut tx = self.database.create_readonly_transaction(&vault).await?;
-
-        // A retry or conflict can complete without waiting for a busy writer.
-        if let Precondition::Reply(reply) = upload.check_preconditions(tx.queries()).await? {
-            return Ok(reply);
-        }
-
-        drop(tx);
-        debug!(
-            "Prepared document update {} for commit",
-            upload.request.request_id
-        );
-
-        self.commit(vault, upload).await
     }
 }

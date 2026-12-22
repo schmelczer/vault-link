@@ -90,18 +90,13 @@ export class SyncService {
 
     public async getConfig(): Promise<ServerConfigResponse> {
         if (!this.cachedConfig) {
-            const pending = this.request<ServerConfigResponse>("/config")
-                .then((config) => {
-                    validateServerConfig(config);
-                    return config;
-                })
-                .catch((error: unknown) => {
-                    if (this.cachedConfig === pending) {
-                        this.cachedConfig = undefined;
-                    }
+            const pending = this.fetchConfig(true).catch((error: unknown) => {
+                if (this.cachedConfig === pending) {
+                    this.cachedConfig = undefined;
+                }
 
-                    throw error;
-                });
+                throw error;
+            });
 
             this.cachedConfig = pending;
         }
@@ -109,15 +104,12 @@ export class SyncService {
         return this.cachedConfig;
     }
 
-    public async checkConnection(): Promise<{
+    public async checkConnection(config = this.fetchConfig(false)): Promise<{
         isSuccessful: boolean;
         message: string;
     }> {
         try {
-            const result = await this.request<ServerConfigResponse>("/config", {
-                sessionBound: false
-            });
-            validateServerConfig(result);
+            const result = await config;
 
             return {
                 isSuccessful: true,
@@ -152,7 +144,7 @@ export class SyncService {
     public async putDocument(
         id: DocumentId,
         metadata: PutDocument,
-        content?: Uint8Array | UploadSource
+        content?: DocumentBody["file"] | Uint8Array
     ): Promise<DocumentUpdateResponse> {
         const file =
             content instanceof Uint8Array
@@ -234,6 +226,16 @@ export class SyncService {
             decode: async (response) =>
                 new Uint8Array(await response.arrayBuffer())
         });
+    }
+
+    private async fetchConfig(
+        sessionBound: boolean
+    ): Promise<ServerConfigResponse> {
+        const config = await this.request<ServerConfigResponse>("/config", {
+            sessionBound
+        });
+        validateServerConfig(config);
+        return config;
     }
 
     private request<T>(

@@ -5,6 +5,8 @@ use futures_util::stream;
 use super::*;
 use crate::{
     config::DatabaseConfig,
+    protocol::http::DocumentUpdateResponse,
+    vault::document::VaultDocument,
     vault::ids::{UserId, VaultId},
 };
 
@@ -282,7 +284,11 @@ async fn staged_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_o
         let push = snapshot(document_id, None, "queued.md", "buffered");
 
         let prepared = vault.upload(push).await.unwrap();
-        let mut pending = Box::pin(vault.writer().commit(vault.vault.clone(), prepared));
+        let mut pending = Box::pin(
+            vault
+                .writer()
+                .apply_document_update(vault.vault.clone(), prepared),
+        );
 
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
@@ -392,7 +398,7 @@ async fn concurrent_writers_only_accept_one_snapshot_and_preserve_the_base() {
         .unwrap();
 
     assert_eq!(original, b"base");
-    assert_eq!(tx.queries().get_latest_event_id().await.unwrap(), 2);
+    assert_eq!(tx.queries().get_vault_head().await.unwrap().event_id, 2);
 }
 
 #[tokio::test]
@@ -690,7 +696,7 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     assert!(matches!(
         vault
             .writer()
-            .commit(vault.vault.clone(), prepared)
+            .apply_document_update(vault.vault.clone(), prepared)
             .await,
         Err(e) if e.kind == ErrorKind::ClientError
     ));

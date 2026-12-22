@@ -23,7 +23,7 @@ import {
 } from "../tracing/sync-history";
 import { allocatePortablePath } from "../utils/portable-path";
 import { planMoves } from "./moves";
-import { type Exclusion, remoteDocMeta } from "./manifest";
+import { remoteDocMeta } from "./manifest";
 
 interface PendingDocUpload {
     id: DocumentId;
@@ -41,7 +41,7 @@ export async function uploadChanges(
     service: Pick<SyncService, "putDocument">,
     fs: Pick<FileSystemOperations, "read" | "streams">,
     history: SyncHistory,
-    excluded: ReadonlyMap<DocumentId, Exclusion>,
+    excluded: ReadonlySet<DocumentId>,
     isStopped: () => boolean
 ): Promise<boolean> {
     const { deletes, pending } = planUploads(store.state, excluded);
@@ -129,7 +129,7 @@ export async function uploadChanges(
                     parentVersionId: spec.parentVersion,
                     path: spec.path
                 },
-                snapshot?.content ?? snapshot
+                snapshot
             )
         );
 
@@ -303,7 +303,7 @@ export function requireStateTag(state: SyncState): string {
 
 function planUploads(
     state: Readonly<SyncState>,
-    excluded: ReadonlyMap<DocumentId, Exclusion>
+    excluded: ReadonlySet<DocumentId>
 ): { deletes: [DocumentId, RemoteDocMeta][]; pending: PendingDocUpload[] } {
     const deletes: [DocumentId, RemoteDocMeta][] = [];
     const pending: PendingDocUpload[] = [];

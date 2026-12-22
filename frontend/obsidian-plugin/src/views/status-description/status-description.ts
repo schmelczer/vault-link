@@ -14,29 +14,37 @@ export class StatusDescription {
     private readonly statusChangeListeners = new Set<() => unknown>();
 
     public constructor(private readonly syncClient: SyncClient) {
-        void this.updateConnectionState();
-
         syncClient.history.onHistoryUpdated.add((status) => {
             this.lastHistoryStats = status;
             this.updateDescription();
         });
 
-        this.syncClient.onSyncAttemptStatusChanged.add(() => {
+        syncClient.onSyncAttemptStatusChanged.add((status) => {
+            if (status === SyncAttemptStatus.IDLE) {
+                this.lastConnectionState = undefined;
+            }
+
             this.updateDescription();
         });
 
-        this.syncClient.onWebSocketStatusChanged.add(async () =>
-            this.updateConnectionState()
-        );
+        syncClient.onWebSocketStatusChanged.add(() => {
+            this.updateDescription();
+        });
 
-        this.syncClient.onSettingsChanged.add(async () =>
-            this.updateConnectionState()
-        );
+        syncClient.onSettingsChanged.add(() => {
+            this.lastConnectionState = undefined;
+            this.updateDescription();
+        });
     }
 
-    public async updateConnectionState(): Promise<void> {
-        this.lastConnectionState = await this.syncClient.checkConnection();
+    public async testConnection(
+        useSession: boolean
+    ): Promise<NetworkConnectionStatus> {
+        const result = await this.syncClient.checkConnection({ useSession });
+        this.lastConnectionState = result;
         this.updateDescription();
+
+        return result;
     }
 
     public addStatusChangeListener(listener: () => unknown): void {
@@ -51,31 +59,41 @@ export class StatusDescription {
         container.empty();
         container.addClass("status-description");
 
-        if (this.lastConnectionState == undefined) {
-            container.createSpan({
-                text: "VaultLink is starting up…",
-                cls: "warning"
-            });
-
-            return;
-        }
-
-        if (!this.lastConnectionState.isSuccessful) {
-            container.createSpan({
-                text: `VaultLink failed to connect to the remote server with error '${this.lastConnectionState.serverMessage}'`,
-                cls: "error"
-            });
-
-            return;
-        }
+        const { isSyncEnabled, remoteUri } = this.syncClient.settings;
+        const status = this.syncClient.syncAttemptStatus;
 
         if (
-            this.syncClient.settings.isSyncEnabled &&
-            !this.lastConnectionState.isWebSocketConnected
+            this.lastConnectionState &&
+            !this.lastConnectionState.isSuccessful
         ) {
             container.createSpan({
-                text: `${this.lastConnectionState.serverMessage} but the WebSocket connection could not be established.`,
+                text: this.lastConnectionState.serverMessage,
                 cls: "error"
+            });
+
+            return;
+        }
+
+        if (!isSyncEnabled) {
+            if (this.lastConnectionState) {
+                container.createSpan({
+                    text: this.lastConnectionState.serverMessage + ". "
+                });
+            }
+
+            container.createSpan({ text: "Sync is disabled.", cls: "warning" });
+            return;
+        }
+
+        if (!this.syncClient.isWebSocketConnected) {
+            container.createSpan({
+                text:
+                    status === SyncAttemptStatus.FAILED
+                        ? "The last sync attempt failed. Check the connection settings and logs."
+                        : status === SyncAttemptStatus.SYNCING
+                          ? "VaultLink is connecting…"
+                          : "The WebSocket is disconnected. VaultLink will retry.",
+                cls: status === SyncAttemptStatus.FAILED ? "error" : "warning"
             });
 
             return;
@@ -83,8 +101,8 @@ export class StatusDescription {
 
         container.createSpan({ text: "VaultLink is connected to the server " });
         container.createEl("a", {
-            text: this.syncClient.settings.remoteUri,
-            href: this.syncClient.settings.remoteUri
+            text: remoteUri,
+            href: remoteUri
         });
 
         container.createSpan({
@@ -98,13 +116,6 @@ export class StatusDescription {
         container.createSpan({
             text: ` documents. `
         });
-
-        if (!this.syncClient.settings.isSyncEnabled) {
-            container.createSpan({ text: "Sync is disabled.", cls: "warning" });
-            return;
-        }
-
-        const status = this.syncClient.syncAttemptStatus;
 
         if (status === SyncAttemptStatus.FAILED) {
             container.createSpan({

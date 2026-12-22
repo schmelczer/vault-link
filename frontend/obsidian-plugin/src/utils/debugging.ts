@@ -1,10 +1,4 @@
-import type { LogLine, SyncClient, Logger } from "sync-client";
-import { LogLevel } from "sync-client";
-
-const sleep = async (ms: number): Promise<void> =>
-    new Promise((resolve) => {
-        setTimeout(resolve, ms);
-    });
+import { LogLevel, type LogLine, type SyncClient } from "sync-client";
 
 export function logToConsole(client: SyncClient): void {
     client.logger.onLogEmitted.add((logLine: LogLine) => {
@@ -28,86 +22,4 @@ export function logToConsole(client: SyncClient): void {
                 break;
         }
     });
-}
-
-export const slowFetchFactory =
-    (jitterScaleInSeconds: number) =>
-    async (
-        input: string | URL | globalThis.Request,
-        init?: RequestInit
-    ): Promise<Response> => {
-        if (jitterScaleInSeconds > 0) {
-            await sleep(((Math.random() * jitterScaleInSeconds) / 2) * 1000);
-        }
-
-        const response = await fetch(input, init);
-
-        if (jitterScaleInSeconds > 0) {
-            await sleep(((Math.random() * jitterScaleInSeconds) / 2) * 1000);
-        }
-
-        return response;
-    };
-
-export function slowWebSocketFactory(
-    jitterScaleInSeconds: number,
-    logger: Logger
-): typeof WebSocket {
-    const delay = async (): Promise<void> => {
-        if (jitterScaleInSeconds > 0) {
-            await sleep(Math.random() * jitterScaleInSeconds * 1000);
-        }
-    };
-
-    return class FlakyWebSocket extends WebSocket {
-        private receiving: Promise<unknown> = Promise.resolve();
-        private sending: Promise<unknown> = Promise.resolve();
-
-        public override set onopen(callback: ((event: Event) => void) | null) {
-            super.onopen = async (event: Event): Promise<void> => {
-                await delay();
-                callback?.(event);
-            };
-        }
-
-        public override set onmessage(
-            callback: ((event: MessageEvent) => void) | null
-        ) {
-            super.onmessage = (event: MessageEvent): void => {
-                this.receiving = this.receiving
-                    .then(async () => {
-                        await delay();
-                        callback?.(event);
-                    })
-                    .catch(() => undefined);
-            };
-        }
-
-        public override set onclose(
-            callback: ((event: CloseEvent) => void) | null
-        ) {
-            super.onclose = async (event: CloseEvent): Promise<void> => {
-                await delay();
-                callback?.(event);
-            };
-        }
-
-        public override set onerror(callback: ((event: Event) => void) | null) {
-            super.onerror = async (event: Event): Promise<void> => {
-                await delay();
-                callback?.(event);
-            };
-        }
-
-        public override send(data: Parameters<WebSocket["send"]>[0]): void {
-            this.sending = this.sending
-                .then(async () => {
-                    await delay();
-                    super.send(data);
-                })
-                .catch((error: unknown) => {
-                    logger.error(`Error sending WebSocket message: ${error}`);
-                });
-        }
-    };
 }

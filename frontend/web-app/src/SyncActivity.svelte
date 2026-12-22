@@ -1,58 +1,49 @@
 <script lang="ts">
-    import { SyncStatus, type StoredClient, type SyncClient } from "sync-client";
+    import { SyncStatus, type SyncClient } from "sync-client";
     import type { Workspace } from "./workspace.svelte";
-    import { pendingTransfers } from "./sync-activity";
     import ArrowUp from "@lucide/svelte/icons/arrow-up";
     import ArrowDown from "@lucide/svelte/icons/arrow-down";
     import RefreshCw from "@lucide/svelte/icons/refresh-cw";
-    import {message} from "./forms.svelte";
 
     let {workspace, settings}: {workspace:Workspace; settings:()=>void} = $props();
 
     let sync = $derived(workspace.sync);
     let history = $state.raw<SyncClient["history"]["entries"]>([]);
-    let metadata = $state.raw<StoredClient["sync"]>();
-    let loaded = $state(false);
-    let problem = $state("");
+    let pending = $state.raw<ReturnType<SyncClient["getPendingTransfers"]>>({ uploads: [], downloads: [] });
     let limit = $state(30);
 
-    let pending = $derived(pendingTransfers(metadata,workspace.files,
-        workspace.current?.dirty ? workspace.currentFile?.path : undefined));
     let groups = $derived([["Pending uploads", pending.uploads, ArrowUp], ["Pending downloads", pending.downloads, ArrowDown]] as const);
 
     $effect(() => {
         const client = sync.client;
         if (!client || !sync.enabled) { return; }
 
-        let request = 0;
+        const files = workspace.files;
+        const dirty = workspace.current?.dirty ? workspace.currentFile?.path : undefined;
 
-        function refresh() {
-            const generation = ++request;
-            history = client?.history.entries.slice(0,50) ?? [];
-
-            void workspace.db.persistence.load().then(stored => {
-                if (generation === request) { metadata = stored?.sync; loaded = true; problem = ""; }
-            }).catch(e => { if(generation===request) {problem = message(e);} });
-        }
+        const refresh = () => {
+            pending = client.getPendingTransfers(files, dirty);
+            history = client.history.entries.slice();
+        };
 
         refresh();
 
-        // Many files may finish together. Read one checkpoint for the burst.
+        // Coalesce commits and history entries from the same batch of files.
         let timer: ReturnType<typeof setTimeout> | undefined;
 
         const schedule = () => {
-            timer ??= setTimeout(() => {timer = undefined; refresh();}, 100);
+            timer ??= setTimeout(() => {
+                timer = undefined;
+                refresh();
+            }, 100);
         };
 
         const historyChanged = client.history.onHistoryUpdated.add(schedule);
-        const statusChanged = client.onSyncAttemptStatusChanged.add(schedule);
-        const interval = setInterval(schedule, 2000);
+        const stateChanged = client.onSyncStateChanged.add(schedule);
 
         return () => {
-            request++;
             historyChanged();
-            statusChanged();
-            clearInterval(interval);
+            stateChanged();
             clearTimeout(timer);
         };
     });
@@ -66,13 +57,13 @@
     {/if}
 </div>
 
-{#if sync.unavailable || problem || workspace.current?.problem || sync.attempt === "failed"}
-    <p class="notice" role="alert">{sync.unavailable || problem || workspace.current?.problem || sync.lastError || "Sync failed"}</p>
+{#if sync.unavailable || workspace.current?.problem || sync.attempt === "failed"}
+    <p class="notice" role="alert">{sync.unavailable || workspace.current?.problem || sync.lastError || "Sync failed"}</p>
 {/if}
 
 {#if !sync.enabled}
     <p class="muted">Files are stored in this browser. Connect a vault in settings to sync across devices.</p>
-{:else if loaded}
+{:else if sync.client}
     {#each groups as [label, list, Icon]}
         {#if list.length}
             <h3>{label} · {list.length}</h3>

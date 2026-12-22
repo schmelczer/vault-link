@@ -309,9 +309,31 @@ impl Database {
         Ok(ReadTransaction(Some(tx)))
     }
 
+    /// Only take the fast path if the vault already exists and no writer is waiting.
+    pub async fn try_write_existing(&self, vault: &VaultId) -> Result<Option<WriteTransaction>> {
+        let Some(pool) = self.existing_vault_pool(vault).await? else {
+            return Ok(None);
+        };
+
+        let Ok(guard) = Arc::clone(&pool.write_lock).try_lock_owned() else {
+            return Ok(None);
+        };
+
+        Ok(Some(self.begin_write(&pool, guard).await?))
+    }
+
     pub async fn create_write_transaction(&self, vault: &VaultId) -> Result<WriteTransaction> {
-        let vault_pool = self.get_vault_pool(vault).await?;
-        let write_guard = Arc::clone(&vault_pool.write_lock).lock_owned().await;
+        let pool = self.get_vault_pool(vault).await?;
+        let guard = Arc::clone(&pool.write_lock).lock_owned().await;
+
+        self.begin_write(&pool, guard).await
+    }
+
+    async fn begin_write(
+        &self,
+        vault_pool: &VaultPool,
+        write_guard: OwnedMutexGuard<()>,
+    ) -> Result<WriteTransaction> {
         let tx = vault_pool
             .connections()
             .begin_with("BEGIN IMMEDIATE")

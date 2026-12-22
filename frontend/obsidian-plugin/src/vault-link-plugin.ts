@@ -14,16 +14,11 @@ import { StatusDescription } from "./views/status-description/status-description
 import {
     SyncClient,
     CLIENT_DATA_FILENAME,
-    Logger,
     type FileSystemOperations,
     type MetadataPersistenceProvider
 } from "sync-client";
 import { rateLimit } from "./utils/editor-utils";
-import {
-    logToConsole,
-    slowFetchFactory,
-    slowWebSocketFactory
-} from "./utils/debugging";
+import { logToConsole } from "./utils/debugging";
 import {
     ObsidianFileSystemOperations,
     type OpenNote
@@ -193,13 +188,7 @@ export default class VaultLinkPlugin extends Plugin {
                     };
                 },
                 save: async (stored) => persistence.save(stored)
-            },
-            ...(IS_DEBUG_BUILD
-                ? {
-                      fetch: slowFetchFactory(1),
-                      webSocket: slowWebSocketFactory(1, new Logger())
-                  }
-                : {})
+            }
         });
 
         if (IS_DEBUG_BUILD) {

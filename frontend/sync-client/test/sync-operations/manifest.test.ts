@@ -53,7 +53,7 @@ describe("manifest reconciliation", () => {
                     contentSize: 5
                 }
             },
-            new Map(),
+            new Set(),
             new Set()
         );
 
@@ -173,10 +173,7 @@ describe("manifest reconciliation", () => {
             ignored
         );
 
-        assert.equal(excluded.get("small"), "remote");
-        assert.equal(excluded.get("large"), "oversized");
-        assert.equal(excluded.get("local"), "oversized");
-        assert.equal(excluded.has("other"), false);
+        assert.deepEqual(excluded, new Set(["small", "large", "local"]));
 
         const next = reconcileManifest(state, remote, excluded, ignored);
 

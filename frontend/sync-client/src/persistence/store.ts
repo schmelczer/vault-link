@@ -6,6 +6,7 @@ import {
     isInternalPath,
     isWriteTemporaryPath
 } from "../utils/portable-path";
+import { EventListeners } from "../utils/data-structures/event-listeners";
 import { Lock } from "../utils/data-structures/locks";
 
 export type VaultUpdateId = number;
@@ -278,6 +279,8 @@ export function pruneDeadDocuments(
 
 /** Single serialized owner of settings, ignore/size policy, and persisted sync state. */
 export class ClientStore {
+    public readonly onSyncStateChanged = new EventListeners<[]>();
+
     private readonly lock = new Lock();
     private currentSettings: SyncSettings;
     private matchesIgnore: (path: RelativePath) => boolean;
@@ -389,10 +392,13 @@ export class ClientStore {
             this.currentSettings = nextSettings;
             this.syncState = nextSync;
 
-            this.matchesIgnore = createIgnoreMatcher(
-                nextSettings.ignorePatterns,
-                this.logger
-            );
+            if (update.ignorePatterns !== undefined) {
+                this.matchesIgnore = createIgnoreMatcher(
+                    nextSettings.ignorePatterns,
+                    this.logger
+                );
+            }
+
             this.logger?.debug(
                 `Updated settings: ${JSON.stringify(redactSettings(nextSettings))}`
             );
@@ -428,6 +434,8 @@ export class ClientStore {
             this.syncState = snapshot;
             this.owners = owners;
         });
+
+        this.onSyncStateChanged.trigger();
     }
 
     private indexChanges(

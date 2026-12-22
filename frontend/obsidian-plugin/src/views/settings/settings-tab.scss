@@ -93,13 +93,6 @@
                 font-size: var(--font-ui-medium);
                 font-weight: 500;
             }
-
-            .spinner-warning {
-                color: var(--text-muted);
-                font-size: var(--font-ui-small);
-                text-align: center;
-                margin-top: var(--size-2-2);
-            }
         }
 
         @keyframes spin {

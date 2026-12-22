@@ -120,11 +120,6 @@ export class SyncSettingsTab extends PluginSettingTab {
                 text: "Applying changes...",
                 cls: "spinner-text"
             });
-
-            spinnerContainer.createDiv({
-                text: "You can exit, but changes won't be saved",
-                cls: "spinner-warning"
-            });
         }
     }
 
@@ -214,10 +209,7 @@ export class SyncSettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName(tokenTitle)
             .setClass("sync-settings-access-token")
-            .setDesc(
-                "Set the access token for the server that you can get from the server"
-            )
-            .setTooltip("todo, links to dcocs")
+            .setDesc("Enter the access token issued by your VaultLink server.")
             .addTextArea((text) =>
                 text
                     .setPlaceholder("ey...")
@@ -236,7 +228,6 @@ export class SyncSettingsTab extends PluginSettingTab {
             .setDesc(
                 "Set the name of the remote vault that you want to sync with"
             )
-            .setTooltip("todo, links to dcocs")
             .addText((text) =>
                 text
                     .setPlaceholder("My Obsidian Vault")
@@ -256,39 +247,33 @@ export class SyncSettingsTab extends PluginSettingTab {
                         ? "Waiting for applying changes to finish..."
                         : "Apply the changes made to the connection settings and test the connection to the server."
                 )
-                .onClick(() => {
-                    // don't show loader within the button
-                    void (async (): Promise<void> => {
-                        if (this.areThereUnsavedChanges()) {
-                            new Notice("Applying changes to the server...");
-
-                            this.isApplyingChanges = true;
-
-                            try {
-                                await this.syncClient.setSettings({
-                                    vaultName: this.editedVaultName,
-                                    remoteUri: this.editedServerUri,
-                                    token: this.editedToken
-                                });
-                            } finally {
-                                this.isApplyingChanges = false;
-                            }
-
-                            new Notice("Checking connection to the server...");
-
-                            new Notice(
-                                (
-                                    await this.syncClient.checkConnection()
-                                ).serverMessage
-                            );
-
-                            await this.statusDescription.updateConnectionState();
-                        } else {
-                            new Notice("No changes to apply");
-                        }
-                    })();
-                })
+                .onClick(async () => this.applyAndTestConnection())
         );
+    }
+
+    private async applyAndTestConnection(): Promise<void> {
+        const changed = this.areThereUnsavedChanges();
+        this.isApplyingChanges = true;
+
+        try {
+            if (changed) {
+                await this.syncClient.setSettings(
+                    {
+                        vaultName: this.editedVaultName,
+                        remoteUri: this.editedServerUri,
+                        token: this.editedToken
+                    },
+                    { waitForSync: false }
+                );
+            }
+
+            const result = await this.statusDescription.testConnection(changed);
+            new Notice(result.serverMessage);
+        } catch (error) {
+            new Notice(`Could not apply connection settings. ${String(error)}`);
+        } finally {
+            this.isApplyingChanges = false;
+        }
     }
 
     private areThereUnsavedChanges(): boolean {
@@ -329,9 +314,9 @@ export class SyncSettingsTab extends PluginSettingTab {
                                 this.isApplyingChanges = true;
 
                                 try {
-                                    await this.syncClient.setSetting(
-                                        "isSyncEnabled",
-                                        value
+                                    await this.syncClient.setSettings(
+                                        { isSyncEnabled: value },
+                                        { waitForSync: false }
                                     );
                                 } finally {
                                     this.syncEnabledOverride = undefined;
@@ -418,23 +403,16 @@ export class SyncSettingsTab extends PluginSettingTab {
                             : "Reconnect and sync now"
                     )
                     .setButtonText("Restart sync")
-                    .onClick(
-                        () =>
-                            void (async (): Promise<void> => {
-                                this.isApplyingChanges = true;
-
-                                try {
-                                    await this.syncClient.reset();
-                                    new Notice("Sync restarted");
-                                } catch (error) {
-                                    new Notice(
-                                        `Could not restart sync: ${String(error)}`
-                                    );
-                                } finally {
-                                    this.isApplyingChanges = false;
-                                }
-                            })()
-                    )
+                    .onClick(async () => {
+                        try {
+                            await this.syncClient.reset();
+                            new Notice("Sync restarted");
+                        } catch (error) {
+                            new Notice(
+                                `Could not restart sync: ${String(error)}`
+                            );
+                        }
+                    })
             );
     }
 

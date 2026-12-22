@@ -98,6 +98,12 @@ export class WebSocketManager {
         }
     }
 
+    public rescheduleReconnect(): void {
+        if (this.cancelReconnect) {
+            this.scheduleReconnect();
+        }
+    }
+
     private send(socket: ClientSocket, message: WebSocketClientMessage): void {
         socket.send(JSON.stringify(message));
     }

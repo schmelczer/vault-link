@@ -12,6 +12,20 @@ import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
 
 describe("SyncClient sync loop", () => {
+    it("hashes an upload once during the scan and once to verify the bytes before sending", async (context) => {
+        const { client } = await fixture({ "note.md": "sample" });
+        context.after(async () => client.destroy());
+        const digest = context.mock.method(crypto.subtle, "digest");
+
+        await client.start();
+
+        assert.equal(digest.mock.callCount(), 2);
+        assert.equal(
+            client.getDocumentSyncingStatus("note.md"),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+    });
+
     it("lets a status listener wait for requests coalesced during a pass", async (context) => {
         let snapshots = 0;
 

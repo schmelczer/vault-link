@@ -23,12 +23,23 @@ Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
 or `restoreDocumentVersion`. Its `stateTag` identifies the original history
 even if a backup restore reuses the version number.
 
+`start()`, `reset()` and settings changes that request a sync wait for it to
+finish by default. Disabling sync can cancel that work while the caller waits.
+Use `setSettings(change, { waitForSync: false })` to return after the settings
+are saved and listeners have run. Ignore patterns and size limits trigger a
+rescan while keeping the current connection. Timeout and interval changes
+apply without starting another pass.
+
+Hosts with a live file index can listen to `onSyncStateChanged` and call
+`getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and
+revisions. Revisions must match the fingerprints reported by the adapter.
+
 ## Main boundaries
 
 | Boundary         | Start here                                                                                                     | Responsibility                                                                                                                                                              |
 | ---------------- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Client           | [`sync-client.ts`](src/sync-client.ts)                                                                         | Public API, lifecycle, settings changes, and wiring for transports and cursors.                                                                                             |
-| Sync loop        | [`syncer.ts`](src/sync-operations/syncer.ts), [`sync-pass.ts`](src/sync-operations/sync-pass.ts)               | Coalesces requests, tracks dirty paths and sync status, schedules retries and polling, and runs each reconciliation pass.                                                   |
+| Sync loop        | [`syncer.ts`](src/sync-operations/syncer.ts)                                                                   | Coalesces requests, tracks dirty paths and sync status, schedules retries and polling, and runs each reconciliation pass.                                                   |
 | State & policy   | [`store.ts`](src/persistence/store.ts)                                                                         | Single serialized owner of settings, ignore/size rules, and `SyncState` (`DocState` with persisted `fingerprint`, `remoteDocs`, `stateTag`, and `inFlight` receipts).       |
 | Network          | [`sync-service.ts`](src/services/sync-service.ts), [`websocket-manager.ts`](src/services/websocket-manager.ts) | HTTP API client with cached/validated server config and `ETag` / `If-None-Match` conditional snapshots; reconnecting WebSocket transport with ping/receive-deadline checks. |
 | Decisions        | [`manifest.ts`](src/sync-operations/manifest.ts), [`content.ts`](src/sync-operations/content.ts)               | Three-way path reconciliation (conflict names, exclusions), up-to-date checks, and local three-way text merges.                                                             |

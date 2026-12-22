@@ -257,7 +257,8 @@ async fn run_connection(
 
 async fn read_initial_head(state: &AppState, vault: &VaultId) -> Result<VaultUpdateId> {
     let mut tx = state.database.create_readonly_transaction(vault).await?;
-    tx.queries().get_latest_event_id().await
+
+    Ok(tx.queries().get_vault_head().await?.event_id)
 }
 
 async fn authenticate_handshake(

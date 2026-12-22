@@ -1,7 +1,7 @@
 use anyhow::anyhow;
-use tracing::error;
+use tracing::{debug, error};
 
-use super::{Action, DocumentWriter, Precondition, Upload};
+use super::{Action, DocumentWriter, Upload};
 use crate::{
     errors::{ErrorKind, SyncServerError},
     protocol::http::DocumentUpdateResponse,
@@ -9,6 +9,11 @@ use crate::{
     vault::document::VaultDocument,
     vault::ids::{VaultId, VaultUpdateId},
 };
+
+enum Precondition {
+    Reply(DocumentUpdateResponse),
+    Ready(Option<VaultDocument>),
+}
 
 enum WriteOutcome {
     Commit {
@@ -19,12 +24,31 @@ enum WriteOutcome {
 }
 
 impl DocumentWriter<'_> {
-    pub(super) async fn commit(
+    pub async fn apply_document_update(
         self,
         vault: VaultId,
         upload: Upload,
     ) -> Result<DocumentUpdateResponse, SyncServerError> {
-        let mut tx = self.database.create_write_transaction(&vault).await?;
+        let mut tx = if let Some(tx) = self.database.try_write_existing(&vault).await? {
+            tx
+        } else {
+            // Answer retries and conflicts without queuing behind a writer or
+            // creating a database for a rejected first request.
+            let mut read = self.database.create_readonly_transaction(&vault).await?;
+
+            if let Precondition::Reply(reply) = upload.check_preconditions(read.queries()).await? {
+                return Ok(reply);
+            }
+
+            drop(read);
+            debug!(
+                "Prepared document update {} for commit",
+                upload.request.request_id
+            );
+
+            self.database.create_write_transaction(&vault).await?
+        };
+
         match upload.write_if_current(&mut tx).await {
             Ok(WriteOutcome::Commit { head, reply }) => {
                 self.commit_and_notify(tx, vault, head).await?;
@@ -74,8 +98,7 @@ impl DocumentWriter<'_> {
 }
 
 impl Upload {
-    // Recheck inside the write transaction in case another writer won the race.
-    pub(super) async fn check_preconditions(
+    async fn check_preconditions(
         &self,
         mut tx: VaultRead<'_>,
     ) -> Result<Precondition, SyncServerError> {
@@ -167,7 +190,7 @@ impl Upload {
                     }
                 } else {
                     DocumentUpdateResponse::Conflict {
-                        head_event_id: tx.get_latest_event_id().await?,
+                        head_event_id: tx.get_vault_head().await?.event_id,
                     }
                 }
             }
@@ -180,6 +203,7 @@ impl Upload {
         self,
         tx: &mut WriteTransaction,
     ) -> Result<WriteOutcome, SyncServerError> {
+        // A queued write may have lost the race since its read-only check.
         let current = match self.check_preconditions(tx.queries()).await? {
             Precondition::Reply(reply) => return Ok(WriteOutcome::Unchanged(reply)),
             Precondition::Ready(current) => current,
@@ -243,6 +267,6 @@ impl Upload {
 
 async fn conflict(tx: &mut VaultRead<'_>) -> Result<Precondition, SyncServerError> {
     Ok(Precondition::Reply(DocumentUpdateResponse::Conflict {
-        head_event_id: tx.get_latest_event_id().await?,
+        head_event_id: tx.get_vault_head().await?.event_id,
     }))
 }

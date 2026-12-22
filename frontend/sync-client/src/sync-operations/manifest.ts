@@ -34,8 +34,6 @@ export function documentPaths(
     return entries;
 }
 
-export type Exclusion = "local" | "remote" | "oversized" | "storage";
-
 // Freeze both sides of an excluded document for this entire pass. In particular,
 // an untracked oversized local file must protect an incoming remote path too.
 export function documentExclusions(
@@ -43,8 +41,8 @@ export function documentExclusions(
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     policy: Pick<ClientStore, "isIgnored" | "isOversized">,
     ignoredFiles: ReadonlySet<RelativePath>
-): Map<DocumentId, Exclusion> {
-    const excluded = new Map<DocumentId, Exclusion>();
+): Set<DocumentId> {
+    const excluded = new Set<DocumentId>();
     const protectedPaths = new PathIndex(ignoredFiles);
 
     const unavailable = (path: RelativePath): boolean =>
@@ -67,14 +65,14 @@ export function documentExclusions(
         const remote = remoteDocs[id];
         const localPath = doc?.path ?? doc?.basePath;
 
-        if (localPath !== undefined && ignored(localPath)) {
-            excluded.set(id, "local");
-        } else if (
+        if (
             (remote && policy.isOversized(remote.contentSize)) ||
             (localPath !== undefined &&
-                oversizedPaths.conflict(localPath.split("/")) !== undefined)
+                (ignored(localPath) ||
+                    oversizedPaths.conflict(localPath.split("/")) !==
+                        undefined))
         ) {
-            excluded.set(id, "oversized");
+            excluded.add(id);
         } else if (remote && ignored(remote.path)) {
             const movedOut =
                 doc?.observedHash !== undefined &&
@@ -83,7 +81,7 @@ export function documentExclusions(
                 !unavailable(remote.path);
 
             if (!movedOut) {
-                excluded.set(id, "remote");
+                excluded.add(id);
             }
         }
     }
@@ -186,7 +184,7 @@ export function resolvePaths(
 export function reconcileManifest(
     state: Readonly<SyncState>,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    excluded: ReadonlyMap<DocumentId, Exclusion>,
+    excluded: ReadonlySet<DocumentId>,
     ignoredFiles: ReadonlySet<RelativePath>
 ): SyncState {
     const next: SyncState = structuredClone({ ...state, remoteDocs });

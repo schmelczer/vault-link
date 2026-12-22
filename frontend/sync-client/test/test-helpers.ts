@@ -295,9 +295,12 @@ export class MemoryPersistence implements MetadataPersistenceProvider {
 }
 
 export interface FakeServerHandlers {
+    getConfig?: (signal: AbortSignal) => Promise<Response | undefined>;
+
     getVaultSnapshot?: (
         ifNoneMatch: string | null,
-        baseStateTag: string | null
+        baseStateTag: string | null,
+        signal: AbortSignal
     ) => Promise<VaultSnapshot | Response | undefined>;
 
     getUploadStatus?: (params: {
@@ -426,21 +429,29 @@ export async function createClientFixture(
         const headers = new Headers(init?.headers);
 
         if (suffix === "/config") {
-            return Response.json({
-                supportedApiVersion: SUPPORTED_API_VERSION,
-                serverVersion: "test",
-                isAuthenticated: true,
-                mergeableFileExtensions: ["md", "txt"]
-            });
+            assert.ok(init?.signal);
+            const response = await handlers.getConfig?.(init.signal);
+
+            return (
+                response ??
+                Response.json({
+                    supportedApiVersion: SUPPORTED_API_VERSION,
+                    serverVersion: "test",
+                    isAuthenticated: true,
+                    mergeableFileExtensions: ["md", "txt"]
+                })
+            );
         }
 
         if (suffix === "/vault-snapshot") {
             const ifNoneMatch = headers.get("If-None-Match");
 
             if (handlers.getVaultSnapshot) {
+                assert.ok(init?.signal);
                 const result = await handlers.getVaultSnapshot(
                     ifNoneMatch,
-                    url.searchParams.get("baseStateTag")
+                    url.searchParams.get("baseStateTag"),
+                    init.signal
                 );
 
                 if (result instanceof Response) {

@@ -12,7 +12,7 @@ export async function recoverUploads(
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     stateTag: string,
     service: Pick<SyncService, "getUploadStatus">,
-    excluded: ReadonlyMap<DocumentId, unknown>
+    excluded: ReadonlySet<DocumentId>
 ): Promise<void> {
     for (const [id, receipt] of Object.entries(state.inFlight ?? {})) {
         if (excluded.has(id) || receipt.kind !== "upload") {

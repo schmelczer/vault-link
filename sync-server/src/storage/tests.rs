@@ -474,6 +474,27 @@ async fn one_corrupt_vault_does_not_prevent_startup_or_healthy_vault_access() {
 }
 
 #[tokio::test]
+async fn try_write_existing_skips_missing_and_busy_vaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = config(&directory);
+    let database = Database::try_new(&config).await.unwrap();
+    let v = vault("test");
+
+    assert!(database.try_write_existing(&v).await.unwrap().is_none());
+    assert!(!Database::get_database_path(&config, &v).exists());
+
+    let writer = database.create_write_transaction(&v).await.unwrap();
+
+    assert!(database.try_write_existing(&v).await.unwrap().is_none());
+
+    writer.rollback().await.unwrap();
+    let writer = database.try_write_existing(&v).await.unwrap().unwrap();
+
+    assert!(database.try_write_existing(&v).await.unwrap().is_none());
+    writer.rollback().await.unwrap();
+}
+
+#[tokio::test]
 async fn missing_vault_read_stays_empty_across_first_write() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::try_new(&config(&directory)).await.unwrap();
@@ -600,7 +621,10 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
     tx.rollback().await.unwrap();
 
     let mut next_tx = database.create_write_transaction(&v).await.unwrap();
-    assert_eq!(next_tx.queries().get_latest_event_id().await.unwrap(), 0);
+    assert_eq!(
+        next_tx.queries().get_vault_head().await.unwrap().event_id,
+        0
+    );
 
     next_tx.rollback().await.unwrap();
 }

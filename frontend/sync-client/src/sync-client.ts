@@ -1,3 +1,4 @@
+import equal from "fast-deep-equal";
 import { systemClock, type SyncClock } from "./services/clock";
 import {
     ClientStore,
@@ -17,6 +18,10 @@ import {
     WebSocketManager,
     type WebSocketConstructor
 } from "./services/websocket-manager";
+import {
+    pendingTransfers,
+    type IndexedFile
+} from "./sync-operations/pending-transfers";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
 import type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 import {
@@ -115,6 +120,10 @@ export class SyncClient {
         return this.syncer.syncAttemptStatus;
     }
 
+    public get onSyncStateChanged(): ClientStore["onSyncStateChanged"] {
+        return this.store.onSyncStateChanged;
+    }
+
     public get onSyncAttemptStatusChanged(): Syncer["onSyncAttemptStatusChanged"] {
         return this.syncer.onSyncAttemptStatusChanged;
     }
@@ -133,6 +142,13 @@ export class SyncClient {
 
     public get settings(): SyncSettings {
         return this.store.settings;
+    }
+
+    private get running(): boolean {
+        return (
+            this.phase === ClientPhase.STARTED &&
+            this.store.settings.isSyncEnabled
+        );
     }
 
     public static async create({
@@ -191,7 +207,7 @@ export class SyncClient {
     }
 
     public async start(): Promise<void> {
-        await this.lifecycle.withLock(async () => {
+        await this.lifecycle.withLock(() => {
             this.assertNotDestroyed();
 
             if (this.phase !== ClientPhase.CREATED) {
@@ -199,8 +215,11 @@ export class SyncClient {
             }
 
             this.phase = ClientPhase.STARTED;
-            await this.resume();
+            this.resume();
         });
+
+        // A pause must be able to cancel the first request while startup waits.
+        await this.syncer.waitUntilFinished();
     }
 
     // Restart transports; never discard in-flight receipts.
@@ -209,11 +228,13 @@ export class SyncClient {
             this.assertNotDestroyed();
             await this.pause();
 
-            this.service.resetConfig();
             this.cursorTracker.reset();
-
-            await this.resume();
+            this.resume();
         });
+
+        if (this.running) {
+            await this.syncer.waitUntilFinished();
+        }
     }
 
     public async setSettings(
@@ -222,41 +243,63 @@ export class SyncClient {
     ): Promise<void> {
         const update = structuredClone(change);
 
-        const notification = await this.lifecycle.withLock(async () => {
-            this.assertNotDestroyed();
+        const { current, previous, syncRequested } =
+            await this.lifecycle.withLock(async () => {
+                this.assertNotDestroyed();
 
-            let saved:
-                | { current: SyncSettings; previous: SyncSettings }
-                | undefined = undefined;
+                const before = this.store.settings;
+                const after = { ...before, ...update };
+                const reconnect =
+                    before.isSyncEnabled !== after.isSyncEnabled ||
+                    before.remoteUri !== after.remoteUri ||
+                    before.vaultName !== after.vaultName ||
+                    before.token !== after.token;
+                const rescan =
+                    reconnect ||
+                    before.maxFileSizeMB !== after.maxFileSizeMB ||
+                    !equal(before.ignorePatterns, after.ignorePatterns);
 
-            try {
-                if (
-                    this.phase === ClientPhase.STARTED &&
-                    this.store.settings.isSyncEnabled
-                ) {
-                    await this.pause();
+                if (this.running && rescan) {
+                    // Stop transfers planned under the previous file rules.
+                    // Preserve the socket and validated config for a rescan.
+                    await this.pause({ reconnect });
                 }
 
-                saved = await this.store.saveSettings(update);
-            } catch (error) {
-                this.service.resetConfig();
+                const saved = await this.store
+                    .saveSettings(update)
+                    .finally(() => {
+                        // A failed save leaves the old settings in force.
+                        if (rescan) {
+                            this.resume();
+                        }
+                    });
 
-                await this.resume().catch((resumeError: unknown) => {
-                    this.logger.error(
-                        `Settings recovery could not resume sync: ${String(resumeError)}`
-                    );
-                });
+                if (
+                    before.syncIntervalMs !== after.syncIntervalMs ||
+                    before.networkRetryIntervalMs !==
+                        after.networkRetryIntervalMs
+                ) {
+                    this.syncer.reschedule();
+                }
 
-                throw error;
-            }
+                if (
+                    before.webSocketRetryIntervalMs !==
+                    after.webSocketRetryIntervalMs
+                ) {
+                    this.webSocketManager.rescheduleReconnect();
+                }
 
-            this.service.resetConfig();
-            await this.resume(waitForSync);
+                return {
+                    ...saved,
+                    syncRequested: this.running && rescan
+                };
+            });
 
-            return [saved.current, saved.previous] as const;
-        });
+        await this.onSettingsChanged.triggerAsync(current, previous);
 
-        await this.onSettingsChanged.triggerAsync(...notification);
+        if (waitForSync && syncRequested) {
+            await this.syncer.waitUntilFinished();
+        }
     }
 
     public async setSetting<K extends keyof SyncSettings>(
@@ -266,8 +309,14 @@ export class SyncClient {
         await this.setSettings({ [key]: value });
     }
 
-    public async checkConnection(): Promise<NetworkConnectionStatus> {
-        const result = await this.service.checkConnection();
+    // Applying new credentials already starts a config request. A standalone
+    // connection test always probes the server, including while paused.
+    public async checkConnection({
+        useSession = false
+    } = {}): Promise<NetworkConnectionStatus> {
+        const result = await this.service.checkConnection(
+            useSession && this.running ? this.syncer.configRequest : undefined
+        );
 
         return {
             isSuccessful: result.isSuccessful,
@@ -298,6 +347,15 @@ export class SyncClient {
     public getDocumentSyncingStatus(path: RelativePath): DocumentSyncStatus {
         this.assertNotDestroyed();
         return this.syncer.getDocumentSyncingStatus(path);
+    }
+
+    // Hosts with a live directory index can compare stable IDs and revisions
+    // against the last committed checkpoint without reading storage again.
+    public getPendingTransfers(
+        files: readonly IndexedFile[],
+        dirty?: RelativePath
+    ): { uploads: RelativePath[]; downloads: RelativePath[] } {
+        return pendingTransfers(this.store.state, files, dirty);
     }
 
     public getSyncedDocument(
@@ -412,24 +470,21 @@ export class SyncClient {
         }
     }
 
-    private async resume(waitForSync = true): Promise<void> {
-        if (
-            this.phase === ClientPhase.STARTED &&
-            this.store.settings.isSyncEnabled
-        ) {
+    private resume(): void {
+        if (this.running) {
             this.service.resume();
             this.syncer.resume();
-
-            if (waitForSync) {
-                await this.waitUntilFinished();
-            }
         }
     }
 
-    private async pause(): Promise<void> {
+    private async pause({ reconnect = true } = {}): Promise<void> {
         const stopped = this.syncer.pause();
         this.service.pause();
-        this.webSocketManager.stop();
+
+        if (reconnect) {
+            this.service.resetConfig();
+            this.webSocketManager.stop();
+        }
 
         await stopped;
     }

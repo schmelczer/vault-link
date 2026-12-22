@@ -1,17 +1,37 @@
-import { systemClock, type SyncClock } from "../services/clock";
-import type {
-    ClientStore,
-    RelativePath,
-    VaultUpdateId
-} from "../persistence/store";
+import equal from "fast-deep-equal";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
+import {
+    applyFilePlan,
+    type PrepareContentWrite
+} from "../file-operations/file-apply";
+import {
+    createEmptySyncState,
+    forkLocalDocument,
+    type ClientStore,
+    type DocumentId,
+    type RelativePath,
+    type RemoteDocMeta,
+    type VaultUpdateId,
+    type SyncState
+} from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
 import type { Logger } from "../tracing/logger";
 import type { SyncHistory } from "../tracing/sync-history";
+import { prepareDownload } from "./content";
+import { recoverFileMoves } from "../file-operations/file-journal";
+import { recoverUploads } from "./recovery";
+import { scanLocal } from "./local-scan";
+import {
+    isDocumentUpToDate,
+    documentExclusions,
+    documentPaths,
+    reconcileManifest,
+    remoteDocMeta
+} from "./manifest";
+import { requireStateTag, uploadChanges } from "./upload";
+import { isInternalPath, validatePortablePaths } from "../utils/portable-path";
+import { systemClock, type SyncClock } from "../services/clock";
 import { EventListeners } from "../utils/data-structures/event-listeners";
-import { isInternalPath } from "../utils/portable-path";
-import { isDocumentUpToDate } from "./manifest";
-import { runSyncPass } from "./sync-pass";
 import {
     AuthenticationError,
     LocalChangesDuringReconciliation,
@@ -42,6 +62,10 @@ export class Syncer {
     public readonly onSyncAttemptStatusChanged = new EventListeners<
         [status: SyncAttemptStatus]
     >();
+
+    // Keep the attempt's result available to the settings UI even when
+    // the service has already cleared a rejected request for the next retry.
+    public configRequest: ReturnType<SyncService["getConfig"]> | undefined;
 
     private active = false;
     private activeAttempt: Promise<void> | undefined;
@@ -180,23 +204,13 @@ export class Syncer {
         }
     }
 
-    private finishAttempt(): void {
-        this.activeAttempt = undefined;
-        this.onSyncAttemptStatusChanged.trigger(this.syncAttemptStatus);
+    public reschedule(): void {
+        this.cancelRetry?.();
+        this.cancelRetry = undefined;
 
         if (
-            this.syncAttemptStatus === SyncAttemptStatus.SYNCING ||
-            !this.active
-        ) {
-            return;
-        }
-
-        if (this.pendingPaths !== undefined && this.failure === undefined) {
-            this.requestSync();
-            return;
-        }
-
-        if (
+            !this.active ||
+            this.activeAttempt !== undefined ||
             this.failure instanceof PermanentSyncError ||
             this.failure instanceof AuthenticationError ||
             this.failure instanceof ServerVersionMismatchError
@@ -217,8 +231,28 @@ export class Syncer {
         }
     }
 
+    private finishAttempt(): void {
+        this.activeAttempt = undefined;
+        this.onSyncAttemptStatusChanged.trigger(this.syncAttemptStatus);
+
+        if (
+            this.syncAttemptStatus === SyncAttemptStatus.SYNCING ||
+            !this.active
+        ) {
+            return;
+        }
+
+        if (this.pendingPaths !== undefined && this.failure === undefined) {
+            this.requestSync();
+            return;
+        }
+
+        this.reschedule();
+    }
+
     private async runAttempt(): Promise<void> {
-        await this.service.getConfig();
+        this.configRequest = this.service.getConfig();
+        await this.configRequest;
 
         if (this.active) {
             this.hooks.onServerConfigReady();
@@ -238,23 +272,7 @@ export class Syncer {
         this.scanningPaths = paths;
 
         try {
-            return await runSyncPass(
-                this.store,
-                this.service,
-                this.fs,
-                this.history,
-                this.logger,
-                paths,
-                () => !this.active,
-                (ignoredFiles) => {
-                    this.ignoredFiles = ignoredFiles;
-                },
-                this.hooks.onPathsChanged,
-                () => {
-                    this.hooks.onHistoryReset();
-                    this.ignoredFiles = undefined;
-                }
-            );
+            return await this.runSyncPass(paths);
         } catch (error) {
             if (
                 error instanceof LocalChangesDuringReconciliation &&
@@ -272,6 +290,212 @@ export class Syncer {
         } finally {
             this.scanningPaths = undefined;
         }
+    }
+
+    private async runSyncPass(
+        dirtyPaths: ReadonlySet<RelativePath>
+    ): Promise<boolean> {
+        const { fs, store, service, history, logger } = this;
+        const isStopped = (): boolean => !this.active;
+
+        await recoverFileMoves(fs, store);
+
+        const current = store.state;
+        const needsRefresh =
+            current.pendingStateTag !== undefined ||
+            current.inFlight !== undefined;
+
+        const snapshot = await service.getVaultSnapshot(
+            needsRefresh ? undefined : current.stateTag,
+            current.pendingStateTag ?? current.stateTag
+        );
+
+        let baseState: Readonly<SyncState> = current;
+        let initial = current.headEventId === undefined;
+        let remoteDocs: Record<DocumentId, RemoteDocMeta> = current.remoteDocs;
+
+        if (snapshot !== undefined) {
+            remoteDocs = {};
+
+            for (const doc of snapshot.documents) {
+                remoteDocs[doc.documentId] = remoteDocMeta(doc);
+            }
+
+            validatePortablePaths(
+                Object.values(remoteDocs).map((doc) => doc.path)
+            );
+
+            const isHistoryReset =
+                snapshot.historyReset === true ||
+                (current.headEventId !== undefined &&
+                    (snapshot.headEventId < current.headEventId ||
+                        (snapshot.headEventId === current.headEventId &&
+                            snapshot.stateTag !== current.stateTag)));
+
+            if (isHistoryReset) {
+                logger.warn(
+                    "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
+                );
+                this.hooks.onHistoryReset();
+                this.ignoredFiles = undefined;
+                baseState = createEmptySyncState(current.vaultKey);
+                initial = true;
+            }
+        }
+
+        const scan = await scanLocal(
+            fs,
+            store,
+            baseState,
+            dirtyPaths,
+            initial ? documentPaths(remoteDocs) : undefined
+        );
+
+        if (isStopped()) {
+            throw new SyncResetError();
+        }
+
+        this.ignoredFiles = scan.ignoredFiles;
+
+        if (baseState !== current) {
+            for (const [id, doc] of Object.entries(scan.state.docs)) {
+                const prior = current.docs[id];
+                const digest =
+                    prior?.discardedBranchHash ?? prior?.baseContent?.hash;
+
+                if (digest !== undefined && prior?.path === doc.path) {
+                    doc.discardedBranchHash = digest;
+                }
+            }
+        }
+
+        const excluded = documentExclusions(
+            scan.state,
+            remoteDocs,
+            store,
+            scan.ignoredFiles
+        );
+
+        if (snapshot) {
+            await recoverUploads(
+                scan.state,
+                remoteDocs,
+                snapshot.stateTag,
+                service,
+                excluded
+            );
+        }
+
+        // A remote deletion may race a local edit made from its parent. The
+        // deleted identity stays deleted; publish the surviving local work anew.
+        for (const [id, doc] of Object.entries(scan.state.docs)) {
+            if (
+                !remoteDocs[id] &&
+                doc.basePath !== undefined &&
+                doc.path !== undefined &&
+                doc.observedHash !== undefined &&
+                (doc.observedHash !== doc.baseContent?.hash ||
+                    doc.path !== doc.basePath) &&
+                !excluded.has(id)
+            ) {
+                forkLocalDocument(scan.state, id, doc.path, doc.observedHash);
+            }
+        }
+
+        const beforeEntries = documentPaths(scan.state.docs);
+        const next = reconcileManifest(
+            scan.state,
+            remoteDocs,
+            excluded,
+            scan.ignoredFiles
+        );
+
+        if (snapshot !== undefined) {
+            next.headEventId = snapshot.headEventId;
+            next.stateTag = snapshot.stateTag;
+            delete next.pendingStateTag;
+        }
+
+        const writes = new Map<DocumentId, PrepareContentWrite>();
+
+        for (const [id, doc] of Object.entries(next.docs)) {
+            const { path } = doc;
+            const remote = next.remoteDocs[id];
+            const scanned = scan.state.docs[id];
+            const currentPath =
+                scanned?.observedHash === undefined ? undefined : scanned.path;
+
+            if (
+                path === undefined ||
+                remote === undefined ||
+                (currentPath !== undefined &&
+                    doc.baseContent?.version === remote.contentVersion) ||
+                excluded.has(id)
+            ) {
+                continue;
+            }
+
+            writes.set(id, async () =>
+                prepareDownload(
+                    service,
+                    fs,
+                    store,
+                    id,
+                    path,
+                    currentPath,
+                    doc,
+                    remote,
+                    requireStateTag(next)
+                )
+            );
+        }
+
+        if (initial || !equal(scan.state, store.state)) {
+            await store.commitSync(scan.state);
+        }
+
+        const deferred = new Map<DocumentId, string>();
+
+        const written = await applyFilePlan(
+            fs,
+            store,
+            next,
+            writes,
+            this.hooks.onPathsChanged,
+            deferred
+        );
+
+        history.recordManifestApplication(
+            beforeEntries,
+            documentPaths(store.state.docs),
+            written,
+            "Remote change applied"
+        );
+
+        if (isStopped()) {
+            return false;
+        }
+
+        for (const id of deferred.keys()) {
+            excluded.add(id);
+        }
+
+        const again = await uploadChanges(
+            store,
+            service,
+            fs,
+            history,
+            excluded,
+            isStopped
+        );
+
+        if (deferred.size && !again) {
+            throw new Error(
+                `Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`
+            );
+        }
+
+        return again;
     }
 
     private handleAttemptError(error: unknown): void {
