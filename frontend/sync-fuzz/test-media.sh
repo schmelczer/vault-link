@@ -3,7 +3,7 @@
 set -euo pipefail
 
 src="$(cd "$(dirname "$0")" && pwd)"
-builder="$(awk 'toupper($1) == "FROM" && $4 == "builder" { print $2; exit }' "$src/../../sync-server/Dockerfile")"
+builder="$(awk 'toupper($1) == "FROM" && $NF == "builder" { print $(NF-2); exit }' "$src/../../sync-server/Dockerfile")"
 
 tar --format=ustar -C "$src" -cf - sqlite-probe.c media-test.c | docker run --rm -i --network none "$builder" bash -c '
     set -euo pipefail

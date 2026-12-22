@@ -11,7 +11,7 @@ COPY frontend/sync-client/ ./sync-client/
 COPY frontend/web-app/ ./web-app/
 RUN npm run build -w vaultlink-web
 
-FROM rust:1.100.1-slim-trixie AS builder
+FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS builder
 
 WORKDIR /usr/src/backend
 
@@ -19,7 +19,26 @@ COPY sync-server/Cargo.toml sync-server/Cargo.lock sync-server/rust-toolchain.to
 COPY sync-server/src/ src/
 COPY --from=website /build/frontend/web-app/dist /usr/src/frontend/web-app/dist
 
-RUN cargo build --locked --release
+# Build ARM binaries with native tools. Only the small runtime setup needs emulation.
+ARG BUILDARCH
+ARG TARGETARCH
+RUN set -eu; \
+    if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+        cargo build --locked --release; \
+        cp target/release/sync_server /sync_server; \
+    else \
+        case "$TARGETARCH" in \
+            arm64) target=aarch64-unknown-linux-gnu; gcc=aarch64-linux-gnu; libc=arm64 ;; \
+            arm) target=armv7-unknown-linux-gnueabihf; gcc=arm-linux-gnueabihf; libc=armhf ;; \
+            amd64) target=x86_64-unknown-linux-gnu; gcc=x86_64-linux-gnu; libc=amd64 ;; \
+            *) echo "Unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
+        esac; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends "gcc-$(echo "$gcc" | tr '_' '-')" "libc6-dev-$libc-cross"; \
+        rustup target add "$target"; \
+        cargo build --locked --release --target "$target" --config "target.$target.linker='$gcc-gcc'"; \
+        cp "target/$target/release/sync_server" /sync_server; \
+    fi
 
 FROM debian:trixie-slim
 
@@ -35,7 +54,7 @@ RUN apt-get update && \
     mkdir -p /data && \
     chown vaultlink:vaultlink /data
 
-COPY --from=builder /usr/src/backend/target/release/sync_server /app/sync_server
+COPY --from=builder /sync_server /app/sync_server
 
 VOLUME /data
 ENV VAULT_LINK_DEFAULT_HOST=0.0.0.0

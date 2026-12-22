@@ -15,7 +15,7 @@ export function installProbe(container: string, dir: string) {
         const from = readFileSync(
             new URL("../../sync-server/Dockerfile", import.meta.url),
             "utf8"
-        ).match(/^FROM (\S+) AS builder$/im);
+        ).match(/^FROM (?:--platform=\S+ )?(\S+) AS builder$/im);
 
         if (!from?.[1]) {
             throw Error("cannot identify sync-server builder image");

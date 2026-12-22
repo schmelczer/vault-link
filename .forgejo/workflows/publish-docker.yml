@@ -10,7 +10,7 @@ on:
 jobs:
   image:
     name: Build ${{ matrix.image }} image
-    runs-on: ubuntu-docker
+    runs-on: vault-link-docker
     env:
       PUBLISH_IMAGE: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}
     strategy:
