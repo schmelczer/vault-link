@@ -103,7 +103,7 @@ export function parseArgs(argv: string[]): Options {
 
     option(
         "--max-file-size-mb <size>",
-        "Maximum file size in MB",
+        "Maximum file size in MiB (default: unlimited)",
         "MAX_FILE_SIZE_MB",
         parseFileSize
     );

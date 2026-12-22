@@ -38,7 +38,7 @@ Omitting `allowed_vaults` grants access to every vault, including future vaults.
 | ------------------------------------ | --------------------- | -------------------------------------------------------------------------------------------------------- |
 | `server.host` / `server.port`        | `127.0.0.1` / `3000`  | Listen address and port. The Docker image defaults to `0.0.0.0` inside the container.                    |
 | `server.mergeable_file_extensions`   | `[md, markdown, txt]` | Text file extensions eligible for automatic merging. Use lowercase names without a leading dot.          |
-| `server.max_body_size_mb`            | `512`                 | File size limit in MiB, excluding multipart framing.                                                     |
+| `server.max_body_size_mb`            | Unlimited             | Optional upload limit in MiB, excluding multipart framing. Set a positive integer or omit for no limit.  |
 | `server.max_concurrent_transfers`    | `1`                   | Total uploads and downloads allowed at once across all vaults.                                           |
 | `server.cursor_timeout`              | `1m`                  | How long a device’s cursors stay visible without an update.                                              |
 | `server.cors_allowed_origins`        | `["*"]`               | Browser origins allowed to connect. If restricting access, include the origin each browser client sends. |

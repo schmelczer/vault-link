@@ -222,8 +222,10 @@ online backup API for a single vault).
 
 ## Transfer limits
 
-`server.max_body_size_mb` (default `512`) limits the file size in MiB.
-The whole request may use up to 64 KiB more for metadata and multipart framing.
+Uploads have no file size limit by default. To set a limit in MiB, set
+`server.max_body_size_mb` to a positive integer. The whole request may use
+up to 64 KiB more for metadata and multipart framing.
+
 `server.max_concurrent_transfers` (default `1`) limits the total number
 of simultaneous uploads and downloads across all vaults. Each vault uses up
 to two SQLite connections by default. Allow disk space for staging, SQLite
@@ -252,7 +254,6 @@ server:
   cursor_timeout: 1m
   host: 127.0.0.1
   port: 3000
-  max_body_size_mb: 512
   max_concurrent_transfers: 1
   max_clients_per_vault: 256
   response_timeout: 30m

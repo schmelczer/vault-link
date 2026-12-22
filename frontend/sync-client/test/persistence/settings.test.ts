@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { Logger, LogLevel } from "../../src/tracing/logger";
-import { ClientStore } from "../../src/persistence/store";
+import { ClientStore, DEFAULT_SETTINGS } from "../../src/persistence/store";
 import { SyncClient } from "../../src/sync-client";
 import { MemoryDisk, MemoryPersistence } from "../test-helpers";
 
@@ -22,6 +22,26 @@ it("redacts tokens while loading and updating settings", async () => {
 
     assert.doesNotMatch(messages, /loaded-secret|updated-secret/u);
     assert.match(messages, /\[REDACTED\]/u);
+});
+
+it("keeps the unlimited default across JSON saves and reloads", async () => {
+    const persistence = new MemoryPersistence();
+    const store = await ClientStore.load(persistence);
+
+    assert(!store.isOversized(Number.MAX_SAFE_INTEGER));
+
+    await store.saveSettings({ maxFileSizeMB: 0 });
+
+    assert(!store.isOversized(0));
+    assert(store.isOversized(1));
+
+    await store.saveSettings({ maxFileSizeMB: DEFAULT_SETTINGS.maxFileSizeMB });
+    const saved = JSON.stringify(persistence.snapshot());
+    const reloaded = await ClientStore.load(
+        new MemoryPersistence(JSON.parse(saved))
+    );
+
+    assert(!reloaded.isOversized(Number.MAX_SAFE_INTEGER));
 });
 
 it("applies saved file eligibility rules, including hidden files", async () => {

@@ -11,7 +11,7 @@ use axum::{
     serve::Listener,
 };
 use serde_json::json;
-use std::{io, sync::Arc, time::Duration};
+use std::{io, num::NonZeroUsize, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tower::ServiceExt as _;
 
@@ -122,7 +122,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.database.databases_directory_path = directory.path().join("databases");
-    config.server.max_body_size_mb = 1;
+    config.server.max_body_size_mb = NonZeroUsize::new(1);
     config.server.response_timeout = std::time::Duration::from_millis(50);
 
     let token = config.users[0].token.clone();
@@ -403,7 +403,7 @@ async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
     let directory = tempfile::tempdir().unwrap();
     let mut config = Config::default();
     config.database.databases_directory_path = directory.path().to_owned();
-    config.server.max_body_size_mb = 1;
+    config.server.max_body_size_mb = NonZeroUsize::new(1);
 
     let token = config.users[0].token.clone();
     let state = AppState::try_new(config).await.unwrap();

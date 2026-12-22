@@ -328,8 +328,10 @@ describe("SyncClient sync loop", () => {
             }
         );
         context.after(async () => f.client.destroy());
+        await f.client.setSetting("maxFileSizeMB", 10);
 
         await f.client.start();
+
         assert.deepEqual(fetched, []);
 
         // Peer edits note-7 -> only version 3 is fetched.

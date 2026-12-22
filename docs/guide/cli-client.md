@@ -53,11 +53,7 @@ The CLI creates the folder if needed and syncs in both directions. Keep it runni
 
 The default server allows one upload or download at a time across all vaults and uses up to two SQLite connections per vault. On Linux and macOS the CLI starts Node with `--max-old-space-size=16 --max-semi-space-size=1` automatically. On platforms without `process.execve`, pass those options to Node at startup.
 
-The file-size limits are separate. The CLI accepts 10 MiB by default and the server accepts 512 MiB. To sync a 1 GiB file, set `server.max_body_size_mb` to `1024` and run the CLI from `frontend/` with the following command.
-
-```sh
-node local-client-cli/dist/cli.js --config client.yaml --max-file-size-mb 1024
-```
+The CLI and server have no file size limit by default. To remove a saved upload limit, delete `server.max_body_size_mb` from the server's `config.yml` and restart the server.
 
 Both processes stream files and stage writes on disk. Allow several times the file size in free space for staging, SQLite history and the write-ahead log. Check proxy request sizes and timeouts. If any input to a three-way text merge exceeds 16 KiB, the client saves concurrent edits as separate files.
 
@@ -73,7 +69,6 @@ remote_uri: http://127.0.0.1:3000
 vault_name: notes
 token: "replace-with-your-access-token"
 ignore_patterns: [".trash/**", "**/.DS_Store"]
-max_file_size_mb: 10
 websocket_retry_interval_ms: 3500
 log_level: INFO
 quiet: true
@@ -92,19 +87,11 @@ Start the client and run the probe from another terminal once the client connect
 
 You can also select the YAML file with `VAULTLINK_CONFIG`. Command-line options override environment variables, and environment variables override YAML. You can omit `token` from the file and supply `VAULTLINK_TOKEN` instead. A relative `local_path` in YAML resolves beside the config file. Paths supplied on the command line or in the environment resolve from the working directory.
 
-For smol, extract the archive into `/volumes/local-client-cli/` and place the YAML at `config/local-client-cli/client.yaml` in the smol repo. The supervisor process entry can then run the bundled executable and probe from that directory.
-
-```yaml
-local-client-cli:
-    directory: ../local-client-cli
-    binary: node
-    args: [cli.js, --config, client.yaml]
-    health_check: [node, cli.js, healthcheck, --config, client.yaml]
-```
-
 ## Choose what to sync
 
-The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged. Use `--max-file-size-mb` to change the 10 MiB file limit, or `--help` to see all options.
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged.
+
+To skip large files, set a limit in MiB with `--max-file-size-mb`, `VAULTLINK_MAX_FILE_SIZE_MB` or `max_file_size_mb` in YAML. Omit all three for unlimited file sizes on the client. Use `--help` to see all options.
 
 ## Run the CLI with Docker
 

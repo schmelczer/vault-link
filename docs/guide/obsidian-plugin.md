@@ -26,4 +26,6 @@ To check sync, create a note on one device and open it on the other. Edit it the
 
 ## When a file is missing
 
-Open **Show history** for recent sync activity or **Show logs** for connection errors. Check **Ignore patterns** (one pattern per line) and **Maximum file size to be uploaded (MB)**. The default limit is 10 MB. The plugin skips the vault's configuration folder (usually `.obsidian/`), `.git/`, `.trash/` and `.DS_Store` files by default.
+Open **Show history** for recent sync activity or **Show logs** for connection errors. Check **Ignore patterns** (one pattern per line). The plugin skips the vault's configuration folder (usually `.obsidian/`), `.git/`, `.trash/` and `.DS_Store` files by default.
+
+**Maximum file size (MiB)** is unlimited by default. Clear any saved value to remove the plugin's limit.

@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     fmt, fs,
     io::ErrorKind,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -52,11 +53,6 @@ impl TryFrom<ConfigFile> for Config {
         ensure!(
             database.max_connections_per_vault > 0,
             "database.max_connections_per_vault must be at least 1"
-        );
-
-        ensure!(
-            server.max_body_size_mb > 0,
-            "server.max_body_size_mb must be at least 1"
         );
 
         ensure!(
@@ -135,7 +131,8 @@ impl Default for DatabaseConfig {
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
-    pub max_body_size_mb: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_body_size_mb: Option<NonZeroUsize>,
     pub max_concurrent_transfers: usize,
     pub max_clients_per_vault: usize,
     #[serde(with = "config_duration")]
@@ -163,7 +160,7 @@ impl Default for ServerConfig {
         Self {
             host: default_host_from_env(std::env::var("VAULT_LINK_DEFAULT_HOST").ok().as_deref()),
             port: 3000,
-            max_body_size_mb: 512,
+            max_body_size_mb: None,
             max_concurrent_transfers: 1,
             max_clients_per_vault: 256,
             cursor_timeout: Duration::from_mins(1),
@@ -191,7 +188,8 @@ impl ServerConfig {
     }
 
     pub fn max_body_bytes(&self) -> usize {
-        self.max_body_size_mb.saturating_mul(1024 * 1024)
+        self.max_body_size_mb
+            .map_or(usize::MAX, |mb| mb.get().saturating_mul(1024 * 1024))
     }
 }
 
@@ -382,6 +380,11 @@ mod tests {
         let (fresh, created) = Config::load_or_create(&path).unwrap();
 
         assert!(created);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("max_body_size_mb")
+        );
 
         let (reread, created) = Config::load_or_create(&path).unwrap();
         assert!(!created);
@@ -409,7 +412,8 @@ mod tests {
             );
             assert_eq!(config.server.host, defaults.host);
             assert_eq!(config.server.port, defaults.port);
-            assert_eq!(config.server.max_body_size_mb, defaults.max_body_size_mb);
+            assert_eq!(config.server.max_body_size_mb, None);
+            assert_eq!(config.server.max_body_bytes(), usize::MAX);
             assert_eq!(
                 config.server.max_clients_per_vault,
                 defaults.max_clients_per_vault
@@ -432,13 +436,15 @@ mod tests {
     fn connection_settings_accept_custom_limits_and_durations() {
         let config = Config::parse(
             "database: { max_connections_per_vault: 3 }\n\
-             server: { cursor_timeout: 2m, response_timeout: 4m, websocket_send_timeout: 250ms,
-                       websocket_handshake_timeout: 2s, websocket_ping_interval: 15s }\n\
+             server: { max_body_size_mb: 512, cursor_timeout: 2m, response_timeout: 4m,
+                       websocket_send_timeout: 250ms, websocket_handshake_timeout: 2s,
+                       websocket_ping_interval: 15s }\n\
              users: []",
         )
         .unwrap();
 
         assert_eq!(config.database.max_connections_per_vault, 3);
+        assert_eq!(config.server.max_body_bytes(), 512 * 1024 * 1024);
         assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(

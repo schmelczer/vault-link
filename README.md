@@ -9,13 +9,11 @@ Docs
       cd ../sync-server
       cargo build --release --locked just show them a downlaod link, ensure it's always the latest
 - [ ] Get main.js, manifest.json and styles.css from whoever runs your server. - lmao
-- [ ] The default limit is 10 MB - make the default unlimited
 - [ ] Sync a folder with the CLI - let's publish the cli and use npm commands
 - [ ] read -rs VAULTLINK_TOKEN
       export VAULTLINK_TOKEN - no
 - [ ] remove - read -rs VAULTLINK_TOKEN
       export VAULTLINK_TOKEN
-- [ ] remove smol references
 - [ ] Back up the server -> or use btrfs
 
 UI:
@@ -147,7 +145,7 @@ For a native macOS or Linux check, build the CLI as above, then run the followin
 scripts/load-test.py --conflicts
 ```
 
-Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness raises both file limits to fit the case and keeps the [default memory settings](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). File counts and concurrent clients can still increase memory usage.
+Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets both file limits to fit the case and keeps the [default memory settings](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). File counts and concurrent clients can still increase memory usage.
 
 #### Run E2E tests
 

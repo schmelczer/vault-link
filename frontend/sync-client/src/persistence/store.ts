@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     token: "",
     vaultName: "default",
     isSyncEnabled: false,
-    maxFileSizeMB: 10,
+    maxFileSizeMB: Infinity,
     ignorePatterns: [],
     webSocketRetryIntervalMs: 3500,
     requestTimeoutMs: 30_000,
@@ -140,7 +140,9 @@ export function resolveSettings(
 ): SyncSettings {
     return {
         ...DEFAULT_SETTINGS,
-        ...structuredClone(partial ?? {})
+        ...structuredClone(partial ?? {}),
+        // JSON stores Infinity as null. Preserve explicit limits, including zero.
+        maxFileSizeMB: partial?.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB
     };
 }
 

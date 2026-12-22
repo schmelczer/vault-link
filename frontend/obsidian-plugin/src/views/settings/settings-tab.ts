@@ -3,7 +3,11 @@ import "./settings-tab.scss";
 import type { App } from "obsidian";
 import { Notice, PluginSettingTab, Setting } from "obsidian";
 import type VaultLinkPlugin from "../../vault-link-plugin";
-import type { SyncClient, SyncSettings } from "sync-client";
+import {
+    DEFAULT_SETTINGS,
+    type SyncClient,
+    type SyncSettings
+} from "sync-client";
 import { HistoryView } from "../history/history-view";
 import { LogsView } from "../logs/logs-view";
 import type { StatusDescription } from "../status-description/status-description";
@@ -362,34 +366,40 @@ export class SyncSettingsTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
-            .setName("Maximum file size to be uploaded (MB)")
+            .setName("Maximum file size (MiB)")
             .setDesc(
-                "Set the maximum file size that can be uploaded to the server. Files larger than this size will be ignored."
+                "Skip files larger than this size. Leave blank for no limit."
             )
-            .addText((input) =>
+            .addText((input) => {
+                const currentLimit = (): string => {
+                    const limit = this.syncClient.settings.maxFileSizeMB;
+
+                    return Number.isFinite(limit) ? limit.toString() : "";
+                };
+
                 input
-                    .setValue(this.syncClient.settings.maxFileSizeMB.toString())
+                    .setPlaceholder("Unlimited")
+                    .setValue(currentLimit())
                     .onChange(async (value) => {
-                        if (value === "") {
+                        if (value.trim() === "") {
+                            return this.syncClient.setSetting(
+                                "maxFileSizeMB",
+                                DEFAULT_SETTINGS.maxFileSizeMB
+                            );
+                        }
+
+                        const parsedValue = Number(value);
+                        if (!Number.isFinite(parsedValue) || parsedValue < 0) {
+                            input.setValue(currentLimit());
                             return;
-                        }
-
-                        let parsedValue = Number.parseFloat(value);
-                        if (Number.isNaN(parsedValue) || parsedValue < 0) {
-                            parsedValue =
-                                this.syncClient.settings.maxFileSizeMB;
-                        }
-
-                        if (value !== parsedValue.toString()) {
-                            input.setValue(parsedValue.toString());
                         }
 
                         return this.syncClient.setSetting(
                             "maxFileSizeMB",
                             parsedValue
                         );
-                    })
-            );
+                    });
+            });
 
         new Setting(containerEl)
             .setName("Restart sync")

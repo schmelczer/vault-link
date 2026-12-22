@@ -35,7 +35,7 @@ sync.example.com {
 }
 ```
 
-If an upload fails with HTTP 413, check [the server’s file size limit](../config/server) and the proxy’s request size limit. Allow a little extra room for the multipart form. For example, use `client_max_body_size 513m;` in the Nginx `server` block for VaultLink’s default 512 MiB file limit. The Caddy example above needs no extra settings.
+If an upload fails with HTTP 413, check the proxy’s request size limit and any [upload limit configured on the server](../config/server). Allow a little extra room for the multipart form. The Caddy example above needs no extra settings.
 
 [Connect Obsidian](./obsidian-plugin), [use the web app](./web-app) or [sync a folder with the CLI](./cli-client).
 
@@ -61,4 +61,4 @@ If you used `scripts/release/build.sh`, copy the binary for your version of Rasp
 
 For Docker, use `linux/arm/v7` on 32-bit or `linux/arm64` on 64-bit.
 
-The server defaults to one transfer at a time. Set `server.max_body_size_mb` to accommodate your largest attachment. [Server configuration](../config/server)
+The server defaults to one transfer at a time with no file size limit. To cap uploads, set `server.max_body_size_mb` in the [server configuration](../config/server).

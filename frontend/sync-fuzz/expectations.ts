@@ -56,7 +56,7 @@ export class ReplicaModel {
     }
 
     excludes(path: string, size: number) {
-        if (size > (this.settings.maxFileSizeMB ?? 10) * 1024 * 1024) {
+        if (size > (this.settings.maxFileSizeMB ?? Infinity) * 1024 * 1024) {
             return true;
         }
 

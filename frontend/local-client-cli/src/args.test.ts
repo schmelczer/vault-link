@@ -48,6 +48,7 @@ test("required flags, canonical identity and defaults", () => {
 
     assert.equal(opts.remoteUri, "https://example.test");
     assert.equal(opts.vaultName, "notes");
+    assert.equal(opts.maxFileSizeMb, Infinity);
     assert.equal(opts.logLevel, LogLevel.INFO);
     assert.equal(opts.quiet, false);
 
