@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
     bytes,
-    filePlan,
+    fileFixture,
     MemoryDisk,
     MemoryPersistence,
     vaultDoc
@@ -69,12 +69,17 @@ describe("applyFilePlan", () => {
             cursors: [{ id: 10, position: local.content.length }]
         });
 
-        const { changes } = await applyFilePlan(
-            filePlan(disk, store, target, {
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            target,
+            {
                 1: base.content,
                 2: remote.content
-            })
+            }
         );
+
+        const { changes } = await applyFilePlan(context, journal, manifest);
 
         assert.deepEqual(
             [...changes.values()],
@@ -92,6 +97,29 @@ describe("applyFilePlan", () => {
         );
     });
 
+    it("records a late path collision without modifying the proposed paths", async () => {
+        const disk = new MemoryDisk();
+        const store = await ClientStore.load(new MemoryPersistence());
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            { a: vaultDoc("a", "note.md", 1, "remote") },
+            { 1: bytes("remote") }
+        );
+        Object.freeze(manifest.paths);
+        await disk.userWrite("note.md", bytes("local"));
+
+        const { changes } = await applyFilePlan(context, journal, manifest);
+
+        const destination = "note (conflict a).md";
+        assert.equal(manifest.paths.a, "note.md");
+        assert.equal(store.state.docs.a?.path, destination);
+        assert.equal(store.state.docs.a.basePath, "note.md");
+        assert.equal(changes.get("a")?.relativePath, destination);
+        assert.deepEqual(disk.userFiles().get("note.md"), bytes("local"));
+        assert.deepEqual(disk.userFiles().get(destination), bytes("remote"));
+    });
+
     it("reports deferred downloads separately and finishes other files", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
@@ -106,11 +134,20 @@ describe("applyFilePlan", () => {
             }
         };
 
-        const { changes, deferred } = await applyFilePlan(
-            filePlan(disk, store, target, {
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            target,
+            {
                 1: bytes("large"),
                 2: bytes("small")
-            })
+            }
+        );
+
+        const { changes, deferred } = await applyFilePlan(
+            context,
+            journal,
+            manifest
         );
 
         assert.deepEqual(
@@ -121,6 +158,35 @@ describe("applyFilePlan", () => {
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.docs.a?.observedHash, undefined);
         assert.deepEqual(disk.userFiles().get("small.md"), bytes("small"));
+    });
+
+    it("stops before touching disk when saving a write receipt exceeds quota", async () => {
+        const disk = new MemoryDisk();
+        const persistence = new MemoryPersistence();
+        const store = await ClientStore.load(persistence);
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            {
+                a: vaultDoc("a", "one.md", 1, "one"),
+                b: vaultDoc("b", "two.md", 2, "two")
+            },
+            { 1: bytes("one"), 2: bytes("two") }
+        );
+
+        const full = new DOMException("Metadata full", "QuotaExceededError");
+        persistence.boundary = (label): void => {
+            if (label === "before:save") {
+                throw full;
+            }
+        };
+
+        await assert.rejects(applyFilePlan(context, journal, manifest), full);
+
+        assert.equal(disk.userFiles().size, 0);
+        assert.equal(store.state.inFlight, undefined);
+        assert.equal(store.state.headEventId, undefined);
+        assert.equal(store.documentCount, 0);
     });
 
     it("uses the guarded write when fs.atomicUpdateText is omitted", async () => {
@@ -158,10 +224,16 @@ describe("applyFilePlan", () => {
 
         const target = { a: vaultDoc("a", "note.md", 2, "hello\nremote\n") };
 
-        const apply = async (): ReturnType<typeof applyFilePlan> =>
-            applyFilePlan(
-                filePlan(minimalFs, store, target, { 2: remote.content })
+        const apply = async (): ReturnType<typeof applyFilePlan> => {
+            const { context, journal, manifest } = fileFixture(
+                minimalFs,
+                store,
+                target,
+                { 2: remote.content }
             );
+
+            return applyFilePlan(context, journal, manifest);
+        };
 
         // Edit between the download's local read and publication.
         let reads = 0;
@@ -226,10 +298,15 @@ describe("applyFilePlan", () => {
 
         const target = { note: vaultDoc("note", "note.md", 2, "remote") };
 
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            target,
+            { 2: remoteNote.content }
+        );
+
         await assert.rejects(
-            applyFilePlan(
-                filePlan(disk, store, target, { 2: remoteNote.content })
-            ),
+            applyFilePlan(context, journal, manifest),
             LocalChangesDuringReconciliation
         );
 

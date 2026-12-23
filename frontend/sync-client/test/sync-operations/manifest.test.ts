@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { SyncChanges } from "../../src/persistence/changes";
+import { SyncJournal } from "../../src/persistence/journal";
+import { ClientStore } from "../../src/persistence/store";
+import { MemoryPersistence } from "../test-helpers";
+import { getVaultKey } from "../../src/persistence/settings";
 import { createEmptySyncState } from "../../src/persistence/state";
 import {
     documentExclusions,
@@ -64,8 +67,8 @@ describe("manifest reconciliation", () => {
         assert.equal(next.localOnly, "clash (conflict localOnly).md");
     });
 
-    it("preserves excluded server entries via frozen basePath and baseVersion", () => {
-        const state = createEmptySyncState("test");
+    it("preserves excluded server entries via frozen basePath and baseVersion", async () => {
+        const state = createEmptySyncState(getVaultKey(undefined));
 
         state.remoteDocs = {
             secret: {
@@ -121,7 +124,10 @@ describe("manifest reconciliation", () => {
             { isIgnored, isOversized: () => false },
             ignoredFiles
         );
-        const changes = new SyncChanges(state);
+        const store = await ClientStore.load(
+            new MemoryPersistence({ sync: state })
+        );
+        const journal = new SyncJournal(store);
 
         const paths = reconcileManifest(
             state,
@@ -129,7 +135,7 @@ describe("manifest reconciliation", () => {
             excluded,
             ignoredFiles
         );
-        recordManifest(changes, {
+        recordManifest(journal, {
             paths,
             remoteDocs,
             excluded,
@@ -139,10 +145,10 @@ describe("manifest reconciliation", () => {
         });
 
         assert.equal(paths.secret, "private/secret.md");
-        assert.equal(changes.state.remoteDocs.secret?.version, 3);
-        assert.equal(changes.state.docs.secret, state.docs.secret);
-        assert.equal(changes.state.docs.secret?.basePath, "private/secret.md");
-        assert.equal(changes.state.docs.secret.baseVersion, 1);
+        assert.equal(journal.state.remoteDocs.secret?.version, 3);
+        assert.equal(journal.state.docs.secret, store.state.docs.secret);
+        assert.equal(journal.state.docs.secret?.basePath, "private/secret.md");
+        assert.equal(journal.state.docs.secret.baseVersion, 1);
     });
 
     it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {

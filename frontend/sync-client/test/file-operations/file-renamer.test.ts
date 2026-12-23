@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
     bytes,
-    filePlan,
+    fileFixture,
     MemoryDisk,
     MemoryPersistence
 } from "../test-helpers";
@@ -36,10 +36,13 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         }
     };
 
-    const plan = filePlan(disk, store);
-    plan.paths = { a: "b.md", b: "a.md" };
+    const { context, journal, manifest } = fileFixture(disk, store);
+    const paths = { a: "b.md", b: "a.md" };
 
-    const { changes } = await applyFilePlan(plan);
+    const { changes } = await applyFilePlan(context, journal, {
+        ...manifest,
+        paths
+    });
 
     assert.equal(changes.size, 2);
     assert.deepEqual(changes.get("b"), {
@@ -87,10 +90,10 @@ test("a case-only remote move retains its spelling when the source occupies the 
     const store = await ClientStore.load(
         new MemoryPersistence({ sync: initial })
     );
-    const plan = filePlan(disk, store);
-    plan.paths = { one: "Note.md" };
+    const { context, journal, manifest } = fileFixture(disk, store);
+    const paths = { one: "Note.md" };
 
-    await applyFilePlan(plan);
+    await applyFilePlan(context, journal, { ...manifest, paths });
 
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
     assert.equal(store.state.docs.one?.path, "Note.md");

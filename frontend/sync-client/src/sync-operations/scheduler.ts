@@ -1,6 +1,5 @@
 import { reconcile, type SyncContext } from "./reconcile";
-import type { RelativePath, VaultUpdateId } from "../persistence/state";
-import type { SyncService } from "../services/sync-service";
+import type { RelativePath } from "../persistence/state";
 import { isInternalPath } from "../utils/portable-path";
 import { systemClock, type SyncClock } from "../services/clock";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -16,14 +15,10 @@ export enum SyncAttemptStatus {
     FAILED = "failed"
 }
 
-export enum DocumentSyncStatus {
-    UP_TO_DATE = "UP_TO_DATE",
-    SYNCING = "SYNCING",
-    SYNCING_IS_DISABLED = "SYNCING_IS_DISABLED"
-}
-
-interface SchedulerHooks extends Omit<SyncContext, "onScan"> {
-    onServerConfigReady: () => void;
+interface SchedulerHooks {
+    startAttempt: (signal: AbortSignal) => Promise<SyncContext>;
+    onFailure: (error: unknown) => void;
+    interval: (failed: boolean) => number | undefined;
     onPathsChanged: () => void;
 }
 
@@ -31,10 +26,6 @@ export class SyncScheduler {
     public readonly onSyncAttemptStatusChanged = new EventListeners<
         [status: SyncAttemptStatus]
     >();
-
-    // Keep the attempt's result available to the settings UI even when
-    // the service has already cleared a rejected request for the next retry.
-    public configRequest: ReturnType<SyncService["getConfig"]> | undefined;
 
     private signal?: AbortSignal;
     private activeAttempt: Promise<void> | undefined;
@@ -45,7 +36,6 @@ export class SyncScheduler {
     private pendingPaths: Set<RelativePath> | undefined;
     private refreshQueued = false;
     private scanningPaths: ReadonlySet<RelativePath> | undefined;
-    private ignoredFiles: ReadonlySet<RelativePath> | undefined;
 
     public constructor(
         private readonly hooks: SchedulerHooks,
@@ -68,7 +58,6 @@ export class SyncScheduler {
 
     public resume(signal: AbortSignal): void {
         this.signal = signal;
-        this.ignoredFiles = undefined;
         this.requestSync();
     }
 
@@ -138,28 +127,11 @@ export class SyncScheduler {
         }
     }
 
-    public remoteVaultChanged(headEventId: VaultUpdateId): void {
-        const currentHead = this.hooks.store.state.headEventId;
-        if (currentHead === undefined || headEventId > currentHead) {
-            this.requestSync();
-        }
-    }
-
     public isPathDirty(path: RelativePath): boolean {
         return (
             this.pendingPaths?.has(path) === true ||
             this.scanningPaths?.has(path) === true
         );
-    }
-
-    public getDocumentSyncingStatus(path: RelativePath): DocumentSyncStatus {
-        if (!this.hooks.store.settings.isSyncEnabled) {
-            return DocumentSyncStatus.SYNCING_IS_DISABLED;
-        }
-
-        return this.isDocumentUpToDate(path)
-            ? DocumentSyncStatus.UP_TO_DATE
-            : DocumentSyncStatus.SYNCING;
     }
 
     public async waitUntilFinished(): Promise<void> {
@@ -184,19 +156,13 @@ export class SyncScheduler {
             return;
         }
 
-        // A local race or a notification during shutdown of the last pass
-        // leaves work queued. Network failures still use the retry interval.
+        // A notification may arrive as the last pass finishes.
         if (this.pendingPaths !== undefined && this.failure === undefined) {
             this.requestSync();
             return;
         }
 
-        const { syncIntervalMs, networkRetryIntervalMs } =
-            this.hooks.store.settings;
-        const intervalMs =
-            this.failure === undefined
-                ? syncIntervalMs
-                : networkRetryIntervalMs;
+        const intervalMs = this.hooks.interval(this.failure !== undefined);
 
         if (intervalMs !== undefined && intervalMs !== 0) {
             this.cancelRetry = this.clock.after(intervalMs, () => {
@@ -205,43 +171,8 @@ export class SyncScheduler {
         }
     }
 
-    private isDocumentUpToDate(path: RelativePath): boolean {
-        const { state } = this.hooks.store;
-        const id = this.hooks.store.findDocumentId(path);
-
-        if (
-            id === undefined ||
-            state.headEventId === undefined ||
-            state.pendingStateTag !== undefined ||
-            this.ignoredFiles === undefined ||
-            this.isPathDirty(path) ||
-            this.ignoredFiles.has(path) ||
-            this.hooks.store.files.isIgnored(path)
-        ) {
-            return false;
-        }
-
-        const doc = state.docs[id];
-        const remote = state.remoteDocs[id];
-
-        return (
-            doc?.path === path &&
-            remote?.path === path &&
-            doc.baseVersion === remote.version &&
-            doc.baseContent?.version === remote.contentVersion &&
-            doc.observedHash !== undefined &&
-            doc.observedHash === doc.baseContent.hash &&
-            state.inFlight?.[id] === undefined
-        );
-    }
-
     private async runAttempt(signal: AbortSignal): Promise<void> {
-        this.configRequest = this.hooks.service.getConfig();
-        const { mergeableFileExtensions } = await this.configRequest;
-
-        if (this.active) {
-            this.hooks.onServerConfigReady();
-        }
+        const context = await this.hooks.startAttempt(signal);
 
         while (this.pendingPaths !== undefined && this.active) {
             const paths = this.pendingPaths;
@@ -249,40 +180,27 @@ export class SyncScheduler {
             this.scanningPaths = paths;
 
             try {
-                const result = await reconcile(
-                    {
-                        ...this.hooks,
-                        onScan: (ignored) => {
-                            this.ignoredFiles = ignored;
-                        },
-                        onHistoryReset: () => {
-                            this.ignoredFiles = undefined;
-                            this.hooks.onHistoryReset();
-                        }
-                    },
-                    paths,
-                    mergeableFileExtensions,
-                    signal
-                );
+                const result = await reconcile(context, paths);
 
                 if (result === "rescan") {
                     this.pendingPaths ??= new Set();
                 }
             } catch (error) {
-                if (
-                    error instanceof LocalChangesDuringReconciliation &&
-                    error.path !== undefined
-                ) {
-                    paths.add(error.path);
-                }
-
                 // Retry the failed scan together with edits received during the pass.
                 for (const path of this.pendingPaths ?? []) {
                     paths.add(path);
                 }
 
                 this.pendingPaths = paths;
-                throw error;
+
+                if (!(error instanceof LocalChangesDuringReconciliation)) {
+                    throw error;
+                }
+
+                // A local race needs a fresh scan within this same attempt.
+                if (error.path !== undefined) {
+                    paths.add(error.path);
+                }
             } finally {
                 this.scanningPaths = undefined;
                 this.hooks.onPathsChanged();
@@ -291,16 +209,11 @@ export class SyncScheduler {
     }
 
     private handleAttemptError(error: unknown): void {
-        if (error instanceof LocalChangesDuringReconciliation) {
-            return;
-        }
-
         if (error instanceof SyncResetError && !this.active) {
             return;
         }
 
-        this.hooks.service.resetConfig();
-        this.hooks.logger.error(`Sync paused for retry: ${String(error)}`);
+        this.hooks.onFailure(error);
 
         this.failure =
             error instanceof Error

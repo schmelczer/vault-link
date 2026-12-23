@@ -1,14 +1,14 @@
-import type { Manifest } from "./manifest";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import { reconcile } from "reconcile-text";
 import { MERGE_LIMIT } from "../consts";
-import type { ClientStore } from "../persistence/store";
-import {
-    requireStateTag,
-    type DocumentId,
-    type ContentBase,
-    type RelativePath,
-    type VaultUpdateId
+import type { FilePolicy } from "../persistence/settings";
+import type {
+    DocumentBase,
+    DocumentId,
+    DownloadedContent,
+    MaterializedFile,
+    RelativePath,
+    RemoteDocMeta
 } from "../persistence/state";
 import {
     inspectFile,
@@ -41,14 +41,6 @@ export type PlannedContentWrite =
       }
     | { kind: "text"; expected: HashedSnapshot; replacement: HashedSnapshot }
     | { kind: "preserve"; expected: LocalContent; replacement: RemoteContent };
-
-export interface DownloadPlan {
-    write: PlannedContentWrite | undefined;
-    baseContent: ContentBase;
-    basePath: RelativePath;
-    baseVersion: VaultUpdateId;
-    observedHash: string;
-}
 
 interface MergeBase {
     hash: string;
@@ -116,29 +108,30 @@ export async function planContentWrite(
         : { kind: "text", expected: local, replacement };
 }
 
-export interface FilePlan extends Manifest {
+export interface DownloadContext {
     fs: FileSystemOperations;
-    store: ClientStore;
     service: Pick<SyncService, "getDocumentVersionContent" | "streamDocument">;
     mergeableFileExtensions: string[];
 }
 
+export interface DownloadTarget {
+    id: DocumentId;
+    path: RelativePath;
+    remote: RemoteDocMeta;
+    stateTag: string;
+}
+
 export async function prepareDownload(
-    plan: FilePlan,
-    id: DocumentId,
-    currentPath: RelativePath | undefined,
+    { fs, service, mergeableFileExtensions }: DownloadContext,
+    { id, path, remote, stateTag }: DownloadTarget,
+    current: (DocumentBase & MaterializedFile) | undefined,
+    policy: Pick<FilePolicy, "isOversized">,
     cached?: HashedSnapshot
-): Promise<DownloadPlan> {
-    const { fs, store, service, mergeableFileExtensions } = plan;
-    const doc = store.state.docs[id];
-    const remote = plan.remoteDocs[id];
-    const path = plan.paths[id];
-
-    if (path === undefined || !remote) {
-        throw new Error(`Missing download target for ${id}`);
-    }
-
-    const stateTag = requireStateTag(plan);
+): Promise<{
+    write: PlannedContentWrite | undefined;
+    content: DownloadedContent;
+}> {
+    const currentPath = current?.path;
     const version = {
         documentId: id,
         vaultUpdateId: remote.contentVersion,
@@ -160,7 +153,7 @@ export async function prepareDownload(
 
     if (
         currentPath !== undefined &&
-        (!local || store.files.isOversized(local.size))
+        (!local || policy.isOversized(local.size))
     ) {
         throw new LocalChangesDuringReconciliation(currentPath);
     }
@@ -181,7 +174,7 @@ export async function prepareDownload(
                   )
               }));
 
-    const known = doc?.baseContent;
+    const known = current?.baseContent;
     const base: MergeBase | undefined =
         known && known.version < remote.contentVersion
             ? {
@@ -200,7 +193,7 @@ export async function prepareDownload(
         remoteSnapshot,
         mergeable,
         base,
-        doc?.discardedBranchHash
+        current?.discardedBranchHash
     );
 
     if (!write && "dispose" in remoteSnapshot) {
@@ -210,14 +203,13 @@ export async function prepareDownload(
     // Only the executor publishes this metadata, after the corresponding bytes.
     return {
         write,
-        basePath: remote.path,
-        baseVersion: remote.version,
-        baseContent: {
-            version: remote.contentVersion,
-            hash: remoteSnapshot.hash
-        },
-        observedHash:
-            write?.replacement.hash ?? local?.hash ?? remoteSnapshot.hash
+        content: {
+            resultHash:
+                write?.replacement.hash ?? local?.hash ?? remoteSnapshot.hash,
+            base: { version: remote.contentVersion, hash: remoteSnapshot.hash },
+            baseVersion: remote.version,
+            ...(currentPath === undefined && { basePath: remote.path })
+        }
     };
 }
 

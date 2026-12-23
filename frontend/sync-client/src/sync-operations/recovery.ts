@@ -1,17 +1,17 @@
 import type { DocumentId, RemoteDocMeta } from "../persistence/state";
-import type { SyncChanges } from "../persistence/changes";
+import type { SyncJournal } from "../persistence/journal";
 import type { SyncService } from "../services/sync-service";
 
 // Recover the merge base before deciding whether a remote deletion wins
 // or a local edit needs a new identity.
 export async function recoverUploads(
-    changes: SyncChanges,
+    journal: SyncJournal,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     stateTag: string,
     service: Pick<SyncService, "getUploadStatus">,
     excluded: ReadonlySet<DocumentId>
 ): Promise<void> {
-    const { state } = changes;
+    const { state } = journal;
 
     for (const [id, receipt] of Object.entries(state.inFlight ?? {})) {
         if (excluded.has(id) || receipt.kind !== "upload") {
@@ -58,8 +58,8 @@ export async function recoverUploads(
             }
         }
 
-        changes.setDoc(id, doc);
-        changes.setOperation(id, undefined);
-        changes.pending(stateTag);
+        journal.setDoc(id, doc);
+        journal.setOperation(id, undefined);
+        journal.setPendingStateTag(stateTag);
     }
 }

@@ -6,7 +6,7 @@ import { PathIndex, isInternalPath } from "../utils/portable-path";
 
 export async function resolveDestination(
     fs: FileSystemOperations,
-    paths: FileManifestEntries,
+    paths: Readonly<FileManifestEntries>,
     id: DocumentId,
     wanted: RelativePath,
     parking = false

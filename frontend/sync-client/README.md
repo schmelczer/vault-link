@@ -1,16 +1,40 @@
 # Sync client (API v8)
 
-`SyncClient` owns the sync session. The [scheduler](src/sync-operations/scheduler.ts)
-coalesces local changes, WebSocket notifications and optional polling into
-one [reconciliation pass](src/sync-operations/reconcile.ts) at a time.
-Each pass reads the remote snapshot with a conditional GET, scans local
-files and resolves paths. Persisted fingerprints skip reads of unchanged
-files. Stable file IDs or unique hashes preserve identities across moves.
+`SyncClient` owns the connection and reports document status. The
+[scheduler](src/sync-operations/scheduler.ts) combines local edits,
+WebSocket notifications and polling into one pass at a time.
 
-The client journals disk operations before publishing them and sends local
-changes with atomic `PUT /documents/{id}` requests. A race queues a fresh
-scan. Concurrent binary edits receive separate identities in one batch,
-then the client recalculates paths once before moving any files.
+## Following an edit
+
+Start with [`reconcile`](src/sync-operations/reconcile.ts). A pass uses one
+[journal](src/persistence/journal.ts) from recovery through upload.
+`journal.state` is the working copy. Readers see `store.state` only after a
+successful commit.
+
+1. **Scan.** Recover unfinished moves, read the server snapshot and
+   [scan the disk](src/sync-operations/local-scan.ts). A 304 response reuses
+   the previous server snapshot. The scan records the edited file’s hash.
+   It can reuse a fingerprint for files the watcher left clean.
+2. **Apply remote changes.** The [manifest](src/sync-operations/manifest.ts)
+   proposes paths. The [file executor](src/file-operations/file-apply.ts)
+   updates existing content, frees occupied paths, then creates missing
+   files. It keeps a working copy of the paths so a late collision can
+   change the destination without changing the original proposal.
+3. **Upload.** [`uploadChanges`](src/sync-operations/upload.ts) compares
+   the observed hash with the last shared content hash. It verifies the
+   bytes again, saves a request ID before the PUT and records the server’s
+   acknowledgement. The client plans the upload order from one snapshot
+   and chooses temporary names as the server acknowledges each move.
+
+A server conflict, a gap in server versions or a concurrent local edit
+requests another pass within the same sync attempt. The scheduler keeps
+the status at `SYNCING` and carries any newly dirty paths into the next pass.
+
+For a single local edit the three saves record the scan, the pending request
+and its acknowledgement. With several uploads, an acknowledgement can share
+the next request’s save. An unchanged pass needs no save.
+
+## Host integration
 
 The default HTTP transport uses global `fetch`. To supply a custom fetch
 implementation, pass `transport: fetchTransport(customFetch)` to
@@ -40,6 +64,10 @@ are saved and listeners have run. Ignore patterns and size limits trigger a
 rescan while keeping the current connection. Timeout and interval changes
 apply without starting another pass.
 
+After applying credentials, `checkConnection({ useSession: true })` can
+report the session's configuration result, including an immediate failure.
+`checkConnection()` always makes a fresh request and also works while paused.
+
 Use `syncLocallyUpdatedFiles(paths)` for a batch of paths or
 `syncLocallyUpdatedFile({ relativePath, oldPath })` for one edit or rename.
 Both mark the files dirty synchronously. The client coalesces cursor refreshes
@@ -59,30 +87,32 @@ live text edits and cursor preservation.
 
 ## Main boundaries
 
-| Boundary         | Start here                                                                             | Responsibility                                                                                               |
-| ---------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| Client           | [SyncClient](src/sync-client.ts)                                                       | Public API, session cancellation, transport and cursor lifecycle.                                            |
-| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                          | Dirty paths, sync status, polling and retries.                                                               |
-| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                               | Snapshot, recovery, scan, file application and upload ordering.                                              |
-| Persistence      | [Store](src/persistence/store.ts), [changes](src/persistence/changes.ts)               | Serialize saves and publish committed snapshots and path ownership.                                          |
-| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts, file filters and settings effects.                                                |
-| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)   | Protocol, deadlines, configuration and reconnection.                                                         |
-| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve paths, exclusions and three-way text merges.                                                         |
-| Local scan       | [Scanner](src/sync-operations/local-scan.ts)                                           | Infer moves and verify pending writes against disk.                                                          |
-| Uploads          | [Upload](src/sync-operations/upload.ts)                                                | Delete first, break rename cycles and reuse request IDs on retries.                                          |
-| File application | [Executor](src/file-operations/file-apply.ts), [moves](src/file-operations/rename.ts)  | Update in place, delete, rename and create files through the [journal](src/file-operations/file-journal.ts). |
-| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                | Track cursors in memory and refresh active selections.                                                       |
+| Boundary         | Start here                                                                             | Responsibility                                                      |
+| ---------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| Client           | [SyncClient](src/sync-client.ts)                                                       | Public API, session cancellation, transport and cursor lifecycle.   |
+| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                          | Dirty paths, sync status, polling and retries.                      |
+| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                               | Snapshot, recovery, scan, file application and upload ordering.     |
+| Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)               | Serialize saves and publish committed snapshots and path ownership. |
+| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts, file filters and settings effects.       |
+| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)   | Protocol, deadlines, configuration and reconnection.                |
+| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve paths, exclusions and three-way text merges.                |
+| Local scan       | [Scanner](src/sync-operations/local-scan.ts)                                           | Infer moves and verify pending writes against disk.                 |
+| Uploads          | [Upload](src/sync-operations/upload.ts)                                                | Delete first, break rename cycles and reuse request IDs on retries. |
+| File application | [Executor](src/file-operations/file-apply.ts), [moves](src/file-operations/rename.ts)  | Update in place, delete, rename and create files.                   |
+| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                | Track cursors in memory and refresh active selections.              |
 
 ## Recovery and path handling
 
-The persisted checkpoint keeps its flat JSON format. `SyncChanges` tracks the
+The persisted checkpoint keeps its flat JSON format. `SyncJournal` tracks the
 affected document IDs and copies each modified table once per commit.
 Unchanged rows and tables can be shared across committed snapshots. Hosts
 that store rows separately can use the ID set passed to `save`. A missing set
-requests a full replacement, including after a history reset.
+requests a full replacement. The first commit of an initial sync and the
+first commit after `journal.reset()` both replace the checkpoint. A failed
+save keeps that requirement in place until the replacement succeeds.
 
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
-The file journal records each completed change before the next operation.
+The journal records each completed change before the next operation.
 After a restart, the scanner verifies pending disk writes by hash.
 The client keeps the upload receipt on `Conflict` because a later change can
 supersede a committed upload before its retry arrives.
@@ -93,6 +123,16 @@ downloading the uploaded bytes. For a missing file, the server also reports
 whether the document ID has any history so the client can retry a new create
 or preserve local edits under a fresh ID. A failed download after a server
 restore retains the old branch's content hash until reconciliation.
+
+The scanner collects file observations before matching identities. It matches
+stable local IDs first, then existing paths. A unique non-empty hash can link
+a missing file to a new path when the adapter has no stable ID. On initial
+sync, remaining files can claim a matching server path. Other new files get
+fresh IDs. The scanner then records the observations and checks interrupted
+writes against the observed bytes.
+
+Concurrent binary edits receive separate identities in one batch, then the
+client recalculates paths once before moving any files.
 
 The same [move planner](src/sync-operations/moves.ts) orders local and remote
 renames. It temporarily moves a member of each blocked cycle outside all

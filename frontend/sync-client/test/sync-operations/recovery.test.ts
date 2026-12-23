@@ -269,6 +269,11 @@ describe("Recovering interrupted syncs", () => {
             return info ? { ...info, fingerprint: "constant" } : undefined;
         });
 
+        const statuses: SyncAttemptStatus[] = [];
+        f.client.onSyncAttemptStatusChanged.add((status) => {
+            statuses.push(status);
+        });
+
         let reads = 0;
 
         f.disk.boundary = async (label): Promise<void> => {
@@ -288,6 +293,10 @@ describe("Recovering interrupted syncs", () => {
 
         await f.client.start();
 
+        assert.deepEqual(statuses, [
+            SyncAttemptStatus.SYNCING,
+            SyncAttemptStatus.IDLE
+        ]);
         assert.deepEqual(uploads, ["new"]);
         assert.equal(
             f.persistence.snapshot().sync?.docs.a?.baseContent?.hash,

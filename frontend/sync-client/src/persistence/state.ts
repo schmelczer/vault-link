@@ -50,15 +50,17 @@ export type DocState = DocumentBase & { localId?: string } & (
 
 export type PendingOperation = InFlightDoc | LocalOperation;
 
+// The same content metadata is used when a write completes immediately
+// and when a later scan verifies its result after a restart.
+export interface DownloadedContent {
+    resultHash: string;
+    base: ContentBase;
+    baseVersion: VaultUpdateId;
+    basePath?: RelativePath;
+}
+
 export type LocalOperation =
-    | {
-          kind: "write";
-          path: RelativePath;
-          resultHash: string;
-          base: ContentBase;
-          baseVersion: VaultUpdateId;
-          basePath?: RelativePath;
-      }
+    | ({ kind: "write"; path: RelativePath } & DownloadedContent)
     | { kind: "delete" }
     | {
           kind: "move";
@@ -93,6 +95,27 @@ export interface SyncState {
 type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
 
 export type SyncSnapshot = DeepReadonly<SyncState>;
+
+export function withDownloadedContent(
+    doc: DocState,
+    path: RelativePath,
+    content: DownloadedContent
+): DocState {
+    const next: DocState = {
+        ...doc,
+        path,
+        observedHash: content.resultHash,
+        baseContent: content.base,
+        baseVersion: content.baseVersion
+    };
+
+    if (content.basePath !== undefined) {
+        next.basePath = content.basePath;
+    }
+
+    delete next.discardedBranchHash;
+    return next;
+}
 
 export function withoutFile(doc: DocState): DocState {
     const {

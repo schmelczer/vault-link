@@ -24,11 +24,11 @@ import {
     pendingTransfers,
     type IndexedFile
 } from "./sync-operations/pending-transfers";
+import type { SyncContext } from "./sync-operations/reconcile";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
 import type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 import {
     SyncScheduler,
-    DocumentSyncStatus,
     type SyncAttemptStatus
 } from "./sync-operations/scheduler";
 import { EventListeners } from "./utils/data-structures/event-listeners";
@@ -37,10 +37,13 @@ import { Lock } from "./utils/data-structures/locks";
 import { isInternalPath } from "./utils/portable-path";
 import { createClientId } from "./utils/create-client-id";
 
-export {
-    DocumentSyncStatus,
-    SyncAttemptStatus
-} from "./sync-operations/scheduler";
+export { SyncAttemptStatus } from "./sync-operations/scheduler";
+
+export enum DocumentSyncStatus {
+    UP_TO_DATE = "UP_TO_DATE",
+    SYNCING = "SYNCING",
+    SYNCING_IS_DISABLED = "SYNCING_IS_DISABLED"
+}
 
 export interface NetworkConnectionStatus {
     isSuccessful: boolean;
@@ -63,6 +66,7 @@ export class SyncClient {
     private destroying: Promise<void> | undefined;
     private phase = ClientPhase.CREATED;
 
+    private ignoredFiles: ReadonlySet<RelativePath> | undefined;
     private session?: AbortController;
     private readonly scheduler: SyncScheduler;
     private readonly cursorTracker: CursorTracker;
@@ -71,26 +75,24 @@ export class SyncClient {
         public readonly logger: Logger,
         public readonly history: SyncHistory,
         private readonly store: ClientStore,
-        fs: FileSystemOperations,
+        private readonly fs: FileSystemOperations,
         private readonly webSocketManager: WebSocketManager,
         private readonly service: SyncService,
         clock: SyncClock
     ) {
         this.scheduler = new SyncScheduler(
             {
-                store,
-                service,
-                fs,
-                history,
-                logger,
-                onServerConfigReady: (): void => {
-                    webSocketManager.start();
+                startAttempt: this.startAttempt.bind(this),
+                onFailure: (error): void => {
+                    service.resetConfig();
+                    logger.error(`Sync paused for retry: ${String(error)}`);
                 },
+                interval: (failed): number | undefined =>
+                    failed
+                        ? store.settings.networkRetryIntervalMs
+                        : store.settings.syncIntervalMs,
                 onPathsChanged: (): void => {
                     this.cursorTracker.refresh();
-                },
-                onHistoryReset: (): void => {
-                    this.cursorTracker.resetHistory();
                 }
             },
             clock
@@ -111,7 +113,11 @@ export class SyncClient {
         });
 
         webSocketManager.onRemoteVaultUpdateReceived.add((headEventId) => {
-            this.scheduler.remoteVaultChanged(headEventId);
+            const current = store.state.headEventId;
+
+            if (current === undefined || headEventId > current) {
+                this.requestSync();
+            }
         });
     }
 
@@ -335,11 +341,9 @@ export class SyncClient {
     public async checkConnection({
         useSession = false
     } = {}): Promise<NetworkConnectionStatus> {
-        const result = await this.service.checkConnection(
-            useSession && this.running
-                ? this.scheduler.configRequest
-                : undefined
-        );
+        const result = await this.service.checkConnection({
+            useSession: useSession && this.running
+        });
 
         return {
             isSuccessful: result.isSuccessful,
@@ -385,7 +389,14 @@ export class SyncClient {
 
     public getDocumentSyncingStatus(path: RelativePath): DocumentSyncStatus {
         this.assertNotDestroyed();
-        return this.scheduler.getDocumentSyncingStatus(path);
+
+        if (!this.store.settings.isSyncEnabled) {
+            return DocumentSyncStatus.SYNCING_IS_DISABLED;
+        }
+
+        return this.isDocumentUpToDate(path)
+            ? DocumentSyncStatus.UP_TO_DATE
+            : DocumentSyncStatus.SYNCING;
     }
 
     // Hosts with a live directory index can compare stable IDs and revisions
@@ -503,6 +514,62 @@ export class SyncClient {
         return this.destroying;
     }
 
+    private async startAttempt(signal: AbortSignal): Promise<SyncContext> {
+        const { mergeableFileExtensions } = await this.service.getConfig();
+
+        signal.throwIfAborted();
+        this.webSocketManager.start();
+
+        return {
+            fs: this.fs,
+            store: this.store,
+            service: this.service,
+            history: this.history,
+            signal,
+            mergeableFileExtensions,
+            onScan: (ignored): void => {
+                this.ignoredFiles = ignored;
+            },
+            onHistoryReset: (): void => {
+                this.logger.warn(
+                    "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
+                );
+                this.ignoredFiles = undefined;
+                this.cursorTracker.resetHistory();
+            }
+        };
+    }
+
+    private isDocumentUpToDate(path: RelativePath): boolean {
+        const { state } = this.store;
+        const id = this.store.findDocumentId(path);
+
+        if (
+            id === undefined ||
+            state.headEventId === undefined ||
+            state.pendingStateTag !== undefined ||
+            this.ignoredFiles === undefined ||
+            this.scheduler.isPathDirty(path) ||
+            this.ignoredFiles.has(path) ||
+            this.store.files.isIgnored(path)
+        ) {
+            return false;
+        }
+
+        const doc = state.docs[id];
+        const remote = state.remoteDocs[id];
+
+        return (
+            doc?.path === path &&
+            remote?.path === path &&
+            doc.baseVersion === remote.version &&
+            doc.baseContent?.version === remote.contentVersion &&
+            doc.observedHash !== undefined &&
+            doc.observedHash === doc.baseContent.hash &&
+            state.inFlight?.[id] === undefined
+        );
+    }
+
     private assertNotDestroyed(): void {
         if (this.phase === ClientPhase.DESTROYED) {
             throw new Error("SyncClient has been destroyed");
@@ -513,6 +580,7 @@ export class SyncClient {
         if (this.running) {
             this.session = new AbortController();
             this.service.session = this.session.signal;
+            this.ignoredFiles = undefined;
             this.scheduler.resume(this.session.signal);
         }
     }

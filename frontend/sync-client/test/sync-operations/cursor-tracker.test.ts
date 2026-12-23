@@ -1,6 +1,6 @@
-import { SyncChanges } from "../../src/persistence/changes";
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
 import {
     createEmptySyncState,
@@ -114,12 +114,12 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
 
     assert.ok(store.state.docs.document);
 
-    const changes = new SyncChanges(store.state);
-    changes.setDoc("document", {
+    const journal = new SyncJournal(store);
+    journal.setDoc("document", {
         ...store.state.docs.document,
         baseContent: { version: 3, hash: "hash-v1" }
     });
-    await store.commitSync(changes);
+    await journal.commit();
 
     tracker.refresh();
 
@@ -263,14 +263,14 @@ it("marks remote cursors outdated when the local document diverges or advances",
     dirty = false;
     assert.ok(store.state.docs.document);
 
-    const changes = new SyncChanges(store.state);
-    changes.setDoc("document", {
+    const journal = new SyncJournal(store);
+    journal.setDoc("document", {
         ...store.state.docs.document,
         path: "note.md",
         baseContent: { version: 2, hash: "hash-v2" },
         observedHash: "hash-v2"
     });
-    await store.commitSync(changes);
+    await journal.commit();
 
     tracker.refresh();
 

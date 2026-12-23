@@ -16,7 +16,6 @@ import {
     redactSettings,
     type SyncSettings
 } from "./settings";
-import type { SyncChanges } from "./changes";
 
 export interface StoredClient {
     settings?: Partial<SyncSettings>;
@@ -134,15 +133,10 @@ export class ClientStore {
         });
     }
 
-    public async commitSync(changes: SyncChanges): Promise<void> {
-        const update = changes.take();
-
-        if (!update) {
-            return;
-        }
-
-        const { snapshot, changedIds } = update;
-
+    public async saveSync(
+        snapshot: SyncState,
+        changedIds?: ReadonlySet<DocumentId>
+    ): Promise<void> {
         await this.lock.withLock(async () => {
             const paths = indexPaths(snapshot, changedIds, this.owners);
 

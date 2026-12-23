@@ -5,6 +5,7 @@ import {
     bytes,
     vaultDoc
 } from "../test-helpers";
+import type { MetadataPersistenceProvider } from "../../src/persistence/store";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus } from "../../src/sync-client";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
@@ -75,6 +76,44 @@ describe("Publishing local changes", () => {
             f.client.getDocumentSyncingStatus("a.md"),
             DocumentSyncStatus.UP_TO_DATE
         );
+    });
+
+    it("saves only the edited document at scan, upload and acknowledgement", async (context) => {
+        const { client, disk, persistence } = await fixture({
+            "a.md": "before",
+            "b.md": "untouched"
+        });
+        context.after(async () => client.destroy());
+        await client.start();
+
+        const provider: MetadataPersistenceProvider = persistence;
+        const save = context.mock.method(provider, "save");
+        const edited = bytes("after");
+        const digest = await hash(edited);
+
+        await disk.userWrite("a.md", edited);
+        client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        await client.waitUntilFinished();
+
+        const commits = save.mock.calls.map(({ arguments: [data, ids] }) => {
+            assert.deepEqual(ids, new Set(["a"]));
+            assert.equal(data.sync?.docs.a?.observedHash, digest);
+
+            return data.sync;
+        });
+        const [scan, sending, acknowledged] = commits;
+
+        assert.equal(commits.length, 3);
+        assert.equal(scan?.inFlight, undefined);
+        assert.equal(sending?.inFlight?.a?.kind, "upload");
+        assert.equal(sending.inFlight.a.hash, digest);
+        assert.equal(acknowledged?.inFlight, undefined);
+        assert.equal(acknowledged?.docs.a?.baseContent?.hash, digest);
+
+        client.requestSync();
+        await client.waitUntilFinished();
+
+        assert.equal(save.mock.callCount(), 3);
     });
 
     it("creates, renames, edits, and deletes files atomically via PUT /documents", async (context) => {
@@ -202,12 +241,14 @@ describe("Publishing local changes", () => {
         assert.equal(state.inFlight, undefined);
     });
 
-    it("parks one document on the server to upload a local path swap (a.md <-> b.md)", async (context) => {
+    it("parks a swap at a path freed by an earlier delete in the same pass", async (context) => {
         const sentPaths: { id: string; path: string | null }[] = [];
-        let eventId = 2;
+        const parking = "a (conflict b).md";
+        let eventId = 3;
         const serverDocs = new Map<string, VaultDocument>([
             ["a", vaultDoc("a", "a.md", 1, "alpha")],
-            ["b", vaultDoc("b", "b.md", 2, "beta")]
+            ["b", vaultDoc("b", "b.md", 2, "beta")],
+            ["c", vaultDoc("c", parking, 3, "gone")]
         ]);
 
         const swapped = await fixture(
@@ -226,7 +267,18 @@ describe("Publishing local changes", () => {
                 },
                 putDocument: async (id, req) => {
                     sentPaths.push({ id, path: req.path });
-                    assert.ok(req.path !== null);
+
+                    if (req.path === null) {
+                        serverDocs.delete(id);
+                        eventId++;
+
+                        return {
+                            type: "Deleted",
+                            documentId: id,
+                            vaultUpdateId: eventId,
+                            stateTag: `${eventId}:h`
+                        };
+                    }
 
                     // Reject if another document currently holds req.path on the server.
                     for (const [otherId, otherDoc] of serverDocs) {
@@ -254,25 +306,9 @@ describe("Publishing local changes", () => {
                 }
             },
             (initial) => {
-                initial.headEventId = 2;
-                initial.stateTag = "2:h";
-
-                initial.remoteDocs = {
-                    a: {
-                        path: "a.md",
-                        version: 1,
-                        contentVersion: 1,
-                        userId: "u",
-                        contentSize: 5
-                    },
-                    b: {
-                        path: "b.md",
-                        version: 2,
-                        contentVersion: 2,
-                        userId: "u",
-                        contentSize: 4
-                    }
-                };
+                initial.headEventId = eventId;
+                initial.stateTag = `${eventId}:h`;
+                initial.remoteDocs = Object.fromEntries(serverDocs);
 
                 const hashAlpha = initial.docs.b?.observedHash ?? "";
                 const hashBeta = initial.docs.a?.observedHash ?? "";
@@ -291,6 +327,11 @@ describe("Publishing local changes", () => {
                         baseVersion: 2,
                         observedHash: hashBeta,
                         baseContent: { version: 2, hash: hashBeta }
+                    },
+                    c: {
+                        basePath: parking,
+                        baseVersion: 3,
+                        baseContent: { version: 3, hash: "gone" }
                     }
                 };
             }
@@ -299,7 +340,13 @@ describe("Publishing local changes", () => {
 
         await swapped.client.start();
 
-        assert.equal(sentPaths.length, 3);
+        assert.deepEqual(sentPaths, [
+            { id: "c", path: null },
+            { id: "b", path: parking },
+            { id: "a", path: "b.md" },
+            { id: "b", path: "a.md" }
+        ]);
+        assert.equal(serverDocs.has("c"), false);
         assert.equal(serverDocs.get("a")?.path, "b.md");
         assert.equal(serverDocs.get("b")?.path, "a.md");
     });

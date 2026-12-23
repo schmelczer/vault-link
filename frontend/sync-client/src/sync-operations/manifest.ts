@@ -1,5 +1,5 @@
 import type { FilePolicy } from "../persistence/settings";
-import type { SyncChanges } from "../persistence/changes";
+import type { SyncJournal } from "../persistence/journal";
 import {
     documentIds,
     withoutFile,
@@ -14,12 +14,12 @@ import { PathIndex } from "../utils/portable-path";
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
 export interface Manifest {
-    paths: FileManifestEntries;
-    remoteDocs: SyncSnapshot["remoteDocs"];
-    stateTag: string | undefined;
-    headEventId: number | undefined;
-    ignoredFiles: ReadonlySet<RelativePath>;
-    excluded: ReadonlySet<DocumentId>;
+    readonly paths: Readonly<FileManifestEntries>;
+    readonly remoteDocs: SyncSnapshot["remoteDocs"];
+    readonly stateTag: string | undefined;
+    readonly headEventId: number | undefined;
+    readonly ignoredFiles: ReadonlySet<RelativePath>;
+    readonly excluded: ReadonlySet<DocumentId>;
 }
 
 export function remoteDocMeta({
@@ -190,21 +190,21 @@ export function reconcileManifest(
 // Only acknowledge the remote namespace once every file is at its final path.
 // Deferred downloads keep their previous content base.
 export function recordManifest(
-    changes: SyncChanges,
+    journal: SyncJournal,
     { paths, remoteDocs, excluded, headEventId, stateTag }: Manifest
 ): void {
-    const { state } = changes;
+    const { state } = journal;
 
     if (remoteDocs !== state.remoteDocs) {
         for (const id of Object.keys(state.remoteDocs)) {
             if (!remoteDocs[id]) {
-                changes.setRemote(id, undefined);
+                journal.setRemote(id, undefined);
             }
         }
 
         for (const [id, remote] of Object.entries(remoteDocs)) {
             if (state.remoteDocs[id]?.version !== remote.version) {
-                changes.setRemote(id, remote);
+                journal.setRemote(id, remote);
             }
         }
     }
@@ -247,10 +247,10 @@ export function recordManifest(
             next.baseVersion = version;
         }
 
-        changes.setDoc(id, next);
+        journal.setDoc(id, next);
     }
 
     if (headEventId !== undefined && stateTag !== undefined) {
-        changes.advance(headEventId, stateTag);
+        journal.advance(headEventId, stateTag);
     }
 }

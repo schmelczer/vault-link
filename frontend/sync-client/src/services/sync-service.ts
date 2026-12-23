@@ -57,6 +57,10 @@ export class SyncService {
     public session = AbortSignal.abort(new SyncResetError());
     private cachedConfig: Promise<ServerConfigResponse> | undefined;
 
+    // The settings UI can report a failed attempt even after the cache is
+    // cleared for the next retry. Standalone probes never overwrite it.
+    private lastSessionConfig: Promise<ServerConfigResponse> | undefined;
+
     public constructor(
         private readonly deviceId: string,
         private readonly getSettings: () => SyncSettings,
@@ -79,17 +83,19 @@ export class SyncService {
             });
 
             this.cachedConfig = pending;
+            this.lastSessionConfig = pending;
         }
 
         return this.cachedConfig;
     }
 
-    public async checkConnection(config = this.fetchConfig(false)): Promise<{
+    public async checkConnection({ useSession = false } = {}): Promise<{
         isSuccessful: boolean;
         message: string;
     }> {
         try {
-            const result = await config;
+            const session = useSession ? this.lastSessionConfig : undefined;
+            const result = await (session ?? this.fetchConfig(false));
 
             return {
                 isSuccessful: true,

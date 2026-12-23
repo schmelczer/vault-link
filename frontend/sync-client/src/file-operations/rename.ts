@@ -1,6 +1,5 @@
 import type { FileSystemOperations } from "./filesystem-operations";
-import { FileJournal } from "./file-journal";
-import type { ClientStore } from "../persistence/store";
+import type { SyncJournal } from "../persistence/journal";
 import type {
     DocState,
     LocalOperation,
@@ -13,12 +12,12 @@ type Move = Extract<LocalOperation, { kind: "move" }>;
 
 export async function moveFile(
     fs: FileSystemOperations,
-    journal: FileJournal,
+    journal: SyncJournal,
     id: DocumentId,
     from: string,
     path: string
 ): Promise<void> {
-    const doc = journal.changes.state.docs[id];
+    const doc = journal.state.docs[id];
     if (doc?.observedHash === undefined) {
         throw new LocalChangesDuringReconciliation(from);
     }
@@ -32,7 +31,7 @@ export async function moveFile(
         recoverable: !fs.renameIfUnchanged && fs.recoverableRename !== undefined
     };
 
-    await journal.begin(id, op);
+    await journal.beginFile(id, op);
 
     if (fs.renameIfUnchanged) {
         const { localId, fingerprint } = doc;
@@ -54,15 +53,13 @@ export async function moveFile(
 
 export async function recoverFileMoves(
     fs: FileSystemOperations,
-    store: ClientStore
+    journal: SyncJournal
 ): Promise<void> {
-    const journal = new FileJournal(store, undefined);
-
-    for (const [id, op] of Object.entries(store.state.inFlight ?? {})) {
+    for (const [id, op] of Object.entries(journal.state.inFlight ?? {})) {
         if (op.kind === "move") {
             const published = op.recoverable
                 ? await publishMove(fs, op, true)
-                : await wasMoved(fs, op, store.state.docs[id]);
+                : await wasMoved(fs, op, journal.state.docs[id]);
 
             await finishMove(fs, journal, id, op, published);
         }
@@ -92,12 +89,12 @@ async function wasMoved(
 
 async function finishMove(
     fs: FileSystemOperations,
-    journal: FileJournal,
+    journal: SyncJournal,
     id: DocumentId,
     op: Move,
     published: boolean
 ): Promise<void> {
-    const doc = journal.changes.state.docs[id];
+    const doc = journal.state.docs[id];
     const next = doc && { ...doc };
 
     if (published && next) {
@@ -105,7 +102,7 @@ async function finishMove(
         delete next.fingerprint;
     }
 
-    await journal.finish(id, next);
+    await journal.finishFile(id, next);
 
     if (op.recoverable) {
         await fs.finishRename?.(op.path, op.requestId);

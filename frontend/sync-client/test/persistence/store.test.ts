@@ -1,23 +1,26 @@
-import { SyncChanges } from "../../src/persistence/changes";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MemoryPersistence } from "../test-helpers";
+import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
-import { hasPendingOperations } from "../../src/persistence/state";
+import {
+    createEmptySyncState,
+    hasPendingOperations
+} from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
 
 describe("ClientStore", () => {
-    it("prunes dead documents and empty inFlight objects on commitSync", async () => {
+    it("prunes dead documents and empty inFlight objects on commit", async () => {
         const persistence = new MemoryPersistence();
         const store = await ClientStore.load(persistence);
-        const next = new SyncChanges(store.state);
+        const journal = new SyncJournal(store);
 
-        next.setDoc("dead", { baseContent: { version: 1, hash: "h1" } });
-        next.setDoc("live", { path: "live.md", observedHash: "h2" });
-        next.setOperation("dead", { kind: "delete" });
-        next.setOperation("dead", undefined);
+        journal.setDoc("dead", { baseContent: { version: 1, hash: "h1" } });
+        journal.setDoc("live", { path: "live.md", observedHash: "h2" });
+        journal.setOperation("dead", { kind: "delete" });
+        journal.setOperation("dead", undefined);
 
-        await store.commitSync(next);
+        await journal.commit();
 
         assert.equal(store.state.docs.dead, undefined);
         assert.equal(store.state.docs.live?.path, "live.md");
@@ -27,16 +30,16 @@ describe("ClientStore", () => {
 
     it("receipt commits preserve prior snapshots and isolate subsequent draft edits", async () => {
         const store = await ClientStore.load(new MemoryPersistence());
-        const draft = new SyncChanges(store.state);
-        draft.setDoc("keep", { path: "keep.md" });
-        draft.setDoc("edit", { path: "edit.md" });
+        const journal = new SyncJournal(store);
+        journal.setDoc("keep", { path: "keep.md" });
+        journal.setDoc("edit", { path: "edit.md" });
 
-        await store.commitSync(draft);
+        await journal.commit();
 
         const initial = store.state;
         assert.equal(store.documentCount, 2);
 
-        draft.setOperation("edit", {
+        journal.setOperation("edit", {
             kind: "upload",
             baseStateTag: "0:empty",
             requestId: "r",
@@ -44,18 +47,18 @@ describe("ClientStore", () => {
             parentVersion: null
         });
 
-        await store.commitSync(draft);
+        await journal.commit();
 
         const pending = store.state;
 
         assert.equal(pending.docs.keep, initial.docs.keep);
         assert.equal(initial.inFlight, undefined);
 
-        draft.setOperation("edit", undefined);
-        draft.setDoc("edit", {});
-        draft.advance(1, "1:test");
+        journal.setOperation("edit", undefined);
+        journal.setDoc("edit", {});
+        journal.advance(1, "1:test");
 
-        await store.commitSync(draft);
+        await journal.commit();
 
         assert.equal(pending.inFlight?.edit?.kind, "upload");
         assert.equal(pending.inFlight.edit.requestId, "r");
@@ -68,65 +71,114 @@ describe("ClientStore", () => {
 
     it("saves only touched IDs, isolates row inputs and skips an idle commit", async () => {
         const batches: string[][] = [];
+        const sync = createEmptySyncState(getVaultKey(undefined));
+        sync.headEventId = 0;
+        sync.stateTag = "0:empty";
+
         const store = await ClientStore.load({
-            load: async () => undefined,
+            load: async () => ({ sync }),
             save: async (_data, ids) => {
                 assert(ids);
                 batches.push([...ids]);
             }
         });
-        const changes = new SyncChanges(store.state);
+        const journal = new SyncJournal(store);
         const baseContent = { version: 1, hash: "original" };
 
-        changes.setDoc("a", { path: "a.md", baseContent });
-        changes.setOperation("a", { kind: "delete" });
-        await store.commitSync(changes);
+        journal.setDoc("a", { path: "a.md", baseContent });
+        journal.setOperation("a", { kind: "delete" });
+        await journal.commit();
         const committed = store.state;
 
         baseContent.hash = "modified";
-        await store.commitSync(changes);
+        await journal.commit();
 
         assert.equal(store.state, committed);
         assert.equal(committed.docs.a?.baseContent?.hash, "original");
         assert.deepEqual(batches, [["a"]]);
     });
 
+    it("replaces the checkpoint and path index on the first successful commit after reset", async (context) => {
+        const persistence = new MemoryPersistence();
+        const store = await ClientStore.load(persistence);
+        const journal = new SyncJournal(store);
+        journal.setDoc("old", { path: "old.md" });
+        journal.advance(1, "1:old");
+        await journal.commit();
+
+        const save = context.mock.method(store, "saveSync");
+        persistence.boundary = (): never => {
+            throw new Error("storage full");
+        };
+
+        journal.reset();
+        await assert.rejects(journal.commit(), /storage full/u);
+
+        assert.equal(store.findDocumentId("old.md"), "old");
+
+        persistence.boundary = (): void => undefined;
+        await journal.commit();
+
+        assert.equal(store.documentCount, 0);
+        assert.equal(store.findDocumentId("old.md"), undefined);
+        assert.deepEqual(persistence.snapshot().sync?.docs, {});
+
+        journal.setDoc("new", { path: "new.md" });
+        await journal.commit();
+
+        assert.deepEqual(
+            save.mock.calls.map(({ arguments: [, ids] }) => ids),
+            [undefined, undefined, new Set(["new"])]
+        );
+    });
+
     it("leaves the path index and snapshot untouched when a swap fails to save", async () => {
         const persistence = new MemoryPersistence();
         const store = await ClientStore.load(persistence);
-        const changes = new SyncChanges(store.state);
-        changes.setDoc("a", { path: "a" });
-        changes.setDoc("b", { path: "b" });
-        await store.commitSync(changes);
+        const journal = new SyncJournal(store);
+        journal.setDoc("a", { path: "a" });
+        journal.setDoc("b", { path: "b" });
+        await journal.commit();
 
         const committed = store.state;
         persistence.boundary = (): never => {
             throw new Error("storage full");
         };
 
-        changes.setDoc("a", { path: "b" });
-        changes.setDoc("b", { path: "a" });
+        journal.setDoc("a", { path: "b" });
+        journal.setDoc("b", { path: "a" });
 
-        await assert.rejects(store.commitSync(changes), /storage full/u);
+        await assert.rejects(journal.commit(), /storage full/u);
 
         assert.equal(store.state, committed);
         assert.equal(store.findDocumentId("a"), "a");
         assert.equal(store.findDocumentId("b"), "b");
+
+        persistence.boundary = (): void => undefined;
+        await journal.commit();
+
+        assert.equal(store.findDocumentId("a"), "b");
+        assert.equal(store.findDocumentId("b"), "a");
+        assert.equal(persistence.snapshot().sync?.docs.a?.path, "b");
     });
 
     it("never commits two owners for one path, including incremental saves", async () => {
         const persistence = new MemoryPersistence();
         const store = await ClientStore.load(persistence);
-        const draft = new SyncChanges(store.state);
+        const journal = new SyncJournal(store);
 
-        draft.setDoc("first", { path: "x", observedHash: "h" });
-        await store.commitSync(draft);
+        journal.setDoc("first", { path: "x", observedHash: "h" });
+        await journal.commit();
 
-        draft.setDoc("second", { path: "x" });
-        await assert.rejects(store.commitSync(draft), /Multiple documents/u);
-        const replace = new SyncChanges(draft.state, true);
+        journal.setDoc("second", { path: "x" });
+        await assert.rejects(journal.commit(), /Multiple documents/u);
 
-        await assert.rejects(store.commitSync(replace), /Multiple documents/u);
+        journal.reset();
+        journal.setDoc("first", { path: "x" });
+        journal.setDoc("second", { path: "x" });
+
+        await assert.rejects(journal.commit(), /Multiple documents/u);
+
         assert.equal(store.findDocumentId("x"), "first");
         assert.equal(store.documentCount, 1);
         assert.equal(persistence.snapshot().sync?.docs.second, undefined);
@@ -160,10 +212,10 @@ describe("ClientStore", () => {
         assert.equal(persistence.snapshot().sync?.vaultKey, expectedKey);
         assert.equal(persistence.snapshot().settings?.vaultName, "notes");
 
-        const populated = new SyncChanges(store.state);
-        populated.advance(1, "1:test");
+        const journal = new SyncJournal(store);
+        journal.advance(1, "1:test");
 
-        await store.commitSync(populated);
+        await journal.commit();
 
         await assert.rejects(
             store.saveSettings({ ...store.settings, vaultName: "other-vault" }),

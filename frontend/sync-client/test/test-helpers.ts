@@ -15,7 +15,9 @@ import type {
 } from "../src/persistence/store";
 import { createEmptySyncState } from "../src/persistence/state";
 import { getVaultKey } from "../src/persistence/settings";
-import type { FilePlan } from "../src/sync-operations/content";
+import { SyncJournal } from "../src/persistence/journal";
+import type { DownloadContext } from "../src/sync-operations/content";
+import type { Manifest } from "../src/sync-operations/manifest";
 import { SyncClient } from "../src/sync-client";
 import { memoryServer, type FakeServerHandlers } from "./memory-server";
 import { isInternalPath } from "../src/utils/portable-path";
@@ -325,20 +327,18 @@ export interface ClientFixture {
     recreateClient: () => Promise<SyncClient>;
 }
 
-export function filePlan(
+export function fileFixture(
     fs: FileSystemOperations,
     store: ClientStore,
-    remoteDocs: FilePlan["remoteDocs"] = {},
+    remoteDocs: Manifest["remoteDocs"] = {},
     versions: Record<number, Uint8Array> = {}
-): FilePlan {
+): { context: DownloadContext; journal: SyncJournal; manifest: Manifest } {
     const headEventId = Math.max(
         0,
         ...Object.values(remoteDocs).map((doc) => doc.version)
     );
 
-    return {
-        fs,
-        store,
+    const manifest: Manifest = {
         paths: Object.fromEntries(
             Object.entries(remoteDocs).map(([id, doc]) => [id, doc.path])
         ),
@@ -346,7 +346,11 @@ export function filePlan(
         headEventId,
         stateTag: headEventId + ":remote",
         ignoredFiles: new Set(),
-        excluded: new Set(),
+        excluded: new Set()
+    };
+
+    const context: DownloadContext = {
+        fs,
         mergeableFileExtensions: ["md"],
         service: {
             getDocumentVersionContent: async ({
@@ -365,6 +369,8 @@ export function filePlan(
                 assert.fail("Unexpected streamed download")
         }
     };
+
+    return { context, journal: new SyncJournal(store), manifest };
 }
 
 export function vaultDoc(

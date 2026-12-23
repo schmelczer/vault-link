@@ -129,6 +129,33 @@ test("configuration shares one validated request, retries failures, and fences r
     assert.equal(calls, 2);
 });
 
+test("a fresh connection test leaves the failed session result available until retry", async () => {
+    let requests = 0;
+    const service = new SyncService("device", getSettings, async () => {
+        if (++requests === 1) {
+            throw new Error("offline");
+        }
+
+        return Response.json(validConfig);
+    });
+    service.session = new AbortController().signal;
+    await assert.rejects(service.getConfig(), /offline/u);
+
+    const probe = await service.checkConnection();
+    const failed = await service.checkConnection({ useSession: true });
+
+    assert.equal(probe.isSuccessful, true);
+    assert.equal(failed.isSuccessful, false);
+    assert.match(failed.message, /offline/u);
+    assert.equal(requests, 2);
+
+    await service.getConfig();
+    const retried = await service.checkConnection({ useSession: true });
+
+    assert.equal(retried.isSuccessful, true);
+    assert.equal(requests, 3);
+});
+
 test("connection checks are independent and validate authentication and version", async () => {
     let response = validConfig;
     const service = new SyncService("device", getSettings, async () =>
