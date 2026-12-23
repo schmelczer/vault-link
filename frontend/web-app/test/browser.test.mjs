@@ -596,14 +596,19 @@ test("the editor shows other users and devices selecting the same note", async (
     await reader.locator(".remote-selection").waitFor({ state: "detached" });
 
     const beforeCaret = () => sameUser.evaluate((el) => {
+        // CodeMirror can replace the caret between Playwright locating it and
+        // this callback running. Retry with the current widget on the next poll.
+        const line = el.closest(".cm-line");
+        if (!el.isConnected || !line) return null;
+
         const preceding = document.createRange();
-        preceding.selectNodeContents(el.closest(".cm-line"));
+        preceding.selectNodeContents(line);
         preceding.setEndBefore(el);
 
         return preceding.toString();
     });
 
-    assert.equal(await beforeCaret(), "Se");
+    await until(async () => await beforeCaret() === "Se");
 
     await laptop.keyboard.insertText("-");
     await until(async () => await beforeCaret() === "Se-");
