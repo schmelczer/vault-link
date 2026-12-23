@@ -1,20 +1,11 @@
-import type { Fault, PowerProfile } from "./types.ts";
-
-// One private cgroup and bounded filesystem per history. The keeper survives
-// sync-server SIGKILL, so both WAL contents and kernel peak counters survive.
-import { installProbe } from "./sqlite-probe.ts";
 import assert from "node:assert/strict";
 import { promisify } from "node:util";
 import { execFile, execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { setTimeout as sleep } from "node:timers/promises";
-
-function docker(...args: string[]) {
-    return execFileSync("docker", args, {
-        encoding: "utf8",
-        timeout: 60_000
-    }).trim();
-}
+import timers from "node:timers/promises";
+import { stallTimeoutMs } from "./actor.ts";
+import { installProbe } from "./sqlite-probe.ts";
+import { errorOf, type Fault, type PowerProfile } from "./types.ts";
 
 export function serverImage() {
     assert.equal(
@@ -74,6 +65,37 @@ export function verifyMemory(
     return peak;
 }
 
+export async function waitForServer(
+    server: Pick<Sandbox, "get" | "logs">,
+    deadline = AbortSignal.timeout(stallTimeoutMs)
+) {
+    // After a power cut the server flushes the restored directories before
+    // listening. Bound the whole wait, including any in-flight config request.
+    let lastFailure = "no response";
+
+    while (!deadline.aborted) {
+        try {
+            const response = await server.get("/config", deadline);
+
+            if ((await response.json()).isAuthenticated === true) {
+                return;
+            }
+
+            lastFailure = "config did not authenticate the test user";
+        } catch (error) {
+            lastFailure = errorOf(error).message;
+        }
+
+        if (!deadline.aborted) {
+            await timers.setTimeout(50);
+        }
+    }
+
+    throw Error(`server failed to start: ${lastFailure}\n${server.logs()}`);
+}
+
+// One private cgroup and bounded filesystem per history. The keeper survives
+// sync-server SIGKILL, so both WAL contents and kernel peak counters survive.
 export async function sandbox(
     image: string,
     token: string,
@@ -113,7 +135,7 @@ export async function sandbox(
         base,
         token,
 
-        async start() {
+        async start(): Promise<void> {
             assert(!running, "server already running");
 
             docker(
@@ -132,23 +154,8 @@ export async function sandbox(
                 "echo $$ > /tmp/server.pid; exec /app/sync_server /tmp/config.json >>/tmp/server.log 2>&1"
             );
 
-            for (let i = 0; i < 80; i++) {
-                try {
-                    const response = await server.get("/config");
-                    if ((await response.json()).isAuthenticated) {
-                        running = true;
-                        return;
-                    }
-                } catch {
-                    /* the listener may not be ready yet */
-                }
-
-                await sleep(50);
-            }
-
-            throw Error(
-                "server failed to start: " + exec("tail", "/tmp/server.log")
-            );
+            await waitForServer(server);
+            running = true;
         },
 
         kill() {
@@ -285,10 +292,13 @@ export async function sandbox(
             }
         },
 
-        async get(path: string): Promise<Response> {
+        async get(
+            path: string,
+            signal = AbortSignal.timeout(15_000)
+        ): Promise<Response> {
             const res = await fetch(base + "/vaults/test" + path, {
                 headers: { authorization: "Bearer " + token },
-                signal: AbortSignal.timeout(15_000)
+                signal
             });
 
             assert(res.ok, path + " HTTP " + res.status);
@@ -415,3 +425,10 @@ export async function sandbox(
 }
 
 export type Sandbox = Awaited<ReturnType<typeof sandbox>>;
+
+function docker(...args: string[]) {
+    return execFileSync("docker", args, {
+        encoding: "utf8",
+        timeout: 60_000
+    }).trim();
+}
