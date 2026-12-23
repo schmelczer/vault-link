@@ -36,6 +36,14 @@ test("validation and allocation agree with server PUTs in both orders", () => {
     }
 });
 
+test("path normalization uses the server's combining classes even on older runtimes", () => {
+    const path = "a\u05C8\u0301.md";
+
+    const normalized = normalizePath(path);
+
+    assert.equal(normalized, "á\u05C8.md");
+});
+
 test("portable filenames normalize to NFC", () => {
     for (const text of [
         "A\u0315\u0300",

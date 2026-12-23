@@ -1,6 +1,6 @@
 import { systemClock, type SyncClock } from "./clock";
 import type { Logger } from "../tracing/logger";
-import type { SyncSettings } from "../persistence/store";
+import type { SyncSettings } from "../persistence/settings";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
@@ -89,7 +89,7 @@ export class WebSocketManager {
                 ...cursorPositions
             });
             this.logger.debug(
-                `Sent cursor positions: ${JSON.stringify(cursorPositions)}`
+                `Sent cursors for ${cursorPositions.documentsWithCursors.length} documents`
             );
         } catch (error) {
             this.logger.warn(
@@ -302,7 +302,7 @@ export class WebSocketManager {
             case "cursorPositions":
                 this.resetReceiveDeadline(socket);
                 this.logger.debug(
-                    `Received cursor positions for ${JSON.stringify(message.clients)}`
+                    `Received cursors from ${message.clients.length} clients`
                 );
                 this.onRemoteCursorsUpdateReceived.trigger(message.clients);
                 break;

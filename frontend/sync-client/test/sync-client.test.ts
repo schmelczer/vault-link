@@ -3,8 +3,98 @@ import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SUPPORTED_API_VERSION } from "../src/consts";
 import { SyncClient } from "../src/sync-client";
-import { createClientFixture, MemoryDisk, vaultDoc } from "./test-helpers";
-import { awaitAll } from "../src/utils/await-all";
+import {
+    createClientFixture,
+    MemoryDisk,
+    MemoryPersistence,
+    vaultDoc
+} from "./test-helpers";
+
+test("server URLs are validated before changing settings, even while paused", async (context) => {
+    const persistence = new MemoryPersistence();
+    const client = await SyncClient.create({
+        fs: new MemoryDisk(),
+        persistence
+    });
+    context.after(async () => client.destroy());
+
+    await client.start();
+    await client.setSetting("syncIntervalMs", 1000);
+
+    await assert.rejects(
+        client.setSetting("isSyncEnabled", true),
+        /server URL/u
+    );
+    assert.equal(client.settings.isSyncEnabled, false);
+
+    for (const remoteUri of [
+        "https://Host.test/prefix/",
+        "http://[::1]:3000"
+    ]) {
+        await client.setSetting("remoteUri", remoteUri);
+
+        assert.equal(client.settings.remoteUri, remoteUri);
+    }
+
+    const previous = persistence.snapshot();
+
+    for (const url of [
+        "file:///bad",
+        "http:///host",
+        "https://u:p@host",
+        "https://host?foo",
+        "http://host#",
+        "https://host\\path",
+        "https://a\nb",
+        "https://host:bad"
+    ]) {
+        await assert.rejects(
+            client.setSettings({ remoteUri: url, token: "new" }),
+            /server URL/u,
+            url
+        );
+    }
+
+    assert.deepEqual(persistence.snapshot(), previous);
+    assert.deepEqual(client.settings, previous.settings);
+});
+
+test("an invalid server URL does not interrupt a live connection", async (context) => {
+    const { client } = await createClientFixture({});
+    context.after(async () => client.destroy());
+    await client.start();
+    const changed = context.mock.fn();
+    client.onWebSocketStatusChanged.add(changed);
+
+    await assert.rejects(client.setSetting("remoteUri", ""), /server URL/u);
+
+    assert.equal(client.isWebSocketConnected, true);
+    assert.equal(changed.mock.callCount(), 0);
+});
+
+test("invalid saved URLs block sync and standalone connection tests before any request", async (context) => {
+    const persistence = new MemoryPersistence({
+        settings: {
+            remoteUri: "https://host?token=secret",
+            isSyncEnabled: true
+        }
+    });
+    const transport = context.mock.fn(async () => new Response());
+    const client = await SyncClient.create({
+        fs: new MemoryDisk(),
+        persistence,
+        transport
+    });
+    context.after(async () => client.destroy());
+
+    await assert.rejects(client.start(), /server URL/u);
+    await client.setSetting("isSyncEnabled", false);
+    const result = await client.checkConnection();
+
+    assert.equal(result.isSuccessful, false);
+    assert.match(result.serverMessage, /server URL/u);
+    assert.equal(transport.mock.callCount(), 0);
+});
 
 test("destroy cancels startup's stalled configuration request", async () => {
     const entered = Promise.withResolvers<AbortSignal>();
@@ -18,10 +108,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
             }),
             save: async () => undefined
         },
-        fetch: async (_, init) => {
-            const signal = init?.signal;
-            assert.ok(signal);
-
+        transport: async (_, { signal }) => {
             entered.resolve(signal);
 
             return new Promise<Response>((resolve, reject) => {
@@ -49,7 +136,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
     try {
         assert.equal(signal.aborted, true);
 
-        await awaitAll([starting, destroying]);
+        await Promise.all([starting, destroying]);
     } finally {
         response.resolve(
             Response.json({
@@ -59,7 +146,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
             })
         );
 
-        await awaitAll([starting, destroying]);
+        await Promise.all([starting, destroying]);
     }
 });
 
@@ -81,7 +168,7 @@ test("destroy during startup metadata work cannot restart the client", async () 
                 await release.promise;
             }
         },
-        fetch: async () => {
+        transport: async () => {
             assert.fail("a destroyed client must not start network requests");
         }
     });
@@ -94,7 +181,7 @@ test("destroy during startup metadata work cannot restart the client", async () 
     const destroying = client.destroy();
     release.resolve(undefined);
 
-    await awaitAll([updating, starting.catch(() => undefined), destroying]);
+    await Promise.all([updating, starting.catch(() => undefined), destroying]);
 
     await assert.rejects(client.start(), /destroyed/u);
 });
@@ -153,7 +240,7 @@ for (const action of ["start", "reset", "enable"]) {
 
         assert.equal(signal.aborted, true);
 
-        await awaitAll([syncing, disabling]);
+        await Promise.all([syncing, disabling]);
 
         assert.equal(client.settings.isSyncEnabled, false);
     });
@@ -314,7 +401,7 @@ test("a stalled pass can be replaced under new file rules without reconnecting",
 
     assert.equal(signal.aborted, true);
 
-    await awaitAll([starting, filtering]);
+    await Promise.all([starting, filtering]);
 
     assert.equal(snapshots, 2);
     assert.equal(configs, 1);
@@ -330,6 +417,7 @@ test("pending transfers compare local revisions and server versions without relo
                 path: "a.md",
                 basePath: "a.md",
                 fingerprint: "1",
+                observedHash: "hash",
                 baseVersion: 1
             };
             state.remoteDocs.a = vaultDoc("a", "a.md", 2, "remote");
@@ -352,4 +440,48 @@ test("pending transfers compare local revisions and server versions without relo
         downloads: ["a.md", "b.md"]
     });
     assert.equal(load.mock.callCount(), 0);
+});
+
+test("failed socket retries do not poll an idle vault", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const disk = new MemoryDisk();
+    const list = context.mock.method(disk, "listFilesRecursively");
+    let attempts = 0;
+
+    const UnavailableSocket = new Proxy(WebSocket, {
+        construct(): never {
+            attempts++;
+            throw new Error("Offline");
+        }
+    });
+
+    const client = await SyncClient.create({
+        fs: disk,
+        persistence: new MemoryPersistence({
+            settings: {
+                remoteUri: "http://test",
+                isSyncEnabled: true,
+                webSocketRetryIntervalMs: 100
+            }
+        }),
+        webSocket: UnavailableSocket,
+        transport: async (url) =>
+            Response.json(
+                url.endsWith("/config")
+                    ? {
+                          supportedApiVersion: SUPPORTED_API_VERSION,
+                          isAuthenticated: true,
+                          mergeableFileExtensions: []
+                      }
+                    : { headEventId: 0, stateTag: "0:empty", documents: [] }
+            )
+    });
+    context.after(async () => client.destroy());
+    await client.start();
+
+    context.mock.timers.tick(300);
+    await client.waitUntilFinished();
+
+    assert.ok(attempts > 1);
+    assert.equal(list.mock.callCount(), 1);
 });

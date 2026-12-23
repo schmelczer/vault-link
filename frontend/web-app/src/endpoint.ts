@@ -1,12 +1,10 @@
-import { parseServerUrl } from "sync-client";
+import { SyncClient } from "sync-client";
 
 export function serverURL(value: string): string {
-    const uri = parseServerUrl(value.trim());
+    const address = value.trim();
+    SyncClient.validateServerUrl(address);
 
-    if (!uri) {
-        throw new Error("Enter the server’s HTTP or HTTPS base URL.");
-    }
-
+    const uri = new URL(address);
     if (
         uri.protocol === "http:" &&
         !["localhost", "[::1]"].includes(uri.hostname) &&

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { Logger, LogLevel } from "../../src/tracing/logger";
-import { ClientStore, DEFAULT_SETTINGS } from "../../src/persistence/store";
+import { ClientStore } from "../../src/persistence/store";
+import {
+    DEFAULT_SETTINGS,
+    settingsEffects
+} from "../../src/persistence/settings";
 import { SyncClient } from "../../src/sync-client";
 import { MemoryDisk, MemoryPersistence } from "../test-helpers";
 
@@ -13,7 +17,7 @@ it("redacts tokens while loading and updating settings", async () => {
         logger
     );
 
-    await store.saveSettings({ token: "updated-secret" });
+    await store.saveSettings({ ...store.settings, token: "updated-secret" });
 
     const messages = logger
         .getMessages(LogLevel.DEBUG)
@@ -28,20 +32,23 @@ it("keeps the unlimited default across JSON saves and reloads", async () => {
     const persistence = new MemoryPersistence();
     const store = await ClientStore.load(persistence);
 
-    assert(!store.isOversized(Number.MAX_SAFE_INTEGER));
+    assert(!store.files.isOversized(Number.MAX_SAFE_INTEGER));
 
-    await store.saveSettings({ maxFileSizeMB: 0 });
+    await store.saveSettings({ ...store.settings, maxFileSizeMB: 0 });
 
-    assert(!store.isOversized(0));
-    assert(store.isOversized(1));
+    assert(!store.files.isOversized(0));
+    assert(store.files.isOversized(1));
 
-    await store.saveSettings({ maxFileSizeMB: DEFAULT_SETTINGS.maxFileSizeMB });
+    await store.saveSettings({
+        ...store.settings,
+        maxFileSizeMB: DEFAULT_SETTINGS.maxFileSizeMB
+    });
     const saved = JSON.stringify(persistence.snapshot());
     const reloaded = await ClientStore.load(
         new MemoryPersistence(JSON.parse(saved))
     );
 
-    assert(!reloaded.isOversized(Number.MAX_SAFE_INTEGER));
+    assert(!reloaded.files.isOversized(Number.MAX_SAFE_INTEGER));
 });
 
 it("applies saved file eligibility rules, including hidden files", async () => {
@@ -55,20 +62,21 @@ it("applies saved file eligibility rules, including hidden files", async () => {
         new Logger()
     );
 
-    assert(store.isIgnored(".git/objects/.object"));
-    assert(store.isIgnored(".vault-link-sync/state.json"));
-    assert(!store.isIgnored("notes/object.md"));
-    assert(!store.isOversized(1024 * 1024));
-    assert(store.isOversized(1024 * 1024 + 1));
+    assert(store.files.isIgnored(".git/objects/.object"));
+    assert(store.files.isIgnored(".vault-link-sync/state.json"));
+    assert(!store.files.isIgnored("notes/object.md"));
+    assert(!store.files.isOversized(1024 * 1024));
+    assert(store.files.isOversized(1024 * 1024 + 1));
 
     await store.saveSettings({
+        ...store.settings,
         ignorePatterns: ["notes/**"],
         maxFileSizeMB: 2
     });
 
-    assert(!store.isIgnored(".git/objects/.object"));
-    assert(store.isIgnored("notes/.hidden.md"));
-    assert(!store.isOversized(1024 * 1024 + 1));
+    assert(!store.files.isIgnored(".git/objects/.object"));
+    assert(store.files.isIgnored("notes/.hidden.md"));
+    assert(!store.files.isOversized(1024 * 1024 + 1));
 });
 
 it("publishes saved settings and allows listeners to update them again", async () => {
@@ -131,7 +139,7 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
     });
     const store = await ClientStore.load(persistence);
 
-    await store.saveSettings({ ignorePatterns: [] });
+    await store.saveSettings({ ...store.settings, ignorePatterns: [] });
 
     for (const current of [store, await ClientStore.load(persistence)]) {
         for (const path of [
@@ -142,7 +150,7 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
             ".custom/plugins/development-build/data.json",
             ".custom/plugins/development-build/data.json.123.tmp"
         ]) {
-            assert.equal(current.isIgnored(path), true, path);
+            assert.equal(current.files.isIgnored(path), true, path);
         }
 
         for (const path of [
@@ -150,7 +158,44 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
             ".custom/plugins/other/data.json",
             ".custom/plugins/vault-link/styles.css"
         ]) {
-            assert.equal(current.isIgnored(path), false, path);
+            assert.equal(current.files.isIgnored(path), false, path);
         }
     }
+});
+
+it("separates reconnects, file rules and timer changes", () => {
+    const settings = { ...DEFAULT_SETTINGS, ignorePatterns: ["a", "b"] };
+    const effects = (
+        change: Partial<typeof settings>
+    ): ReturnType<typeof settingsEffects> =>
+        settingsEffects(settings, { ...settings, ...change });
+
+    assert.deepEqual(
+        effects({ ignorePatterns: ["a", "b"], requestTimeoutMs: 5 }),
+        {
+            reconnect: false,
+            rescan: false,
+            rescheduleSync: false,
+            rescheduleSocket: false
+        }
+    );
+    assert.deepEqual(
+        effects({
+            ignorePatterns: ["b", "a"],
+            networkRetryIntervalMs: 10,
+            webSocketRetryIntervalMs: 20
+        }),
+        {
+            reconnect: false,
+            rescan: true,
+            rescheduleSync: true,
+            rescheduleSocket: true
+        }
+    );
+    assert.deepEqual(effects({ token: "new token" }), {
+        reconnect: true,
+        rescan: true,
+        rescheduleSync: false,
+        rescheduleSocket: false
+    });
 });

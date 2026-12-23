@@ -29,18 +29,16 @@
 
     $effect(() => {
         const expected = revision;
-        if (!expected) {
+        if (!expected || !mime.startsWith("image/")) {
             return;
         }
 
-        const type = mime;
         let cancelled = false;
         let objectURL: string | undefined;
 
         void workspace.db.snapshot(id).then((snapshot) => {
             if (!cancelled && snapshot?.entry.revision === expected) {
-                const { blob } = snapshot;
-                objectURL = URL.createObjectURL(blob.slice(0, blob.size, type));
+                objectURL = URL.createObjectURL(snapshot.blob);
                 url = objectURL;
             }
         }).catch(() => { /* Keep the icon if a preview isn't available. */ });

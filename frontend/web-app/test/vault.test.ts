@@ -9,10 +9,10 @@ import {
     pathForSegment,
     pathForTitle,
     titleOf,
-    validatePath,
     withoutExtension
 } from "../src/files";
-import { attachmentLink, linkedPaths, WikiIndex } from "../src/links";
+import { attachmentLink, linkedPaths } from "../src/links";
+import { WikiIndex } from "../src/wiki-index";
 import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
 
 const decoder = new TextDecoder();
@@ -56,6 +56,23 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
     await reopened.deleteFile("Media/photo.png");
 
     assert.equal(await reopened.snapshot(file.id), undefined);
+});
+
+test("snapshot MIME follows renames and ignores the original blob type", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const bytes = Uint8Array.of(0, 255, 1);
+    const file = await vault.create(
+        "image.png",
+        new Blob([bytes], { type: "text/html" })
+    );
+    const first = present(await vault.snapshot(file.id));
+
+    await vault.rename(file.path, "renamed.jpg", "local");
+    const renamed = present(await vault.snapshot(file.id));
+
+    assert.equal(first.blob.type, "image/png");
+    assert.equal(renamed.blob.type, "image/jpeg");
+    assert.deepEqual(new Uint8Array(await renamed.blob.arrayBuffer()), bytes);
 });
 
 test("closing a writer drains queued edits and rejects late writes", async () => {
@@ -171,23 +188,19 @@ test("inline edits change only the chosen folder or the filename without its ext
     }
 });
 
-test("portable names and Markdown attachments preserve nested paths and encoded filenames", () => {
-    for (const path of [
-        "",
-        "../note",
-        "A//B",
-        "con.txt",
-        ".vault-link-sync/x",
-        ".vaultlink/secret",
-        "x.".repeat(130),
-        "é".repeat(128),
-        "A?.jpg"
-    ]) {
-        assert.throws(() => {
-            validatePath(path, []);
-        }, Error);
-    }
+test("reserved and nonportable paths are rejected before a local write", async () => {
+    const vault = await Vault.open(crypto.randomUUID());
 
+    await assert.rejects(
+        vault.create(".vaultlink/secret", new Blob()),
+        /reserved/u
+    );
+    await assert.rejects(vault.create("con.txt", new Blob()), /portable/u);
+
+    assert.deepEqual(vault.files, []);
+});
+
+test("Markdown attachments preserve nested paths and encoded filenames", () => {
     const file = "Attachments/Field [spring] (1).png";
     const link = attachmentLink("Journal/2026/Trip.md", file);
 
@@ -533,7 +546,7 @@ test("empty folders persist alongside folders inferred from files", async () => 
         false
     );
 
-    const target = { vaultKey: "test", docs: {}, remoteDocs: {} };
+    const target = {};
 
     assert.equal(
         await resolveDestination(
@@ -825,6 +838,51 @@ test("moves normalize decomposed link targets and leave plain text untouched", a
     );
     assert.equal((await vault.snapshot(plain.id))?.text, links);
     assert.equal(vault.entry(plain.id)?.revision, plain.revision);
+});
+
+test("backlinks and moves share references but only moves rewrite unused definitions", async (t) => {
+    const vault = await Vault.open(crypto.randomUUID());
+    const target = await vault.create("x.bin", new Blob());
+    const unused = await vault.create(
+        "Unused.md",
+        new Blob(["[unused]: x.bin"])
+    );
+    const linked = await vault.create("Linked.md", new Blob(["[link](x.bin)"]));
+    await vault.create("Other.md", new Blob(["Unrelated"]));
+
+    const backlinks = async (): Promise<string[]> => {
+        const wiki = new WikiIndex(vault.files.map((file) => file.path));
+        const files = await vault.backlinks(
+            present(vault.entry(target.id)),
+            vault.files,
+            wiki,
+            new AbortController().signal
+        );
+
+        return files.map((file) => file.path);
+    };
+
+    assert.deepEqual(await backlinks(), [linked.path]);
+
+    const reads = t.mock.method(IDBObjectStore.prototype, "get");
+
+    await vault.rename(target.path, "y.bin", "local");
+
+    assert.equal(reads.mock.callCount(), 2);
+    assert.deepEqual(
+        new Set(reads.mock.calls.map((call) => call.arguments[0])),
+        new Set([unused.id, linked.id])
+    );
+    assert.equal((await vault.snapshot(unused.id))?.text, "[unused]: <y.bin>");
+    assert.deepEqual(await backlinks(), [linked.path]);
+
+    await vault.write(linked.path, { content: encoder.encode("No link") });
+    assert.deepEqual(await backlinks(), []);
+
+    await vault.deleteFile(unused.path);
+    await vault.create(unused.path, new Blob(["[[y.bin]]"]));
+
+    assert.deepEqual(await backlinks(), [unused.path]);
 });
 
 test("a warm link index skips unrelated notes and invalidates replaced and moved sources", async (t) => {

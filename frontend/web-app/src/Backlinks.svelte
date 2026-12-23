@@ -1,12 +1,6 @@
-<script lang="ts" module>
-    import { BacklinkIndex } from "./links";
-
-    const indexes = new WeakMap<Vault, BacklinkIndex>();
-</script>
-
 <script lang="ts">
     import type { Entry, Vault } from "./storage";
-    import type { WikiIndex } from "./links";
+    import type { WikiIndex } from "./wiki-index";
     import { titleOf, folderOf } from "./files";
     import CornerDownLeft from "@lucide/svelte/icons/corner-down-left";
 
@@ -18,12 +12,10 @@
     let error = $state(false);
 
     $effect(() => {
-        const index = indexes.get(vault) ?? new BacklinkIndex();
-        indexes.set(vault, index);
-
         const request = new AbortController();
-        const {signal} = request;
-        void index.find(target, files, wiki, (id, revision) => vault.readText(id, revision), signal)
+        const { signal } = request;
+
+        void vault.backlinks(target, files, wiki, signal)
             .then(list => { if (!signal.aborted) { sources = list; error = false; } })
             .catch(() => { if (!signal.aborted) { error = true; } });
 

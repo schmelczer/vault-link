@@ -1,17 +1,19 @@
+import { EMPTY_HASH } from "../consts";
 import {
     FileKind,
     type FileStat,
     type FileSystemOperations
 } from "../file-operations/filesystem-operations";
-import type {
-    ClientStore,
-    DocState,
-    DocumentId,
-    RelativePath,
-    SyncState
-} from "../persistence/store";
+import type { FilePolicy } from "../persistence/settings";
+import { SyncChanges } from "../persistence/changes";
+import {
+    withoutFile,
+    type DocState,
+    type DocumentId,
+    type RelativePath,
+    type SyncSnapshot
+} from "../persistence/state";
 import { inspectFile } from "../file-operations/streams";
-import { EMPTY_HASH } from "../utils/content-utils";
 import { getPathKey, isInternalPath } from "../utils/portable-path";
 
 interface FileObservation {
@@ -28,16 +30,17 @@ export async function scanLocal(
         FileSystemOperations,
         "listFilesRecursively" | "stat" | "read" | "streams"
     >,
-    policy: Pick<ClientStore, "isIgnored" | "isOversized">,
-    baseState: Readonly<SyncState>,
+    policy: Pick<FilePolicy, "isIgnored" | "isOversized">,
+    baseState: SyncSnapshot,
     dirtyPaths?: ReadonlySet<RelativePath>,
-    initialRemote?: Readonly<SyncState["remoteDocs"]>,
+    initialRemote?: SyncSnapshot["remoteDocs"],
     createId: () => DocumentId = () => crypto.randomUUID()
 ): Promise<{
-    state: SyncState;
+    changes: SyncChanges;
     ignoredFiles: Set<RelativePath>;
 }> {
-    const next: SyncState = structuredClone(baseState);
+    const changes = new SyncChanges(baseState, initialRemote !== undefined);
+    const next = changes.state;
     const observedStats = new Map<string, FileStat>();
     const blocked = new Set<string>();
 
@@ -169,35 +172,35 @@ export async function scanLocal(
     // Place known files first. This also handles swaps and re-use of a vacated name.
     const claimed = new Set<RelativePath>();
 
-    for (const doc of Object.values(next.docs)) {
+    for (const [id, doc] of Object.entries(next.docs)) {
         const path =
             doc.localId === undefined ? undefined : pathsById.get(doc.localId);
 
         if (
             path !== undefined &&
             doc.observedHash !== undefined &&
-            doc.path !== undefined &&
             !isIgnored(doc.path)
         ) {
-            doc.path = path;
+            if (doc.path !== path) {
+                changes.setDoc(id, { ...doc, path });
+            }
+
             claimed.add(path);
         }
     }
 
-    for (const doc of Object.values(next.docs)) {
+    for (const [id, doc] of Object.entries(next.docs)) {
         if (
             doc.path !== undefined &&
             claimed.has(doc.path) &&
             idsByPath.get(doc.path) !== doc.localId
         ) {
-            delete doc.path;
-            delete doc.observedHash;
-            delete doc.fingerprint;
+            changes.setDoc(id, withoutFile(doc));
         }
     }
 
     assignFileIdentities(
-        next,
+        changes,
         present,
         files,
         isIgnored,
@@ -214,7 +217,7 @@ export async function scanLocal(
                 path === undefined ||
                 (!isIgnored(path) && !ignoredFiles.has(path))
             ) {
-                delete next.inFlight?.[id];
+                changes.setOperation(id, undefined);
             }
         }
 
@@ -227,48 +230,58 @@ export async function scanLocal(
             continue;
         }
 
-        const { hash: digest, fingerprint } = file;
+        const { hash: observedHash, fingerprint } = file;
+        const localId = idsByPath.get(path) ?? doc.localId;
+        const recovered =
+            operation?.kind === "write" &&
+            operation.resultHash === observedHash;
 
-        if (operation?.kind === "write" && operation.resultHash === digest) {
-            doc.baseContent = operation.base;
-            doc.baseVersion = operation.baseVersion;
+        if (
+            !recovered &&
+            doc.observedHash === observedHash &&
+            doc.fingerprint === fingerprint &&
+            doc.localId === localId
+        ) {
+            continue;
+        }
+
+        const observed: DocState = {
+            ...withoutFile(doc),
+            path,
+            observedHash,
+            ...(localId !== undefined && { localId }),
+            ...(fingerprint !== undefined && { fingerprint })
+        };
+
+        if (recovered) {
+            observed.baseContent = operation.base;
+            observed.baseVersion = operation.baseVersion;
 
             if (operation.basePath !== undefined) {
-                doc.basePath = operation.basePath;
+                observed.basePath = operation.basePath;
             }
 
-            delete doc.discardedBranchHash;
+            delete observed.discardedBranchHash;
         }
 
-        const localId = idsByPath.get(path);
-        if (localId !== undefined) {
-            doc.localId = localId;
-        }
-
-        doc.observedHash = digest;
-
-        if (fingerprint !== undefined) {
-            doc.fingerprint = fingerprint;
-        } else {
-            delete doc.fingerprint;
-        }
+        changes.setDoc(id, observed);
     }
 
-    return { state: next, ignoredFiles };
+    return { changes, ignoredFiles };
 }
 
 // Infer a move only when both its missing identity and new hash match uniquely.
 function assignFileIdentities(
-    next: SyncState,
-    present: ReadonlySet<RelativePath>,
+    changes: SyncChanges,
+    unclaimed: Set<RelativePath>,
     files: ReadonlyMap<RelativePath, FileObservation>,
     isIgnored: (path: RelativePath) => boolean,
     createId: () => DocumentId,
-    initialRemote?: Readonly<SyncState["remoteDocs"]>
+    initialRemote?: SyncSnapshot["remoteDocs"]
 ): void {
+    const next = changes.state;
     const missing = new Map<DocumentId, DocState>();
     const missingByHash = new Map<string, DocumentId | undefined>();
-    const unknown = new Map(files);
     const initialByPath = new Map<string, DocumentId>();
 
     for (const [id, { path }] of Object.entries(initialRemote ?? {})) {
@@ -280,13 +293,11 @@ function assignFileIdentities(
             continue;
         }
 
-        unknown.delete(doc.path);
+        if (unclaimed.delete(doc.path)) {
+            continue;
+        }
 
-        if (
-            doc.observedHash !== undefined &&
-            !isIgnored(doc.path) &&
-            !present.has(doc.path)
-        ) {
+        if (doc.observedHash !== undefined && !isIgnored(doc.path)) {
             missing.set(id, doc);
 
             if (doc.localId !== undefined) {
@@ -305,11 +316,23 @@ function assignFileIdentities(
 
     const unknownHashCount = new Map<string, number>();
 
-    for (const { hash: digest } of unknown.values()) {
-        unknownHashCount.set(digest, (unknownHashCount.get(digest) ?? 0) + 1);
+    // The remaining paths can include ignored or oversized files without a digest.
+    for (const path of unclaimed) {
+        const digest = files.get(path)?.hash;
+        if (digest !== undefined && missingByHash.has(digest)) {
+            unknownHashCount.set(
+                digest,
+                (unknownHashCount.get(digest) ?? 0) + 1
+            );
+        }
     }
 
-    for (const [path, { hash: digest }] of unknown) {
+    for (const path of unclaimed) {
+        const digest = files.get(path)?.hash;
+        if (digest === undefined) {
+            continue;
+        }
+
         const match = missingByHash.get(digest);
         let id: DocumentId | undefined = undefined;
 
@@ -332,12 +355,10 @@ function assignFileIdentities(
         }
 
         id ??= createId();
-        (next.docs[id] ??= {}).path = path;
+        changes.setDoc(id, { ...next.docs[id], path });
     }
 
-    for (const doc of missing.values()) {
-        delete doc.path;
-        delete doc.observedHash;
-        delete doc.fingerprint;
+    for (const [id, doc] of missing) {
+        changes.setDoc(id, withoutFile(doc));
     }
 }

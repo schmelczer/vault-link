@@ -1,4 +1,8 @@
-import type { RelativePath, SyncState } from "../persistence/store";
+import {
+    documentIds,
+    type RelativePath,
+    type SyncSnapshot
+} from "../persistence/state";
 
 export interface IndexedFile {
     id: string;
@@ -9,7 +13,7 @@ export interface IndexedFile {
 // Relate the committed server versions and outstanding file operations to
 // the current local directory. Keep the two directions separate for conflicts.
 export function pendingTransfers(
-    state: Readonly<SyncState>,
+    state: SyncSnapshot,
     files: readonly IndexedFile[],
     dirty?: RelativePath
 ): { uploads: string[]; downloads: string[] } {
@@ -21,11 +25,10 @@ export function pendingTransfers(
         uploads.add(dirty);
     }
 
-    const ids = new Set([
-        ...Object.keys(state.docs),
-        ...Object.keys(state.remoteDocs),
-        ...Object.keys(state.inFlight ?? {})
-    ]);
+    const ids = documentIds(state);
+    for (const id of Object.keys(state.inFlight ?? {})) {
+        ids.add(id);
+    }
 
     for (const id of ids) {
         const doc = Object.hasOwn(state.docs, id) ? state.docs[id] : undefined;

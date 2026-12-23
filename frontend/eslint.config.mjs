@@ -45,6 +45,8 @@ export default [
             "no-unused-vars": "off",
             "@typescript-eslint/restrict-template-expressions": "off",
             "@typescript-eslint/no-unused-vars": "off",
+            // Exported functions may call hoisted helpers declared later.
+            "@typescript-eslint/no-use-before-define": ["error", { functions: false }],
             "@typescript-eslint/no-floating-promises": [
                 "error",
                 {
@@ -65,16 +67,6 @@ export default [
 
             "no-restricted-properties": [
                 "error",
-                {
-                    object: "Promise",
-                    property: "all",
-                    message: "Use `awaitAll` instead of Promise.all to always await all promises."
-                },
-                {
-                    object: "Promise",
-                    property: "allSettled",
-                    message: "Use `awaitAll` instead of Promise.allSettled to always await all promises and throw on errors."
-                },
                 {
                     object: "String",
                     property: "replace",

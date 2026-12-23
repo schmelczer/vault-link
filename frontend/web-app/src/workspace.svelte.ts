@@ -1,7 +1,8 @@
 import { DocumentSession } from "./document-session.svelte";
 import { folderOf } from "./files";
-import { Vault, type Entry } from "./storage";
+import { Vault, type Entry, type UndoAction } from "./storage";
 import { VaultSync } from "./sync.svelte";
+import { WikiIndex } from "./wiki-index";
 
 interface RowOrigin {
     folder: string;
@@ -28,6 +29,10 @@ export class Workspace {
         void this.structure;
         return this.vault?.files ?? [];
     });
+
+    public wiki = $derived(
+        new WikiIndex(this.treeFiles.map((file) => file.path))
+    );
 
     public folders = $derived.by(() => {
         void this.structure;
@@ -162,18 +167,20 @@ export class Workspace {
     }
 
     public async moveFolder(from: string, to: string): Promise<void> {
-        await this.current?.flush();
+        await this.followFolderMove(from, to, async () =>
+            this.db.moveFolder(from, to)
+        );
+    }
 
-        const { folder, generation } = this;
-        await this.db.moveFolder(from, to);
+    public async undo(action: UndoAction): Promise<void> {
+        const { folderMove, run } = action;
 
-        if (
-            !this.current &&
-            generation === this.generation &&
-            (folder === from || folder.startsWith(from + "/"))
-        ) {
-            await this.openFolder(to + folder.slice(from.length), false);
+        if (folderMove) {
+            return this.followFolderMove(folderMove.to, folderMove.from, run);
         }
+
+        await this.current?.flush();
+        await run();
     }
 
     public openFolder = async (path: string, push = true): Promise<void> =>
@@ -230,6 +237,25 @@ export class Workspace {
             void this.openFolder(this.folder, false);
         }
     };
+
+    private async followFolderMove(
+        from: string,
+        to: string,
+        move: () => Promise<void>
+    ): Promise<void> {
+        await this.current?.flush();
+
+        const { folder, generation } = this;
+        await move();
+
+        if (
+            !this.current &&
+            generation === this.generation &&
+            (folder === from || folder.startsWith(from + "/"))
+        ) {
+            await this.openFolder(to + folder.slice(from.length), false);
+        }
+    }
 
     private recordRoute(push: boolean): void {
         const hash = this.current

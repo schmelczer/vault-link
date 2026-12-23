@@ -1,14 +1,26 @@
-import type {
-    ClientStore,
-    DocumentId,
-    RelativePath,
-    RemoteDocMeta,
-    SyncState
-} from "../persistence/store";
+import type { FilePolicy } from "../persistence/settings";
+import type { SyncChanges } from "../persistence/changes";
+import {
+    documentIds,
+    withoutFile,
+    type DocumentId,
+    type RelativePath,
+    type RemoteDocMeta,
+    type SyncSnapshot
+} from "../persistence/state";
 import type { VaultDocument } from "../services/types/VaultDocument";
 import { PathIndex } from "../utils/portable-path";
 
-type FileManifestEntries = Record<DocumentId, RelativePath>;
+export type FileManifestEntries = Record<DocumentId, RelativePath>;
+
+export interface Manifest {
+    paths: FileManifestEntries;
+    remoteDocs: SyncSnapshot["remoteDocs"];
+    stateTag: string | undefined;
+    headEventId: number | undefined;
+    ignoredFiles: ReadonlySet<RelativePath>;
+    excluded: ReadonlySet<DocumentId>;
+}
 
 export function remoteDocMeta({
     path,
@@ -23,9 +35,9 @@ export function remoteDocMeta({
 // Freeze both sides of an excluded document for this entire pass. In particular,
 // an untracked oversized local file must protect an incoming remote path too.
 export function documentExclusions(
-    state: Readonly<SyncState>,
+    state: SyncSnapshot,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    policy: Pick<ClientStore, "isIgnored" | "isOversized">,
+    policy: Pick<FilePolicy, "isIgnored" | "isOversized">,
     ignoredFiles: ReadonlySet<RelativePath>
 ): Set<DocumentId> {
     const excluded = new Set<DocumentId>();
@@ -43,10 +55,7 @@ export function documentExclusions(
             .map((doc) => doc.path)
     );
 
-    for (const id of new Set([
-        ...Object.keys(state.docs),
-        ...Object.keys(remoteDocs)
-    ])) {
+    for (const id of documentIds(state, remoteDocs)) {
         const doc = state.docs[id];
         const remote = remoteDocs[id];
         const localPath = doc?.path ?? doc?.basePath;
@@ -62,7 +71,6 @@ export function documentExclusions(
         } else if (remote && ignored(remote.path)) {
             const movedOut =
                 doc?.observedHash !== undefined &&
-                doc.path !== undefined &&
                 doc.basePath === remote.path &&
                 !unavailable(remote.path);
 
@@ -134,23 +142,17 @@ export function resolvePaths(
  * so three-way reconciliation resumes accurately when they become eligible.
  */
 export function reconcileManifest(
-    state: Readonly<SyncState>,
+    state: SyncSnapshot,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     excluded: ReadonlySet<DocumentId>,
     ignoredFiles: ReadonlySet<RelativePath>
-): SyncState {
-    const next: SyncState = structuredClone({ ...state, remoteDocs });
-    const allIds = new Set([
-        ...Object.keys(next.docs),
-        ...Object.keys(remoteDocs)
-    ]);
-
+): FileManifestEntries {
     const proposed: FileManifestEntries = {};
     const protectedIds: DocumentId[] = [];
     const excludedServerPaths: RelativePath[] = [];
 
-    for (const id of allIds) {
-        const doc = next.docs[id];
+    for (const id of documentIds(state, remoteDocs)) {
+        const doc = state.docs[id];
         const oldPath = doc?.path;
         const remoteDoc = remoteDocs[id];
         const remotePath = remoteDoc?.path;
@@ -177,45 +179,78 @@ export function reconcileManifest(
         if (chosen !== undefined) {
             proposed[id] = chosen;
         }
-
-        if (remoteDoc !== undefined) {
-            const entry = (next.docs[id] ??= {});
-            entry.basePath = remoteDoc.path;
-
-            if (
-                chosen === undefined ||
-                remoteDoc.contentVersion === entry.baseContent?.version
-            ) {
-                entry.baseVersion = remoteDoc.version;
-            }
-        } else if (doc) {
-            delete doc.basePath;
-            delete doc.baseVersion;
-        }
     }
 
-    const resolved = resolvePaths(proposed, remoteDocs, protectedIds, [
+    return resolvePaths(proposed, remoteDocs, protectedIds, [
         ...ignoredFiles,
         ...excludedServerPaths
     ]);
+}
 
-    for (const id of allIds) {
-        const path = resolved[id];
-        const doc = next.docs[id];
+// Only acknowledge the remote namespace once every file is at its final path.
+// Deferred downloads keep their previous content base.
+export function recordManifest(
+    changes: SyncChanges,
+    { paths, remoteDocs, excluded, headEventId, stateTag }: Manifest
+): void {
+    const { state } = changes;
 
-        if (path !== undefined) {
-            const entry = (next.docs[id] ??= {});
-            if (entry.path !== path) {
-                delete entry.fingerprint;
+    if (remoteDocs !== state.remoteDocs) {
+        for (const id of Object.keys(state.remoteDocs)) {
+            if (!remoteDocs[id]) {
+                changes.setRemote(id, undefined);
             }
+        }
 
-            entry.path = path;
-        } else if (doc) {
-            delete doc.path;
-            delete doc.observedHash;
-            delete doc.fingerprint;
+        for (const [id, remote] of Object.entries(remoteDocs)) {
+            if (state.remoteDocs[id]?.version !== remote.version) {
+                changes.setRemote(id, remote);
+            }
         }
     }
 
-    return next;
+    for (const id of documentIds(state, remoteDocs)) {
+        if (excluded.has(id)) {
+            continue;
+        }
+
+        const doc = state.docs[id];
+        const path = paths[id];
+        const remote = remoteDocs[id];
+        const version =
+            !remote ||
+            path === undefined ||
+            remote.contentVersion === doc?.baseContent?.version
+                ? remote?.version
+                : doc?.baseVersion;
+
+        if (
+            doc?.path === path &&
+            doc?.basePath === remote?.path &&
+            doc?.baseVersion === version
+        ) {
+            continue;
+        }
+
+        const next =
+            path === undefined ? withoutFile(doc ?? {}) : { ...doc, path };
+
+        if (remote) {
+            next.basePath = remote.path;
+        } else {
+            delete next.basePath;
+        }
+
+        if (version === undefined) {
+            delete next.baseVersion;
+        } else {
+            next.baseVersion = version;
+        }
+
+        changes.setDoc(id, next);
+    }
+
+    if (headEventId !== undefined && stateTag !== undefined) {
+        changes.advance(headEventId, stateTag);
+    }
 }

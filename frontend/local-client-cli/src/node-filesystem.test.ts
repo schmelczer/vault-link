@@ -8,7 +8,7 @@ import * as assert from "node:assert/strict";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
-import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
+import { NodeFileSystemOperations } from "sync-client/node";
 
 function present<T>(value: T | undefined): T {
     assert.ok(value !== undefined, "Expected the entry to exist");

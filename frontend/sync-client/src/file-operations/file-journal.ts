@@ -1,30 +1,30 @@
-import type {
-    ClientStore,
-    DocState,
-    DocumentId,
-    LocalOperation,
-    SyncState
-} from "../persistence/store";
-import { inspectFile } from "./streams";
-import type { FileSystemOperations } from "./filesystem-operations";
+import type { ClientStore } from "../persistence/store";
+import {
+    withoutFile,
+    type DocState,
+    type DocumentId,
+    type LocalOperation
+} from "../persistence/state";
+import { SyncChanges } from "../persistence/changes";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 
 // Persist the observed namespace, never the unexecuted tail of the plan. The
 // complete snapshot advances only after the last filesystem operation.
 export class FileJournal {
-    private draft: SyncState | undefined;
+    public readonly changes: SyncChanges;
 
     public constructor(
         private readonly store: ClientStore,
         private readonly checkpoint: string | undefined
-    ) {}
+    ) {
+        this.changes = new SyncChanges(store.state);
+    }
 
     public async begin(
         id: DocumentId,
         operation: LocalOperation
     ): Promise<void> {
-        const next = this.progress();
-        const changed = new Set([id]);
+        const next = this.changes.state;
 
         if (
             operation.kind !== "delete" &&
@@ -41,100 +41,39 @@ export class FileJournal {
                 }
 
                 if (doc) {
-                    delete doc.path;
-                    changed.add(other);
+                    this.changes.setDoc(other, withoutFile(doc));
                 }
             }
 
             if (operation.kind === "write") {
-                (next.docs[id] ??= {}).path = operation.path;
+                this.changes.setDoc(id, {
+                    ...next.docs[id],
+                    path: operation.path
+                });
             }
         }
 
-        (next.inFlight ??= {})[id] = operation;
-        await this.store.commitSync(next, changed);
+        this.changes.setOperation(id, operation);
+        await this.commit();
     }
 
     public async finish(
         id: DocumentId,
         doc: DocState | undefined
     ): Promise<void> {
-        const next = this.progress();
-
-        if (doc) {
-            next.docs[id] = { ...doc };
-        } else {
-            Reflect.deleteProperty(next.docs, id);
-        }
-
-        delete next.inFlight?.[id];
-        await this.store.commitSync(next, new Set([id]));
+        this.changes.setDoc(id, doc);
+        this.changes.setOperation(id, undefined);
+        await this.commit();
     }
 
-    private progress(): SyncState {
-        if (!this.draft) {
-            this.draft = this.store.cloneSync();
-
-            if (
-                this.checkpoint !== undefined &&
-                this.checkpoint !== this.draft.stateTag
-            ) {
-                this.draft.pendingStateTag = this.checkpoint;
-            }
+    public async commit(): Promise<void> {
+        if (
+            this.checkpoint !== undefined &&
+            this.checkpoint !== this.changes.state.stateTag
+        ) {
+            this.changes.pending(this.checkpoint);
         }
 
-        return this.draft;
-    }
-}
-
-export async function recoverFileMoves(
-    fs: FileSystemOperations,
-    store: ClientStore
-): Promise<void> {
-    const journal = new FileJournal(store, undefined);
-
-    for (const [id, op] of Object.entries(store.state.inFlight ?? {})) {
-        if (op.kind !== "move") {
-            continue;
-        }
-
-        const doc = store.state.docs[id];
-        let published = false;
-
-        if (op.recoverable) {
-            if (!fs.recoverableRename) {
-                throw new Error(
-                    "The adapter that started this file move is required for recovery"
-                );
-            }
-
-            published = await fs.recoverableRename(
-                op.from,
-                op.path,
-                op.requestId,
-                true
-            );
-        } else {
-            const dest = await fs.stat(op.path);
-
-            if (dest && doc?.localId !== undefined) {
-                published = dest.localId === doc.localId;
-            } else if (dest && !(await fs.stat(op.from))) {
-                const source = await inspectFile(fs, op.path);
-                published = source?.hash === op.expectedHash;
-            }
-        }
-
-        const recovered = doc && { ...doc };
-        if (published && recovered) {
-            recovered.path = op.path;
-            delete recovered.fingerprint;
-        }
-
-        await journal.finish(id, recovered);
-
-        if (op.recoverable) {
-            await fs.finishRename?.(op.path, op.requestId);
-        }
+        await this.store.commitSync(this.changes);
     }
 }

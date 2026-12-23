@@ -1,12 +1,15 @@
 import type { LinkIndex } from "./links";
+import type { WikiIndex } from "./wiki-index";
+import { PropertyIndex } from "./property-index";
 import { openDB, unwrap, type DBSchema, type IDBPDatabase } from "idb";
 import {
     FileKind,
     LocalChangesDuringReconciliation,
     type FileSystemOperations,
     type FileStat,
-    appendSuffix,
-    pathsConflict,
+    planSyncedPath,
+    suggestPath,
+    validatePath,
     type FileSnapshot,
     type StoredClient,
     type MetadataPersistenceProvider
@@ -16,10 +19,9 @@ import {
     folderOf,
     inFolder,
     folderChain,
-    conflictsWithFolder,
     basename,
     isNote,
-    validatePath
+    mimeFor
 } from "./files";
 
 export async function estimateStorage(): Promise<
@@ -46,9 +48,18 @@ export async function estimateStorage(): Promise<
     return undefined;
 }
 
-function asBlob(content: Uint8Array | Blob): Blob {
+// WebKit can store byte arrays instead of blobs. Read those directly.
+async function asBytes(content: Uint8Array | Blob): Promise<Uint8Array> {
+    return content instanceof Uint8Array
+        ? content
+        : new Uint8Array(await content.arrayBuffer());
+}
+
+function asBlob(content: Uint8Array | Blob, type?: string): Blob {
     if (content instanceof Blob) {
-        return content;
+        return type === undefined || content.type === type
+            ? content
+            : content.slice(0, content.size, type);
     }
 
     const bytes =
@@ -60,7 +71,7 @@ function asBlob(content: Uint8Array | Blob): Blob {
               )
             : new Uint8Array(content);
 
-    return new Blob([bytes]);
+    return new Blob([bytes], { type: type ?? "" });
 }
 
 export interface Entry {
@@ -121,24 +132,8 @@ export interface FolderSnapshot {
     folders: string[];
 }
 
-// Empty folders are device-local. Follow the server's spelling for shared
-// ancestors, including any empty descendants. File collisions are checked first.
-function syncedFolder(folder: string, parents: readonly string[]): string {
-    const parts = folder.split("/");
-
-    for (const [i, part] of parts.entries()) {
-        const parent = parents[i];
-        if (parent === undefined || !pathsConflict(part, parent)) {
-            break;
-        }
-
-        parts[i] = parent;
-    }
-
-    return parts.join("/");
-}
-
 export class Vault implements FileSystemOperations {
+    public readonly properties = new PropertyIndex(this);
     public onUndo?: (action: UndoAction) => void;
     public onChange?: (changes: Change[], origin: Origin | "metadata") => void;
 
@@ -228,6 +223,20 @@ export class Vault implements FileSystemOperations {
         return this.byId.get(id);
     }
 
+    public entryAtPath(path: string): Entry | undefined {
+        return this.entries.get(path);
+    }
+
+    public async backlinks(
+        target: Entry,
+        files: Entry[],
+        wiki: WikiIndex,
+        signal: AbortSignal
+    ): Promise<Entry[]> {
+        const links = await this.linkIndex();
+        return links.find(target, files, wiki, signal);
+    }
+
     public async listFilesRecursively(
         root = "",
         skip?: (path: string) => boolean,
@@ -270,22 +279,8 @@ export class Vault implements FileSystemOperations {
     public async findPathCollision(path: string): Promise<string | undefined> {
         await this.tail;
 
-        for (const other of this.entries.keys()) {
-            if (pathsConflict(path, other)) {
-                return other;
-            }
-        }
-
-        const parents = path.split("/").slice(0, -1);
-
-        for (const folder of this.explicitFolders) {
-            const aligned = syncedFolder(folder, parents);
-            if (conflictsWithFolder(path, aligned)) {
-                return aligned;
-            }
-        }
-
-        return undefined;
+        return planSyncedPath(path, this.entries.keys(), this.explicitFolders)
+            .collision;
     }
 
     public async read(path: string): Promise<FileSnapshot | undefined> {
@@ -296,12 +291,9 @@ export class Vault implements FileSystemOperations {
             return undefined;
         }
 
-        const blob = await this.contents(file);
-        return { content: new Uint8Array(await blob.arrayBuffer()) };
+        return { content: await asBytes(await this.contents(file)) };
     }
 
-    // IndexedDB may store a byte array on WebKit. Decode it directly when
-    // indexing text so a page transition does not start a temporary blob load.
     public async readText(
         id: string,
         revision: string
@@ -312,18 +304,7 @@ export class Vault implements FileSystemOperations {
                 return;
             }
 
-            const bytes = await this.db.get("bytes", id);
-            if (!bytes) {
-                throw new Error(
-                    "Missing stored content for “" + entry.path + "”."
-                );
-            }
-
-            return decodeNote(
-                bytes instanceof Uint8Array
-                    ? bytes
-                    : new Uint8Array(await bytes.arrayBuffer())
-            );
+            return decodeNote(await asBytes(await this.contents(entry)));
         });
     }
 
@@ -334,9 +315,10 @@ export class Vault implements FileSystemOperations {
                 return undefined;
             }
 
-            const blob = await this.contents(entry);
+            const content = await this.contents(entry);
+            const blob = asBlob(content, mimeFor(entry.path));
             const text = isNote(entry.path)
-                ? decodeNote(new Uint8Array(await blob.arrayBuffer()))
+                ? decodeNote(await asBytes(content))
                 : undefined;
 
             return { entry, blob, text };
@@ -381,49 +363,27 @@ export class Vault implements FileSystemOperations {
         });
     }
 
+    public suggestPath(
+        path: string,
+        suffix: string | ((attempt: number) => string) = ""
+    ): string {
+        return suggestPath(
+            path,
+            this.entries.keys(),
+            this.explicitFolders,
+            suffix
+        );
+    }
+
     public async saveDraft(note: string, text: string): Promise<Entry> {
         return this.serialize(async () => {
-            let dir = folderOf(note);
             const filename = basename(note).replace(/\.[^.]+$/u, "") + ".md";
-            const paths = [...this.entries.keys()];
-            const folders = [...this.explicitFolders];
+            const path = this.suggestPath(
+                inFolder(folderOf(note), filename),
+                (n) => (n === 1 ? " (draft)" : ` (draft ${n})`)
+            );
 
-            // A remote change can replace the draft's former parent with a file or a case alias.
-            const conflicts = (parent: string): boolean =>
-                paths.some(
-                    (p) =>
-                        !p.startsWith(parent + "/") && pathsConflict(parent, p)
-                ) ||
-                folders.some(
-                    (p) =>
-                        p !== parent &&
-                        !p.startsWith(parent + "/") &&
-                        conflictsWithFolder(parent, p)
-                );
-
-            while (dir && conflicts(dir)) {
-                dir = folderOf(dir);
-            }
-
-            for (let n = 1; ; n++) {
-                const name = appendSuffix(
-                    filename,
-                    n === 1 ? " (draft)" : ` (draft ${n})`
-                );
-                const path = dir ? dir + "/" + name : name;
-
-                if (paths.some((other) => pathsConflict(path, other))) {
-                    continue;
-                }
-
-                if (
-                    folders.some((folder) => conflictsWithFolder(path, folder))
-                ) {
-                    continue;
-                }
-
-                return this.put(path, new Blob([text]), "local");
-            }
+            return this.put(path, new Blob([text]), "local");
         });
     }
 
@@ -454,20 +414,9 @@ export class Vault implements FileSystemOperations {
                 return { entry: this.nextEntry(path, blob), blob };
             });
 
-            await this.commitFiles(updates);
+            await this.commitFiles("local", { updates });
 
-            const entries = updates.map(({ entry }) => entry);
-
-            for (const entry of entries) {
-                this.index(entry);
-            }
-
-            this.onChange?.(
-                entries.map(({ path }) => ({ path })),
-                "local"
-            );
-
-            return entries;
+            return updates.map(({ entry }) => entry);
         });
     }
 
@@ -479,12 +428,9 @@ export class Vault implements FileSystemOperations {
                 (dir) => !this.explicitFolders.has(dir)
             );
 
-            await this.commitFiles([], undefined, {
-                add: created,
-                remove: []
+            await this.commitFiles("metadata", {
+                folders: { add: created, remove: [] }
             });
-
-            this.onChange?.([], "metadata");
 
             this.onUndo?.({
                 message: "Created folder " + basename(path),
@@ -502,12 +448,9 @@ export class Vault implements FileSystemOperations {
                             );
                         }
 
-                        await this.commitFiles([], undefined, {
-                            remove: created,
-                            add: []
+                        await this.commitFiles("metadata", {
+                            folders: { remove: created, add: [] }
                         });
-
-                        this.onChange?.([], "metadata");
                     })
             });
         });
@@ -558,20 +501,6 @@ export class Vault implements FileSystemOperations {
                 return;
             }
 
-            const source = from.split("/"),
-                destination = to.split("/");
-
-            if (
-                destination.length > source.length &&
-                source.every(
-                    (part, i) =>
-                        destination[i] !== undefined &&
-                        pathsConflict(part, destination[i])
-                )
-            ) {
-                throw new Error("A folder cannot be moved inside itself.");
-            }
-
             if (this.hasFolder(to)) {
                 throw new Error("A folder with that name already exists.");
             }
@@ -584,17 +513,13 @@ export class Vault implements FileSystemOperations {
 
             const paths = [...this.entries.keys()];
 
-            validatePath(
-                to,
-                paths.filter((p) => !inside(p)),
-                [...this.explicitFolders].filter((p) => !inside(p))
-            );
+            validatePath(to, paths, this.explicitFolders, from);
 
             const moves = new Map<string, string>();
 
             for (const path of paths.filter(inside)) {
                 const next = newPath(path);
-                validatePath(next, []);
+                validatePath(next);
                 moves.set(path, next);
             }
 
@@ -604,7 +529,7 @@ export class Vault implements FileSystemOperations {
             ];
 
             for (const path of add) {
-                validatePath(path, []);
+                validatePath(path);
             }
 
             await this.moveFiles(moves, "local", { add, remove }, { from, to });
@@ -760,7 +685,7 @@ export class Vault implements FileSystemOperations {
                 return;
             }
 
-            await this.saveStars(changes);
+            await this.commitFiles("metadata", { entries: changes });
 
             this.onUndo?.({
                 message:
@@ -769,12 +694,12 @@ export class Vault implements FileSystemOperations {
                     this.serialize(async () => {
                         this.checkSelection(changes);
 
-                        await this.saveStars(
-                            changes.map((file) => ({
+                        await this.commitFiles("metadata", {
+                            entries: changes.map((file) => ({
                                 ...file,
                                 starred: !starred
                             }))
-                        );
+                        });
                     })
             });
         });
@@ -798,23 +723,6 @@ export class Vault implements FileSystemOperations {
         return file;
     }
 
-    private async saveStars(files: Entry[]): Promise<void> {
-        await this.commitFiles([], (store) => {
-            for (const file of files) {
-                store.put(file);
-            }
-        });
-
-        for (const file of files) {
-            this.index(file);
-        }
-
-        this.onChange?.(
-            files.map((content) => ({ path: content.path, content })),
-            "metadata"
-        );
-    }
-
     private validateDestination(
         path: string,
         paths: Iterable<string>,
@@ -826,28 +734,24 @@ export class Vault implements FileSystemOperations {
         }
 
         validatePath(path, paths);
-        const parents = path.split("/").slice(0, -1);
-        const add: string[] = [],
-            remove: string[] = [];
 
-        for (const folder of this.explicitFolders) {
-            const aligned = syncedFolder(folder, parents);
-            if (conflictsWithFolder(path, aligned)) {
-                throw new LocalChangesDuringReconciliation(path);
-            }
-
-            if (folder !== aligned) {
-                remove.push(folder);
-                add.push(aligned);
-            }
+        const plan = planSyncedPath(path, [], this.explicitFolders);
+        if (plan.collision !== undefined) {
+            throw new LocalChangesDuringReconciliation(path);
         }
 
-        return add.length ? { add, remove } : undefined;
+        return plan.add.length ? plan : undefined;
     }
 
     private matches(expected: Entry): boolean {
         const file = this.entries.get(expected.path);
         return file?.id === expected.id && file.revision === expected.revision;
+    }
+
+    private async linkIndex(): Promise<LinkIndex> {
+        // Keep the Markdown parser in the lazy editor bundle.
+        const { LinkIndex } = await import("./links");
+        return (this.links ??= new LinkIndex(this));
     }
 
     private index(entry: Entry): void {
@@ -912,13 +816,13 @@ export class Vault implements FileSystemOperations {
         return false;
     }
 
-    private async contents(file: Entry): Promise<Blob> {
+    private async contents(file: Entry): Promise<Blob | Uint8Array> {
         const bytes = await this.db.get("bytes", file.id);
         if (!bytes) {
             throw new Error(`Missing stored content for “${file.path}”.`);
         }
 
-        return asBlob(bytes);
+        return bytes;
     }
 
     private async compareBytes(
@@ -931,9 +835,7 @@ export class Vault implements FileSystemOperations {
         }
 
         if (file && file.size === expected?.length) {
-            const bytes = new Uint8Array(
-                await (await this.contents(file)).arrayBuffer()
-            );
+            const bytes = await asBytes(await this.contents(file));
 
             if (bytes.every((byte, i) => byte === expected[i])) {
                 return;
@@ -973,10 +875,27 @@ export class Vault implements FileSystemOperations {
     }
 
     private async commitFiles(
-        updates: ContentUpdate[],
-        changePaths?: (entries: IDBObjectStore, bytes: IDBObjectStore) => void,
-        folders?: FolderChanges
+        origin: Origin | "metadata",
+        {
+            entries = [],
+            updates = [],
+            removed = [],
+            folders
+        }: {
+            entries?: Entry[];
+            updates?: ContentUpdate[];
+            removed?: Entry[];
+            folders?: FolderChanges | undefined;
+        }
     ): Promise<void> {
+        // A moved note may also need its links rewritten. Publish its final
+        // revision once, keeping the original path for the rename notification.
+        const changed = new Map(entries.map((entry) => [entry.id, entry]));
+
+        for (const { entry } of updates) {
+            changed.set(entry.id, entry);
+        }
+
         if (updates.length) {
             this.supportsBlobs ??= await this.checkBlobStorage();
         }
@@ -996,8 +915,9 @@ export class Vault implements FileSystemOperations {
             "readwrite"
         );
         const native = unwrap(tx);
-        const entries = native.objectStore("entries"),
-            bytes = native.objectStore("bytes");
+        const records = native.objectStore("entries");
+        const bytes = native.objectStore("bytes");
+        const changes: Change[] = [];
         const failure: { error?: DOMException | null } = {};
 
         try {
@@ -1013,10 +933,38 @@ export class Vault implements FileSystemOperations {
                 }
             }
 
-            changePaths?.(entries, bytes);
+            for (const { path, id } of removed) {
+                records.delete(path);
+                bytes.delete(id);
+                changes.push({ path });
+            }
+
+            // Vacate every source before adding destinations. A collision
+            // must abort the whole transaction, including any link edits.
+            const moved: Entry[] = [];
+
+            for (const entry of changed.values()) {
+                const prior = this.byId.get(entry.id);
+
+                if (prior && prior.path !== entry.path) {
+                    records.delete(prior.path);
+                    moved.push(entry);
+                    changes.push({ path: entry.path, oldPath: prior.path });
+                } else {
+                    records.put(entry);
+                    changes.push(
+                        prior
+                            ? { path: entry.path, content: entry }
+                            : { path: entry.path }
+                    );
+                }
+            }
+
+            for (const entry of moved) {
+                records.add(entry);
+            }
 
             for (const [index, { entry }] of updates.entries()) {
-                entries.put(entry);
                 const request = bytes.put(values[index], entry.id);
 
                 request.onerror = (): void => {
@@ -1044,6 +992,20 @@ export class Vault implements FileSystemOperations {
                 this.explicitFolders.add(path);
             }
         }
+
+        for (const file of removed) {
+            this.links?.forget(file.path);
+            this.properties.forget(file.id);
+            this.entries.delete(file.path);
+            this.byId.delete(file.id);
+            this.totalBytes -= file.size;
+        }
+
+        for (const entry of changed.values()) {
+            this.index(entry);
+        }
+
+        this.onChange?.(changes, origin);
     }
 
     private nextEntry(path: string, blob: Blob, prior?: Entry): Entry {
@@ -1069,9 +1031,7 @@ export class Vault implements FileSystemOperations {
         const blob = asBlob(content);
         const entry = this.nextEntry(path, blob, prior);
 
-        await this.commitFiles([{ entry, blob }], undefined, folders);
-        this.index(entry);
-        this.onChange?.([prior ? { path, content: entry } : { path }], origin);
+        await this.commitFiles(origin, { updates: [{ entry, blob }], folders });
 
         return entry;
     }
@@ -1119,12 +1079,12 @@ export class Vault implements FileSystemOperations {
         let updates: ContentUpdate[] = [];
 
         if (origin === "local" && moves.size) {
-            this.links ??= new (await import("./links")).LinkIndex();
+            const links = await this.linkIndex();
 
-            updates = await this.links.plan(
+            updates = await links.plan(
                 this.entries,
                 moves,
-                async (entry) => this.contents(entry),
+                async (entry) => asBlob(await this.contents(entry)),
                 (blob, entry) => {
                     originals.set(entry.id, { blob, revision: entry.revision });
                 }
@@ -1148,41 +1108,7 @@ export class Vault implements FileSystemOperations {
             }
         }
 
-        await this.commitFiles(
-            updates,
-            (entries) => {
-                for (const from of moves.keys()) {
-                    entries.delete(from);
-                }
-
-                for (const entry of moved) {
-                    entries.add(entry);
-                }
-            },
-            folders
-        );
-
-        for (const entry of moved) {
-            this.index(entry);
-        }
-
-        for (const { entry } of updates) {
-            this.index(entry);
-        }
-
-        const changes: Change[] = Array.from(moves, ([oldPath, path]) => ({
-            oldPath,
-            path
-        }));
-        const destinations = new Set(moves.values());
-
-        for (const { entry } of updates) {
-            if (!destinations.has(entry.path)) {
-                changes.push({ path: entry.path, content: entry });
-            }
-        }
-
-        this.onChange?.(changes, origin);
+        await this.commitFiles(origin, { entries: moved, updates, folders });
 
         if (!restoreLinks && origin === "local" && this.onUndo) {
             const after = moved.map((file) => this.existing(file.path));
@@ -1278,33 +1204,12 @@ export class Vault implements FileSystemOperations {
             for (const entry of files) {
                 deleted.push({
                     entry: this.existing(entry.path),
-                    blob: await this.contents(entry)
+                    blob: asBlob(await this.contents(entry))
                 });
             }
         }
 
-        await this.commitFiles(
-            [],
-            (entries, bytes) => {
-                for (const file of files) {
-                    entries.delete(file.path);
-                    bytes.delete(file.id);
-                }
-            },
-            folders
-        );
-
-        for (const file of files) {
-            this.links?.forget(file.path);
-            this.entries.delete(file.path);
-            this.byId.delete(file.id);
-            this.totalBytes -= file.size;
-        }
-
-        this.onChange?.(
-            files.map(({ path }) => ({ path })),
-            origin
-        );
+        await this.commitFiles(origin, { removed: files, folders });
 
         if (origin === "local" && record) {
             this.onUndo?.({
@@ -1339,19 +1244,10 @@ export class Vault implements FileSystemOperations {
                             );
                         }
 
-                        await this.commitFiles(deleted, undefined, {
-                            add: restore,
-                            remove: []
+                        await this.commitFiles("local", {
+                            updates: deleted,
+                            folders: { add: restore, remove: [] }
                         });
-
-                        for (const { entry } of deleted) {
-                            this.index(entry);
-                        }
-
-                        this.onChange?.(
-                            files.map(({ path }) => ({ path })),
-                            "local"
-                        );
                     })
             });
         }

@@ -1,6 +1,6 @@
 import type { FileStreams } from "./streams";
 import type { TextWithCursors } from "reconcile-text";
-import type { RelativePath } from "../persistence/store";
+import type { RelativePath } from "../persistence/state";
 import type { FileSnapshot } from "../utils/content-utils";
 
 export enum FileKind {
@@ -46,22 +46,19 @@ export interface FileSystemOperations {
     // Recursive, idempotent directory creation.
     createDirectory: (path: RelativePath) => Promise<void>;
 
-    // Create or overwrite a file, applying optional editor cursor metadata.
-    write: (path: RelativePath, snapshot: FileSnapshot) => Promise<void>;
-
     // Compare the bytes at the adapter's mutation boundary. Undefined expects an absent file.
-    writeIfUnchanged?: (
+    writeIfUnchanged: (
         path: RelativePath,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot
     ) => Promise<void>;
 
-    deleteIfUnchanged?: (
+    deleteIfUnchanged: (
         path: RelativePath,
         expected: Uint8Array
     ) => Promise<void>;
 
-    // Optional atomic text update (e.g. live editor buffer); falls back to read + write.
+    // Optional atomic text update (e.g. live editor buffer); otherwise use writeIfUnchanged.
     atomicUpdateText?: (
         path: RelativePath,
         updater: (current: TextWithCursors) => TextWithCursors
@@ -87,9 +84,6 @@ export interface FileSystemOperations {
 
     // Release the publication evidence after the identity commit succeeds.
     finishRename?: (to: RelativePath, ticket: string) => Promise<void>;
-
-    // Idempotently unlink one regular file.
-    deleteFile: (path: RelativePath) => Promise<void>;
 
     // Remove a single directory only if it is empty. Return false if occupied.
     removeEmptyDirectory: (path: RelativePath) => Promise<boolean>;

@@ -1,14 +1,23 @@
 # Sync client (API v8)
 
-`SyncClient` is the public entry point. It connects host and WebSocket events
-to an internal `Syncer`, whose serialized reconciliation loop synchronizes
-document UUIDs, paths, and content. Disk scans establish local files (using persisted
-`DocState.fingerprint` values to skip re-reading unchanged files); conditional
-`GET /vault-snapshot` (`If-None-Match` / `304 Not Modified`) establishes remote
-state, and atomic `PUT /documents/{id}` commits local changes. Unique-hash move
-inference preserves identities across local moves, while WebSocket
-`vaultChanged` notifications and optional polling wake the loop.
+`SyncClient` owns the sync session. The [scheduler](src/sync-operations/scheduler.ts)
+coalesces local changes, WebSocket notifications and optional polling into
+one [reconciliation pass](src/sync-operations/reconcile.ts) at a time.
+Each pass reads the remote snapshot with a conditional GET, scans local
+files and resolves paths. Persisted fingerprints skip reads of unchanged
+files. Stable file IDs or unique hashes preserve identities across moves.
 
+The client journals disk operations before publishing them and sends local
+changes with atomic `PUT /documents/{id}` requests. A race queues a fresh
+scan. Concurrent binary edits receive separate identities in one batch,
+then the client recalculates paths once before moving any files.
+
+The default HTTP transport uses global `fetch`. To supply a custom fetch
+implementation, pass `transport: fetchTransport(customFetch)` to
+`SyncClient.create`. A host can also provide an `HttpTransport` directly.
+
+Node hosts import `NodeFileSystemOperations` and `ClientPersistence` from
+`sync-client/node`. The browser entry point stays independent of the Node APIs.
 The CLI supplies `FileStreams` and an HTTP transport to hash, transfer and
 stage content incrementally. Each PUT uses `multipart/form-data` with the
 client's `deviceId` in the JSON `metadata` field. Creates and edits include the
@@ -31,28 +40,46 @@ are saved and listeners have run. Ignore patterns and size limits trigger a
 rescan while keeping the current connection. Timeout and interval changes
 apply without starting another pass.
 
-`syncLocallyUpdatedFile(change)` and `updateLocalCursors(cursors)` are
-synchronous notifications. They return immediately without waiting for I/O.
+Use `syncLocallyUpdatedFiles(paths)` for a batch of paths or
+`syncLocallyUpdatedFile({ relativePath, oldPath })` for one edit or rename.
+Both mark the files dirty synchronously. The client coalesces cursor refreshes
+for file notifications in the same turn and refreshes again after each pass.
+Use `updateLocalCursors(cursors)` to publish a selection change immediately.
 
 Hosts with a live file index can listen to `onSyncStateChanged` and call
 `getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and
 revisions. Revisions must match the fingerprints reported by the adapter.
 
+Filesystem adapters now require `writeIfUnchanged` and `deleteIfUnchanged`.
+The sync engine no longer calls the unguarded `write` or `deleteFile` methods.
+Compare the expected bytes at the mutation boundary and throw
+`LocalChangesDuringReconciliation` if they changed. An undefined expectation
+requires an absent file. Adapters may also provide `atomicUpdateText` for
+live text edits and cursor preservation.
+
 ## Main boundaries
 
-| Boundary         | Start here                                                                                                     | Responsibility                                                                                                                                                              |
-| ---------------- | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Client           | [`sync-client.ts`](src/sync-client.ts)                                                                         | Public API, lifecycle, settings changes, and wiring for transports and cursors.                                                                                             |
-| Sync loop        | [`syncer.ts`](src/sync-operations/syncer.ts)                                                                   | Coalesces requests, tracks dirty paths and sync status, schedules retries and polling, and runs each reconciliation pass.                                                   |
-| State & policy   | [`store.ts`](src/persistence/store.ts)                                                                         | Single serialized owner of settings, ignore/size rules, and `SyncState` (`DocState` with persisted `fingerprint`, `remoteDocs`, `stateTag`, and `inFlight` receipts).       |
-| Network          | [`sync-service.ts`](src/services/sync-service.ts), [`websocket-manager.ts`](src/services/websocket-manager.ts) | HTTP API client with cached/validated server config and `ETag` / `If-None-Match` conditional snapshots; reconnecting WebSocket transport with ping/receive-deadline checks. |
-| Decisions        | [`manifest.ts`](src/sync-operations/manifest.ts), [`content.ts`](src/sync-operations/content.ts)               | Three-way path reconciliation (conflict names, exclusions), up-to-date checks, and local three-way text merges.                                                             |
-| Local scan       | [`local-scan.ts`](src/sync-operations/local-scan.ts)                                                           | Scans local files, infers moves and verifies pending writes against the bytes on disk.                                                                                      |
-| Uploads          | [`upload.ts`](src/sync-operations/upload.ts)                                                                   | Read-only-on-disk atomic `PUT /documents/{id}` (delete-first, cycle-breaking topological order) with `requestId` reuse on retries.                                          |
-| File application | [`file-apply.ts`](src/file-operations/file-apply.ts)                                                           | Applies in-place updates, deletes, cycle-safe renames and new files through the [file journal](src/file-operations/file-journal.ts).                                        |
-| Presence         | [`cursor-tracker.ts`](src/sync-operations/cursor-tracker.ts)                                                   | Synchronous, in-memory collaborative cursor tracking with zero disk I/O and zero timers while idle.                                                                         |
+| Boundary         | Start here                                                                             | Responsibility                                                                                               |
+| ---------------- | -------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| Client           | [SyncClient](src/sync-client.ts)                                                       | Public API, session cancellation, transport and cursor lifecycle.                                            |
+| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                          | Dirty paths, sync status, polling and retries.                                                               |
+| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                               | Snapshot, recovery, scan, file application and upload ordering.                                              |
+| Persistence      | [Store](src/persistence/store.ts), [changes](src/persistence/changes.ts)               | Serialize saves and publish committed snapshots and path ownership.                                          |
+| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts, file filters and settings effects.                                                |
+| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)   | Protocol, deadlines, configuration and reconnection.                                                         |
+| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve paths, exclusions and three-way text merges.                                                         |
+| Local scan       | [Scanner](src/sync-operations/local-scan.ts)                                           | Infer moves and verify pending writes against disk.                                                          |
+| Uploads          | [Upload](src/sync-operations/upload.ts)                                                | Delete first, break rename cycles and reuse request IDs on retries.                                          |
+| File application | [Executor](src/file-operations/file-apply.ts), [moves](src/file-operations/rename.ts)  | Update in place, delete, rename and create files through the [journal](src/file-operations/file-journal.ts). |
+| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                | Track cursors in memory and refresh active selections.                                                       |
 
 ## Recovery and path handling
+
+The persisted checkpoint keeps its flat JSON format. `SyncChanges` tracks the
+affected document IDs and copies each modified table once per commit.
+Unchanged rows and tables can be shared across committed snapshots. Hosts
+that store rows separately can use the ID set passed to `save`. A missing set
+requests a full replacement, including after a history reset.
 
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The file journal records each completed change before the next operation.
@@ -73,6 +100,18 @@ final destinations. Excluded files keep their paths on both sides. Reserved
 Windows device names get an underscore prefix on disk and on the server.
 For example, `AUX.md` becomes `_AUX.md` when that path is free.
 
+Hosts can use the [local path helpers](src/file-operations/local-paths.ts)
+before writing, even when sync is offline. Use `normalizePath` for user input
+and `validatePath(path, files, folders)` to reject invalid names and collisions.
+For a folder move, pass the source folder as the fourth argument.
+`suggestPath(path, files, folders, suffix)` finds a free filename and falls
+back to the nearest usable parent if the original folder is blocked. Check
+the destination again when writing because a suggestion reserves nothing.
+
+For incoming files, `planSyncedPath(path, files, folders)` reports a collision
+or lists the local folder records to add and remove so empty folders follow
+the server's capitalization.
+
 ## Verification
 
 From `frontend/`:
@@ -84,8 +123,12 @@ npm run build -w sync-client
 npm run test:integration -w sync-client
 ```
 
-The integration suite builds the client and Rust server, starts a temporary
-loopback server and injects failures across real file and HTTP operations.
+The integration suite compares path normalization and alias keys against Rust
+for every Unicode scalar and selected combining sequences. Run just this check
+with `npm run test:unicode -w sync-client`.
+
+The suite also builds the client and Rust server, starts a temporary loopback
+server and injects failures across real file and HTTP operations.
 Unit tests under `test/` mirror the decision and adapter boundaries. Protocol
 types and filename Unicode tables under `src/services/types/` are generated
 from Rust with `bash scripts/update-api-types.sh` at the repository root.

@@ -16,20 +16,18 @@ export class PropertyIndex {
         { revision: string; data: Properties }
     >();
 
+    public constructor(private readonly vault: Vault) {}
+
+    public forget(id: string): void {
+        this.cache.delete(id);
+    }
+
     public async rows(
-        vault: Vault,
         files: Entry[],
         view: TableView,
         signal: AbortSignal
     ): Promise<Row[]> {
-        const active = new Set(files.map((f) => f.id));
-
-        for (const id of this.cache.keys()) {
-            if (!active.has(id)) {
-                this.cache.delete(id);
-            }
-        }
-
+        const { vault } = this;
         const rows: Row[] = [];
 
         for (const entry of files) {

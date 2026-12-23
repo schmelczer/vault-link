@@ -7,7 +7,7 @@ import type {
     StoredClient,
     SyncSettings
 } from "sync-client";
-import { flush, hasCode, pinPath } from "../../sync-client/node/fs-utils";
+import { flush, hasCode, pinPath } from "sync-client/node";
 
 type State = NonNullable<StoredClient["sync"]>;
 
@@ -149,19 +149,22 @@ export class VaultState implements MetadataPersistenceProvider {
     public async load(): Promise<StoredClient> {
         this.verifyLocation();
 
+        // The primary key puts the checkpoint before all document regions.
         const rows = this.db
-            .prepare("SELECT region, id, value FROM state")
-            .all();
+            .prepare("SELECT region, id, value FROM state ORDER BY region, id")
+            .iterate();
+        const first = rows.next();
 
-        if (rows.length === 0) {
+        if (first.done === true) {
             return { settings: this.settings };
         }
 
-        const checkpoint = rows.find(
-            (row) => row.region === "checkpoint" && row.id === ""
-        );
-
-        if (!checkpoint || typeof checkpoint.value !== "string") {
+        const checkpoint = first.value;
+        if (
+            checkpoint.region !== "checkpoint" ||
+            checkpoint.id !== "" ||
+            typeof checkpoint.value !== "string"
+        ) {
             throw Error("Missing vault checkpoint header");
         }
 
@@ -180,10 +183,6 @@ export class VaultState implements MetadataPersistenceProvider {
         }
 
         for (const { region, id, value } of rows) {
-            if (region === "checkpoint" && id === "") {
-                continue;
-            }
-
             if (
                 (region !== "docs" &&
                     region !== "remoteDocs" &&

@@ -1,10 +1,10 @@
 import { systemClock, type SyncClock } from "../services/clock";
+import type { ClientStore } from "../persistence/store";
 import type {
-    ClientStore,
     DocumentId,
     RelativePath,
     VaultUpdateId
-} from "../persistence/store";
+} from "../persistence/state";
 import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
 import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
@@ -44,14 +44,11 @@ export class CursorTracker {
         private readonly clock: SyncClock = systemClock
     ) {
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
+            this.stopHeartbeat();
+
             if (!connected) {
-                this.reset();
-                return;
-            }
-
-            this.resetSession();
-
-            if (this.hasLocalCursors()) {
+                this.resetHistory();
+            } else if (this.hasLocalCursors()) {
                 this.startHeartbeat();
                 this.publishLocalCursors(true);
             }
@@ -83,8 +80,7 @@ export class CursorTracker {
                 this.startHeartbeat();
             }
         } else {
-            this.cancelHeartbeat?.();
-            this.cancelHeartbeat = undefined;
+            this.stopHeartbeat();
         }
 
         this.publishLocalCursors(false);
@@ -107,7 +103,12 @@ export class CursorTracker {
     }
 
     public reset(): void {
-        this.resetSession();
+        this.stopHeartbeat();
+        this.resetHistory();
+    }
+
+    public resetHistory(): void {
+        this.lastCursorMessage = "[]";
         this.latestRemoteCursors = [];
         this.onRemoteCursorsUpdated.trigger([]);
     }
@@ -116,10 +117,9 @@ export class CursorTracker {
         return Object.keys(this.localCursors).length > 0;
     }
 
-    private resetSession(): void {
+    private stopHeartbeat(): void {
         this.cancelHeartbeat?.();
         this.cancelHeartbeat = undefined;
-        this.lastCursorMessage = "[]";
     }
 
     private startHeartbeat(): void {

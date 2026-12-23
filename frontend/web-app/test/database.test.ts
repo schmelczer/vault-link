@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { Vault } from "../src/storage";
 import { encoder } from "../src/files";
 import { patchProperty, readNote, type Property } from "../src/frontmatter";
-import { editCell, PropertyIndex } from "../src/property-index";
+import { editCell } from "../src/property-index";
 import {
     columnsFor,
     folderView,
@@ -167,10 +167,9 @@ test("the property index follows creates, moves, edits and deletion and refuses 
     await vault.create("Work/Other.txt", encoder.encode("ignored"));
 
     const view = folderView("Work");
-    const index = new PropertyIndex();
 
     const read = async (): Promise<Row[]> =>
-        index.rows(vault, vault.files, view, new AbortController().signal);
+        vault.properties.rows(vault.files, view, new AbortController().signal);
 
     const rows = await read();
 

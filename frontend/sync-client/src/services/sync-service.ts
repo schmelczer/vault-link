@@ -1,12 +1,9 @@
 import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 import type { UploadSource } from "../file-operations/streams";
 import { systemClock, type SyncClock } from "./clock";
-import { SUPPORTED_API_VERSION } from "../consts";
-import type {
-    DocumentId,
-    SyncSettings,
-    VaultUpdateId
-} from "../persistence/store";
+import { MIN_STREAMING_TIMEOUT_MS, SUPPORTED_API_VERSION } from "../consts";
+import type { DocumentId, VaultUpdateId } from "../persistence/state";
+import type { SyncSettings } from "../persistence/settings";
 import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
 import type { DocumentVersionWithoutContent } from "./types/DocumentVersionWithoutContent";
 import type { PutDocument } from "./types/PutDocument";
@@ -47,42 +44,25 @@ type Version = Pick<
 
 export class ContentLimitExceeded extends Error {}
 
-interface RequestOptions<T> {
+interface RequestOptions {
     body?: DocumentBody;
     consume?: (chunk: Uint8Array) => void;
     signal?: AbortSignal | undefined;
     headers?: Record<string, string>;
     sessionBound?: boolean;
-    decode?: (response: HttpReply) => Promise<T>;
+    allowNotModified?: boolean;
 }
 
 export class SyncService {
-    private readonly transport: HttpTransport;
-    private session = new AbortController();
+    public session = AbortSignal.abort(new SyncResetError());
     private cachedConfig: Promise<ServerConfigResponse> | undefined;
 
     public constructor(
         private readonly deviceId: string,
         private readonly getSettings: () => SyncSettings,
-        fetchImplementation?: typeof fetch,
-        private readonly clock: SyncClock = systemClock,
-        transport?: HttpTransport
-    ) {
-        this.transport =
-            transport ??
-            browserTransport(
-                fetchImplementation ?? globalThis.fetch.bind(globalThis)
-            );
-        this.pause();
-    }
-
-    public pause(): void {
-        this.session.abort(new SyncResetError());
-    }
-
-    public resume(): void {
-        this.session = new AbortController();
-    }
+        private readonly transport: HttpTransport = fetchTransport(),
+        private readonly clock: SyncClock = systemClock
+    ) {}
 
     public resetConfig(): void {
         this.cachedConfig = undefined;
@@ -132,13 +112,20 @@ export class SyncService {
                 ? ""
                 : `?baseStateTag=${encodeURIComponent(baseStateTag)}`;
 
-        return this.request<VaultSnapshot>(`/vault-snapshot${query}`, {
-            headers:
-                ifNoneMatch === undefined
-                    ? {}
-                    : { "If-None-Match": `"${ifNoneMatch}"` },
-            allowNotModified: true
-        });
+        return this.request(
+            `/vault-snapshot${query}`,
+            {
+                headers:
+                    ifNoneMatch === undefined
+                        ? {}
+                        : { "If-None-Match": `"${ifNoneMatch}"` },
+                allowNotModified: true
+            },
+            async (response) =>
+                response.status === 304
+                    ? undefined
+                    : readJson<VaultSnapshot>(response)
+        );
     }
 
     public async putDocument(
@@ -152,7 +139,7 @@ export class SyncService {
                 ? await toHashedSnapshot({ content })
                 : content;
 
-        return this.request(`/documents/${id}`, {
+        return this.json(`/documents/${id}`, {
             body: { metadata: JSON.stringify(upload), file }
         });
     }
@@ -168,7 +155,7 @@ export class SyncService {
             query.set("before", String(before));
         }
 
-        return this.request(
+        return this.json(
             `/documents/${documentId}/history?${query.toString()}`
         );
     }
@@ -180,7 +167,7 @@ export class SyncService {
     ): Promise<UploadStatus> {
         const query = new URLSearchParams({ requestId, baseStateTag });
 
-        return this.request(
+        return this.json(
             `/documents/${documentId}/upload-status?${query.toString()}`
         );
     }
@@ -190,11 +177,14 @@ export class SyncService {
         consume: (chunk: Uint8Array) => void,
         signal?: AbortSignal
     ): Promise<void> {
-        return this.request(contentPath(version), {
-            signal,
-            consume,
-            decode: async () => undefined
-        });
+        return this.request(
+            contentPath(version),
+            {
+                signal,
+                consume
+            },
+            async () => undefined
+        );
     }
 
     public async getDocumentVersionContent(
@@ -222,29 +212,32 @@ export class SyncService {
             return bytes.subarray(0, size);
         }
 
-        return this.request(contentPath(version), {
-            signal,
-            decode: async (response) =>
-                new Uint8Array(await response.arrayBuffer())
-        });
+        return this.request(
+            contentPath(version),
+            {
+                signal
+            },
+            async (response) => new Uint8Array(await response.arrayBuffer())
+        );
     }
 
     private async fetchConfig(
         sessionBound: boolean
     ): Promise<ServerConfigResponse> {
-        const config = await this.request<ServerConfigResponse>("/config", {
+        const config = await this.json<ServerConfigResponse>("/config", {
             sessionBound
         });
         validateServerConfig(config);
         return config;
     }
 
-    private request<T>(
+    private async json<T>(
         path: string,
-        options: RequestOptions<T> & { allowNotModified: true }
-    ): Promise<T | undefined>;
+        options: RequestOptions = {}
+    ): Promise<T> {
+        return this.request(path, options, readJson<T>);
+    }
 
-    private request<T>(path: string, options?: RequestOptions<T>): Promise<T>;
     private async request<T>(
         path: string,
         {
@@ -253,24 +246,22 @@ export class SyncService {
             headers,
             signal: callerSignal,
             sessionBound = true,
-            allowNotModified = false,
-            decode = async (response): Promise<T> =>
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Endpoint methods supply the generated protocol response type.
-                response.json() as Promise<T>
-        }: RequestOptions<T> & { allowNotModified?: boolean } = {}
-    ): Promise<T | undefined> {
+            allowNotModified = false
+        }: RequestOptions,
+        decode: (response: HttpReply) => Promise<T>
+    ): Promise<T> {
         const { remoteUri, vaultName, token, requestTimeoutMs } =
             this.getSettings();
         const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
         const timeout = this.clock.timeoutSignal(
             (body?.file && "pump" in body.file) || consume
-                ? Math.max(requestTimeoutMs, 30 * 60_000)
+                ? Math.max(requestTimeoutMs, MIN_STREAMING_TIMEOUT_MS)
                 : requestTimeoutMs
         );
         const signals = [timeout];
 
         if (sessionBound) {
-            signals.push(this.session.signal);
+            signals.push(this.session);
         }
 
         if (callerSignal) {
@@ -294,32 +285,11 @@ export class SyncService {
 
             signal.throwIfAborted();
 
-            if (allowNotModified && response.status === 304) {
-                return undefined;
-            }
-
-            if (!response.ok) {
-                const text = await response.text().catch(() => "");
-                const message = `HTTP ${response.status}: ${text}`;
-
-                if (response.status === 401 || response.status === 403) {
-                    throw new AuthenticationError(message);
-                }
-
-                if (
-                    response.status >= 400 &&
-                    response.status < 500 &&
-                    // A restored history invalidates the read. Retry from a fresh snapshot.
-                    response.status !== 409 &&
-                    response.status !== 408 &&
-                    response.status !== 429
-                ) {
-                    throw new PermanentSyncError(message, {
-                        status: response.status
-                    });
-                }
-
-                throw new Error(message);
+            if (
+                !response.ok &&
+                !(allowNotModified && response.status === 304)
+            ) {
+                await throwResponseError(response);
             }
 
             return await decode(response);
@@ -330,7 +300,9 @@ export class SyncService {
     }
 }
 
-function browserTransport(fetch: typeof globalThis.fetch): HttpTransport {
+export function fetchTransport(
+    fetch: typeof globalThis.fetch = globalThis.fetch.bind(globalThis)
+): HttpTransport {
     // WebKit can drop the file bytes from a delayed PUT if the form is collected.
     const pendingUploads = new Set<FormData>();
 
@@ -373,6 +345,35 @@ function browserTransport(fetch: typeof globalThis.fetch): HttpTransport {
 
         return response;
     };
+}
+
+async function throwResponseError(response: HttpReply): Promise<never> {
+    const text = await response.text().catch(() => "");
+    const message = `HTTP ${response.status}: ${text}`;
+
+    if (response.status === 401 || response.status === 403) {
+        throw new AuthenticationError(message);
+    }
+
+    if (
+        response.status >= 400 &&
+        response.status < 500 &&
+        // A restored history invalidates the read. Retry from a fresh snapshot.
+        response.status !== 409 &&
+        response.status !== 408 &&
+        response.status !== 429
+    ) {
+        throw new PermanentSyncError(message, {
+            status: response.status
+        });
+    }
+
+    throw new Error(message);
+}
+
+async function readJson<T>(response: HttpReply): Promise<T> {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Endpoints supply their generated protocol type.
+    return response.json() as Promise<T>;
 }
 
 function documentForm({ metadata, file }: DocumentBody): FormData {

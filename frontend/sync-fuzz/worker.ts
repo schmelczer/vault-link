@@ -3,7 +3,7 @@ import { isAsyncBoundary } from "./schedule.ts";
 // Each actor runs the production bundle and CLI adapters in a killable Node process.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readSync, writeFileSync } from "node:fs";
+import { readSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { SyncClient as Client } from "sync-client";
 import type { DocumentUpdateResponse } from "../../frontend/sync-client/src/services/types/DocumentUpdateResponse.ts";
@@ -56,31 +56,12 @@ if (identitySeed) {
     Object.assign(globalThis.crypto, { randomUUID: nextId });
 }
 
-const compiled = existsSync(
-    new URL(
-        "../../frontend/sync-client/node/node-filesystem.cjs",
-        import.meta.url
-    )
-);
-
-if (!compiled) {
-    req("tsx/cjs");
-}
-
-const adapterExtension = compiled ? ".cjs" : ".ts";
-const { SyncClient }: typeof import("sync-client") = req("sync-client");
-
+const { SyncClient, fetchTransport }: typeof import("sync-client") =
+    req("sync-client");
 const {
-    NodeFileSystemOperations
-}: typeof import("../../frontend/sync-client/node/node-filesystem.ts") = req(
-    "../sync-client/node/node-filesystem" + adapterExtension
-);
-
-const {
+    NodeFileSystemOperations,
     ClientPersistence
-}: typeof import("../../frontend/sync-client/node/client-persistence.ts") = req(
-    "../sync-client/node/client-persistence" + adapterExtension
-);
+}: typeof import("sync-client/node") = req("sync-client/node");
 
 let client: Client | undefined,
     startup: Promise<void> | undefined,
@@ -210,7 +191,7 @@ function instrument<T extends object>(object: T, kind: string): T {
     });
 }
 
-const transport: typeof fetch = async (url, options = {}) => {
+const instrumentedFetch: typeof fetch = async (url, options = {}) => {
     const { pathname } = new URL(url instanceof Request ? url.url : url);
     const prefix = "/vaults/test/";
     assert(pathname.startsWith(prefix), "unexpected vault URL");
@@ -629,7 +610,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 client = await SyncClient.create({
                     fs: instrument(disk, "fs"),
                     persistence: instrument(persistence, "metadata"),
-                    fetch: transport,
+                    transport: fetchTransport(instrumentedFetch),
                     webSocket: Socket,
                     ...(clock && { clock })
                 });

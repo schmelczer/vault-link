@@ -15,66 +15,6 @@ import { remoteCursorsTheme } from "./cursors/remote-cursor-theme";
 import { explorerCursors } from "./cursors/file-explorer";
 import { HistoryView } from "./history/history-view";
 
-function filePath(view: EditorView): string | undefined {
-    return view.state.field(editorInfoField, false)?.file?.path;
-}
-
-function registerFileChanges(
-    plugin: VaultLinkPlugin,
-    client: SyncClient,
-    refresh: () => void
-): void {
-    const changes = new FileChanges((paths) => {
-        for (const relativePath of paths) {
-            client.syncLocallyUpdatedFile({ relativePath });
-        }
-
-        refresh();
-    });
-
-    plugin.register(() => {
-        changes.dispose();
-    });
-
-    const { workspace, vault } = plugin.app;
-
-    plugin.registerEvent(
-        workspace.on("editor-change", (_, { file }) => {
-            if (file) {
-                changes.add(file.path);
-            }
-        })
-    );
-
-    plugin.registerEvent(
-        vault.on("create", (file) => {
-            changes.add(file.path);
-        })
-    );
-
-    plugin.registerEvent(
-        vault.on("modify", (file) => {
-            if (file instanceof TFile) {
-                changes.add(file.path);
-            }
-        })
-    );
-
-    plugin.registerEvent(
-        vault.on("delete", (file) => {
-            changes.add(file.path);
-        })
-    );
-
-    // Keep the two paths of a rename together.
-    plugin.registerEvent(
-        vault.on("rename", (file, oldPath) => {
-            client.syncLocallyUpdatedFile({ oldPath, relativePath: file.path });
-            refresh();
-        })
-    );
-}
-
 export function registerEditorSync(
     plugin: VaultLinkPlugin,
     client: SyncClient
@@ -240,4 +180,61 @@ export function registerEditorSync(
         editors.clear();
         renderExplorer([]);
     });
+}
+
+function filePath(view: EditorView): string | undefined {
+    return view.state.field(editorInfoField, false)?.file?.path;
+}
+
+function registerFileChanges(
+    plugin: VaultLinkPlugin,
+    client: SyncClient,
+    refresh: () => void
+): void {
+    const changes = new FileChanges((paths) => {
+        client.syncLocallyUpdatedFiles(paths);
+        refresh();
+    });
+
+    plugin.register(() => {
+        changes.dispose();
+    });
+
+    const { workspace, vault } = plugin.app;
+
+    plugin.registerEvent(
+        workspace.on("editor-change", (_, { file }) => {
+            if (file) {
+                changes.add(file.path);
+            }
+        })
+    );
+
+    plugin.registerEvent(
+        vault.on("create", (file) => {
+            changes.add(file.path);
+        })
+    );
+
+    plugin.registerEvent(
+        vault.on("modify", (file) => {
+            if (file instanceof TFile) {
+                changes.add(file.path);
+            }
+        })
+    );
+
+    plugin.registerEvent(
+        vault.on("delete", (file) => {
+            changes.add(file.path);
+        })
+    );
+
+    // Keep the two paths of a rename together.
+    plugin.registerEvent(
+        vault.on("rename", (file, oldPath) => {
+            client.syncLocallyUpdatedFile({ oldPath, relativePath: file.path });
+            refresh();
+        })
+    );
 }

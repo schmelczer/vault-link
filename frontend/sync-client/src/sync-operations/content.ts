@@ -1,14 +1,15 @@
+import type { Manifest } from "./manifest";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import { reconcile } from "reconcile-text";
+import { MERGE_LIMIT } from "../consts";
+import type { ClientStore } from "../persistence/store";
 import {
     requireStateTag,
-    type ClientStore,
     type DocumentId,
     type ContentBase,
     type RelativePath,
-    type SyncState,
     type VaultUpdateId
-} from "../persistence/store";
+} from "../persistence/state";
 import {
     inspectFile,
     type FileDigest,
@@ -29,130 +30,126 @@ import {
     PermanentSyncError
 } from "../errors/errors";
 
-// The diff's WebAssembly heap stays allocated during later transfers.
-// Bound each input before decoding, including the historical version.
-export const MERGE_LIMIT = 16 * 1024;
+type LocalContent = HashedSnapshot | FileDigest;
+type RemoteContent = HashedSnapshot | StagedFile;
 
-export interface PlannedContentWrite {
-    expected?: HashedSnapshot | FileDigest;
-    replacement: HashedSnapshot | StagedFile;
-    mergeableText?: boolean;
-    preserveLocal?: boolean;
-}
+export type PlannedContentWrite =
+    | {
+          kind: "replace";
+          expected: LocalContent | undefined;
+          replacement: RemoteContent;
+      }
+    | { kind: "text"; expected: HashedSnapshot; replacement: HashedSnapshot }
+    | { kind: "preserve"; expected: LocalContent; replacement: RemoteContent };
 
 export interface DownloadPlan {
     write: PlannedContentWrite | undefined;
     baseContent: ContentBase;
+    basePath: RelativePath;
     baseVersion: VaultUpdateId;
     observedHash: string;
 }
 
-type MergeBase =
-    | FileDigest
-    | HashedSnapshot
-    | (() => Promise<HashedSnapshot | undefined | null>);
+interface MergeBase {
+    hash: string;
+    read: () => Promise<Uint8Array>;
+}
 
 export async function planContentWrite(
-    path: RelativePath,
-    base: MergeBase | undefined,
-    local: HashedSnapshot | FileDigest | undefined,
-    remote: HashedSnapshot | StagedFile,
-    extensions: string[]
+    local: LocalContent | undefined,
+    remote: RemoteContent,
+    mergeable: boolean,
+    base?: MergeBase,
+    discardedBranchHash?: string
 ): Promise<PlannedContentWrite | undefined> {
     if (!local) {
-        return { replacement: remote };
+        return { kind: "replace", expected: undefined, replacement: remote };
     }
 
     if (local.hash === remote.hash) {
         return undefined;
     }
 
-    const localText = isFileTypeMergeable(path, extensions)
-        ? mergeText(local)
-        : undefined;
-    const remoteText = localText === undefined ? undefined : mergeText(remote);
-    const mergeableText = localText !== undefined && remoteText !== undefined;
+    // A restore discards a clean version. Preserve any subsequent local edits.
+    const clean =
+        local.hash === discardedBranchHash || local.hash === base?.hash;
 
-    // Only concurrent text edits need to download a historical version.
-    if (typeof base === "function") {
-        const fetched = mergeableText ? await base() : undefined;
-
-        // A known oversized ancestor is different from an empty ancestor.
-        if (fetched === null) {
-            return {
-                expected: local,
-                replacement: remote,
-                preserveLocal: true
-            };
-        }
-
-        base = fetched;
-    }
-
-    if (remote.hash === base?.hash) {
+    if (!clean && remote.hash === base?.hash) {
         return undefined;
     }
 
-    if (local.hash === base?.hash) {
-        return { expected: local, replacement: remote, mergeableText };
-    }
-
-    if (mergeableText) {
-        const original = base ? mergeText(base) : "";
-
-        if (original !== undefined) {
-            const merged = reconcile(original, localText, remoteText);
-            const replacement = await toHashedSnapshot({
-                content: new TextEncoder().encode(merged.text)
-            });
-
-            return replacement.hash === local.hash
-                ? undefined
-                : { expected: local, replacement, mergeableText };
-        }
-    }
-
-    return {
+    const fallback: PlannedContentWrite = {
+        kind: clean ? "replace" : "preserve",
         expected: local,
-        replacement: remote,
-        mergeableText: false,
-        preserveLocal: true
+        replacement: remote
     };
+
+    if (!mergeable || !local.content || !remote.content) {
+        return fallback;
+    }
+
+    const localText = mergeText(local.content);
+    const remoteText = mergeText(remote.content);
+
+    if (localText === undefined || remoteText === undefined) {
+        return fallback;
+    }
+
+    if (clean) {
+        return { kind: "text", expected: local, replacement: remote };
+    }
+
+    // Only concurrent text edits need a historical download.
+    const original = base ? await readMergeBase(base) : "";
+
+    if (original === undefined) {
+        return fallback;
+    }
+
+    const merged = reconcile(original, localText, remoteText);
+    const replacement = await toHashedSnapshot({
+        content: new TextEncoder().encode(merged.text)
+    });
+
+    return replacement.hash === local.hash
+        ? undefined
+        : { kind: "text", expected: local, replacement };
 }
 
-export interface FilePlan {
+export interface FilePlan extends Manifest {
     fs: FileSystemOperations;
     store: ClientStore;
     service: Pick<SyncService, "getDocumentVersionContent" | "streamDocument">;
     mergeableFileExtensions: string[];
-    result: SyncState;
-    excluded: ReadonlySet<DocumentId>;
 }
 
 export async function prepareDownload(
-    { fs, store, service, result, mergeableFileExtensions }: FilePlan,
+    plan: FilePlan,
     id: DocumentId,
-    currentPath: RelativePath | undefined
+    currentPath: RelativePath | undefined,
+    cached?: HashedSnapshot
 ): Promise<DownloadPlan> {
-    const doc = result.docs[id];
-    const remote = result.remoteDocs[id];
+    const { fs, store, service, mergeableFileExtensions } = plan;
+    const doc = store.state.docs[id];
+    const remote = plan.remoteDocs[id];
+    const path = plan.paths[id];
 
-    if (doc?.path === undefined || !remote) {
+    if (path === undefined || !remote) {
         throw new Error(`Missing download target for ${id}`);
     }
 
-    const { path } = doc;
-    const stateTag = requireStateTag(result);
+    const stateTag = requireStateTag(plan);
     const version = {
         documentId: id,
         vaultUpdateId: remote.contentVersion,
         stateTag
     };
 
+    const mergeable = isFileTypeMergeable(path, mergeableFileExtensions);
     const forMerge =
         fs.streams !== undefined &&
         currentPath !== undefined &&
-        isFileTypeMergeable(path, mergeableFileExtensions) &&
+        mergeable &&
         remote.contentSize <= MERGE_LIMIT &&
         ((await fs.stat(currentPath))?.size ?? 0) <= MERGE_LIMIT;
 
@@ -163,13 +160,14 @@ export async function prepareDownload(
 
     if (
         currentPath !== undefined &&
-        (!local || store.isOversized(local.size))
+        (!local || store.files.isOversized(local.size))
     ) {
         throw new LocalChangesDuringReconciliation(currentPath);
     }
 
     const remoteSnapshot =
-        fs.streams && !forMerge
+        cached ??
+        (fs.streams && !forMerge
             ? await fs.streams.stage(
                   async (consume) => service.streamDocument(version, consume),
                   remote.contentSize,
@@ -181,31 +179,28 @@ export async function prepareDownload(
                       undefined,
                       fs.streams ? MERGE_LIMIT : undefined
                   )
-              });
+              }));
 
-    const known = doc.baseContent;
-    let base: MergeBase | undefined = undefined;
-
-    if (local && local.hash === doc.discardedBranchHash) {
-        // A restore discards a clean version. Preserve any subsequent edits.
-        base = local;
-    } else if (known && known.version < remote.contentVersion) {
-        if (local?.hash === known.hash) {
-            base = local;
-        } else if (remoteSnapshot.hash === known.hash) {
-            base = remoteSnapshot;
-        } else {
-            base = async (): Promise<HashedSnapshot | undefined | null> =>
-                fetchMergeBase(service, id, known.version, stateTag);
-        }
-    }
+    const known = doc?.baseContent;
+    const base: MergeBase | undefined =
+        known && known.version < remote.contentVersion
+            ? {
+                  hash: known.hash,
+                  read: async () =>
+                      service.getDocumentVersionContent(
+                          { ...version, vaultUpdateId: known.version },
+                          undefined,
+                          MERGE_LIMIT
+                      )
+              }
+            : undefined;
 
     const write = await planContentWrite(
-        path,
-        base,
         local,
         remoteSnapshot,
-        mergeableFileExtensions
+        mergeable,
+        base,
+        doc?.discardedBranchHash
     );
 
     if (!write && "dispose" in remoteSnapshot) {
@@ -215,6 +210,7 @@ export async function prepareDownload(
     // Only the executor publishes this metadata, after the corresponding bytes.
     return {
         write,
+        basePath: remote.path,
         baseVersion: remote.version,
         baseContent: {
             version: remote.contentVersion,
@@ -225,36 +221,20 @@ export async function prepareDownload(
     };
 }
 
-function mergeText(file: HashedSnapshot | FileDigest): string | undefined {
-    return file.content && file.content.length <= MERGE_LIMIT
-        ? tryDecodeText(file.content)
-        : undefined;
+function mergeText(content: Uint8Array): string | undefined {
+    return content.length <= MERGE_LIMIT ? tryDecodeText(content) : undefined;
 }
 
-async function fetchMergeBase(
-    service: Pick<SyncService, "getDocumentVersionContent">,
-    documentId: DocumentId,
-    vaultUpdateId: VaultUpdateId,
-    stateTag: string
-): Promise<HashedSnapshot | undefined | null> {
+async function readMergeBase(base: MergeBase): Promise<string | undefined> {
     try {
-        return await toHashedSnapshot({
-            content: await service.getDocumentVersionContent(
-                {
-                    documentId,
-                    vaultUpdateId,
-                    stateTag
-                },
-                undefined,
-                MERGE_LIMIT
-            )
-        });
+        return mergeText(await base.read());
     } catch (error) {
-        if (error instanceof ContentLimitExceeded) {
-            return null;
+        // Missing history starts from empty text. Oversized history cannot be merged.
+        if (error instanceof PermanentSyncError && error.status === 404) {
+            return "";
         }
 
-        if (error instanceof PermanentSyncError && error.status === 404) {
+        if (error instanceof ContentLimitExceeded) {
             return undefined;
         }
 

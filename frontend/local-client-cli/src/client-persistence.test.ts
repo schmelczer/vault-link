@@ -10,8 +10,7 @@ import {
     type StoredClient
 } from "sync-client";
 import { VaultState } from "./vault-state";
-import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
-import { ClientPersistence } from "../../sync-client/node/client-persistence";
+import { NodeFileSystemOperations, ClientPersistence } from "sync-client/node";
 
 interface StateFixture {
     root: string;
@@ -94,6 +93,36 @@ test("one writer owns durable receipts and releases its lock on close", async (t
         });
     } finally {
         last.close();
+    }
+});
+
+test("checkpoint loading rejects orphaned rows and malformed regions", async (t) => {
+    const { dir, open } = await fixture(t);
+    open().close();
+
+    const db = new DatabaseSync(join(dir, "state.sqlite"));
+    db.exec("INSERT INTO state VALUES ('docs', 'id', '{}')");
+    db.close();
+
+    const orphan = open();
+
+    try {
+        await assert.rejects(orphan.load(), /Missing vault checkpoint header/u);
+    } finally {
+        orphan.close();
+    }
+
+    const corrupt = new DatabaseSync(join(dir, "state.sqlite"));
+    corrupt.exec(`INSERT INTO state VALUES ('checkpoint', '', '{"vaultKey":"v"}'),
+        ('checkpoint', 'unexpected', '{}')`);
+    corrupt.close();
+
+    const invalid = open();
+
+    try {
+        await assert.rejects(invalid.load(), /Invalid vault checkpoint row/u);
+    } finally {
+        invalid.close();
     }
 });
 

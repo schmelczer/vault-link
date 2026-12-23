@@ -1,4 +1,4 @@
-import { FileKind } from "sync-client";
+import { FileKind, LocalChangesDuringReconciliation } from "sync-client";
 import type { DataAdapter } from "obsidian";
 import type {
     FileSystemOperations,
@@ -77,32 +77,58 @@ export class MobileFileSystemOperations implements FileSystemOperations {
         for (const part of path.split("/").filter(Boolean)) {
             current = current ? `${current}/${part}` : part;
 
-            if ((await this.stat(current)) === undefined) {
-                try {
-                    await this.adapter.mkdir(current);
-                } catch (error) {
-                    if (
-                        (await this.stat(current))?.kind !== FileKind.Directory
-                    ) {
-                        throw error;
-                    }
-                }
+            const entry = await this.adapter.stat(current);
+            if (entry?.type === "folder") {
+                continue;
             }
 
-            if ((await this.stat(current))?.kind !== FileKind.Directory) {
+            if (entry) {
                 throw new Error(`Not a directory: ${current}`);
+            }
+
+            try {
+                await this.adapter.mkdir(current);
+            } catch (error) {
+                // Another writer may have created the directory first.
+                if ((await this.adapter.stat(current))?.type !== "folder") {
+                    throw error;
+                }
             }
         }
     }
 
-    public async write(path: string, snapshot: FileSnapshot): Promise<void> {
+    public async write(
+        path: string,
+        snapshot: FileSnapshot,
+        condition?: { expected: Uint8Array | undefined }
+    ): Promise<void> {
         this.check(path);
         await this.createDirectory(path.split("/").slice(0, -1).join("/"));
+
+        if (condition) {
+            await this.checkExpected(path, condition.expected);
+        }
 
         await this.adapter.writeBinary(
             path,
             new Uint8Array(snapshot.content).buffer
         );
+    }
+
+    public async writeIfUnchanged(
+        path: string,
+        expected: Uint8Array | undefined,
+        snapshot: FileSnapshot
+    ): Promise<void> {
+        await this.write(path, snapshot, { expected });
+    }
+
+    public async deleteIfUnchanged(
+        path: string,
+        expected: Uint8Array
+    ): Promise<void> {
+        await this.checkExpected(path, expected);
+        await this.adapter.remove(path);
     }
 
     public async atomicUpdateText(
@@ -173,6 +199,22 @@ export class MobileFileSystemOperations implements FileSystemOperations {
 
         await this.adapter.rmdir(path, false);
         return true;
+    }
+
+    private async checkExpected(
+        path: string,
+        expected: Uint8Array | undefined
+    ): Promise<void> {
+        const live = await this.read(path);
+
+        if (
+            live?.content.length !== expected?.length ||
+            (live &&
+                expected &&
+                live.content.some((byte, i) => byte !== expected[i]))
+        ) {
+            throw new LocalChangesDuringReconciliation(path);
+        }
     }
 
     private check(path: string): string {

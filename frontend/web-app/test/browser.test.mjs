@@ -2360,6 +2360,16 @@ test("folder drag moves nested contents and keeps the active path and note", asy
 
     await item("Work").dragTo(exactButton(page, "VaultLink"));
     await exactButton(nav, "Archive").waitFor({state: "hidden"});
+
+    await exactButton(page, "Undo file action").click();
+
+    await exactButton(nav, "Archive").waitFor();
+    await nav.getByRole("heading", {name: "Work"}).waitFor();
+    await row("Empty").waitFor();
+
+    await item("Work").dragTo(exactButton(page, "VaultLink"));
+    await exactButton(nav, "Archive").waitFor({state: "hidden"});
+
     await createNote(page,"Draft");
     await page.keyboard.insertText("Still writing");
     await item("Work").dragTo(item("Archive"));

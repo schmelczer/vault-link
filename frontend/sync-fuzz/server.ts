@@ -120,10 +120,7 @@ export async function sandbox(
                 "exec",
                 "-d",
                 ...(observePreparation
-                    ? [
-                          "-e",
-                          "RUST_LOG=sync_server::server::endpoints::put_document=debug"
-                      ]
+                    ? ["-e", "RUST_LOG=sync_server::vault::update=debug"]
                     : []),
                 ...(probeDir ? ["-e", "LD_PRELOAD=/tmp/probe.so"] : []),
                 ...(powerProfile

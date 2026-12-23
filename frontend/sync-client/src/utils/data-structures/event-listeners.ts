@@ -1,5 +1,3 @@
-import { awaitAll } from "../await-all";
-
 type Listener<Args extends unknown[]> = (...args: Args) => unknown;
 
 export class EventListeners<Args extends unknown[]> {
@@ -42,11 +40,17 @@ export class EventListeners<Args extends unknown[]> {
     }
 
     public async triggerAsync(...args: Args): Promise<void> {
-        await awaitAll(
+        const results = await Promise.allSettled(
             [...this.listeners].map(async (listener) => {
                 await listener(...args);
             })
         );
+
+        for (const result of results) {
+            if (result.status === "rejected") {
+                throw result.reason;
+            }
+        }
     }
 
     public clear(): void {

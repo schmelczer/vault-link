@@ -48,8 +48,9 @@ import {
     type ViewUpdate
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
-import type { Entry, Vault } from "./storage";
-import { wikiSyntax, WikiIndex } from "./links";
+import type { Entry } from "./storage";
+import type { Workspace } from "./workspace.svelte";
+import { wikiSyntax } from "./links";
 import { completeWiki, markdownPreviews, noteLinks } from "./previews";
 import { emptyTable, sheetAsTable } from "./table-tools";
 import { remoteCursors } from "./cursors";
@@ -513,14 +514,22 @@ const markdownSupport = markdown({
     extensions: wikiSyntax
 });
 
+const markdownExtensions = [
+    markdownSupport,
+    syntaxHighlighting(styles),
+    codeFolding(),
+    tasks,
+    markdownPreviews,
+    EditorView.lineWrapping
+];
+
 export function previewNote(
     parent: HTMLElement,
     text: string,
     entry: Entry,
-    db: Vault,
+    workspace: Workspace,
     open: (id: string) => void
 ): EditorView {
-    const files = new Map(db.files.map((file) => [file.path, file]));
     const view = new EditorView({
         parent,
         state: EditorState.create({
@@ -529,20 +538,13 @@ export function previewNote(
                 EditorView.editable.of(false),
                 EditorState.readOnly.of(true),
                 EditorState.changeFilter.of(() => false),
-                markdownSupport,
-                syntaxHighlighting(styles),
-                codeFolding(),
-                tasks,
-                markdownPreviews,
-                EditorView.lineWrapping
+                markdownExtensions
             ]
         })
     });
 
     view.dispatch({
-        effects: noteLinks(db, entry, files, new WikiIndex(files.keys()), {
-            open
-        })
+        effects: noteLinks(workspace, entry, { open })
     });
 
     return view;
@@ -580,7 +582,7 @@ export function createEditor(
                     autocapitalize: "sentences"
                 }),
                 history(),
-                markdownSupport,
+                markdownExtensions,
                 Prec.high(
                     keymap.of([
                         {
@@ -592,12 +594,7 @@ export function createEditor(
                         { key: "Backspace", run: deleteMarkupBackward }
                     ])
                 ),
-                codeFolding(),
-                syntaxHighlighting(styles),
-                tasks,
-                markdownPreviews,
                 remoteCursors,
-                EditorView.lineWrapping,
                 placeholder("Start writing, or type / for formatting…"),
                 search({
                     top: true,

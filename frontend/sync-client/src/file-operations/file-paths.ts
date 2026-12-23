@@ -1,20 +1,27 @@
 import { posix } from "path";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
-import type { DocumentId, RelativePath, SyncState } from "../persistence/store";
+import type { FileManifestEntries } from "../sync-operations/manifest";
+import type { DocumentId, RelativePath } from "../persistence/state";
 import { PathIndex, isInternalPath } from "../utils/portable-path";
 
-export async function allocateFreePath(
+export async function resolveDestination(
     fs: FileSystemOperations,
-    target: Readonly<SyncState>,
+    paths: FileManifestEntries,
     id: DocumentId,
     wanted: RelativePath,
     parking = false
 ): Promise<RelativePath> {
-    const occupied = new PathIndex();
+    // Parking must avoid every planned destination, even when the disk path is free.
+    const first = parking ? undefined : await findCollision(fs, wanted);
+    if (!parking && (first === undefined || first === "")) {
+        return wanted;
+    }
 
-    for (const [other, doc] of Object.entries(target.docs)) {
-        if ((parking || other !== id) && doc.path !== undefined) {
-            occupied.reserve(doc.path);
+    const occupied = new PathIndex(first === undefined ? [] : [first]);
+
+    for (const [other, path] of Object.entries(paths)) {
+        if (parking || other !== id) {
+            occupied.reserve(path);
         }
     }
 
@@ -53,17 +60,6 @@ export async function removeEmptyParents(
 
         parent = posix.dirname(parent);
     }
-}
-
-export async function resolveDestination(
-    fs: FileSystemOperations,
-    target: Readonly<SyncState>,
-    id: DocumentId,
-    path: RelativePath
-): Promise<RelativePath> {
-    return (await findCollision(fs, path)) === undefined
-        ? path
-        : allocateFreePath(fs, target, id, path);
 }
 
 async function findCollision(

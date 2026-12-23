@@ -2,7 +2,7 @@ import { Command, Option } from "commander";
 import {
     DEFAULT_SETTINGS,
     LogLevel,
-    parseServerUrl,
+    SyncClient,
     isValidVaultName
 } from "sync-client";
 import {
@@ -23,15 +23,15 @@ interface Options
 }
 
 function baseUrl(value: string): string {
-    const url = parseServerUrl(value);
-
-    if (!url) {
+    try {
+        SyncClient.validateServerUrl(value);
+    } catch {
         throw Error(
             "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
     }
 
-    return url.href.replace(/\/+$/u, "");
+    return new URL(value).href.replace(/\/+$/u, "");
 }
 
 function vaultName(value: string): string {

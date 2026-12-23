@@ -40,7 +40,7 @@ export class PermanentSyncError extends Error {
 
 /**
  * Retry reconciliation against fresh local state. Raised when a local file
- * changes concurrently during planning or apply. Syncer schedules another
+ * changes concurrently during planning or apply. The scheduler queues another
  * pass without reporting this as a sync failure.
  */
 export class LocalChangesDuringReconciliation extends Error {

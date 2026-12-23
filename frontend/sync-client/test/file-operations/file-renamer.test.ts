@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { filePlan, MemoryDisk, MemoryPersistence } from "../test-helpers";
 import {
-    ClientStore,
-    createEmptySyncState,
-    getVaultKey
-} from "../../src/persistence/store";
+    bytes,
+    filePlan,
+    MemoryDisk,
+    MemoryPersistence
+} from "../test-helpers";
+import { ClientStore } from "../../src/persistence/store";
+import { createEmptySyncState } from "../../src/persistence/state";
+import { getVaultKey } from "../../src/persistence/settings";
 import { hash } from "../../src/utils/content-utils";
+import { SyncType } from "../../src/tracing/sync-history";
+import { resolveDestination } from "../../src/file-operations/file-paths";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
-
-const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
 test("a path swap uses a conflict path only as a temporary destination", async () => {
     const disk = new MemoryDisk();
@@ -33,14 +36,17 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         }
     };
 
-    const next = store.cloneSync();
-    assert.ok(next.docs.a && next.docs.b);
+    const plan = filePlan(disk, store);
+    plan.paths = { a: "b.md", b: "a.md" };
 
-    next.docs.a.path = "b.md";
-    next.docs.b.path = "a.md";
+    const { changes } = await applyFilePlan(plan);
 
-    await applyFilePlan(filePlan(disk, store, next));
-
+    assert.equal(changes.size, 2);
+    assert.deepEqual(changes.get("b"), {
+        type: SyncType.MOVE,
+        movedFrom: "b.md",
+        relativePath: "a.md"
+    });
     assert.deepEqual(renames, [
         "b.md->b (conflict b).md",
         "a.md->b.md",
@@ -81,13 +87,27 @@ test("a case-only remote move retains its spelling when the source occupies the 
     const store = await ClientStore.load(
         new MemoryPersistence({ sync: initial })
     );
-    const next = store.cloneSync();
+    const plan = filePlan(disk, store);
+    plan.paths = { one: "Note.md" };
 
-    assert.ok(next.docs.one);
-
-    next.docs.one.path = "Note.md";
-    await applyFilePlan(filePlan(disk, store, next));
+    await applyFilePlan(plan);
 
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
     assert.equal(store.state.docs.one?.path, "Note.md");
+});
+
+test("a destination collision is checked only once before trying alternatives", async () => {
+    const disk = new MemoryDisk();
+    const target = { a: "a.md", b: "a (conflict a).md" };
+    await disk.userWrite("a.md", bytes("occupied"));
+    const probes: string[] = [];
+
+    disk.boundary = (label): void => {
+        probes.push(label);
+    };
+
+    const path = await resolveDestination(disk, target, "a", "a.md");
+
+    assert.equal(path, "a (conflict a) (1).md");
+    assert.deepEqual(probes, ["read:stat:a.md", "read:stat:" + path]);
 });

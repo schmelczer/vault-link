@@ -1,0 +1,217 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+    createClientFixture as fixture,
+    bytes,
+    vaultDoc
+} from "../test-helpers";
+import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
+import { WebSocketManager } from "../../src/services/websocket-manager";
+import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
+
+describe("Scheduling and status", () => {
+    it("publishes the committed cursor version without waiting for another selection or heartbeat", async (context) => {
+        const { client, disk } = await fixture({ "note.md": "old" });
+        context.after(async () => client.destroy());
+        const sent = context.mock.method(
+            WebSocketManager.prototype,
+            "updateLocalCursors"
+        );
+
+        await client.start();
+        client.updateLocalCursors({ "note.md": [{ start: 2, end: 2 }] });
+
+        await disk.userWrite("note.md", bytes("edited"));
+        client.syncLocallyUpdatedFile({ relativePath: "note.md" });
+        await client.waitUntilFinished();
+
+        assert.equal(
+            client.getDocumentSyncingStatus("note.md"),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+        assert.deepEqual(
+            sent.mock.calls.map(
+                ({ arguments: [message] }) =>
+                    message.documentsWithCursors[0]?.vaultUpdateId
+            ),
+            [1, null, 2]
+        );
+    });
+
+    it("coalesces cursor refreshes for a burst of local notifications", async (context) => {
+        const { client, disk } = await fixture({});
+        context.after(async () => client.destroy());
+        await client.start();
+
+        const refresh = context.mock.method(CursorTracker.prototype, "refresh");
+        const scan = context.mock.method(disk, "listFilesRecursively");
+
+        for (let i = 0; i < 100; i++) {
+            client.syncLocallyUpdatedFile({ relativePath: i + ".md" });
+        }
+
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 1);
+        // Once when the batch becomes dirty and once when it settles.
+        assert.equal(refresh.mock.callCount(), 2);
+    });
+
+    it("marks every path of a batch dirty immediately and scans it once", async (context) => {
+        const { client, disk } = await fixture({ "a.md": "a", "b.md": "b" });
+        context.after(async () => client.destroy());
+        await client.start();
+
+        const scan = context.mock.method(disk, "listFilesRecursively");
+        const files = new Set(["a.md", "b.md"]);
+
+        client.syncLocallyUpdatedFiles(files);
+
+        for (const path of files) {
+            assert.equal(
+                client.getDocumentSyncingStatus(path),
+                DocumentSyncStatus.SYNCING
+            );
+        }
+
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 1);
+        for (const path of files) {
+            assert.equal(
+                client.getDocumentSyncingStatus(path),
+                DocumentSyncStatus.UP_TO_DATE
+            );
+        }
+    });
+
+    it("lets a status listener wait for requests coalesced during a pass", async (context) => {
+        let snapshots = 0;
+
+        const f = await fixture(
+            {},
+            {
+                getVaultSnapshot: async () => {
+                    snapshots++;
+
+                    if (snapshots === 1) {
+                        f.client.requestSync();
+                        f.client.requestSync();
+                    }
+
+                    return undefined;
+                }
+            }
+        );
+        context.after(async () => f.client.destroy());
+
+        const observed: Promise<number>[] = [];
+
+        f.client.onSyncAttemptStatusChanged.add((status) => {
+            if (status === SyncAttemptStatus.SYNCING) {
+                observed.push(
+                    f.client.waitUntilFinished().then(() => snapshots)
+                );
+            }
+        });
+
+        await f.client.start();
+
+        assert.equal(observed.length, 1);
+        assert.equal(await observed[0], 2);
+    });
+
+    it("starts disabled and picks up local changes when enabled", async (context) => {
+        const { client, disk } = await fixture({});
+        context.after(async () => client.destroy());
+
+        await client.setSetting("isSyncEnabled", false);
+        await client.start();
+
+        await assert.rejects(client.start(), /already been started/u);
+
+        await disk.userWrite("a.md", bytes("new"));
+        client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        await client.waitUntilFinished();
+
+        assert.equal(client.documentCount, 0);
+        assert.equal(
+            client.getDocumentSyncingStatus("a.md"),
+            DocumentSyncStatus.SYNCING_IS_DISABLED
+        );
+
+        await client.setSetting("isSyncEnabled", true);
+
+        assert.equal(
+            client.getDocumentSyncingStatus("a.md"),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+    });
+
+    it("ignores WebSocket vaultChanged echoes already at or behind headEventId", async (context) => {
+        let snapshotCalls = 0;
+        let listCalls = 0;
+
+        const f = await fixture(
+            { "a.md": "hello" },
+            {
+                getVaultSnapshot: async () => {
+                    snapshotCalls++;
+                    return undefined;
+                }
+            }
+        );
+        context.after(async () => f.client.destroy());
+
+        await f.client.start();
+        assert.equal(f.persistence.snapshot().sync?.headEventId, 1);
+
+        f.disk.boundary = (label): void => {
+            if (label.startsWith("read:list:")) {
+                listCalls++;
+            }
+        };
+
+        const snapshotsBefore = snapshotCalls;
+        f.emitVaultChanged(1);
+
+        await f.client.waitUntilFinished();
+
+        assert.equal(snapshotCalls, snapshotsBefore);
+        assert.equal(listCalls, 0);
+    });
+
+    it("reports a matching document as syncing until its upload receipt clears", async (context) => {
+        const { client } = await fixture({ "a.md": "hello" }, {}, (state) => {
+            state.headEventId = 2;
+            state.stateTag = "2:h";
+            state.remoteDocs.a = vaultDoc("a", "a.md", 2, "hello");
+            const doc = state.docs.a;
+            assert.ok(doc?.observedHash !== undefined);
+
+            doc.basePath = "a.md";
+            doc.baseVersion = 2;
+            doc.baseContent = { version: 2, hash: doc.observedHash };
+            state.inFlight = {
+                a: {
+                    kind: "upload",
+                    baseStateTag: "2:h",
+                    requestId: "r1",
+                    parentVersion: 2,
+                    path: "a.md"
+                }
+            };
+        });
+        context.after(async () => client.destroy());
+
+        const statuses: DocumentSyncStatus[] = [];
+        client.onSyncStateChanged.add(() => {
+            statuses.push(client.getDocumentSyncingStatus("a.md"));
+        });
+
+        await client.start();
+
+        assert.equal(statuses[0], DocumentSyncStatus.SYNCING);
+        assert.equal(statuses.at(-1), DocumentSyncStatus.UP_TO_DATE);
+    });
+});

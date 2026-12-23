@@ -11,15 +11,15 @@ import {
     type UploadSource,
     type Download
 } from "sync-client";
-import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
-import { publishDownload } from "../../sync-client/node/file-staging";
 import {
+    NodeFileSystemOperations,
+    publishDownload,
     entryAtSync,
     isIndependentFile,
     sameFile,
     sameVersion,
     type VaultPath
-} from "../../sync-client/node/fs-utils";
+} from "sync-client/node";
 
 const CHUNK = 64 * 1024;
 const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;

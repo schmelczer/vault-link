@@ -6,7 +6,7 @@ import { systemClock } from "../../src/services/clock";
 import {
     DEFAULT_SETTINGS,
     type SyncSettings
-} from "../../src/persistence/store";
+} from "../../src/persistence/settings";
 import {
     AuthenticationError,
     PermanentSyncError,
@@ -14,9 +14,9 @@ import {
 } from "../../src/errors/errors";
 import {
     ContentLimitExceeded,
+    fetchTransport,
     SyncService
 } from "../../src/services/sync-service";
-import { awaitAll } from "../../src/utils/await-all";
 
 const getSettings = (): SyncSettings => ({
     ...DEFAULT_SETTINGS,
@@ -44,7 +44,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
     const service = new SyncService(
         "device",
         getSettings,
-        async (_, options) => {
+        fetchTransport(async (_, options) => {
             assert.equal(options?.method, "PUT");
 
             assert.ok(options.body instanceof FormData);
@@ -62,7 +62,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
             ]);
 
             return Response.json({ type: "Conflict", headEventId: 1 });
-        }
+        })
     );
 
     const request = {
@@ -72,7 +72,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
         path: "new.bin"
     };
 
-    service.resume();
+    service.session = new AbortController().signal;
     await service.putDocument("doc", request, new Uint8Array());
     await service.putDocument("doc", request, new Uint8Array([0, 255, 13, 10]));
     await service.putDocument("doc", request);
@@ -97,7 +97,7 @@ test("paused sync sends no requests, while connection checks still work", async 
     assert.equal((await service.checkConnection()).isSuccessful, true);
     assert.equal(requests, 1);
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     assert.equal((await service.getVaultSnapshot())?.headEventId, 0);
     assert.equal(requests, 2);
@@ -114,10 +114,13 @@ test("configuration shares one validated request, retries failures, and fences r
         return Response.json(validConfig);
     });
 
-    service.resume();
+    service.session = new AbortController().signal;
     await assert.rejects(service.getConfig(), /offline/);
 
-    const [a, b] = await awaitAll([service.getConfig(), service.getConfig()]);
+    const [a, b] = await Promise.all([
+        service.getConfig(),
+        service.getConfig()
+    ]);
 
     assert.equal(a, b);
     assert.equal(calls, 2);
@@ -131,7 +134,7 @@ test("connection checks are independent and validate authentication and version"
     const service = new SyncService("device", getSettings, async () =>
         Response.json(response)
     );
-    service.resume();
+    service.session = new AbortController().signal;
 
     const cached = await service.getConfig();
     response = { ...validConfig, isAuthenticated: false };
@@ -163,7 +166,7 @@ for (const fail of [false, true]) {
             ++calls === 1 ? first.promise : Response.json(validConfig)
         );
 
-        service.resume();
+        service.session = new AbortController().signal;
 
         const old = service.getConfig();
         service.resetConfig();
@@ -195,10 +198,7 @@ test("pause aborts requests via AbortSignal and resumes cleanly", async (): Prom
     const service = new SyncService(
         "device",
         getSettings,
-        async (_input, init) => {
-            const signal = init?.signal;
-            assert.ok(signal);
-
+        async (_input, { signal }) => {
             signals.push(signal);
 
             if (signals.length === 1) {
@@ -221,15 +221,16 @@ test("pause aborts requests via AbortSignal and resumes cleanly", async (): Prom
         }
     );
 
-    service.resume();
+    const session = new AbortController();
+    service.session = session.signal;
 
     const first = service.getVaultSnapshot();
-    service.pause();
+    session.abort(new SyncResetError());
 
     await assert.rejects(first, SyncResetError);
     assert.equal(signals[0]?.aborted, true);
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     const second = await service.getVaultSnapshot();
 
@@ -244,9 +245,9 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
         "device",
         getSettings,
         async (input, init) => {
-            const headers = new Headers(init?.headers);
+            const headers = new Headers(init.headers);
             const header = headers.get("If-None-Match");
-            const url = new URL(input instanceof Request ? input.url : input);
+            const url = new URL(input);
 
             assert.equal(url.pathname, "/vaults/test/vault-snapshot");
             assert.deepEqual(
@@ -277,7 +278,7 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
         }
     );
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     const full = await service.getVaultSnapshot();
     assert.equal(full?.stateTag, "2:tag");
@@ -296,7 +297,7 @@ test("content reads use the original checkpoint and retry after history reset", 
     };
 
     const service = new SyncService("device", getSettings, async (input) => {
-        const url = new URL(input instanceof Request ? input.url : input);
+        const url = new URL(input);
 
         assert.equal(
             url.pathname,
@@ -307,7 +308,7 @@ test("content reads use the original checkpoint and retry after history reset", 
         return Response.json({ errorType: "HistoryReset" }, { status: 409 });
     });
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     await assert.rejects(
         service.getDocumentVersionContent(version),
@@ -334,7 +335,7 @@ test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or ret
         async () => new Response("nope", { status })
     );
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     status = 401;
     await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
@@ -360,13 +361,13 @@ test("connection checks use GET /config even when paused", async () => {
     const service = new SyncService(
         "device",
         getSettings,
-        async (input, init) => {
+        fetchTransport(async (input, init) => {
             assert.equal(input, "http://test/vaults/test/config");
             assert.equal(init?.method, "GET");
             assert.equal(init.body, undefined);
 
             return Response.json(validConfig);
-        }
+        })
     );
 
     assert.equal((await service.checkConnection()).isSuccessful, true);
@@ -443,7 +444,8 @@ test("headers, body, deadline and session pause resolve in every legal order", a
                 }
             );
 
-            service.resume();
+            const session = new AbortController();
+            service.session = session.signal;
 
             const result = service
                 .getVaultSnapshot()
@@ -451,7 +453,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
 
             for (const event of order) {
                 if (event === "pause") {
-                    service.pause();
+                    session.abort(new SyncResetError());
                 }
 
                 if (event === "timeout") {
@@ -512,7 +514,7 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
     const client = new SyncService(
         "device",
         getSettings,
-        async (_, options) => {
+        fetchTransport(async (_, options) => {
             assert.ok(options?.body instanceof FormData);
 
             const form = options.body;
@@ -534,10 +536,10 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
             );
 
             return Response.json({ type: "Conflict", headEventId: 1 });
-        }
+        })
     );
 
-    client.resume();
+    client.session = new AbortController().signal;
     await client.putDocument("doc", request, bytes);
 });
 
@@ -546,21 +548,23 @@ test("stops a historical merge download at the byte limit without requiring Cont
     const service = new SyncService(
         "device",
         getSettings,
-        async () =>
-            new Response(
-                new ReadableStream({
-                    pull(controller): void {
-                        controller.enqueue(new Uint8Array(8192));
-                    },
+        fetchTransport(
+            async () =>
+                new Response(
+                    new ReadableStream({
+                        pull(controller): void {
+                            controller.enqueue(new Uint8Array(8192));
+                        },
 
-                    cancel(): void {
-                        cancelled = true;
-                    }
-                })
-            )
+                        cancel(): void {
+                            cancelled = true;
+                        }
+                    })
+                )
+        )
     );
 
-    service.resume();
+    service.session = new AbortController().signal;
 
     await assert.rejects(
         service.getDocumentVersionContent(

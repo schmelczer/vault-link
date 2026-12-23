@@ -1,15 +1,8 @@
-import {
-    createIgnoreMatcher,
-    isPortableSegment,
-    normalizePath,
-    pathsConflict
-} from "sync-client";
+import { normalizePath } from "sync-client";
 import { posix } from "path";
 
 export const encoder = new TextEncoder();
 export { tryDecodeText as decodeNote } from "sync-client";
-
-const ignored = createIgnoreMatcher([]);
 
 export const isMarkdown = (path: string): boolean =>
     /\.(md|markdown)$/iu.test(path);
@@ -95,10 +88,6 @@ export function folderChain(folder: string): string[] {
     return chain.reverse();
 }
 
-export function conflictsWithFolder(path: string, folder: string): boolean {
-    return !path.startsWith(folder + "/") && pathsConflict(path, folder);
-}
-
 export function formatBytes(size: number): string {
     const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let unit = 0;
@@ -109,42 +98,6 @@ export function formatBytes(size: number): string {
     }
 
     return `${+size.toFixed(1)} ${units[unit]}`;
-}
-
-export function validatePath(
-    path: string,
-    otherPaths: Iterable<string>,
-    folders: Iterable<string> = []
-): void {
-    if (!path.isWellFormed() || path !== normalizePath(path) || ignored(path)) {
-        throw new Error(
-            "Choose a different filename. This path is reserved or invalid."
-        );
-    }
-
-    for (const part of path.split("/")) {
-        if (!isPortableSegment(part)) {
-            throw new Error(
-                "Use a portable filename with up to 255 bytes per folder or filename."
-            );
-        }
-    }
-
-    for (const other of otherPaths) {
-        if (pathsConflict(path, other)) {
-            throw new Error(
-                `The path conflicts with “${withoutExtension(other)}”. Choose another name.`
-            );
-        }
-    }
-
-    for (const folder of folders) {
-        if (conflictsWithFolder(path, folder)) {
-            throw new Error(
-                `The path conflicts with folder “${folder}”. Choose another name.`
-            );
-        }
-    }
 }
 
 const mimeTypes = new Map([

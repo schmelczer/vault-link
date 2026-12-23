@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
+import { LocalChangesDuringReconciliation } from "../src/errors/errors";
 import type { TextWithCursors } from "reconcile-text";
 import {
     FileKind,
@@ -6,23 +8,18 @@ import {
     type FileSystemOperations
 } from "../src/file-operations/filesystem-operations";
 import { hash, type FileSnapshot } from "../src/utils/content-utils";
-import {
-    createEmptySyncState,
-    type ClientStore,
-    type SyncState,
-    getVaultKey,
-    type MetadataPersistenceProvider,
-    type StoredClient
+import type {
+    ClientStore,
+    MetadataPersistenceProvider,
+    StoredClient
 } from "../src/persistence/store";
+import { createEmptySyncState } from "../src/persistence/state";
+import { getVaultKey } from "../src/persistence/settings";
 import type { FilePlan } from "../src/sync-operations/content";
 import { SyncClient } from "../src/sync-client";
-import { SUPPORTED_API_VERSION } from "../src/consts";
+import { memoryServer, type FakeServerHandlers } from "./memory-server";
 import { isInternalPath } from "../src/utils/portable-path";
-import type { DocumentUpdateResponse } from "../src/services/types/DocumentUpdateResponse";
-import type { PutDocument } from "../src/services/types/PutDocument";
-import type { UploadStatus } from "../src/services/types/UploadStatus";
 import type { VaultDocument } from "../src/services/types/VaultDocument";
-import type { VaultSnapshot } from "../src/services/types/VaultSnapshot";
 
 export type Boundary = (label: string) => void | Promise<void>;
 
@@ -116,6 +113,29 @@ export class MemoryDisk implements FileSystemOperations {
 
         await this.boundary(`visible:write:${path}`);
         await this.boundary(`durable:write:${path}`);
+    }
+
+    public async writeIfUnchanged(
+        path: string,
+        expected: Uint8Array | undefined,
+        snapshot: FileSnapshot
+    ): Promise<void> {
+        if (!isDeepStrictEqual((await this.read(path))?.content, expected)) {
+            throw new LocalChangesDuringReconciliation(path);
+        }
+
+        await this.write(path, snapshot);
+    }
+
+    public async deleteIfUnchanged(
+        path: string,
+        expected: Uint8Array
+    ): Promise<void> {
+        if (!isDeepStrictEqual((await this.read(path))?.content, expected)) {
+            throw new LocalChangesDuringReconciliation(path);
+        }
+
+        await this.deleteFile(path);
     }
 
     public async atomicUpdateText(
@@ -297,33 +317,6 @@ export class MemoryPersistence implements MetadataPersistenceProvider {
     }
 }
 
-export interface FakeServerHandlers {
-    getConfig?: (signal: AbortSignal) => Promise<Response | undefined>;
-
-    getVaultSnapshot?: (
-        ifNoneMatch: string | null,
-        baseStateTag: string | null,
-        signal: AbortSignal
-    ) => Promise<VaultSnapshot | Response | undefined>;
-
-    getUploadStatus?: (params: {
-        documentId: string;
-        requestId: string | null;
-        baseStateTag: string | null;
-    }) => Promise<UploadStatus>;
-
-    getDocumentVersionContent?: (params: {
-        documentId: string;
-        vaultUpdateId: number;
-        baseStateTag: string | null;
-    }) => Promise<Uint8Array | Response>;
-
-    putDocument?: (
-        id: string,
-        request: PutDocument & { content?: Uint8Array }
-    ) => Promise<DocumentUpdateResponse>;
-}
-
 export interface ClientFixture {
     disk: MemoryDisk;
     persistence: MemoryPersistence;
@@ -335,13 +328,24 @@ export interface ClientFixture {
 export function filePlan(
     fs: FileSystemOperations,
     store: ClientStore,
-    result: SyncState,
+    remoteDocs: FilePlan["remoteDocs"] = {},
     versions: Record<number, Uint8Array> = {}
 ): FilePlan {
+    const headEventId = Math.max(
+        0,
+        ...Object.values(remoteDocs).map((doc) => doc.version)
+    );
+
     return {
         fs,
         store,
-        result,
+        paths: Object.fromEntries(
+            Object.entries(remoteDocs).map(([id, doc]) => [id, doc.path])
+        ),
+        remoteDocs,
+        headEventId,
+        stateTag: headEventId + ":remote",
+        ignoredFiles: new Set(),
         excluded: new Set(),
         mergeableFileExtensions: ["md"],
         service: {
@@ -417,23 +421,7 @@ export async function createClientFixture(
         sync: initial
     });
 
-    let lastEventId = initial.headEventId ?? 0;
-    let currentStateTag = initial.stateTag ?? "0:empty";
-    const serverDocs = new Map<string, VaultDocument>();
-
-    for (const [id, meta] of Object.entries(initial.remoteDocs)) {
-        serverDocs.set(id, {
-            documentId: id,
-            path: meta.path,
-            version: meta.version,
-            contentVersion: meta.contentVersion,
-            contentSize: meta.contentSize,
-            updatedDate: "2026-09-19T00:00:00Z",
-            userId: meta.userId,
-            deviceId: "d"
-        });
-    }
-
+    const transport = memoryServer(initial, handlers);
     const sockets: { active?: SilentWebSocket } = {};
 
     class SilentWebSocket {
@@ -457,193 +445,11 @@ export async function createClientFixture(
         }
     }
 
-    const fakeFetch: typeof globalThis.fetch = async (input, init) => {
-        const url = new URL(input instanceof Request ? input.url : input);
-        const suffix = url.pathname.replace(/^\/vaults\/[^/]+/u, "");
-        const headers = new Headers(init?.headers);
-
-        if (suffix === "/config") {
-            assert.ok(init?.signal);
-            const response = await handlers.getConfig?.(init.signal);
-
-            return (
-                response ??
-                Response.json({
-                    supportedApiVersion: SUPPORTED_API_VERSION,
-                    serverVersion: "test",
-                    isAuthenticated: true,
-                    mergeableFileExtensions: ["md", "txt"]
-                })
-            );
-        }
-
-        if (suffix === "/vault-snapshot") {
-            const ifNoneMatch = headers.get("If-None-Match");
-
-            if (handlers.getVaultSnapshot) {
-                assert.ok(init?.signal);
-                const result = await handlers.getVaultSnapshot(
-                    ifNoneMatch,
-                    url.searchParams.get("baseStateTag"),
-                    init.signal
-                );
-
-                if (result instanceof Response) {
-                    return result;
-                }
-
-                if (result === undefined) {
-                    return new Response(null, { status: 304 });
-                }
-
-                return Response.json(result, {
-                    headers: { ETag: `"${result.stateTag}"` }
-                });
-            }
-
-            if (ifNoneMatch === `"${currentStateTag}"`) {
-                return new Response(null, {
-                    status: 304,
-                    headers: { ETag: `"${currentStateTag}"` }
-                });
-            }
-
-            const snapshot: VaultSnapshot = {
-                headEventId: lastEventId,
-                stateTag: currentStateTag,
-                documents: [...serverDocs.values()]
-            };
-
-            return Response.json(snapshot, {
-                headers: { ETag: `"${currentStateTag}"` }
-            });
-        }
-
-        const statusMatch = /^\/documents\/([^/]+)\/upload-status$/u.exec(
-            suffix
-        );
-
-        if (statusMatch) {
-            const documentId = statusMatch[1] ?? "";
-            const status = await handlers.getUploadStatus?.({
-                documentId,
-                requestId: url.searchParams.get("requestId"),
-                baseStateTag: url.searchParams.get("baseStateTag")
-            });
-
-            return Response.json(
-                status ?? {
-                    version: null,
-                    hasHistory: serverDocs.has(documentId)
-                }
-            );
-        }
-
-        if (suffix.endsWith("/history")) {
-            return new Response("No recorded history", { status: 404 });
-        }
-
-        const contentMatch =
-            /^\/documents\/([^/]+)\/versions\/(\d+)\/content$/u.exec(suffix);
-
-        if (contentMatch) {
-            const data = handlers.getDocumentVersionContent
-                ? await handlers.getDocumentVersionContent({
-                      documentId: contentMatch[1] ?? "",
-                      vaultUpdateId: Number(contentMatch[2]),
-                      baseStateTag: url.searchParams.get("baseStateTag")
-                  })
-                : new Uint8Array();
-
-            return data instanceof Response
-                ? data
-                : new Response(new Uint8Array(data));
-        }
-
-        const putMatch = /^\/documents\/([^/]+)$/u.exec(suffix);
-
-        if (putMatch) {
-            const documentId = putMatch[1] ?? "";
-            assert.ok(init?.body instanceof FormData);
-
-            const metadata = init.body.get("metadata");
-            const file = init.body.get("file");
-
-            assert.ok(typeof metadata === "string");
-            assert.ok(file === null || file instanceof File);
-            assert.equal(init.body.has("sha256"), file !== null);
-
-            // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The fixture handles requests serialized by SyncService.
-            const request = JSON.parse(metadata) as PutDocument;
-            const body = {
-                ...request,
-                ...(file && {
-                    content: new Uint8Array(await file.arrayBuffer())
-                })
-            };
-
-            if (handlers.putDocument) {
-                const reply = await handlers.putDocument(documentId, body);
-
-                if (reply.type === "Accepted") {
-                    serverDocs.set(documentId, reply.document);
-                    lastEventId = reply.document.version;
-                    currentStateTag = reply.stateTag;
-                } else if (reply.type === "Deleted") {
-                    serverDocs.delete(documentId);
-                    lastEventId = reply.vaultUpdateId;
-                    currentStateTag = reply.stateTag;
-                }
-
-                return Response.json(reply);
-            }
-
-            lastEventId++;
-            currentStateTag = `${lastEventId}:h`;
-
-            if (body.path === null) {
-                serverDocs.delete(documentId);
-
-                return Response.json({
-                    type: "Deleted",
-                    documentId,
-                    vaultUpdateId: lastEventId,
-                    stateTag: currentStateTag
-                } satisfies DocumentUpdateResponse);
-            }
-
-            const existing = serverDocs.get(documentId);
-            const doc: VaultDocument = {
-                documentId,
-                path: body.path,
-                version: lastEventId,
-                contentVersion:
-                    body.content !== undefined
-                        ? lastEventId
-                        : (existing?.contentVersion ?? lastEventId),
-                contentSize: existing?.contentSize ?? 0,
-                updatedDate: "2026-09-19T00:00:00Z",
-                userId: "u",
-                deviceId: "d"
-            };
-
-            serverDocs.set(documentId, doc);
-
-            return Response.json({
-                type: "Accepted",
-                document: doc,
-                stateTag: currentStateTag
-            } satisfies DocumentUpdateResponse);
-        }
-
-        throw new Error(`Unexpected URL: ${url.toString()}`);
-    };
-
     const create = async (): Promise<SyncClient> =>
         SyncClient.create({
             fs: disk,
             persistence,
-            fetch: fakeFetch,
+            transport,
             webSocket: SilentWebSocket
         });
 

@@ -1,7 +1,3 @@
-<script lang="ts" module>
-    const indexes = new WeakMap<Vault, PropertyIndex>();
-</script>
-
 <script lang="ts">
     import { untrack } from "svelte";
     import ArrowUp from "@lucide/svelte/icons/arrow-up";
@@ -22,7 +18,7 @@
     import { type Entry, type Vault } from "./storage";
     import { columnsFor, fieldValue, folderView, operators, query, readBase, serializeBase,
         type Row, type TableView } from "./base";
-    import { editCell, PropertyIndex } from "./property-index";
+    import { editCell } from "./property-index";
     import { emptyValue, patchProperty, types, type Column, type Value } from "./frontmatter";
     import PropertyInput from "./PropertyInput.svelte";
     import ColumnForm from "./ColumnForm.svelte";
@@ -54,15 +50,14 @@
     let readError = $state("");
     let loading = $state(true);
 
-    let canUpdate = $state(false);
-    let source = $state("");
+    let source = $state<string>();
     let limit = $state(100);
     const form = new Submission();
 
     let path = $derived(base?.path);
+    let fileId = $derived(base?.id);
     let revision = $derived(base?.revision);
-    let loadedRevision: string | undefined;
-    let loadedFolder: string | undefined;
+    let loaded: { id: string; revision: string; folder: string } | undefined;
     let heading = $derived(path ? titleOf(path) : basename(folder) || "Files");
 
     let catalogue = $derived.by(() => {
@@ -80,7 +75,7 @@
     let visible = $derived(view.order?.map(key => catalogue.find(col => col.name === key)!) ?? catalogue);
     let results = $derived(query(rows,view,search));
     let filterKeys = $derived(["",...catalogue.map(column => column.name)]);
-    let modified = $derived(!!base && canUpdate && serializeBase(view,folder) !== source);
+    let modified = $derived(!!base && source !== undefined && serializeBase(view,folder) !== source);
 
     function choose(index: number, selected: TableView) {
         active = index;
@@ -91,22 +86,25 @@
     }
 
     $effect(() => {
+        const id = fileId;
         const version = revision;
         const parent = folder;
-        const file = untrack(() => base);
 
         // Opening a row replaces the workspace route while this table stays
         // mounted. Keep the current filters and column selection in that case.
-        if (!file || (version === loadedRevision && parent === loadedFolder)) {
+        if (id === undefined || version === undefined ||
+            (loaded?.id === id && loaded.revision === version && loaded.folder === parent)) {
             return;
         }
 
         const request = new AbortController();
         loadError = "";
         views = [];
+        source = undefined;
+        loaded = undefined;
 
-        void db.readText(file.id, file.revision).then(text => {
-            if (request.signal.aborted || db.entry(file.id)?.revision !== version) {
+        void db.readText(id, version).then(text => {
+            if (request.signal.aborted || db.entry(id)?.revision !== version) {
                 return;
             }
 
@@ -114,16 +112,17 @@
                 throw new Error("This .base file is not valid UTF-8.");
             }
 
-            source = text;
             const available = readBase(text, parent);
             views = available;
-            loadedRevision = version;
-            loadedFolder = parent;
+            loaded = { id, revision: version, folder: parent };
 
             // Imported Bases may have comments, other views or plugin settings.
             // Only replace files that round-trip byte for byte.
             const [first] = available;
-            canUpdate = available.length === 1 && serializeBase(first, parent) === text;
+            if (available.length === 1 && serializeBase(first, parent) === text) {
+                source = text;
+            }
+
             choose(0, first);
         }).catch(error => {
             if (!request.signal.aborted) {
@@ -139,14 +138,11 @@
             return;
         }
 
-        const index = indexes.get(db) ?? new PropertyIndex();
-        indexes.set(db,index);
-
         const request = new AbortController();
         const scope = {...folderView(folder),folder:view.folder,recursive:view.recursive,extensions:[...view.extensions]};
         loading = true;
 
-        void index.rows(db,files,scope,request.signal).then(list => {
+        void db.properties.rows(files, scope, request.signal).then(list => {
             if (!request.signal.aborted) {
                 rows = list;
                 readError = "";
@@ -223,18 +219,15 @@
     }
 
     async function save() {
-        if (!base || !canUpdate) {
+        if (!base || source === undefined) {
             return;
         }
 
-        const file = base;
-        const latest = await db.snapshot(file.id);
-
-        if (!latest || latest.entry.revision !== file.revision || (await latest.blob.text()) !== source) {
+        if (loaded?.id !== base.id || loaded.revision !== base.revision || loaded.folder !== folder) {
             throw new Error("The view changed. Reload it before saving.");
         }
 
-        await db.edit(file.id,file.revision,serialize());
+        await db.edit(loaded.id, loaded.revision, serialize());
         refresh();
     }
 

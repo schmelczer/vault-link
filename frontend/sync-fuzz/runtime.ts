@@ -15,7 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const project = fileURLToPath(new URL("../../", import.meta.url));
 const client = "frontend/sync-client/dist/sync-client.node.js";
 const cli = "frontend/local-client-cli";
-const adapters = ["node-filesystem", "client-persistence"];
+const adapters = "frontend/sync-client/dist/node.js";
 
 // Replay scripts and manifest hashes use this path inside runtime archives.
 const driver = "scripts/sync-fuzz";
@@ -64,51 +64,63 @@ export function snapshotRuntime(artifacts: string, source = project) {
     }
 
     const copy = (name: string) => save(name, readFileSync(join(source, name)));
-    const adapterDir = "frontend/sync-client/node";
 
-    for (const name of [
-        client,
-        "frontend/sync-client/package.json",
-        cli + "/package.json",
-        ...[...adapters, "fs-utils", "file-staging"].map(
-            (a) => adapterDir + "/" + a + ".ts"
-        ),
-        "sync-server/Dockerfile"
-    ]) {
-        copy(name);
-    }
+    // Older archives include their own driver and separately built adapters.
+    // Replay exactly the files recorded by that driver.
+    if (archived) {
+        assert(
+            archived[client] && archived[driver + "/worker.ts"],
+            "Incomplete runtime archive"
+        );
 
-    // Keep the oracle, scheduler, generator, fault probe and replay entry point
-    // alongside the worker. A later checkout can replay the archived driver.
-    const driverRoot = join(source, archived ? driver : "frontend/sync-fuzz");
+        for (const name of Object.keys(archived)) {
+            assert(
+                /^(?:frontend|scripts|sync-server)\/[a-z0-9._/-]+$/iu.test(
+                    name
+                ) && !name.split("/").includes(".."),
+                "Invalid archive path"
+            );
 
-    for (const folder of ["", "/corpus", "/witnesses"]) {
-        for (const entry of readdirSync(join(driverRoot, folder))) {
-            if (!/\.(?:ts|c|json)$/.test(entry) || entry.endsWith(".test.ts")) {
-                continue;
+            if (!existsSync(join(source, name))) {
+                throw new Error("missing or changed archived file: " + name);
             }
 
-            const name = driver + folder + "/" + entry;
-            save(name, readFileSync(join(driverRoot, folder, entry)));
-        }
-    }
-
-    // Replays need only Node and Docker. Always use the original dependencies.
-    const matcherPackage =
-        "frontend/sync-client/node_modules/minimatch/package.json";
-    const clientModule = "frontend/node_modules/sync-client/index.js";
-
-    if (archived) {
-        for (const name of [
-            reconciler,
-            matcherPackage,
-            clientModule,
-            matcher,
-            ...adapters.map((a) => adapterDir + "/" + a + ".cjs")
-        ]) {
             copy(name);
         }
     } else {
+        for (const name of [
+            client,
+            adapters,
+            "frontend/sync-client/package.json",
+            cli + "/package.json",
+            "sync-server/Dockerfile"
+        ]) {
+            copy(name);
+        }
+
+        // Keep the oracle, scheduler, generator, fault probe and replay entry point
+        // alongside the worker. A later checkout can replay the archived driver.
+        const driverRoot = join(source, "frontend/sync-fuzz");
+
+        for (const folder of ["", "/corpus", "/witnesses"]) {
+            for (const entry of readdirSync(join(driverRoot, folder))) {
+                if (
+                    !/\.(?:ts|c|json)$/.test(entry) ||
+                    entry.endsWith(".test.ts")
+                ) {
+                    continue;
+                }
+
+                const name = driver + folder + "/" + entry;
+                save(name, readFileSync(join(driverRoot, folder, entry)));
+            }
+        }
+
+        // Replays need only Node and Docker. Always use the original dependencies.
+        const matcherPackage =
+            "frontend/sync-client/node_modules/minimatch/package.json";
+        const clientModule = "frontend/node_modules/sync-client/index.js";
+
         const requireCli = createRequire(join(source, cli, "package.json"));
         const esbuild = requireCli(
             "esbuild"
@@ -125,38 +137,23 @@ export function snapshotRuntime(artifacts: string, source = project) {
             'module.exports = require("../../sync-client/dist/sync-client.node.js");\n'
         );
 
-        function bundle(entry: string, target: string) {
-            const built = esbuild.buildSync({
-                entryPoints: [entry],
-                bundle: true,
-                write: false,
-                platform: "node",
-                format: "cjs",
-                target: "node26",
-                external: ["sync-client"]
-            });
-
-            const [output] = built.outputFiles;
-            assert(output, "esbuild produced no output");
-            save(target, output.contents);
-        }
-
-        bundle(requireClient.resolve("minimatch"), matcher);
-
-        for (const name of adapters) {
-            bundle(
-                join(source, adapterDir, name + ".ts"),
-                adapterDir + "/" + name + ".cjs"
-            );
-        }
-    }
-
-    for (const [name, hash] of Object.entries(archived ?? {})) {
-        assert.equal(
-            hashes[name],
-            hash,
-            "missing or changed archived file: " + name
+        save(
+            "frontend/node_modules/sync-client/node.js",
+            'module.exports = require("../../sync-client/dist/node.js");\n'
         );
+
+        const built = esbuild.buildSync({
+            entryPoints: [requireClient.resolve("minimatch")],
+            bundle: true,
+            write: false,
+            platform: "node",
+            format: "cjs",
+            target: "node26"
+        });
+
+        const [output] = built.outputFiles;
+        assert(output, "esbuild produced no output");
+        save(matcher, output.contents);
     }
 
     writeFileSync(

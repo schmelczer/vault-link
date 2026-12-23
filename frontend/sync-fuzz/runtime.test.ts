@@ -24,9 +24,9 @@ test("restarted workers and their CLI adapters resolve the archived client after
         );
 
         const load = (dir: string) =>
-            createRequire(
-                join(dir, "frontend/sync-client/node/client-persistence.ts")
-            )("sync-client");
+            createRequire(join(dir, "frontend/sync-client/dist/node.js"))(
+                "sync-client"
+            );
 
         assert.equal(load(original.directory).rebuilt, true);
         assert.equal(typeof load(replay.directory).SyncClient, "function");

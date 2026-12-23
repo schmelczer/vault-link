@@ -11,7 +11,7 @@ import { Logger, LogLevel } from "../../src/tracing/logger";
 import {
     DEFAULT_SETTINGS,
     type SyncSettings
-} from "../../src/persistence/store";
+} from "../../src/persistence/settings";
 
 class MockWebSocket {
     public static OPEN = 1;

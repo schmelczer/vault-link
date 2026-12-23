@@ -1,21 +1,19 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+    bytes,
     filePlan,
     MemoryDisk,
     MemoryPersistence,
     vaultDoc
 } from "../test-helpers";
-import {
-    ClientStore,
-    createEmptySyncState,
-    getVaultKey
-} from "../../src/persistence/store";
+import { ClientStore } from "../../src/persistence/store";
+import { createEmptySyncState } from "../../src/persistence/state";
+import { getVaultKey } from "../../src/persistence/settings";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
+import { SyncType } from "../../src/tracing/sync-history";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
-
-const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
 
 const defaultKey = getVaultKey(undefined);
 
@@ -61,15 +59,9 @@ describe("applyFilePlan", () => {
             }
         };
 
-        const target = store.cloneSync();
-        target.headEventId = 2;
-        target.stateTag = "2:remote";
-        target.remoteDocs.a = vaultDoc(
-            "a",
-            "note.md",
-            2,
-            "line1\nmiddle\nREMOTE\n"
-        );
+        const target = {
+            a: vaultDoc("a", "note.md", 2, "line1\nmiddle\nREMOTE\n")
+        };
 
         // The selection has moved since the local snapshot was planned.
         await disk.write("note.md", {
@@ -77,13 +69,17 @@ describe("applyFilePlan", () => {
             cursors: [{ id: 10, position: local.content.length }]
         });
 
-        await applyFilePlan(
+        const { changes } = await applyFilePlan(
             filePlan(disk, store, target, {
                 1: base.content,
                 2: remote.content
             })
         );
 
+        assert.deepEqual(
+            [...changes.values()],
+            [{ type: SyncType.UPDATE, relativePath: "note.md" }]
+        );
         assert.deepEqual((await disk.read("note.md"))?.cursors, [
             { id: 10, position: merged.content.length }
         ]);
@@ -96,7 +92,38 @@ describe("applyFilePlan", () => {
         );
     });
 
-    it("falls back to read/write when fs.atomicUpdateText is omitted", async () => {
+    it("reports deferred downloads separately and finishes other files", async () => {
+        const disk = new MemoryDisk();
+        const store = await ClientStore.load(new MemoryPersistence());
+        const target = {
+            a: vaultDoc("a", "large.md", 1, "large"),
+            b: vaultDoc("b", "small.md", 2, "small")
+        };
+
+        disk.boundary = (label): void => {
+            if (label === "before:write:large.md") {
+                throw new DOMException("Full", "QuotaExceededError");
+            }
+        };
+
+        const { changes, deferred } = await applyFilePlan(
+            filePlan(disk, store, target, {
+                1: bytes("large"),
+                2: bytes("small")
+            })
+        );
+
+        assert.deepEqual(
+            [...changes.values()],
+            [{ type: SyncType.CREATE, relativePath: "small.md" }]
+        );
+        assert.deepEqual([...deferred], [["a", "large.md"]]);
+        assert.equal(store.state.inFlight, undefined);
+        assert.equal(store.state.docs.a?.observedHash, undefined);
+        assert.deepEqual(disk.userFiles().get("small.md"), bytes("small"));
+    });
+
+    it("uses the guarded write when fs.atomicUpdateText is omitted", async () => {
         const disk = new MemoryDisk();
         const base = await toHashedSnapshot({
             content: bytes("hello\nworld\n")
@@ -123,17 +150,15 @@ describe("applyFilePlan", () => {
             read: disk.read.bind(disk),
             listFilesRecursively: disk.listFilesRecursively.bind(disk),
             createDirectory: disk.createDirectory.bind(disk),
-            write: disk.write.bind(disk),
+            writeIfUnchanged: disk.writeIfUnchanged.bind(disk),
             rename: disk.rename.bind(disk),
-            deleteFile: disk.deleteFile.bind(disk),
+            deleteIfUnchanged: disk.deleteIfUnchanged.bind(disk),
             removeEmptyDirectory: disk.removeEmptyDirectory.bind(disk)
         };
 
-        const target = store.cloneSync();
-        target.stateTag = "2:remote";
-        target.remoteDocs.a = vaultDoc("a", "note.md", 2, "hello\nremote\n");
+        const target = { a: vaultDoc("a", "note.md", 2, "hello\nremote\n") };
 
-        const apply = async (): Promise<ReadonlySet<string>> =>
+        const apply = async (): ReturnType<typeof applyFilePlan> =>
             applyFilePlan(
                 filePlan(minimalFs, store, target, { 2: remote.content })
             );
@@ -199,12 +224,7 @@ describe("applyFilePlan", () => {
             }
         };
 
-        const target = store.cloneSync();
-        target.headEventId = 2;
-        Reflect.deleteProperty(target.docs, "del");
-
-        target.stateTag = "2:remote";
-        target.remoteDocs.note = vaultDoc("note", "note.md", 2, "remote");
+        const target = { note: vaultDoc("note", "note.md", 2, "remote") };
 
         await assert.rejects(
             applyFilePlan(

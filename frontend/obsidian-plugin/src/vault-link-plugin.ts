@@ -6,12 +6,12 @@ import { LogsView } from "./views/logs/logs-view";
 import {
     SyncClient,
     CLIENT_DATA_FILENAME,
-    type FileSystemOperations,
     type MetadataPersistenceProvider
 } from "sync-client";
 import { logToConsole } from "./utils/debugging";
 import {
     ObsidianFileSystemOperations,
+    type ObsidianDisk,
     type OpenNote
 } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
@@ -175,19 +175,16 @@ export default class VaultLinkPlugin extends Plugin {
     }
 
     private async storageAdapters(metadataPath: string): Promise<{
-        disk: FileSystemOperations;
+        disk: ObsidianDisk;
         persistence: MetadataPersistenceProvider;
     }> {
         const { vault } = this.app;
 
         if (vault.adapter instanceof FileSystemAdapter) {
             // Keep Node modules unevaluated on mobile.
-            const { NodeFileSystemOperations } = await import(
-                /* webpackMode: "eager" */ "../../sync-client/node/node-filesystem"
-            );
-            const { ClientPersistence } = await import(
-                /* webpackMode: "eager" */ "../../sync-client/node/client-persistence"
-            );
+            const { NodeFileSystemOperations, ClientPersistence } =
+                await import(/* webpackMode: "eager" */ "sync-client/node");
+
             const root = vault.adapter.getBasePath();
 
             return {

@@ -1,6 +1,5 @@
 <script lang="ts">
     import { onMount, tick } from "svelte";
-    import { appendSuffix, getPathKey } from "sync-client";
     import { Workspace } from "./workspace.svelte";
     import { coordinateWriter } from "./workspace-writer";
     import { Imports, requestPersistence } from "./imports";
@@ -41,7 +40,6 @@
         basename,
         downloadFile,
         folderChain,
-        folderOf,
         isBase,
         inFolder,
         formatBytes,
@@ -160,18 +158,7 @@
         dismissToast();
 
         try {
-            await current?.flush();
-
-            const {folderMove} = action;
-            const path = folder;
-            const generation = workspace.generation;
-
-            await action.run();
-
-            if (folderMove && !current && workspace.generation === generation &&
-                (path === folderMove.to || path.startsWith(folderMove.to + "/"))) {
-                await openFolder(folderMove.from + path.slice(folderMove.to.length), false);
-            }
+            await workspace.undo(action);
         } catch (error) {
             report(error);
         }
@@ -300,21 +287,6 @@
         void menu.show(event, item);
     }
 
-    function suggestPath(path: string, suffix = "") {
-        const occupied = new Set([...workspace.treeFiles.map(file => file.path), ...folders].map(getPathKey));
-        const parent = folderOf(path);
-        const filename = basename(path);
-
-        for (let n = 1; ; n++) {
-            const name = appendSuffix(filename, n === 1 ? suffix : `${suffix} ${n}`);
-            const candidate = inFolder(parent, name);
-
-            if (!occupied.has(getPathKey(candidate))) {
-                return candidate;
-            }
-        }
-    }
-
     async function runCommand(command: MenuCommand, item: BrowserItem) {
         const file = item.id ? db.entry(item.id) : undefined;
         if (item.id ? file?.path !== item.path : item.path && !folders.includes(item.path)) {
@@ -363,7 +335,7 @@
                 return;
             }
 
-            const next = suggestPath(file.path, " copy");
+            const next = db.suggestPath(file.path, " copy");
             const copy = await db.create(next, snapshot.blob);
             offer({message: "Created " + basename(next), run: () => db.deleteSelection([copy], false)});
 
@@ -409,7 +381,7 @@
                 modal = { kind: next, file: target };
             }
         } else if (next === "new") {
-            const initial = titleOf(suggestPath(inFolder(path, "Untitled.md")));
+            const initial = titleOf(db.suggestPath(inFolder(path, "Untitled.md")));
             modal = { kind: next, folder: path, initial };
         } else if (next === "new-folder" || next === "edit-folder") {
             modal = { kind: next, path };
@@ -800,19 +772,9 @@
                 {#key current.id}<Document
                         bind:this={doc}
                         session={current}
-                        entry={currentFile ?? current.snapshot.entry}
-                        client={currentFile && sync.enabled ? client : undefined}
-                        lastEditor={currentSync?.document?.userId}
-                        remoteCursors={sync.remoteCursors}
-                        queued={!!currentSync?.queued}
-                        onmissing={() => openFolder(folder, false)}
-                        vault={db}
-                        files={workspace.treeFiles}
-                        allFiles={files}
-                        focusBody={workspace.focusBody}
+                        {workspace}
                         {report}
                         ondelete={() => openModal("delete")}
-                        onopen={openFile}
                         onhistory={() => openModal("history")}
                         onattach={() => openModal("link")}
                     />{/key}
@@ -835,7 +797,7 @@
     </main>
 </div>
 
-{#if ready}<QuickLook bind:this={preview} {db} open={openFile} {current} />{/if}
+{#if ready}<QuickLook bind:this={preview} {workspace} />{/if}
 <ItemMenu bind:this={menu} {workspace} run={(command, target) => runCommand(command, target).catch(report)} />
 <dialog
     class:history-dialog={modal?.kind === "history"}

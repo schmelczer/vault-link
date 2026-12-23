@@ -1,4 +1,5 @@
-import type { DocumentId, RelativePath, SyncState } from "../persistence/store";
+import { MAX_HISTORY_ENTRY_COUNT, MERGE_INTERVAL_MS } from "../consts";
+import type { RelativePath } from "../persistence/state";
 import type { UserId } from "../services/types/UserId";
 import type { Logger } from "./logger";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -40,8 +41,6 @@ export interface HistoryStats {
     error: number;
 }
 
-const MERGE_INTERVAL_MS = 60_000;
-
 export class SyncHistory {
     public readonly onHistoryUpdated = new EventListeners<
         [
@@ -56,7 +55,7 @@ export class SyncHistory {
 
     public constructor(
         private readonly logger: Logger,
-        private readonly limit = 5000
+        private readonly limit = MAX_HISTORY_ENTRY_COUNT
     ) {}
 
     public get stats(): Readonly<HistoryStats> {
@@ -112,39 +111,6 @@ export class SyncHistory {
         }
 
         this.onHistoryUpdated.trigger(this.stats, this._entries[0], removed);
-    }
-
-    public recordManifestApplication(
-        before: Readonly<SyncState["docs"]>,
-        after: Readonly<SyncState["docs"]>,
-        written: ReadonlySet<DocumentId>
-    ): void {
-        for (const id of new Set([
-            ...Object.keys(before),
-            ...Object.keys(after)
-        ])) {
-            const from = before[id]?.path;
-            const to = after[id]?.path;
-
-            if (from === to && !written.has(id)) {
-                continue;
-            }
-
-            const details: SyncDetails | undefined =
-                to !== undefined
-                    ? describeWrite(from, to)
-                    : from !== undefined
-                      ? { type: SyncType.DELETE, relativePath: from }
-                      : undefined;
-
-            if (details) {
-                this.addHistoryEntry({
-                    status: SyncStatus.SUCCESS,
-                    message: "Remote change applied",
-                    details
-                });
-            }
-        }
     }
 }
 

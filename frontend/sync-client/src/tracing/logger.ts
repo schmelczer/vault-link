@@ -1,6 +1,5 @@
+import { MAX_LOG_MESSAGE_COUNT } from "../consts";
 import { EventListeners } from "../utils/data-structures/event-listeners";
-
-const MAX_LOG_MESSAGE_COUNT = 100_000;
 
 export enum LogLevel {
     DEBUG = "DEBUG",

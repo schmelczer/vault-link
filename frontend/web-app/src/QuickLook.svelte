@@ -4,16 +4,13 @@
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import X from "@lucide/svelte/icons/x";
     import Expand from "@lucide/svelte/icons/expand";
-    import { basename, downloadFile, mimeFor, isMarkdown } from "./files";
-    import type { Entry, Vault, VaultSnapshot } from "./storage";
-    import type { DocumentSession } from "./document-session.svelte";
+    import { basename, downloadFile, isMarkdown } from "./files";
+    import type { Entry, VaultSnapshot } from "./storage";
+    import type { Workspace } from "./workspace.svelte";
     import { message } from "./forms.svelte";
 
-    let { db, open, current }: {
-        db: Vault;
-        open: (id: string) => void;
-        current: DocumentSession | undefined;
-    } = $props();
+    let { workspace }: { workspace: Workspace } = $props();
+    let { db, current, openFile } = $derived(workspace);
 
     let dialog: HTMLDialogElement;
     let items = $state.raw<Entry[]>([]);
@@ -24,7 +21,7 @@
     let error = $state("");
     let url = $state("");
     let full = $state(false);
-    let type = $derived(data ? mimeFor(data.entry.path) : "");
+    let type = $derived(data?.blob.type ?? "");
 
     export function show(id: string, list: Entry[]) {
         full = false;
@@ -40,9 +37,9 @@
 
         void import("./editor").then(({ previewNote }) => {
             if (active) {
-                editor = previewNote(parent, snapshot.text ?? "", snapshot.entry, db, id => {
+                editor = previewNote(parent, snapshot.text ?? "", snapshot.entry, workspace, id => {
                     dialog.close();
-                    open(id);
+                    openFile(id);
                 });
             }
         }).catch(e => {
@@ -95,7 +92,7 @@
     $effect(() => {
         if (!data || data.text !== undefined) { return; }
 
-        const src = URL.createObjectURL(data.blob.slice(0, data.blob.size, type));
+        const src = URL.createObjectURL(data.blob);
         url = src;
 
         return () => { URL.revokeObjectURL(src); url = ""; };
@@ -112,7 +109,7 @@
             <button class="icon" aria-label="Next file" disabled={items.length < 2} onclick={() => step(1)}><ChevronRight size={18}/></button>
             <strong class="ellip" title={file.path}>{basename(file.path)}</strong>
             <button class="icon" aria-label="Toggle full screen" onclick={() => full = !full}><Expand size={16}/></button>
-            <button class="text-btn" onclick={() => { if (file) { open(file.id); } dialog.close(); }}>Open</button>
+            <button class="text-btn" onclick={() => { if (file) { openFile(file.id); } dialog.close(); }}>Open</button>
             <button class="icon" aria-label="Close preview" onclick={() => dialog.close()}><X size={18}/></button>
         </header>
         {#key file.id}

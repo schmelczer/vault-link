@@ -1,5 +1,9 @@
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- The test host implements the Obsidian APIs exercised by these tests. */
-import { createIgnoreMatcher, FileKind } from "sync-client";
+import {
+    createIgnoreMatcher,
+    FileKind,
+    LocalChangesDuringReconciliation
+} from "sync-client";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as fs from "node:fs/promises";
@@ -7,7 +11,7 @@ import { constants } from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
 import type { DataAdapter, Editor, EditorSelection } from "obsidian";
-import { NodeFileSystemOperations } from "../../sync-client/node/node-filesystem";
+import { NodeFileSystemOperations } from "sync-client/node";
 import {
     ObsidianFileSystemOperations,
     type OpenNote
@@ -372,6 +376,44 @@ async function mobile(
 }
 
 for (const platform of ["desktop", "mobile"] as const) {
+    test(`${platform} guarded writes and deletes preserve intervening edits`, async (t) => {
+        const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-guards-"));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+        const disk =
+            platform === "desktop"
+                ? new NodeFileSystemOperations(root)
+                : (await mobile(root)).adapter;
+        const adapter = new ObsidianFileSystemOperations(disk, () => undefined);
+        const replacement = { content: bytes("replacement") };
+        await adapter.writeIfUnchanged("note.md", undefined, {
+            content: bytes("newer")
+        });
+
+        await assert.rejects(
+            adapter.writeIfUnchanged("note.md", undefined, replacement),
+            LocalChangesDuringReconciliation
+        );
+        await assert.rejects(
+            adapter.writeIfUnchanged("note.md", bytes("older"), replacement),
+            LocalChangesDuringReconciliation
+        );
+        await assert.rejects(
+            adapter.deleteIfUnchanged("note.md", bytes("older")),
+            LocalChangesDuringReconciliation
+        );
+
+        assert.equal(
+            decode(present(await adapter.read("note.md")).content),
+            "newer"
+        );
+
+        await adapter.writeIfUnchanged("note.md", bytes("newer"), replacement);
+        await adapter.deleteIfUnchanged("note.md", replacement.content);
+
+        assert.equal(await adapter.read("note.md"), undefined);
+    });
+
     test(`${platform} Obsidian moves preserve occupied destinations`, async (t) => {
         const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-move-"));
         t.after(async () => fs.rm(root, { recursive: true, force: true }));
@@ -396,6 +438,57 @@ for (const platform of ["desktop", "mobile"] as const) {
         );
     });
 }
+
+test("mobile rechecks the destination after creating parent directories", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    const { adapter, host } = await mobile(root);
+    t.mock.method(host, "mkdir", async (folder: string) => {
+        await fs.mkdir(path.join(root, folder));
+        await fs.writeFile(
+            path.join(root, folder, "new.bin"),
+            "competing write"
+        );
+    });
+
+    await assert.rejects(
+        adapter.writeIfUnchanged("folder/new.bin", undefined, {
+            content: bytes("replacement")
+        }),
+        LocalChangesDuringReconciliation
+    );
+
+    assert.equal(
+        decode(present(await adapter.read("folder/new.bin")).content),
+        "competing write"
+    );
+});
+
+test("mobile checks existing parents once and tolerates a competing mkdir", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    const { adapter, host } = await mobile(root);
+    await fs.mkdir(path.join(root, "existing"));
+    const stat = t.mock.method(host, "stat");
+
+    t.mock.method(host, "mkdir", async (folder: string) => {
+        if (folder === "existing/raced") {
+            await fs.mkdir(path.join(root, folder));
+        }
+
+        throw new Error("mkdir failed");
+    });
+
+    await adapter.createDirectory("existing/raced");
+
+    assert.deepEqual(
+        stat.mock.calls.map(({ arguments: [folder] }) => folder),
+        ["existing", "existing/raced", "existing/raced"]
+    );
+    await assert.rejects(adapter.createDirectory("missing"), /mkdir failed/u);
+});
 
 test("mobile updates files directly and moves preserve occupied destinations", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));

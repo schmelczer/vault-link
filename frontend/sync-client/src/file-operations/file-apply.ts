@@ -1,13 +1,12 @@
-import equal from "fast-deep-equal";
 import { posix } from "path";
 import { reconcile } from "reconcile-text";
+import { MERGE_LIMIT } from "../consts";
+import { reconcileManifest, recordManifest } from "../sync-operations/manifest";
+import { moveFile } from "./rename";
+import { deleteFile } from "./streams";
 import { FileKind, type FileSystemOperations } from "./filesystem-operations";
-import {
-    forkLocalDocument,
-    type DocumentId,
-    type RelativePath
-} from "../persistence/store";
-import { decodeText, hash } from "../utils/content-utils";
+import type { DocState, DocumentId, RelativePath } from "../persistence/state";
+import { decodeText, type HashedSnapshot } from "../utils/content-utils";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 import { planMoves } from "../sync-operations/moves";
 import {
@@ -15,9 +14,13 @@ import {
     type FilePlan,
     type PlannedContentWrite
 } from "../sync-operations/content";
+import {
+    describeWrite,
+    SyncType,
+    type SyncDetails
+} from "../tracing/sync-history";
 import { FileJournal } from "./file-journal";
 import {
-    allocateFreePath,
     createParentDirectory,
     removeEmptyParents,
     resolveDestination
@@ -31,30 +34,20 @@ interface PendingMove {
 
 /**
  * Updates existing files in place, then deletes, renames, and creates files.
- * Takes ownership of the reconciled state and prepares one content write at a time.
  */
-export async function applyFilePlan(
-    plan: FilePlan,
-    onPathsChanged?: () => void,
-    deferred?: Map<DocumentId, RelativePath>
-): Promise<ReadonlySet<DocumentId>> {
-    const { fs, store, result, excluded } = plan;
-    const current = store.state;
-    const journal = new FileJournal(store, result.stateTag);
-    let changedDisk = false;
-    const written = new Set<DocumentId>();
-
-    function needsDownload(id: DocumentId, existing: boolean): boolean {
-        const doc = result.docs[id];
-        const remote = result.remoteDocs[id];
-
-        return (
-            doc?.path !== undefined &&
-            remote !== undefined &&
-            !excluded.has(id) &&
-            (!existing || doc.baseContent?.version !== remote.contentVersion)
-        );
-    }
+export async function applyFilePlan(plan: FilePlan): Promise<{
+    changes: ReadonlyMap<DocumentId, SyncDetails>;
+    deferred: ReadonlyMap<DocumentId, RelativePath>;
+}> {
+    const { fs, store, remoteDocs, excluded, ignoredFiles } = plan;
+    const journal = new FileJournal(store, plan.stateTag);
+    const changes = new Map<DocumentId, SyncDetails>();
+    const deferred = new Map<DocumentId, RelativePath>();
+    const preserved = new Map<
+        DocumentId,
+        { path: RelativePath; hash: string; cached?: HashedSnapshot }
+    >();
+    let remaining = MERGE_LIMIT;
 
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
     async function contentIO<T>(
@@ -66,7 +59,6 @@ export async function applyFilePlan(
             return await operation();
         } catch (error) {
             if (
-                !deferred ||
                 !(error instanceof Error) ||
                 error.name !== "QuotaExceededError"
             ) {
@@ -80,16 +72,14 @@ export async function applyFilePlan(
 
     async function applyContent(
         id: DocumentId,
-        path: RelativePath,
-        existing: boolean
+        path: RelativePath
     ): Promise<void> {
-        const doc = result.docs[id];
-        if (!doc) {
-            return;
-        }
+        const before = store.state.docs[id];
+        const currentPath =
+            before?.observedHash === undefined ? undefined : before.path;
 
         const download = await contentIO(id, path, async () =>
-            prepareDownload(plan, id, existing ? path : undefined)
+            prepareDownload(plan, id, currentPath, preserved.get(id)?.cached)
         );
 
         if (!download) {
@@ -98,286 +88,200 @@ export async function applyFilePlan(
 
         const { write, baseContent, baseVersion, observedHash } = download;
 
-        if (write) {
-            try {
-                if (write.preserveLocal === true && write.expected) {
-                    // Give unsent work its own durable identity before allocating a conflict path.
-                    const fork = store.cloneSync();
-                    forkLocalDocument(fork, id, path, write.expected.hash);
-
-                    await store.commitSync(fork);
-                    throw new LocalChangesDuringReconciliation(path);
-                }
-
-                const destination = existing
-                    ? path
-                    : await resolveDestination(fs, result, id, path);
-
-                await journal.begin(id, {
-                    kind: "write",
-                    path: destination,
-                    ...(!existing &&
-                        doc.basePath !== undefined && {
-                            basePath: doc.basePath
-                        }),
-                    resultHash: observedHash,
-                    base: baseContent,
-                    baseVersion
-                });
-
-                if (!existing) {
-                    await createParentDirectory(fs, destination);
-                }
-
-                await contentIO(id, destination, async () =>
-                    writePlannedContent(fs, destination, write)
-                );
-
-                if (deferred?.has(id) ?? false) {
-                    await journal.finish(id, store.state.docs[id]);
-                    return;
-                }
-
-                changedDisk = true;
-                written.add(id);
-                delete doc.fingerprint;
-
-                if (!existing) {
-                    doc.path = destination;
-
-                    const localId = (await fs.stat(destination))?.localId;
-                    if (localId !== undefined) {
-                        doc.localId = localId;
-                    }
-                }
-            } finally {
-                if ("dispose" in write.replacement) {
-                    write.replacement.dispose();
-                }
-            }
-        }
-
-        Object.assign(doc, { baseContent, baseVersion, observedHash });
+        const doc: DocState = {
+            ...before,
+            path,
+            baseContent,
+            baseVersion,
+            observedHash
+        };
         delete doc.discardedBranchHash;
 
-        // A content replacement does not incorporate a still-pending rename.
-        const progress = { ...doc };
-
-        if (existing) {
-            progress.path = path;
-            const prior = current.docs[id]?.basePath;
-
-            if (prior === undefined) {
-                delete progress.basePath;
-            } else {
-                progress.basePath = prior;
-            }
+        if (!write) {
+            await journal.finish(id, doc);
+            return;
         }
 
-        await journal.finish(id, progress);
-    }
-
-    try {
-        // Validate existing materialized files before touching disk.
-        const pendingMoves: PendingMove[] = [];
-        const existingWrites: { id: DocumentId; path: RelativePath }[] = [];
-
-        for (const [id, currentDoc] of Object.entries(current.docs)) {
-            const from =
-                currentDoc.observedHash !== undefined
-                    ? currentDoc.path
-                    : undefined;
-            const to = result.docs[id]?.path;
-
-            if (from === undefined) {
-                continue;
-            }
-
-            const needsMove = to !== undefined && from !== to;
-            const download = needsDownload(id, true);
-
-            if (!needsMove && !download) {
-                continue;
-            }
-
-            const info = await fs.stat(from);
-            if (info?.kind !== FileKind.File) {
-                throw new LocalChangesDuringReconciliation(from);
-            }
-
-            if (store.isProtected(from, info.size)) {
-                if (download) {
-                    throw new LocalChangesDuringReconciliation(from);
-                }
-
-                result.docs[id] = structuredClone(currentDoc);
-                continue;
-            }
-
-            if (download) {
-                existingWrites.push({ id, path: from });
-            }
-
-            if (needsMove) {
-                pendingMoves.push({ id, from, to });
-            }
-        }
-
-        // Phase 1: Load and update one existing file at its current path.
-        for (const { id, path } of existingWrites) {
-            await applyContent(id, path, true);
-        }
-
-        // Phase 2: Delete removed files.
-        for (const [id, currentDoc] of Object.entries(current.docs)) {
-            if (
-                currentDoc.observedHash === undefined ||
-                currentDoc.path === undefined ||
-                result.docs[id]?.path !== undefined
-            ) {
-                continue;
-            }
-
-            const from = currentDoc.path;
-            const info = await fs.stat(from);
-
-            if (info?.kind !== FileKind.File) {
-                throw new LocalChangesDuringReconciliation(from);
-            }
-
-            if (store.isProtected(from, info.size)) {
-                result.docs[id] = structuredClone(currentDoc);
-                continue;
-            }
-
-            await journal.begin(id, { kind: "delete" });
-
-            if (fs.streams) {
-                await fs.streams.delete(from, currentDoc.observedHash);
-            } else {
-                const live = await fs.read(from);
+        try {
+            if (write.kind === "preserve") {
+                // Keep small conflicts in a single bounded budget. Stream larger
+                // versions again after moving the local files out of the way.
+                const { replacement } = write;
+                const branch = { path, hash: write.expected.hash };
 
                 if (
-                    !live ||
-                    (await hash(live.content)) !== currentDoc.observedHash
+                    replacement.content &&
+                    replacement.content.length <= remaining
                 ) {
-                    throw new LocalChangesDuringReconciliation(from);
-                }
-
-                if (fs.deleteIfUnchanged) {
-                    await fs.deleteIfUnchanged(from, live.content);
+                    remaining -= replacement.content.length;
+                    preserved.set(id, { ...branch, cached: replacement });
                 } else {
-                    await fs.deleteFile(from);
+                    preserved.set(id, branch);
                 }
+
+                return;
             }
 
-            changedDisk = true;
-            await journal.finish(id, undefined);
-            await removeEmptyParents(fs, from);
-        }
+            const destination =
+                currentPath ??
+                (await resolveDestination(fs, plan.paths, id, path));
 
-        // Phase 3: Execute cycle-safe renames.
-        for (const { move, park } of planMoves(
-            pendingMoves,
-            (item) => item.from,
-            true
-        )) {
-            const destination = park
-                ? await allocateFreePath(
-                      fs,
-                      result,
-                      move.id,
-                      posix.basename(move.from),
-                      true
-                  )
-                : await resolveDestination(fs, result, move.id, move.to);
-
-            const ticket = crypto.randomUUID();
-            const recoverable =
-                !fs.renameIfUnchanged && fs.recoverableRename !== undefined;
-            const doc = store.state.docs[move.id];
-
-            if (doc?.observedHash === undefined) {
-                throw new LocalChangesDuringReconciliation(move.from);
-            }
-
-            await createParentDirectory(fs, destination);
-
-            await journal.begin(move.id, {
-                kind: "move",
-                requestId: ticket,
-                from: move.from,
+            await journal.begin(id, {
+                kind: "write",
                 path: destination,
-                recoverable,
-                expectedHash: doc.observedHash
+                ...(currentPath === undefined && {
+                    basePath: download.basePath
+                }),
+                resultHash: observedHash,
+                base: baseContent,
+                baseVersion
             });
 
-            if (fs.renameIfUnchanged) {
-                await fs.renameIfUnchanged(move.from, destination, {
-                    ...(doc.localId !== undefined && { localId: doc.localId }),
-                    ...(doc.fingerprint !== undefined && {
-                        fingerprint: doc.fingerprint
-                    })
-                });
-            } else if (fs.recoverableRename) {
-                if (
-                    !(await fs.recoverableRename(
-                        move.from,
-                        destination,
-                        ticket,
-                        false
-                    ))
-                ) {
-                    throw new LocalChangesDuringReconciliation(move.from);
+            if (currentPath === undefined) {
+                await createParentDirectory(fs, destination);
+            }
+
+            await contentIO(id, destination, async () =>
+                writePlannedContent(fs, destination, write)
+            );
+
+            if (deferred.has(id)) {
+                await journal.finish(id, store.state.docs[id]);
+                return;
+            }
+
+            changes.set(id, describeWrite(currentPath, destination));
+            delete doc.fingerprint;
+
+            if (currentPath === undefined) {
+                plan.paths[id] = destination;
+                doc.path = destination;
+                doc.basePath = download.basePath;
+
+                const localId = (await fs.stat(destination))?.localId;
+                if (localId !== undefined) {
+                    doc.localId = localId;
                 }
-            } else {
-                await fs.rename(move.from, destination);
             }
-
-            changedDisk = true;
-            const progress = { ...doc, path: destination };
-            delete progress.fingerprint;
-
-            await journal.finish(move.id, progress);
-
-            if (recoverable) {
-                await fs.finishRename?.(destination, ticket);
-            }
-
-            await removeEmptyParents(fs, move.from);
-            move.from = destination;
-
-            const target = result.docs[move.id];
-            if (!park && target) {
-                target.path = destination;
-                delete target.fingerprint;
+        } finally {
+            if ("dispose" in write.replacement) {
+                write.replacement.dispose();
             }
         }
 
-        // Phase 4: Download and create new files one at a time.
-        for (const [id, doc] of Object.entries(result.docs)) {
-            const before = current.docs[id];
+        await journal.finish(id, doc);
+    }
 
-            if (
-                before?.observedHash !== undefined &&
-                before.path !== undefined
-            ) {
-                continue;
-            }
+    for (const [id, doc] of Object.entries(store.state.docs)) {
+        const remote = remoteDocs[id];
 
-            if (doc.path !== undefined && needsDownload(id, false)) {
-                await applyContent(id, doc.path, false);
-            }
+        if (
+            doc.observedHash !== undefined &&
+            plan.paths[id] !== undefined &&
+            remote &&
+            doc.baseContent?.version !== remote.contentVersion &&
+            !excluded.has(id)
+        ) {
+            await applyContent(id, doc.path);
+        }
+    }
+
+    // Preserve all unsent branches together, then allocate their paths once.
+    if (preserved.size) {
+        for (const [id, { path, hash }] of preserved) {
+            journal.changes.fork(id, path, hash);
         }
 
-        if (changedDisk || !equal(current, result)) {
-            await store.commitSync(result);
+        await journal.commit();
+        plan.paths = reconcileManifest(
+            store.state,
+            remoteDocs,
+            excluded,
+            ignoredFiles
+        );
+    }
+
+    await applyPathChanges(plan, journal, changes);
+
+    for (const [id, path] of Object.entries(plan.paths)) {
+        if (
+            store.state.docs[id]?.observedHash === undefined &&
+            remoteDocs[id] &&
+            !excluded.has(id)
+        ) {
+            await applyContent(id, path);
+        }
+    }
+
+    recordManifest(journal.changes, plan);
+    await store.commitSync(journal.changes);
+
+    return { changes, deferred };
+}
+
+async function applyPathChanges(
+    plan: FilePlan,
+    journal: FileJournal,
+    changes: Map<DocumentId, SyncDetails>
+): Promise<void> {
+    const { fs, store, paths, excluded } = plan;
+    const pendingMoves: PendingMove[] = [];
+    const current = store.state;
+
+    for (const [id, doc] of Object.entries(current.docs)) {
+        const to = paths[id];
+
+        if (
+            doc.observedHash === undefined ||
+            doc.path === to ||
+            excluded.has(id)
+        ) {
+            continue;
         }
 
-        return written;
-    } finally {
-        if (changedDisk) {
-            onPathsChanged?.();
+        const info = await fs.stat(doc.path);
+        if (
+            info?.kind !== FileKind.File ||
+            store.files.isProtected(doc.path, info.size)
+        ) {
+            throw new LocalChangesDuringReconciliation(doc.path);
+        }
+
+        if (to !== undefined) {
+            pendingMoves.push({ id, from: doc.path, to });
+            continue;
+        }
+
+        await journal.begin(id, { kind: "delete" });
+        await deleteFile(fs, doc.path, doc.observedHash);
+
+        changes.set(id, { type: SyncType.DELETE, relativePath: doc.path });
+        await journal.finish(id, undefined);
+        await removeEmptyParents(fs, doc.path);
+    }
+
+    for (const { move, park } of planMoves(
+        pendingMoves,
+        (item) => item.from,
+        true
+    )) {
+        const { id, from, to } = move;
+        const destination = await resolveDestination(
+            fs,
+            paths,
+            id,
+            park ? posix.basename(from) : to,
+            park
+        );
+
+        await createParentDirectory(fs, destination);
+        await moveFile(fs, journal, id, from, destination);
+        await removeEmptyParents(fs, from);
+
+        changes.set(id, describeWrite(current.docs[id]?.path, destination));
+        move.from = destination;
+        if (!park) {
+            paths[id] = destination;
         }
     }
 }
@@ -385,16 +289,12 @@ export async function applyFilePlan(
 async function writePlannedContent(
     fs: FileSystemOperations,
     path: RelativePath,
-    { expected, replacement, mergeableText }: PlannedContentWrite
+    write: Exclude<PlannedContentWrite, { kind: "preserve" }>
 ): Promise<void> {
-    if ("publish" in replacement) {
-        return replacement.publish(path, expected?.hash);
-    }
+    const { kind, expected, replacement } = write;
 
-    const before = expected?.content;
-
-    if (mergeableText === true && before && fs.atomicUpdateText) {
-        const original = decodeText(before);
+    if (kind === "text" && fs.atomicUpdateText) {
+        const original = decodeText(expected.content);
         const updated = decodeText(replacement.content);
 
         await fs.atomicUpdateText(path, (live) => {
@@ -413,24 +313,11 @@ async function writePlannedContent(
         return;
     }
 
-    if (fs.writeIfUnchanged) {
-        await fs.writeIfUnchanged(path, before, {
-            content: replacement.content
-        });
-
-        return;
+    if ("publish" in replacement) {
+        return replacement.publish(path, expected?.hash);
     }
 
-    const current = await fs.read(path);
-
-    if (
-        current?.content.length !== before?.length ||
-        (current &&
-            before &&
-            current.content.some((byte, i) => byte !== before[i]))
-    ) {
-        throw new LocalChangesDuringReconciliation(path);
-    }
-
-    await fs.write(path, { content: replacement.content });
+    await fs.writeIfUnchanged(path, expected?.content, {
+        content: replacement.content
+    });
 }

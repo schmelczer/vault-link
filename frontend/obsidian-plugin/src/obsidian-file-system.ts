@@ -1,5 +1,4 @@
 import {
-    decodeText,
     FileKind,
     LocalChangesDuringReconciliation,
     tryDecodeText
@@ -15,6 +14,12 @@ type NoteEditor = Pick<
     Editor,
     "getValue" | "listSelections" | "setValue" | "setSelections"
 >;
+
+export type ObsidianDisk = FileSystemOperations &
+    Required<Pick<FileSystemOperations, "atomicUpdateText">> & {
+        write: (path: string, snapshot: FileSnapshot) => Promise<void>;
+        deleteFile: (path: string) => Promise<void>;
+    };
 
 export interface OpenNote {
     editor: NoteEditor;
@@ -35,7 +40,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     >();
 
     public constructor(
-        private readonly disk: FileSystemOperations,
+        private readonly disk: ObsidianDisk,
         private readonly findOpenNote: (path: string) => OpenNote | undefined
     ) {
         const recover = disk.recoverableRename?.bind(disk);
@@ -101,12 +106,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             await this.saveGuardedEditor(path, note, expected);
         }
 
-        if (this.disk.deleteIfUnchanged) {
-            return this.disk.deleteIfUnchanged(path, expected);
-        }
-
-        await this.checkExpected(path, expected);
-        return this.deleteFile(path);
+        await this.disk.deleteIfUnchanged(path, expected);
     }
 
     public async writeIfUnchanged(
@@ -138,12 +138,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             await this.saveGuardedEditor(path, note, expected);
         }
 
-        if (this.disk.writeIfUnchanged) {
-            return this.disk.writeIfUnchanged(path, expected, snapshot);
-        }
-
-        await this.checkExpected(path, expected);
-        return this.disk.write(path, snapshot);
+        await this.disk.writeIfUnchanged(path, expected, snapshot);
     }
 
     public async deleteFile(path: string): Promise<void> {
@@ -253,25 +248,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
             return this.saveEditor(path, note, result.text);
         }
 
-        if (this.disk.atomicUpdateText) {
-            return this.disk.atomicUpdateText(path, updater);
-        }
-
-        const snapshot = await this.disk.read(path);
-        if (!snapshot) {
-            throw new Error(`Missing text file: ${path}`);
-        }
-
-        const text = decodeText(snapshot.content);
-        const result = updater({ text, cursors: [] });
-
-        if (result.text !== text) {
-            await this.disk.write(path, {
-                content: new TextEncoder().encode(result.text)
-            });
-        }
-
-        return result.text;
+        return this.disk.atomicUpdateText(path, updater);
     }
 
     private async saveGuardedEditor(
@@ -288,22 +265,6 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
 
         const current = this.findOpenNote(path);
         if (current && this.editorText(path, current) !== original) {
-            throw new LocalChangesDuringReconciliation(path);
-        }
-    }
-
-    private async checkExpected(
-        path: string,
-        expected: Uint8Array | undefined
-    ): Promise<void> {
-        const live = await this.read(path);
-
-        if (
-            live?.content.length !== expected?.length ||
-            (live &&
-                expected &&
-                live.content.some((byte, i) => byte !== expected[i]))
-        ) {
             throw new LocalChangesDuringReconciliation(path);
         }
     }
@@ -348,8 +309,7 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
                 saved !== undefined &&
                 saved !== expected &&
                 saved.replaceAll("\r\n", "\n") ===
-                    expected.replaceAll("\r\n", "\n") &&
-                this.disk.atomicUpdateText
+                    expected.replaceAll("\r\n", "\n")
             ) {
                 // Preserve the exact peer bytes if the host normalized line endings on save.
                 saved = await this.disk.atomicUpdateText(path, (current) => {

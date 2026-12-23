@@ -21,11 +21,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
 
 const load = createRequire(import.meta.url);
-load("tsx/cjs");
-
-const { SyncClient } = load("../dist/sync-client.node.js");
-const { ClientPersistence } = load("../node/client-persistence.ts");
-const { NodeFileSystemOperations } = load("../node/node-filesystem.ts");
+const { SyncClient, fetchTransport } = load("sync-client");
+const { ClientPersistence, NodeFileSystemOperations } = load("sync-client/node");
 
 const bin = fileURLToPath(
     new URL("../../../sync-server/target/debug/sync_server", import.meta.url)
@@ -210,7 +207,7 @@ async function vault(t, files = {}, settings = {}) {
             fs,
             persistence,
             webSocket: PassiveSocket,
-            fetch: async (url, options) => {
+            transport: fetchTransport(async (url, options) => {
                 if (url.includes("/upload-status")) {
                     v.statusRequests.push(new URL(url));
                 }
@@ -249,7 +246,7 @@ async function vault(t, files = {}, settings = {}) {
                 }
 
                 return response;
-            }
+            })
         });
     };
 
@@ -623,3 +620,50 @@ test("recovery checks the request once and downloads only the latest edit, even 
     assert.equal(request.searchParams.get("requestId"), requestId);
     assert.equal(request.searchParams.get("baseStateTag"), stateTag);
 });
+
+for (const interrupt of [false, true]) {
+    test(
+        interrupt
+            ? "a restart after journaling the first conflict move preserves the entire batch"
+            : "concurrent binary edits preserve both copies in a single scan",
+        async (t) => {
+            const names = ["a.bin", "b.bin", "c.bin"];
+            const files = Object.fromEntries(names.map((name) => [name, "base " + name]));
+            const v = await vault(t, files);
+            await v.client.start();
+
+            for (const name of names) {
+                await v.put(await v.id(name), name, "peer " + name);
+                v.edit(name, "local " + name);
+            }
+
+            const scans = t.mock.method(v.fs, "listFilesRecursively");
+
+            if (interrupt) {
+                const save = v.persistence.save.bind(v.persistence);
+
+                v.persistence.save = async (data) => {
+                    await save(data);
+
+                    if (Object.values(data.sync.inFlight ?? {}).some((op) => op.kind === "move")) {
+                        throw Error("Interrupted before move");
+                    }
+                };
+
+                await assert.rejects(v.sync(), /Interrupted before move/);
+                v.persistence.save = save;
+                await v.restart();
+            } else {
+                await v.sync();
+
+                assert.equal(scans.mock.callCount(), 1);
+                assert.equal(v.contentRequests.length, names.length);
+            }
+
+            const paths = await v.paths();
+            const expected = names.flatMap((name) => ["local " + name, "peer " + name]);
+
+            assert.deepEqual(paths.map(v.read).sort(), expected.sort());
+        }
+    );
+}

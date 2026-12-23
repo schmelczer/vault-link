@@ -20,10 +20,10 @@ import {
 import type { SyntaxNode } from "@lezer/common";
 import { tableTools } from "./table-tools";
 import { bindCell, cells } from "./table-cells";
-import type { WikiIndex } from "./links";
 import { wikiParts, resolveHref } from "./links";
 import { mimeFor } from "./files";
-import type { Vault, Entry } from "./storage";
+import type { Entry } from "./storage";
+import type { Workspace } from "./workspace.svelte";
 
 interface Links {
     noteId: string;
@@ -41,12 +41,11 @@ interface Links {
 export const setLinks = StateEffect.define<Links>();
 
 export function noteLinks(
-    vault: Vault,
+    workspace: Workspace,
     note: Pick<Entry, "path" | "id">,
-    entries: ReadonlyMap<string, Pick<Entry, "id">>,
-    index: WikiIndex,
     actions: Pick<Links, "open" | "create" | "enlarge">
 ): StateEffect<Links> {
+    const { db: vault, wiki: index } = workspace;
     const { path } = note;
 
     return setLinks.of({
@@ -58,7 +57,9 @@ export function noteLinks(
                 ? index.resolve(path, href)
                 : resolveHref(path, href);
 
-            return target !== undefined ? entries.get(target)?.id : undefined;
+            return target !== undefined
+                ? vault.entryAtPath(target)?.id
+                : undefined;
         },
 
         ambiguous: (href) => index.ambiguous(href),
@@ -70,13 +71,7 @@ export function noteLinks(
                 return;
             }
 
-            const snapshot = await vault.snapshot(id);
-            if (snapshot) {
-                const { blob } = snapshot;
-                return blob.slice(0, blob.size, mimeFor(snapshot.entry.path));
-            }
-
-            return undefined;
+            return (await vault.snapshot(id))?.blob;
         }
     });
 }

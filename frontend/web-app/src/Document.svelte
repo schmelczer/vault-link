@@ -5,7 +5,6 @@
     import type { EditorView } from "@codemirror/view";
     import { moveLineUp, moveLineDown, undo, redo } from "@codemirror/commands";
     import { openSearchPanel } from "@codemirror/search";
-    import type { SyncClient, MaybeOutdatedClientCursors } from "sync-client";
     import { setRemoteCursors } from "./cursors";
     import Bold from "@lucide/svelte/icons/bold";
     import Italic from "@lucide/svelte/icons/italic";
@@ -25,7 +24,7 @@
     import Trash2 from "@lucide/svelte/icons/trash-2";
     import Table from "@lucide/svelte/icons/table";
     import { insertTable, createEditor, applyIncoming, format, type Format } from "./editor";
-    import { downloadFile, formatBytes, isMarkdown, isNote, mimeFor, titleOf, inFolder, folderOf } from "./files";
+    import { downloadFile, formatBytes, isMarkdown, isNote, titleOf, inFolder, folderOf } from "./files";
     import SelectionToolbar from "./SelectionToolbar.svelte";
     import Backlinks from "./Backlinks.svelte";
     import X from "@lucide/svelte/icons/x";
@@ -33,44 +32,24 @@
     import Properties from "./Properties.svelte";
     import { patchProperty, readNote, type Property } from "./frontmatter";
     import { noteLinks } from "./previews";
-    import { attachmentLink, linkedPaths, WikiIndex } from "./links";
-    import type { Entry, Vault } from "./storage";
+    import { attachmentLink, linkedPaths } from "./links";
+    import type { Workspace } from "./workspace.svelte";
     import type { DocumentSession } from "./document-session.svelte";
 
-    let {
-        session,
-        entry,
-        client,
-        lastEditor,
-        remoteCursors,
-        queued,
-        onmissing,
-        vault,
-        files, allFiles,
-        ondelete,
-        onattach,
-        onopen,
-        onhistory,
-        report,
-        focusBody = false
-    }: {
+    let { session, workspace, ondelete, onattach, onhistory, report }: {
         session: DocumentSession;
-        entry: Entry;
-        client: SyncClient | undefined;
-        lastEditor: string | undefined;
-        remoteCursors: MaybeOutdatedClientCursors[];
-        queued: boolean;
-        onmissing: () => void;
-        vault: Vault;
-        files: Pick<Entry, "path" | "id">[];
-        allFiles: Entry[];
+        workspace: Workspace;
         ondelete: () => void;
         onattach: () => void;
-        onopen: (id: string) => void;
         onhistory: () => void;
         report: (err: unknown) => void;
-        focusBody?: boolean;
     } = $props();
+
+    let { db: vault, currentFile, sync, wiki, openFile } = $derived(workspace);
+    let entry = $derived(currentFile ?? session.snapshot.entry);
+    let client = $derived(currentFile && sync.enabled ? sync.client : undefined);
+    let lastEditor = $derived(sync.file?.document?.userId);
+    let queued = $derived(!!sync.file?.queued);
 
     let editable = $derived(session.snapshot.text !== undefined);
     let markdown = $derived(editable && isMarkdown(entry.path));
@@ -122,7 +101,7 @@
         editorVersion++;
     }
 
-    let mime = $derived(mimeFor(entry.path));
+    let mime = $derived(session.snapshot.blob.type);
     let pdf = $derived(mime === "application/pdf");
     let image = $derived(mime.startsWith("image/"));
     let media = $derived(pdf || image);
@@ -154,11 +133,8 @@
         await session.flush();
 
         const file = await vault.create(destination, new Blob());
-        onopen(file.id);
+        openFile(file.id);
     }
-
-    let filesByPath = $derived(new Map(files.map((file) => [file.path, file])));
-    let wiki = $derived(new WikiIndex(filesByPath.keys()));
 
     $effect(() => {
         if (!view) {
@@ -166,8 +142,8 @@
         }
 
         view.dispatch({
-            effects: noteLinks(vault, {path:cursorPath,id:session.id}, filesByPath, wiki, {
-                open: onopen,
+            effects: noteLinks(workspace, { path: cursorPath, id: session.id }, {
+                open: openFile,
                 create: href => createLinked(href).catch(report),
                 enlarge
             })
@@ -186,7 +162,7 @@
     });
 
     let linked = $derived(
-        Array.from(paths, (path) => filesByPath.get(path)).filter((file) => file !== undefined)
+        Array.from(paths, (path) => vault.entryAtPath(path)).filter((file) => file !== undefined)
     );
 
     $effect(() => {
@@ -201,7 +177,7 @@
         selection = editor.state.selection;
         view = editor;
 
-        if (untrack(() => focusBody)) {
+        if (untrack(() => workspace.focusBody)) {
             editor.focus();
         }
 
@@ -212,7 +188,7 @@
     });
 
     $effect(() => {
-        const { text, blob, entry } = session.snapshot;
+        const { text, blob } = session.snapshot;
 
         if (text !== undefined) {
             if (view && !session.dirty) {
@@ -222,17 +198,17 @@
             return;
         }
 
-        const objectURL = URL.createObjectURL(blob.slice(0, blob.size, mimeFor(entry.path)));
+        const objectURL = URL.createObjectURL(blob);
         url = objectURL;
 
         return () => URL.revokeObjectURL(objectURL);
     });
 
     $effect(() => {
-        const sync = client;
+        const activeClient = client;
         const path = cursorPath;
 
-        if (!view || !sync || visibility !== "visible") {
+        if (!view || !activeClient || visibility !== "visible") {
             return;
         }
 
@@ -254,13 +230,13 @@
                 const spans = selection.ranges.map(({ from, to }) => ({
                     start: from + offset, end: to + offset
                 }));
-                sync.updateLocalCursors({ [path]: spans });
+                activeClient.updateLocalCursors({ [path]: spans });
             }, 60);
         });
 
         return () => {
             clearTimeout(timer);
-            sync.updateLocalCursors({});
+            activeClient.updateLocalCursors({});
         };
     });
 
@@ -270,7 +246,7 @@
                 effects: setRemoteCursors.of({
                     path: cursorPath,
                     offset,
-                    clients: client ? remoteCursors : [],
+                    clients: client ? sync.remoteCursors : [],
                     localEdits: session.dirty || queued
                 })
             });
@@ -289,13 +265,13 @@
     async function recover() {
         const copy = await session.saveCopy();
         if (copy) {
-            onopen(copy.id);
+            openFile(copy.id);
         }
     }
 
     async function discard() {
         if (!(await session.discard())) {
-            onmissing();
+            await workspace.openFolder(workspace.folder, false);
         }
     }
 
@@ -416,7 +392,7 @@
             <div class="linked">
                 <span class="eyeline">Linked files</span>{#each linked as file (file.id)}<button
                         class="secondary"
-                        onclick={() => onopen(file.id)}
+                        onclick={() => openFile(file.id)}
                         ><Paperclip size={14} />{titleOf(file.path)}</button
                     >{/each}
             </div>
@@ -437,7 +413,7 @@
         <button class="secondary" onclick={download}><Download size={16} />Download file</button>
     {/if}
 
-    <Backlinks target={entry} files={allFiles} {vault} {wiki} open={onopen} />
+    <Backlinks target={entry} files={workspace.files} {vault} {wiki} open={openFile} />
 </article>
 
 <dialog class="lightbox" bind:this={lightbox} aria-label="Image preview" onclose={() => enlarged = {url:"", alt:""}}>

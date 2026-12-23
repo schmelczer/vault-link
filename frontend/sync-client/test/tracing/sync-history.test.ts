@@ -61,34 +61,3 @@ test("a disabled history still counts operations without retaining rows", () => 
     assert.deepEqual(history.stats, { success: 0, error: 1 });
     assert.deepEqual(history.entries, []);
 });
-
-test("manifest history includes moves, deletions, creations and in-place writes", () => {
-    const history = new SyncHistory(new Logger());
-
-    history.recordManifestApplication(
-        {
-            a: { path: "old" },
-            b: { path: "gone" },
-            c: { path: "same" },
-            d: { path: "untouched" }
-        },
-        {
-            a: { path: "new" },
-            b: {},
-            c: { path: "same" },
-            d: { path: "untouched" },
-            e: { path: "added" }
-        },
-        new Set(["c", "e"])
-    );
-
-    assert.deepEqual(
-        history.entries.map((entry) => entry.details),
-        [
-            { type: SyncType.CREATE, relativePath: "added" },
-            { type: SyncType.UPDATE, relativePath: "same" },
-            { type: SyncType.DELETE, relativePath: "gone" },
-            { type: SyncType.MOVE, relativePath: "new", movedFrom: "old" }
-        ]
-    );
-});

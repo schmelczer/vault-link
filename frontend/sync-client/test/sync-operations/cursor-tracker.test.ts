@@ -1,12 +1,13 @@
+import { SyncChanges } from "../../src/persistence/changes";
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { ClientStore } from "../../src/persistence/store";
 import {
-    ClientStore,
     createEmptySyncState,
-    getVaultKey,
     type RelativePath,
     type VaultUpdateId
-} from "../../src/persistence/store";
+} from "../../src/persistence/state";
+import { getVaultKey } from "../../src/persistence/settings";
 import type { ClientCursors } from "../../src/services/types/ClientCursors";
 import { EventListeners } from "../../src/utils/data-structures/event-listeners";
 import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
@@ -113,7 +114,13 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
 
     assert.ok(store.state.docs.document);
 
-    store.state.docs.document.baseContent = { version: 3, hash: "hash-v1" };
+    const changes = new SyncChanges(store.state);
+    changes.setDoc("document", {
+        ...store.state.docs.document,
+        baseContent: { version: 3, hash: "hash-v1" }
+    });
+    await store.commitSync(changes);
+
     tracker.refresh();
 
     assert.equal(received[0].documentsWithCursors[0].vaultUpdateId, 3);
@@ -256,12 +263,38 @@ it("marks remote cursors outdated when the local document diverges or advances",
     dirty = false;
     assert.ok(store.state.docs.document);
 
-    store.state.docs.document.baseContent = {
-        version: 2,
-        hash: "hash-v2"
-    };
-    store.state.docs.document.observedHash = "hash-v2";
+    const changes = new SyncChanges(store.state);
+    changes.setDoc("document", {
+        ...store.state.docs.document,
+        path: "note.md",
+        baseContent: { version: 2, hash: "hash-v2" },
+        observedHash: "hash-v2"
+    });
+    await store.commitSync(changes);
+
     tracker.refresh();
 
     assert.equal(outdated, true);
+});
+
+it("clearing a restored history keeps the local heartbeat on a live socket", async (context) => {
+    context.mock.timers.enable({ apis: ["setInterval"] });
+    const send = context.mock.fn();
+    const tracker = new CursorTracker(await createStore(), {
+        isWebSocketConnected: true,
+        onWebSocketStatusChanged: new EventListeners(),
+        onRemoteCursorsUpdateReceived: new EventListeners(),
+        updateLocalCursors: send
+    });
+    context.after(() => {
+        tracker.reset();
+    });
+    tracker.sendLocalCursorsToServer({ "note.md": [{ start: 0, end: 0 }] });
+
+    tracker.resetHistory();
+    tracker.refresh();
+    const before = send.mock.callCount();
+    context.mock.timers.tick(15_000);
+
+    assert.equal(send.mock.callCount(), before + 1);
 });

@@ -5,8 +5,6 @@ import { merge } from "webpack-merge";
 import packageJson from "./package.json" with { type: "json" };
 
 const common = {
-    entry: "./src/index.ts",
-
     module: {
         rules: [
             {
@@ -54,6 +52,7 @@ const common = {
 export default [
     merge<Configuration>(common, {
         target: "web",
+        entry: "./src/index.ts",
         output: {
             path: path.resolve(import.meta.dirname, "dist"),
             filename: "sync-client.web.js",
@@ -72,9 +71,18 @@ export default [
 
     merge<Configuration>(common, {
         target: "node26",
+        entry: {
+            "sync-client.node": "./src/index.ts",
+            node: "./node/index.ts"
+        },
+        // Share error classes and runtime state with the host's client.
+        externals: { "sync-client": "commonjs sync-client" },
         output: {
             path: path.resolve(import.meta.dirname, "dist"),
-            filename: "sync-client.node.js",
+            filename: "[name].js",
+            // Both targets emit declarations. One compiler cleans obsolete
+            // declarations and leaves the browser bundle in place.
+            clean: { keep: /^sync-client\.web\.js$/u },
             library: { type: "commonjs2" }
         }
     })

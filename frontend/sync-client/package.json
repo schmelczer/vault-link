@@ -3,7 +3,19 @@
     "version": "0.14.0",
     "main": "dist/sync-client.node.js",
     "browser": "dist/sync-client.web.js",
-    "types": "dist/types/index.d.ts",
+    "types": "dist/types/src/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/types/src/index.d.ts",
+            "browser": "./dist/sync-client.web.js",
+            "default": "./dist/sync-client.node.js"
+        },
+        "./node": {
+            "types": "./dist/types/node/index.d.ts",
+            "default": "./dist/node.js"
+        },
+        "./package.json": "./package.json"
+    },
     "files": [
         "dist/**/*"
     ],
@@ -11,13 +23,13 @@
         "dev": "webpack watch --mode development",
         "build": "webpack --mode production",
         "test": "tsx --test 'test/**/*.test.ts'",
-        "test:integration": "npm run build && cd ../../sync-server && cargo build --locked && node --test ../frontend/sync-client/test/recovery.integration.mjs",
+        "test:unicode": "tsx --test test/path-unicode.integration.ts",
+        "test:integration": "npm run test:unicode && npm run build && cd ../../sync-server && cargo build --locked && node --test ../frontend/sync-client/test/recovery.integration.mjs",
         "lint": "eslint . --max-warnings 0",
         "check": "tsc --noEmit"
     },
     "devDependencies": {
         "@types/node": "^26.6.12",
-        "fast-deep-equal": "^3.1.3",
         "minimatch": "^10.0.1",
         "path-browserify": "^1.0.1",
         "reconcile-text": "^0.13.2",

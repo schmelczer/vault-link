@@ -11,7 +11,6 @@ import type VaultLinkPlugin from "../../vault-link-plugin";
 import {
     DEFAULT_SETTINGS,
     isValidVaultName,
-    parseServerUrl,
     type SyncClient,
     type SyncSettings
 } from "sync-client";
@@ -175,13 +174,6 @@ export class SyncSettingsTab extends PluginSettingTab {
             const label = "Apply & test connection";
 
             button.setButtonText(label).onClick(async () => {
-                if (!parseServerUrl(this.draft.remoteUri)) {
-                    new Notice(
-                        "Enter the HTTP or HTTPS server address without credentials, a query or a fragment."
-                    );
-                    return;
-                }
-
                 if (!isValidVaultName(this.draft.vaultName)) {
                     new Notice(
                         "Enter a vault name without path separators or control characters."

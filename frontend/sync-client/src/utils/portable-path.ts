@@ -1,10 +1,9 @@
+import { INTERNAL_DIRECTORY } from "../consts";
 import { ConflictingPathError } from "../errors/errors";
-import type { DocumentId, RelativePath } from "../persistence/store";
+import type { DocumentId, RelativePath } from "../persistence/state";
 import { getPathKey, normalizePath } from "./path-unicode";
 
 export { getPathKey, normalizePath };
-
-export const INTERNAL_DIRECTORY = ".vault-link-sync";
 
 // Reserve private staging names even when this adapter does not handle the operation.
 const writeTemporaryName =
@@ -53,36 +52,21 @@ interface PathNode<T> {
 export class PathIndex<T = never> {
     private readonly root = new Map<string, PathNode<T>>();
 
-    public constructor(paths: Iterable<RelativePath> = []) {
+    public constructor(
+        paths: Iterable<RelativePath> = [],
+        folders: Iterable<RelativePath> = []
+    ) {
         for (const path of paths) {
             this.reserve(path);
+        }
+
+        for (const folder of folders) {
+            this.insert(folder, "folder");
         }
     }
 
     public reserve(path: RelativePath, owner?: T): void {
-        let parent = this.root;
-        const parts = path.split("/");
-
-        for (const [index, part] of parts.entries()) {
-            const key = getPathKey(part);
-            let node = parent.get(key);
-
-            if (!node) {
-                node = { spelling: part, file: false, children: new Map() };
-                parent.set(key, node);
-            }
-
-            if (owner !== undefined) {
-                (node.owners ??= []).push(owner);
-            }
-
-            if (index === parts.length - 1 || node.spelling !== part) {
-                node.file = true;
-                break;
-            }
-
-            parent = node.children;
-        }
+        this.insert(path, "file", owner);
     }
 
     public conflict(parts: readonly string[]): number | undefined {
@@ -124,6 +108,39 @@ export class PathIndex<T = never> {
             }
 
             current[index] = candidate;
+        }
+    }
+
+    private insert(
+        path: RelativePath,
+        kind: "file" | "folder",
+        owner?: T
+    ): void {
+        let parent = this.root;
+        const parts = path.split("/");
+
+        for (const [index, part] of parts.entries()) {
+            const key = getPathKey(part);
+            let node = parent.get(key);
+
+            if (!node) {
+                node = { spelling: part, file: false, children: new Map() };
+                parent.set(key, node);
+            }
+
+            if (owner !== undefined) {
+                (node.owners ??= []).push(owner);
+            }
+
+            if (
+                node.spelling !== part ||
+                (kind === "file" && index === parts.length - 1)
+            ) {
+                node.file = true;
+                break;
+            }
+
+            parent = node.children;
         }
     }
 

@@ -1,3 +1,4 @@
+import { LocalChangesDuringReconciliation } from "../errors/errors";
 import type { FileSystemOperations } from "./filesystem-operations";
 import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 
@@ -48,4 +49,22 @@ export async function inspectFile(
     return (
         file && { ...(await toHashedSnapshot(file)), size: file.content.length }
     );
+}
+
+export async function deleteFile(
+    fs: FileSystemOperations,
+    path: string,
+    expectedHash: string
+): Promise<void> {
+    if (fs.streams) {
+        return fs.streams.delete(path, expectedHash);
+    }
+
+    const live = await inspectFile(fs, path);
+
+    if (!live?.content || live.hash !== expectedHash) {
+        throw new LocalChangesDuringReconciliation(path);
+    }
+
+    await fs.deleteIfUnchanged(path, live.content);
 }
