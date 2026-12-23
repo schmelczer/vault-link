@@ -226,6 +226,10 @@ async fn run_connection(
         .await
         .map_err(SocketClose::internal)?;
 
+    // Subscribe before reading SQLite so a racing commit cannot be missed.
+    // Seed the same monotonic channel used by post-commit notifications.
+    connection.observe_head(initial_head);
+
     SocketSession {
         io,
         connection,
@@ -234,7 +238,7 @@ async fn run_connection(
         cursor_rate_limiter: CursorRateLimiter::new(Instant::now()),
         cursor_deadline: None,
     }
-    .run(subscriptions, initial_head, shutdown)
+    .run(subscriptions, shutdown)
     .await
 }
 
@@ -306,7 +310,6 @@ impl SocketSession<'_> {
     async fn run(
         mut self,
         subscriptions: VaultSubscriptions,
-        initial_head: VaultUpdateId,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<(), SocketClose> {
         let VaultSubscriptions {
@@ -314,17 +317,14 @@ impl SocketSession<'_> {
             mut cursors,
         } = subscriptions;
 
+        let head_event_id = *updates.borrow_and_update();
         self.io
-            .send_json(WebSocketServerMessage::VaultChanged {
-                head_event_id: initial_head,
-            })
+            .send_json(WebSocketServerMessage::VaultChanged { head_event_id })
             .await?;
 
         // Initial presence and later changes share a single send path.
         cursors.mark_changed();
         let mut last_peers = CursorPositionFromServer::default();
-
-        let mut last_sent_head = initial_head;
 
         let timeout = self.config.websocket_timeout;
         let mut ping_interval = tokio::time::interval_at(Instant::now() + timeout, timeout);
@@ -343,12 +343,7 @@ impl SocketSession<'_> {
                         break;
                     }
                     let head_event_id = *updates.borrow_and_update();
-                    // A commit can be visible to the initial read before its notification arrives.
-                    if head_event_id <= last_sent_head {
-                        continue;
-                    }
                     self.io.send_json(WebSocketServerMessage::VaultChanged { head_event_id }).await?;
-                    last_sent_head = head_event_id;
                 }
                 changed = cursors.changed() => {
                     if changed.is_err() {

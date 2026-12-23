@@ -9,22 +9,13 @@ use axum::{
 use futures_util::TryStreamExt as _;
 use multer::{Constraints, Multipart, SizeLimit};
 
-use super::{StagedContent, Upload};
 use crate::{
     app_state::AppState,
     errors::{ErrorKind, SyncServerError},
     protocol::http::PutDocument,
     server::extractors::single_header,
-    vault::ids::{DocumentId, UserId},
+    vault::update::{DocumentUpload, StagedContent},
 };
-
-/// Hold admission from the first byte through the write transaction.
-#[derive(Debug)]
-pub struct DocumentUpload {
-    permit: tokio::sync::OwnedSemaphorePermit,
-    metadata: PutDocument,
-    content: Option<StagedContent>,
-}
 
 impl FromRequest<Arc<AppState>> for DocumentUpload {
     type Rejection = SyncServerError;
@@ -43,12 +34,7 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             return Err(ErrorKind::ClientError.error(anyhow!("Invalid multipart boundary")));
         }
 
-        let permit = state
-            .transfer_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(anyhow::Error::from)?;
+        let permit = state.acquire_transfer().await?;
 
         let (metadata, content) = read_form(req, boundary, state).await?;
 
@@ -57,16 +43,6 @@ impl FromRequest<Arc<AppState>> for DocumentUpload {
             metadata,
             content,
         })
-    }
-}
-
-impl DocumentUpload {
-    pub(super) fn into_upload(
-        self,
-        document_id: DocumentId,
-        user: UserId,
-    ) -> Result<Upload, SyncServerError> {
-        Upload::new(self.metadata, self.content, document_id, user, self.permit)
     }
 }
 

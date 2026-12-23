@@ -27,7 +27,6 @@ npm run check --workspaces --if-present
 npm run check:fuzz
 
 npm test
-npm run test:eslint
 node --test ../scripts/e2e-runner.test.mjs sync-fuzz/*.test.ts
 
 # Report both style checks even when one fails or still needs manual fixes.

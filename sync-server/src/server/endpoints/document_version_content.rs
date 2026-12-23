@@ -47,12 +47,7 @@ pub async fn fetch_document_version_content(
 
     let deadline = Instant::now() + state.config.response_timeout;
 
-    let permit = state
-        .transfer_slots
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(anyhow::Error::from)?;
+    let permit = state.acquire_transfer().await?;
 
     let mut tx = state
         .database

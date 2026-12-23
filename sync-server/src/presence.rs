@@ -61,6 +61,17 @@ impl VaultHub {
         }
     }
 
+    fn advance(&self, head_event_id: VaultUpdateId) {
+        self.updates.send_if_modified(|current| {
+            if head_event_id > *current {
+                *current = head_event_id;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, VaultState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -131,6 +142,10 @@ pub struct AuthenticatedConnection {
 }
 
 impl AuthenticatedConnection {
+    pub fn observe_head(&self, head: VaultUpdateId) {
+        self.admission.hub.advance(head);
+    }
+
     pub fn device_id(&self) -> &str {
         &self.device_id
     }
@@ -242,14 +257,7 @@ impl VaultHubs {
             }
         };
 
-        hub.updates.send_if_modified(|current| {
-            if head_event_id > *current {
-                *current = head_event_id;
-                true
-            } else {
-                false
-            }
-        });
+        hub.advance(head_event_id);
     }
 }
 
@@ -443,6 +451,25 @@ mod tests {
 
         let update = rx.borrow_and_update().clone();
         assert_eq!(update.clients, []);
+    }
+
+    #[test]
+    fn initial_read_and_commit_notification_can_arrive_in_either_order() {
+        let hubs = VaultHubs::new(4);
+        let id = vault("initial-head");
+        let (connection, mut subs) = hubs.try_admit(&id).unwrap().authenticate("dev".to_owned());
+
+        hubs.notify_about_vault_update(&id, 5);
+        connection.observe_head(4);
+
+        assert_eq!(*subs.updates.borrow_and_update(), 5);
+
+        connection.observe_head(6);
+        assert_eq!(*subs.updates.borrow_and_update(), 6);
+
+        hubs.notify_about_vault_update(&id, 6);
+
+        assert!(!subs.updates.has_changed().unwrap());
     }
 
     #[test]

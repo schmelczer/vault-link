@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures_util::stream;
 
 use super::*;
@@ -23,10 +25,7 @@ impl Push {
 
         let upload = vault.upload(self).await?;
 
-        vault
-            .writer()
-            .apply_document_update(vault.vault.clone(), upload)
-            .await
+        vault.writer().apply(vault.vault.clone(), upload).await
     }
 
     async fn send_at_head(
@@ -92,7 +91,7 @@ impl TestVault {
         }
     }
 
-    async fn upload(&self, push: Push) -> Result<Upload, SyncServerError> {
+    async fn upload(&self, push: Push) -> Result<ValidatedUpload, SyncServerError> {
         let permit = self.upload_slots.clone().acquire_owned().await.unwrap();
         let content = if let Some(bytes) = push.content {
             Some(
@@ -107,7 +106,12 @@ impl TestVault {
             None
         };
 
-        Upload::new(push.body, content, push.document_id, push.user_id, permit)
+        DocumentUpload {
+            metadata: push.body,
+            content,
+            permit,
+        }
+        .validate(push.document_id, push.user_id)
     }
 
     async fn send_at_head(&self, push: Push) -> DocumentUpdateResponse {
@@ -273,11 +277,7 @@ async fn staged_upload_keeps_its_permit_while_queued_and_releases_it_on_cancel_o
         let push = snapshot(document_id, None, "queued.md", "buffered");
 
         let prepared = vault.upload(push).await.unwrap();
-        let mut pending = Box::pin(
-            vault
-                .writer()
-                .apply_document_update(vault.vault.clone(), prepared),
-        );
+        let mut pending = Box::pin(vault.writer().apply(vault.vault.clone(), prepared));
 
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(slots.available_permits(), capacity - 1);
@@ -691,7 +691,7 @@ async fn conflicting_request_id_reuse_in_commit_rolls_back_and_unblocks_next_wri
     assert!(matches!(
         vault
             .writer()
-            .apply_document_update(vault.vault.clone(), prepared)
+            .apply(vault.vault.clone(), prepared)
             .await,
         Err(e) if e.kind == ErrorKind::ClientError
     ));

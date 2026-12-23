@@ -23,7 +23,7 @@ async fn upload_admission_precedes_reading_the_body() {
 
     let token = config.users[0].token.clone();
     let state = AppState::try_new(config).await.unwrap();
-    let held = state.transfer_slots.clone().acquire_owned().await.unwrap();
+    let held = state.acquire_transfer().await.unwrap();
     let (read, mut observed) = tokio::sync::oneshot::channel();
     let body = Body::from_stream(futures_util::stream::once(async move {
         read.send(()).unwrap();
@@ -170,7 +170,7 @@ async fn structured_json_errors_for_extractor_rejections_and_timeouts() {
     )
     .await;
 
-    let _held = state.transfer_slots.clone().acquire_owned().await.unwrap();
+    let _held = state.acquire_transfer().await.unwrap();
 
     assert_json_error(
         router,
@@ -362,7 +362,7 @@ async fn invalid_content_types_are_rejected_before_waiting_for_a_transfer_slot()
 
     let token = config.users[0].token.clone();
     let state = AppState::try_new(config).await.unwrap();
-    let _held = state.transfer_slots.clone().acquire_owned().await.unwrap();
+    let _held = state.acquire_transfer().await.unwrap();
 
     let router = build_router(state);
 

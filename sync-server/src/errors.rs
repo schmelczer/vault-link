@@ -65,6 +65,12 @@ impl From<anyhow::Error> for SyncServerError {
     }
 }
 
+impl From<std::io::Error> for SyncServerError {
+    fn from(error: std::io::Error) -> Self {
+        ErrorKind::ServerError.error(error)
+    }
+}
+
 impl From<sqlx::Error> for SyncServerError {
     fn from(error: sqlx::Error) -> Self {
         ErrorKind::ServerError.error(error)

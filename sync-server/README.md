@@ -11,15 +11,19 @@ extractor runs first on protected HTTP routes. It and the WebSocket handshake
 use the same access policy in
 `src/access.rs` and map its outcomes to their respective protocols.
 
-The document PUT handler lives in `src/server/endpoints/put_document.rs`.
-Its submodules handle multipart parsing, file staging and database writes.
-The extractor acquires a permit before reading the body, streams each file
-into an anonymous file on the database volume, checks its size and SHA-256
-digest, and validates the complete form. To recognize retries, the handler
-hashes the document ID, parent version, path and verified file digest.
-The writer rechecks preconditions and commits the version, chunks, event and
-receipt in a single transaction. The server publishes the vault head only
-after commit.
+The [document PUT handler](src/server/endpoints/put_document.rs) uses a
+[multipart extractor](src/server/endpoints/put_document/multipart.rs) to
+acquire a transfer permit, parse metadata and verify the file digest.
+[Content staging](src/vault/content.rs) streams the file into an anonymous
+file on the database volume before taking a writer lock.
+
+[Document updates](src/vault/update.rs) validate the requested action and
+compute the retry fingerprint from the document ID, parent version, path
+and verified file digest. A queued writer checks for retries and conflicts
+before waiting and rechecks preconditions inside the write transaction.
+The version, chunks, event and receipt commit together. Only then does the
+writer publish the new vault head. New WebSocket sessions feed their
+initial database read into the same monotonic notification channel.
 
 `src/storage.rs` manages per-vault SQLite pools. Reads and writes live in
 `src/storage/queries.rs` and `src/storage/mutations.rs`. SQLx initializes new
