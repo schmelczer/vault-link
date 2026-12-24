@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { SyncSnapshot } from "../src/persistence/state";
 import type { HttpTransport } from "../src/services/sync-service";
 import { SUPPORTED_API_VERSION } from "../src/consts";
+import { pathsConflict } from "../src/utils/portable-path";
 import type { DocumentUpdateResponse } from "../src/services/types/DocumentUpdateResponse";
 import type { PutDocument } from "../src/services/types/PutDocument";
 import type { UploadStatus } from "../src/services/types/UploadStatus";
@@ -28,6 +29,8 @@ export interface FakeServerHandlers {
         vaultUpdateId: number;
         baseStateTag: string | null;
     }) => Promise<Uint8Array | Response>;
+
+    observePut?: (id: string, request: PutDocument) => void;
 
     putDocument?: (
         id: string,
@@ -86,6 +89,12 @@ export function memoryServer(
                 vaultUpdateId: version,
                 stateTag
             };
+        }
+
+        for (const [otherId, other] of serverDocs) {
+            if (otherId !== id && pathsConflict(path, other.path)) {
+                return { type: "Conflict", headEventId: lastEventId };
+            }
         }
 
         assert(existing ?? content);
@@ -211,6 +220,8 @@ export function memoryServer(
         );
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- SyncService encoded this request.
         const metadata = JSON.parse(body.metadata) as PutDocument;
+        handlers.observePut?.(id, metadata);
+
         const request = {
             ...metadata,
             ...(body.file && { content: body.file.content })

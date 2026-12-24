@@ -7,6 +7,7 @@ import type {
 } from "../persistence/state";
 import { LocalChangesDuringReconciliation } from "../errors/errors";
 import { inspectFile } from "./streams";
+import { createParentDirectory, removeEmptyParents } from "./file-paths";
 
 type Move = Extract<LocalOperation, { kind: "move" }>;
 
@@ -14,14 +15,15 @@ export async function moveFile(
     fs: FileSystemOperations,
     journal: SyncJournal,
     id: DocumentId,
-    from: string,
     path: string
 ): Promise<void> {
+    // A previous step may have parked this file under a temporary name.
     const doc = journal.state.docs[id];
     if (doc?.observedHash === undefined) {
-        throw new LocalChangesDuringReconciliation(from);
+        throw new LocalChangesDuringReconciliation(doc?.path);
     }
 
+    const from = doc.path;
     const op: Move = {
         kind: "move",
         requestId: crypto.randomUUID(),
@@ -31,15 +33,19 @@ export async function moveFile(
         recoverable: !fs.renameIfUnchanged && fs.recoverableRename !== undefined
     };
 
+    await createParentDirectory(fs, path);
     await journal.beginFile(id, op);
+
+    let committedFingerprint: string | undefined = undefined;
 
     if (fs.renameIfUnchanged) {
         const { localId, fingerprint } = doc;
 
-        await fs.renameIfUnchanged(from, path, {
+        const committed = await fs.renameIfUnchanged(from, path, {
             ...(localId !== undefined && { localId }),
             ...(fingerprint !== undefined && { fingerprint })
         });
+        committedFingerprint = committed?.fingerprint;
     } else if (op.recoverable) {
         if (!(await publishMove(fs, op, false))) {
             throw new LocalChangesDuringReconciliation(from);
@@ -48,7 +54,8 @@ export async function moveFile(
         await fs.rename(from, path);
     }
 
-    await finishMove(fs, journal, id, op, true);
+    await finishMove(fs, journal, id, op, true, committedFingerprint);
+    await removeEmptyParents(fs, from);
 }
 
 export async function recoverFileMoves(
@@ -92,14 +99,20 @@ async function finishMove(
     journal: SyncJournal,
     id: DocumentId,
     op: Move,
-    published: boolean
+    published: boolean,
+    fingerprint?: string
 ): Promise<void> {
     const doc = journal.state.docs[id];
     const next = doc && { ...doc };
 
     if (published && next) {
         next.path = op.path;
-        delete next.fingerprint;
+
+        if (fingerprint === undefined) {
+            delete next.fingerprint;
+        } else {
+            next.fingerprint = fingerprint;
+        }
     }
 
     await journal.finishFile(id, next);

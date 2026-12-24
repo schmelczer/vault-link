@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { SUPPORTED_API_VERSION } from "../src/consts";
-import { SyncClient } from "../src/sync-client";
+import { DocumentSyncStatus, SyncClient } from "../src/sync-client";
 import {
+    bytes,
     createClientFixture,
     MemoryDisk,
     MemoryPersistence,
@@ -405,6 +406,106 @@ test("a stalled pass can be replaced under new file rules without reconnecting",
 
     assert.equal(snapshots, 2);
     assert.equal(configs, 1);
+});
+
+test("fixture documents have independent IDs for shared stems and nested paths", async (context) => {
+    const { client, persistence } = await createClientFixture({
+        "note.md": "one",
+        "note.txt": "two",
+        "private/note.md": "three"
+    });
+    context.after(async () => client.destroy());
+
+    const initial = persistence.snapshot().sync;
+    assert.equal(Object.keys(initial?.docs ?? {}).length, 3);
+
+    await client.start();
+
+    const remote = persistence.snapshot().sync?.remoteDocs ?? {};
+    assert.deepEqual(
+        Object.values(remote)
+            .map((doc) => doc.path)
+            .sort(),
+        ["note.md", "note.txt", "private/note.md"]
+    );
+});
+
+test("a blocked parent keeps its documents out of the up-to-date state until a fresh scan", async (context) => {
+    const path = "private/note.md";
+    const { client, disk } = await createClientFixture(
+        { [path]: { id: "note", text: "text" } },
+        {},
+        (state) => {
+            assert.ok(state.docs.note);
+            state.docs.note.localId = "local";
+        }
+    );
+    context.after(async () => client.destroy());
+    const files = [{ id: "local", path, revision: "changed" }];
+
+    await client.start();
+
+    assert.equal(
+        client.getDocumentSyncingStatus(path),
+        DocumentSyncStatus.UP_TO_DATE
+    );
+
+    context.mock.method(
+        disk,
+        "listFilesRecursively",
+        async () => ({
+            files: [],
+            blocked: ["PRIVATE"]
+        }),
+        { times: 1 }
+    );
+
+    client.requestSync();
+    await client.waitUntilFinished();
+
+    assert.equal(
+        client.getDocumentSyncingStatus(path),
+        DocumentSyncStatus.SYNCING
+    );
+    assert.deepEqual(client.getPendingTransfers(files, path), {
+        uploads: [],
+        downloads: []
+    });
+
+    client.requestSync();
+    await client.waitUntilFinished();
+
+    assert.equal(
+        client.getDocumentSyncingStatus(path),
+        DocumentSyncStatus.UP_TO_DATE
+    );
+    assert.deepEqual(client.getPendingTransfers(files).uploads, [path]);
+});
+
+test("a local edit stays pending from the live revision through the scan and upload receipt", async (context) => {
+    const { client, disk } = await createClientFixture({ "note.md": "old" });
+    context.after(async () => client.destroy());
+    const stat = disk.stat.bind(disk);
+    context.mock.method(disk, "stat", async (path: string) => {
+        const info = await stat(path);
+        return info && { ...info, localId: "local" };
+    });
+
+    await client.start();
+
+    await disk.userWrite("note.md", bytes("new"));
+    const revision = (await disk.stat("note.md"))?.fingerprint;
+    assert.ok(revision !== undefined);
+
+    const files = [{ id: "local", path: "note.md", revision }];
+    const uploads = (): string[] => client.getPendingTransfers(files).uploads;
+    const observed = [uploads()];
+    client.onSyncStateChanged.add(() => observed.push(uploads()));
+
+    client.requestSync();
+    await client.waitUntilFinished();
+
+    assert.deepEqual(observed, [["note.md"], ["note.md"], ["note.md"], []]);
 });
 
 test("pending transfers compare local revisions and server versions without reloading metadata", async (context) => {

@@ -3,7 +3,8 @@ import type { Logger } from "../tracing/logger";
 import {
     getPathKey,
     isInternalPath,
-    isWriteTemporaryPath
+    isWriteTemporaryPath,
+    matchesPathOrAncestor
 } from "../utils/portable-path";
 import type { RelativePath } from "./state";
 
@@ -55,6 +56,10 @@ export function getVaultKey(
     ]);
 }
 
+export function getVaultUrl({ remoteUri, vaultName }: SyncSettings): string {
+    return `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}`;
+}
+
 export function redactSettings(value: Partial<SyncSettings>): object {
     return {
         ...value,
@@ -85,40 +90,16 @@ export function createIgnoreMatcher(
             return false;
         });
 
-    return (path) => {
-        if (
-            isInternalPath(path) ||
-            isWriteTemporaryPath(path) ||
-            clientMetadata.test(path)
-        ) {
-            return true;
-        }
+    const matches = (entry: string): boolean =>
+        patterns.some(
+            (pattern) => pattern.match(entry) || pattern.match(entry + "/")
+        );
 
-        // An excluded directory excludes its descendants on scans and downloads.
-        let prefix = path;
-
-        while (prefix) {
-            const entry = prefix;
-
-            if (
-                patterns.some(
-                    (pattern) =>
-                        pattern.match(entry) || pattern.match(entry + "/")
-                )
-            ) {
-                return true;
-            }
-
-            const slash = prefix.lastIndexOf("/");
-            if (slash < 0) {
-                break;
-            }
-
-            prefix = prefix.slice(0, slash);
-        }
-
-        return false;
-    };
+    return (path) =>
+        isInternalPath(path) ||
+        isWriteTemporaryPath(path) ||
+        clientMetadata.test(path) ||
+        (patterns.length > 0 && matchesPathOrAncestor(path, matches));
 }
 
 export function settingsEffects(

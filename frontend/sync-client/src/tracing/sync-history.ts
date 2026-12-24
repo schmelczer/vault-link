@@ -1,4 +1,4 @@
-import { MAX_HISTORY_ENTRY_COUNT, MERGE_INTERVAL_MS } from "../consts";
+import { MAX_HISTORY_ENTRY_COUNT, HISTORY_MERGE_INTERVAL_MS } from "../consts";
 import type { RelativePath } from "../persistence/state";
 import type { UserId } from "../services/types/UserId";
 import type { Logger } from "./logger";
@@ -21,10 +21,10 @@ export type SyncDetails =
     | { type: SyncType.CREATE; relativePath: RelativePath }
     | { type: SyncType.UPDATE; relativePath: RelativePath }
     | {
-          type: SyncType.MOVE;
-          relativePath: RelativePath;
-          movedFrom: RelativePath;
-      }
+        type: SyncType.MOVE;
+        relativePath: RelativePath;
+        movedFrom: RelativePath;
+    }
     | { type: SyncType.DELETE; relativePath: RelativePath }
     | { type: SyncType.SKIPPED; relativePath: RelativePath };
 
@@ -56,7 +56,7 @@ export class SyncHistory {
     public constructor(
         private readonly logger: Logger,
         private readonly limit = MAX_HISTORY_ENTRY_COUNT
-    ) {}
+    ) { }
 
     public get stats(): Readonly<HistoryStats> {
         return this.totals;
@@ -81,10 +81,10 @@ export class SyncHistory {
                 (item, index) =>
                     item.details.type === SyncType.UPDATE &&
                     item.details.relativePath ===
-                        historyEntry.details.relativePath &&
+                    historyEntry.details.relativePath &&
                     (index === 0 ||
-                        item.timestamp.getTime() + MERGE_INTERVAL_MS >
-                            historyEntry.timestamp.getTime())
+                        item.timestamp.getTime() + HISTORY_MERGE_INTERVAL_MS >
+                        historyEntry.timestamp.getTime())
             );
 
             if (existingIndex !== -1) {

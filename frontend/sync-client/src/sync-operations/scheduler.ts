@@ -27,7 +27,7 @@ export class SyncScheduler {
         [status: SyncAttemptStatus]
     >();
 
-    private signal?: AbortSignal;
+    private session: AbortController | undefined;
     private activeAttempt: Promise<void> | undefined;
     private cancelRetry: (() => void) | undefined;
     private failure: Error | undefined;
@@ -52,24 +52,23 @@ export class SyncScheduler {
             : SyncAttemptStatus.FAILED;
     }
 
-    private get active(): boolean {
-        return this.signal?.aborted === false;
-    }
-
-    public resume(signal: AbortSignal): void {
-        this.signal = signal;
+    public resume(session: AbortController): void {
+        this.session = session;
         this.requestSync();
     }
 
     public async pause(): Promise<void> {
-        this.cancelRetry?.();
-        this.cancelRetry = undefined;
+        const { session } = this;
+        this.session = undefined;
+
+        session?.abort(new SyncResetError());
+        this.clearRetry();
 
         await this.activeAttempt;
     }
 
     public requestSync(): void {
-        if (!this.active) {
+        if (!this.session) {
             return;
         }
 
@@ -79,14 +78,14 @@ export class SyncScheduler {
             return;
         }
 
-        this.cancelRetry?.();
-        this.cancelRetry = undefined;
+        this.clearRetry();
         this.failure = undefined;
 
+        const { signal } = this.session;
         this.activeAttempt = Promise.resolve()
             .then(async () => {
-                if (this.signal && !this.signal.aborted) {
-                    await this.runAttempt(this.signal);
+                if (!signal.aborted) {
+                    await this.runAttempt(signal);
                 }
             })
             .catch((error: unknown) => {
@@ -145,11 +144,10 @@ export class SyncScheduler {
     }
 
     public reschedule(): void {
-        this.cancelRetry?.();
-        this.cancelRetry = undefined;
+        this.clearRetry();
 
         if (
-            !this.active ||
+            !this.session ||
             this.activeAttempt !== undefined ||
             isPermanentFailure(this.failure)
         ) {
@@ -171,10 +169,15 @@ export class SyncScheduler {
         }
     }
 
+    private clearRetry(): void {
+        this.cancelRetry?.();
+        this.cancelRetry = undefined;
+    }
+
     private async runAttempt(signal: AbortSignal): Promise<void> {
         const context = await this.hooks.startAttempt(signal);
 
-        while (this.pendingPaths !== undefined && this.active) {
+        while (this.pendingPaths !== undefined && !signal.aborted) {
             const paths = this.pendingPaths;
             this.pendingPaths = undefined;
             this.scanningPaths = paths;
@@ -209,7 +212,7 @@ export class SyncScheduler {
     }
 
     private handleAttemptError(error: unknown): void {
-        if (error instanceof SyncResetError && !this.active) {
+        if (error instanceof SyncResetError && !this.session) {
             return;
         }
 

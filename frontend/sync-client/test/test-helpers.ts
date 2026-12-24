@@ -4,6 +4,8 @@ import { LocalChangesDuringReconciliation } from "../src/errors/errors";
 import type { TextWithCursors } from "reconcile-text";
 import {
     FileKind,
+    type FileListing,
+    type FileListOptions,
     type FileStat,
     type FileSystemOperations
 } from "../src/file-operations/filesystem-operations";
@@ -65,7 +67,10 @@ export class MemoryDisk implements FileSystemOperations {
         return entry ? structuredClone(entry) : undefined;
     }
 
-    public async listFilesRecursively(root = ""): Promise<string[]> {
+    public async listFilesRecursively({
+        root = "",
+        skip
+    }: FileListOptions = {}): Promise<FileListing> {
         await this.boundary(`read:list:${root}`);
 
         const files: string[] = [];
@@ -75,12 +80,12 @@ export class MemoryDisk implements FileSystemOperations {
                 continue;
             }
 
-            if (entry !== null) {
+            if (entry !== null && !(skip?.(path) ?? false)) {
                 files.push(path);
             }
         }
 
-        return files.sort();
+        return { files: files.sort().map((path) => ({ path })), blocked: [] };
     }
 
     public async createDirectory(path: string): Promise<void> {
@@ -339,9 +344,6 @@ export function fileFixture(
     );
 
     const manifest: Manifest = {
-        paths: Object.fromEntries(
-            Object.entries(remoteDocs).map(([id, doc]) => [id, doc.path])
-        ),
         remoteDocs,
         headEventId,
         stateTag: headEventId + ":remote",
@@ -393,7 +395,7 @@ export function vaultDoc(
 }
 
 export async function createClientFixture(
-    initialFiles: Record<string, string>,
+    initialFiles: Record<string, string | { id: string; text: string }>,
     handlers: FakeServerHandlers = {},
     customizeState?: (state: NonNullable<StoredClient["sync"]>) => void
 ): Promise<ClientFixture> {
@@ -408,11 +410,19 @@ export async function createClientFixture(
     initial.headEventId = 0;
     initial.stateTag = "0:empty";
 
-    for (const [path, text] of Object.entries(initialFiles)) {
+    for (const [path, file] of Object.entries(initialFiles)) {
+        const { id, text } =
+            typeof file === "string"
+                ? { id: crypto.randomUUID(), text: file }
+                : file;
+
+        assert(
+            !Object.hasOwn(initial.docs, id),
+            `Duplicate fixture document ID: ${id}`
+        );
+
         const raw = bytes(text);
         await disk.userWrite(path, raw);
-
-        const id = path.replace(/\.[^.]+$/u, "");
 
         initial.docs[id] = {
             path,

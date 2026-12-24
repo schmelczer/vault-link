@@ -27,47 +27,47 @@ export interface WriteCondition {
     expected: Uint8Array | undefined;
 }
 
+type DestinationRequirement = "absent" | "present" | "either";
+
 export async function readDirectoryAfterRecovery(
     directory: string
 ): Promise<string[]> {
     const names = await fs.promises.readdir(directory);
+    const moves: { staged: string; id: string }[] = [];
+    const writes: string[] = [];
 
-    const pending = names.flatMap((name) => {
+    for (const name of names) {
         const match = stagingName.exec(name);
         if (!match) {
-            return [];
+            continue;
         }
 
         const [, operation, id] = match;
         assert(operation !== undefined && id !== undefined);
 
-        const kind = operation.toLowerCase();
         const staged = path.join(directory, name);
+        if (operation.toLowerCase() === "move") {
+            moves.push({ staged, id });
+        } else {
+            writes.push(staged);
+        }
+    }
 
-        // Check moves before removing the write markers that prove publication.
-        return [{ staged, kind, id, order: kind === "move" ? 0 : 1 }];
-    });
-
-    if (!pending.length) {
+    if (!moves.length && !writes.length) {
         return names;
     }
 
-    pending.sort((a, b) => a.order - b.order);
-
-    for (const { staged, kind, id } of pending) {
-        const entry = entryAtSync(staged);
-
-        assert(
-            entry && isIndependentFile(entry),
-            `Unexpected staging entry: ${staged}`
-        );
-
-        if (kind === "move" && publishedName(directory, id) === undefined) {
+    // A move can depend on a write marker to prove publication.
+    for (const { staged, id } of moves) {
+        if (publishedName(directory, id) === undefined) {
             await restoreMove(staged, id);
-            continue;
+        } else {
+            discardStagedFile(staged);
         }
+    }
 
-        fs.unlinkSync(staged);
+    for (const staged of writes) {
+        discardStagedFile(staged);
     }
 
     flush(directory, true);
@@ -80,10 +80,10 @@ export async function replaceFile(
     probes: NativeFileProbes,
     condition?: WriteCondition
 ): Promise<void> {
-    const before = checkDestination(
-        file,
-        condition ? condition.expected !== undefined : undefined
-    );
+    const requirement = condition
+        ? requiredDestination(condition.expected)
+        : "either";
+    const before = checkDestination(file, requirement);
     const parent = path.dirname(file.absolute);
     const staged = temporary(parent, "write", randomUUID());
     const fd = fs.openSync(staged, "wx", 0o600);
@@ -92,12 +92,7 @@ export async function replaceFile(
         try {
             probes.checkpoint?.(`native:staging:${file.relative}`);
             (probes.write ?? fs.writeFileSync)(fd, content);
-
-            if (before) {
-                fs.fchmodSync(fd, Number(before.mode & 0o777n));
-            }
-
-            fs.fsyncSync(fd);
+            syncStagedFile(fd, before);
         } finally {
             fs.closeSync(fd);
         }
@@ -122,7 +117,7 @@ export async function publishDownload(
     hash: string,
     expected: string | undefined
 ): Promise<void> {
-    const before = checkDestination(file, expected !== undefined);
+    const before = checkDestination(file, requiredDestination(expected));
     const original = fs.fstatSync(fd, { bigint: true });
 
     if (
@@ -133,11 +128,7 @@ export async function publishDownload(
         throw new LocalChangesDuringReconciliation(file.relative);
     }
 
-    if (before) {
-        fs.fchmodSync(fd, Number(before.mode & 0o777n));
-    }
-
-    fs.fsyncSync(fd);
+    syncStagedFile(fd, before);
     await publish(file, staged, before, expected);
 }
 
@@ -240,14 +231,23 @@ export function hashFile(absolute: string): string {
     }
 }
 
+function requiredDestination(
+    expected: Uint8Array | string | undefined
+): DestinationRequirement {
+    return expected === undefined ? "absent" : "present";
+}
+
 function checkDestination(
     file: VaultPath,
-    exists: boolean | undefined
+    requirement: DestinationRequirement
 ): fs.BigIntStats | undefined {
     const { absolute, relative } = file;
     const before = entryAtSync(absolute);
 
-    if (exists !== undefined && Boolean(before) !== exists) {
+    if (
+        (requirement === "absent" && before) ||
+        (requirement === "present" && !before)
+    ) {
         throw new LocalChangesDuringReconciliation(relative);
     }
 
@@ -263,6 +263,14 @@ function checkDestination(
     }
 
     return before;
+}
+
+function syncStagedFile(fd: number, before: fs.BigIntStats | undefined): void {
+    if (before) {
+        fs.fchmodSync(fd, Number(before.mode & 0o777n));
+    }
+
+    fs.fsyncSync(fd);
 }
 
 async function publish(
@@ -287,6 +295,16 @@ async function publish(
     }
 
     flush(path.dirname(absolute), true);
+}
+
+function discardStagedFile(staged: string): void {
+    const entry = entryAtSync(staged);
+    assert(
+        entry && isIndependentFile(entry),
+        `Unexpected staging entry: ${staged}`
+    );
+
+    fs.unlinkSync(staged);
 }
 
 function temporary(parent: string, kind: string, id: string): string {

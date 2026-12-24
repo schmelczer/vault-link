@@ -3,7 +3,7 @@ import type { UploadSource } from "../file-operations/streams";
 import { systemClock, type SyncClock } from "./clock";
 import { MIN_STREAMING_TIMEOUT_MS, SUPPORTED_API_VERSION } from "../consts";
 import type { DocumentId, VaultUpdateId } from "../persistence/state";
-import type { SyncSettings } from "../persistence/settings";
+import { getVaultUrl, type SyncSettings } from "../persistence/settings";
 import type { DocumentUpdateResponse } from "./types/DocumentUpdateResponse";
 import type { DocumentVersionWithoutContent } from "./types/DocumentVersionWithoutContent";
 import type { PutDocument } from "./types/PutDocument";
@@ -37,7 +37,7 @@ export type HttpTransport = (
     }
 ) => Promise<HttpReply>;
 
-type Version = Pick<
+export type DocumentVersion = Pick<
     DocumentVersionWithoutContent,
     "documentId" | "vaultUpdateId" | "stateTag"
 >;
@@ -179,7 +179,7 @@ export class SyncService {
     }
 
     public async streamDocument(
-        version: Version,
+        version: DocumentVersion,
         consume: (chunk: Uint8Array) => void,
         signal?: AbortSignal
     ): Promise<void> {
@@ -194,9 +194,11 @@ export class SyncService {
     }
 
     public async getDocumentVersionContent(
-        version: Version,
-        signal?: AbortSignal,
-        limit?: number
+        version: DocumentVersion,
+        {
+            signal,
+            limit
+        }: { signal?: AbortSignal | undefined; limit?: number } = {}
     ): Promise<Uint8Array> {
         if (limit !== undefined) {
             const bytes = new Uint8Array(limit);
@@ -256,9 +258,10 @@ export class SyncService {
         }: RequestOptions,
         decode: (response: HttpReply) => Promise<T>
     ): Promise<T> {
-        const { remoteUri, vaultName, token, requestTimeoutMs } =
-            this.getSettings();
-        const url = `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}${path}`;
+        const settings = this.getSettings();
+        const { token, requestTimeoutMs } = settings;
+        const url = getVaultUrl(settings) + path;
+
         const timeout = this.clock.timeoutSignal(
             (body?.file && "pump" in body.file) || consume
                 ? Math.max(requestTimeoutMs, MIN_STREAMING_TIMEOUT_MS)
@@ -400,7 +403,11 @@ function documentForm({ metadata, file }: DocumentBody): FormData {
     return form;
 }
 
-function contentPath({ documentId, vaultUpdateId, stateTag }: Version): string {
+function contentPath({
+    documentId,
+    vaultUpdateId,
+    stateTag
+}: DocumentVersion): string {
     return `/documents/${documentId}/versions/${vaultUpdateId}/content?baseStateTag=${encodeURIComponent(stateTag)}`;
 }
 

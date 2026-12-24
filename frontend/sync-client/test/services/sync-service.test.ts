@@ -387,9 +387,16 @@ test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or ret
 test("connection checks use GET /config even when paused", async () => {
     const service = new SyncService(
         "device",
-        getSettings,
+        () => ({
+            ...getSettings(),
+            remoteUri: "https://example.com/sync/",
+            vaultName: "team/a ?"
+        }),
         fetchTransport(async (input, init) => {
-            assert.equal(input, "http://test/vaults/test/config");
+            assert.equal(
+                input,
+                "https://example.com/sync/vaults/team%2Fa%20%3F/config"
+            );
             assert.equal(init?.method, "GET");
             assert.equal(init.body, undefined);
 
@@ -596,8 +603,7 @@ test("stops a historical merge download at the byte limit without requiring Cont
     await assert.rejects(
         service.getDocumentVersionContent(
             { documentId: "id", vaultUpdateId: 1, stateTag: "1:test" },
-            undefined,
-            65536
+            { limit: 65536 }
         ),
         ContentLimitExceeded
     );

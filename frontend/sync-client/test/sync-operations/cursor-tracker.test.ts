@@ -2,13 +2,10 @@ import assert from "node:assert/strict";
 import { it } from "node:test";
 import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
-import {
-    createEmptySyncState,
-    type RelativePath,
-    type VaultUpdateId
-} from "../../src/persistence/state";
+import { createEmptySyncState } from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
 import type { ClientCursors } from "../../src/services/types/ClientCursors";
+import type { CursorPositionFromClient } from "../../src/services/types/CursorPositionFromClient";
 import { EventListeners } from "../../src/utils/data-structures/event-listeners";
 import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
 
@@ -135,12 +132,7 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
 
     const store = await createStore("hash-v1");
     let dirty = false;
-    const sent: {
-        documentsWithCursors: {
-            relativePath: RelativePath;
-            vaultUpdateId: VaultUpdateId | null;
-        }[];
-    }[] = [];
+    const sent: CursorPositionFromClient[] = [];
 
     let connected = false;
     const websocket: CursorTransport = {
@@ -150,7 +142,7 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
 
         onWebSocketStatusChanged: new EventListeners(),
         onRemoteCursorsUpdateReceived: new EventListeners(),
-        updateLocalCursors: (value: (typeof sent)[number]) => {
+        updateLocalCursors: (value) => {
             sent.push(value);
         }
     };
@@ -158,17 +150,20 @@ it("refreshes unchanged cursors on reconnect and heartbeat, and marks dirty edit
     const tracker = new CursorTracker(store, websocket, () => dirty);
 
     try {
-        tracker.sendLocalCursorsToServer({
-            "note.md": [{ start: 1, end: 2 }]
-        });
+        const selection = { start: 2, end: 1 };
+
+        tracker.sendLocalCursorsToServer({ "note.md": [selection] });
+        selection.start = 9;
 
         assert.equal(sent.at(0), undefined);
 
         connected = true;
         websocket.onWebSocketStatusChanged.trigger(true);
 
+        const first = sent[0]?.documentsWithCursors[0];
         assert.equal(sent.length, 1);
-        assert.equal(sent[0]?.documentsWithCursors[0]?.vaultUpdateId, 1);
+        assert.equal(first?.vaultUpdateId, 1);
+        assert.deepEqual(first.cursors, [{ start: 1, end: 2 }]);
 
         // Unchanged cursor does not re-send.
         tracker.sendLocalCursorsToServer({

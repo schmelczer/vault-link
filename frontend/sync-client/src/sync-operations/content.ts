@@ -128,6 +128,7 @@ export async function prepareDownload(
     policy: Pick<FilePolicy, "isOversized">,
     cached?: HashedSnapshot
 ): Promise<{
+    source: RemoteContent;
     write: PlannedContentWrite | undefined;
     content: DownloadedContent;
 }> {
@@ -158,22 +159,24 @@ export async function prepareDownload(
         throw new LocalChangesDuringReconciliation(currentPath);
     }
 
-    const remoteSnapshot =
-        cached ??
-        (fs.streams && !forMerge
-            ? await fs.streams.stage(
-                  async (consume) => service.streamDocument(version, consume),
-                  remote.contentSize,
-                  currentPath
-              )
-            : await toHashedSnapshot({
-                  content: await service.getDocumentVersionContent(
-                      version,
-                      undefined,
-                      fs.streams ? MERGE_LIMIT : undefined
-                  )
-              }));
+    async function download(): Promise<RemoteContent> {
+        if (fs.streams && !forMerge) {
+            return fs.streams.stage(
+                async (consume) => service.streamDocument(version, consume),
+                remote.contentSize,
+                currentPath
+            );
+        }
 
+        const content = await service.getDocumentVersionContent(
+            version,
+            forMerge ? { limit: MERGE_LIMIT } : {}
+        );
+
+        return toHashedSnapshot({ content });
+    }
+
+    const remoteSnapshot = cached ?? (await download());
     const known = current?.baseContent;
     const base: MergeBase | undefined =
         known && known.version < remote.contentVersion
@@ -182,8 +185,7 @@ export async function prepareDownload(
                   read: async () =>
                       service.getDocumentVersionContent(
                           { ...version, vaultUpdateId: known.version },
-                          undefined,
-                          MERGE_LIMIT
+                          { limit: MERGE_LIMIT }
                       )
               }
             : undefined;
@@ -196,12 +198,9 @@ export async function prepareDownload(
         current?.discardedBranchHash
     );
 
-    if (!write && "dispose" in remoteSnapshot) {
-        remoteSnapshot.dispose();
-    }
-
     // Only the executor publishes this metadata, after the corresponding bytes.
     return {
+        source: remoteSnapshot,
         write,
         content: {
             resultHash:

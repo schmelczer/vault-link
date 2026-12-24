@@ -1,23 +1,22 @@
 import { PathIndex, pathsConflict } from "../utils/portable-path";
 
 interface MoveStep<T> {
-    move: T;
-    park: boolean;
+    readonly move: Readonly<T>;
+    readonly park: boolean;
 }
 
 // Parking releases the source but leaves the final destination pending.
 // Executors must park outside the entire set of final destinations.
-export function planMoves<T extends { to: string }>(
+export function planMoves<T extends { from: string | undefined; to: string }>(
     moves: readonly T[],
-    sourceOf: (move: T) => string | undefined,
     parkAliases = false
-): MoveStep<T>[] {
-    const sources = new PathIndex<{ move: T; from: string }>();
+): readonly MoveStep<T>[] {
+    const sources = new PathIndex<T>();
 
     for (const move of moves) {
-        const from = sourceOf(move);
+        const { from } = move;
         if (from !== undefined && from !== move.to) {
-            sources.reserve(from, { move, from });
+            sources.reserve(from, move);
         }
     }
 
@@ -28,10 +27,11 @@ export function planMoves<T extends { to: string }>(
     for (const move of moves) {
         const blockers = new Set<T>();
 
-        for (const { move: other, from } of sources.candidates(move.to)) {
+        for (const other of sources.candidates(move.to)) {
             if (
                 (move !== other || parkAliases) &&
-                pathsConflict(move.to, from)
+                other.from !== undefined &&
+                pathsConflict(move.to, other.from)
             ) {
                 blockers.add(other);
                 const list = dependents.get(other) ?? [];

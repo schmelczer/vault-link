@@ -1,6 +1,6 @@
 import { systemClock, type SyncClock } from "./clock";
 import type { Logger } from "../tracing/logger";
-import type { SyncSettings } from "../persistence/settings";
+import { getVaultUrl, type SyncSettings } from "../persistence/settings";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
@@ -114,7 +114,7 @@ export class WebSocketManager {
         this.cancelReceiveTimeout = this.clock.after(
             WEBSOCKET_RECEIVE_TIMEOUT_MS,
             () => {
-                if (this.webSocket === socket && !this.isStopped) {
+                if (this.webSocket === socket) {
                     this.logger.warn("WebSocket receive deadline expired");
                     this.reconnect(socket);
                 }
@@ -131,7 +131,6 @@ export class WebSocketManager {
             () => {
                 if (
                     this.webSocket !== socket ||
-                    this.isStopped ||
                     socket.readyState !== this.WebSocketImpl.OPEN
                 ) {
                     return;
@@ -209,18 +208,12 @@ export class WebSocketManager {
 
         this.closeSocket();
 
-        let socket: ClientSocket | undefined = undefined;
-
         try {
-            const { remoteUri, vaultName } = this.getSettings();
-            const wsUri = new URL(remoteUri);
+            const wsUri = new URL(getVaultUrl(this.getSettings()) + "/ws");
             wsUri.protocol = wsUri.protocol === "https:" ? "wss:" : "ws:";
-            wsUri.pathname = `${wsUri.pathname.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}/ws`;
-            wsUri.search = "";
-            wsUri.hash = "";
 
             this.logger.info(`Connecting to WebSocket at ${wsUri.toString()}`);
-            socket = new this.WebSocketImpl(wsUri);
+            this.webSocket = new this.WebSocketImpl(wsUri);
         } catch (error) {
             this.logger.warn(`Cannot initialize WebSocket: ${String(error)}`);
             this.onWebSocketStatusChanged.trigger(false);
@@ -229,7 +222,7 @@ export class WebSocketManager {
             return;
         }
 
-        this.webSocket = socket;
+        const socket = this.webSocket;
         this.resetReceiveDeadline(socket);
 
         socket.onerror = (): void => {
@@ -238,7 +231,7 @@ export class WebSocketManager {
         };
 
         socket.onopen = (): void => {
-            if (this.webSocket !== socket || this.isStopped) {
+            if (this.webSocket !== socket) {
                 return;
             }
 
@@ -264,7 +257,7 @@ export class WebSocketManager {
         };
 
         socket.onmessage = (event: { data: unknown }): void => {
-            if (this.webSocket !== socket || this.isStopped) {
+            if (this.webSocket !== socket) {
                 return;
             }
 

@@ -13,6 +13,7 @@ import { getVaultKey } from "../../src/persistence/settings";
 import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import { SyncType } from "../../src/tracing/sync-history";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
+import type { FileStreams } from "../../src/file-operations/streams";
 import { toHashedSnapshot } from "../../src/utils/content-utils";
 
 const defaultKey = getVaultKey(undefined);
@@ -97,7 +98,7 @@ describe("applyFilePlan", () => {
         );
     });
 
-    it("records a late path collision without modifying the proposed paths", async () => {
+    it("records a late path collision without modifying the remote snapshot", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const { context, journal, manifest } = fileFixture(
@@ -106,19 +107,128 @@ describe("applyFilePlan", () => {
             { a: vaultDoc("a", "note.md", 1, "remote") },
             { 1: bytes("remote") }
         );
-        Object.freeze(manifest.paths);
+        Object.freeze(manifest.remoteDocs.a);
         await disk.userWrite("note.md", bytes("local"));
 
         const { changes } = await applyFilePlan(context, journal, manifest);
 
         const destination = "note (conflict a).md";
-        assert.equal(manifest.paths.a, "note.md");
+        assert.equal(manifest.remoteDocs.a?.path, "note.md");
         assert.equal(store.state.docs.a?.path, destination);
         assert.equal(store.state.docs.a.basePath, "note.md");
         assert.equal(changes.get("a")?.relativePath, destination);
         assert.deepEqual(disk.userFiles().get("note.md"), bytes("local"));
         assert.deepEqual(disk.userFiles().get(destination), bytes("remote"));
     });
+
+    for (const outcome of [
+        "unchanged",
+        "written",
+        "preserved",
+        "deferred",
+        "failed"
+    ]) {
+        it(`releases each staged file once when an update is ${outcome}`, async (t) => {
+            const disk = new MemoryDisk();
+            const local = await toHashedSnapshot({ content: bytes("old") });
+            const remote =
+                outcome === "unchanged"
+                    ? local
+                    : await toHashedSnapshot({ content: bytes("new") });
+            await disk.userWrite("file.bin", local.content);
+
+            const initial = createEmptySyncState(defaultKey);
+            initial.docs.a = {
+                path: "file.bin",
+                basePath: "file.bin",
+                baseVersion: 1,
+                observedHash: local.hash,
+                baseContent: {
+                    version: 1,
+                    hash:
+                        outcome === "preserved" ? "different base" : local.hash
+                }
+            };
+            const store = await ClientStore.load(
+                new MemoryPersistence({ sync: initial })
+            );
+
+            const events: string[] = [];
+            const publish = t.mock.fn(
+                async (path: string, expectedHash: string | undefined) => {
+                    if (outcome === "deferred") {
+                        throw new DOMException("Full", "QuotaExceededError");
+                    }
+
+                    if (outcome === "failed") {
+                        throw new Error("Publication failed");
+                    }
+
+                    const expected =
+                        expectedHash === undefined ? undefined : local.content;
+                    await disk.writeIfUnchanged(path, expected, remote);
+                }
+            );
+
+            const streams: FileStreams = {
+                inspect: async () => ({
+                    hash: local.hash,
+                    size: local.content.length,
+                    pump: async () => assert.fail("Unexpected upload")
+                }),
+                stage: async () => {
+                    events.push("stage");
+
+                    return {
+                        hash: remote.hash,
+                        size: remote.content.length,
+                        publish,
+                        dispose: (): void => {
+                            events.push("dispose");
+                        }
+                    };
+                },
+                delete: async () => assert.fail("Unexpected deletion")
+            };
+
+            const { context, journal, manifest } = fileFixture(
+                Object.assign(disk, { streams }),
+                store,
+                { a: vaultDoc("a", "file.bin", 2, "new") }
+            );
+
+            const applied = applyFilePlan(context, journal, manifest);
+            if (outcome === "failed") {
+                await assert.rejects(applied, /Publication failed/u);
+            } else {
+                const { deferred } = await applied;
+                assert.equal(deferred.has("a"), outcome === "deferred");
+            }
+
+            // A conflicting stream is staged again after moving the local edit.
+            assert.deepEqual(
+                events,
+                outcome === "preserved"
+                    ? ["stage", "dispose", "stage", "dispose"]
+                    : ["stage", "dispose"]
+            );
+            assert.equal(
+                publish.mock.callCount(),
+                outcome === "unchanged" ? 0 : 1
+            );
+
+            const version =
+                outcome === "deferred" || outcome === "failed" ? 1 : 2;
+            assert.equal(store.state.docs.a?.baseVersion, version);
+
+            if (outcome === "preserved") {
+                assert.deepEqual(
+                    new Set(disk.userFiles().values()),
+                    new Set([local.content, remote.content])
+                );
+            }
+        });
+    }
 
     it("reports deferred downloads separately and finishes other files", async () => {
         const disk = new MemoryDisk();
@@ -157,6 +267,8 @@ describe("applyFilePlan", () => {
         assert.deepEqual([...deferred], [["a", "large.md"]]);
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.docs.a?.observedHash, undefined);
+        assert.equal(store.state.docs.a?.baseVersion, undefined);
+        assert.equal(store.state.docs.b?.baseVersion, 2);
         assert.deepEqual(disk.userFiles().get("small.md"), bytes("small"));
     });
 
@@ -276,6 +388,7 @@ describe("applyFilePlan", () => {
         initial.docs = {
             del: {
                 path: "delete-me.md",
+                basePath: "delete-me.md",
                 observedHash: gone.hash
             },
             note: {

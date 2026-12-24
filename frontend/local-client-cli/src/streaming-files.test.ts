@@ -71,7 +71,8 @@ test("truncated, oversized and interrupted downloads leave no file", async (t) =
         }, 2),
         /connection lost/
     );
-    assert.deepEqual(await fs.listFilesRecursively(), []);
+
+    assert.deepEqual((await fs.listFilesRecursively()).files, []);
 });
 
 test("publication checks for edits and preserves the new local file", async (t) => {
@@ -108,5 +109,10 @@ test("publication checks for edits and preserves the new local file", async (t) 
         staged.dispose();
     }
 
-    assert.deepEqual(await fs.listFilesRecursively(), ["note.md"]);
+    const { files } = await fs.listFilesRecursively();
+
+    assert.deepEqual(
+        files.map((file) => file.path),
+        ["note.md"]
+    );
 });

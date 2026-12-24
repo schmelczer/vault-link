@@ -1,8 +1,10 @@
 import {
     documentIds,
+    type DocumentId,
     type RelativePath,
     type SyncSnapshot
 } from "../persistence/state";
+import { pendingUpload } from "./upload";
 
 export interface IndexedFile {
     id: string;
@@ -15,7 +17,8 @@ export interface IndexedFile {
 export function pendingTransfers(
     state: SyncSnapshot,
     files: readonly IndexedFile[],
-    dirty?: RelativePath
+    dirty?: RelativePath,
+    excluded?: ReadonlySet<DocumentId>
 ): { uploads: string[]; downloads: string[] } {
     const uploads = new Set<string>();
     const downloads = new Set<string>();
@@ -46,6 +49,14 @@ export function pendingTransfers(
             untracked.delete(file.id);
         }
 
+        if (excluded?.has(id) === true) {
+            if (file) {
+                uploads.delete(file.path);
+            }
+
+            continue;
+        }
+
         const path = file?.path ?? doc?.path ?? doc?.basePath ?? remote?.path;
 
         if (operation?.kind === "upload") {
@@ -60,17 +71,21 @@ export function pendingTransfers(
             }
         }
 
-        if (
-            file &&
-            doc &&
-            (file.revision !== doc.fingerprint || file.path !== doc.basePath)
-        ) {
-            uploads.add(file.path);
+        const change = pendingUpload(state, id);
+
+        if (file && doc) {
+            // The live index can already contain another edit or rename.
+            if (
+                change ||
+                file.revision !== doc.fingerprint ||
+                file.path !== doc.path
+            ) {
+                uploads.add(file.path);
+            }
         } else if (
-            !file &&
             doc?.basePath !== undefined &&
-            (doc.localId !== undefined || doc.path === undefined) &&
-            remote
+            remote &&
+            (doc.localId !== undefined || change?.kind === "delete")
         ) {
             uploads.add(doc.basePath);
         }

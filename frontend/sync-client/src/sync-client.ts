@@ -1,5 +1,5 @@
-import { PermanentSyncError, SyncResetError } from "./errors/errors";
-import { systemClock, type SyncClock } from "./services/clock";
+import { PermanentSyncError } from "./errors/errors";
+import type { SyncClock } from "./services/clock";
 import {
     ClientStore,
     type MetadataPersistenceProvider
@@ -15,7 +15,11 @@ import { settingsEffects, type SyncSettings } from "./persistence/settings";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
 import { Logger } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
-import { SyncService, type HttpTransport } from "./services/sync-service";
+import {
+    SyncService,
+    type DocumentVersion,
+    type HttpTransport
+} from "./services/sync-service";
 import {
     WebSocketManager,
     type WebSocketConstructor
@@ -51,6 +55,16 @@ export interface NetworkConnectionStatus {
     isWebSocketConnected: boolean;
 }
 
+interface SyncClientOptions {
+    fs: FileSystemOperations;
+    persistence: MetadataPersistenceProvider;
+    transport?: HttpTransport;
+    webSocket?: WebSocketConstructor;
+    clock?: SyncClock;
+    logger?: Logger;
+    historyLimit?: number;
+}
+
 enum ClientPhase {
     CREATED = "created",
     STARTED = "started",
@@ -58,6 +72,7 @@ enum ClientPhase {
 }
 
 export class SyncClient {
+    public readonly history: SyncHistory;
     public readonly onSettingsChanged = new EventListeners<
         [newSettings: SyncSettings, oldSettings: SyncSettings]
     >();
@@ -66,25 +81,52 @@ export class SyncClient {
     private destroying: Promise<void> | undefined;
     private phase = ClientPhase.CREATED;
 
-    private ignoredFiles: ReadonlySet<RelativePath> | undefined;
-    private session?: AbortController;
+    private excludedDocuments: ReadonlySet<DocumentId> | undefined;
+    private readonly fs: FileSystemOperations;
+    private readonly service: SyncService;
+    private readonly webSocketManager: WebSocketManager;
     private readonly scheduler: SyncScheduler;
     private readonly cursorTracker: CursorTracker;
 
     private constructor(
-        public readonly logger: Logger,
-        public readonly history: SyncHistory,
         private readonly store: ClientStore,
-        private readonly fs: FileSystemOperations,
-        private readonly webSocketManager: WebSocketManager,
-        private readonly service: SyncService,
-        clock: SyncClock
+        public readonly logger: Logger,
+        { fs, transport, webSocket, clock, historyLimit }: SyncClientOptions
     ) {
+        this.fs = fs;
+        this.history = new SyncHistory(logger, historyLimit);
+
+        const deviceId = createClientId();
+
+        // Persisted settings can bypass setSettings. Check them on first use
+        // so a client can still open and repair an invalid configuration.
+        let validatedUri: string | undefined = undefined;
+
+        const getSettings = (): SyncSettings => {
+            const { settings } = store;
+
+            if (settings.remoteUri !== validatedUri) {
+                SyncClient.validateServerUrl(settings.remoteUri);
+                validatedUri = settings.remoteUri;
+            }
+
+            return settings;
+        };
+
+        this.service = new SyncService(deviceId, getSettings, transport, clock);
+        this.webSocketManager = new WebSocketManager(
+            deviceId,
+            logger,
+            getSettings,
+            webSocket,
+            clock
+        );
+
         this.scheduler = new SyncScheduler(
             {
                 startAttempt: this.startAttempt.bind(this),
                 onFailure: (error): void => {
-                    service.resetConfig();
+                    this.service.resetConfig();
                     logger.error(`Sync paused for retry: ${String(error)}`);
                 },
                 interval: (failed): number | undefined =>
@@ -100,19 +142,19 @@ export class SyncClient {
 
         this.cursorTracker = new CursorTracker(
             store,
-            webSocketManager,
+            this.webSocketManager,
             (path) => this.scheduler.isPathDirty(path),
             clock
         );
 
-        webSocketManager.onWebSocketStatusChanged.add((connected) => {
+        this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
             // Reconnecting must detect restored histories even at an equal or lower head.
             if (connected) {
                 this.requestSync();
             }
         });
 
-        webSocketManager.onRemoteVaultUpdateReceived.add((headEventId) => {
+        this.webSocketManager.onRemoteVaultUpdateReceived.add((headEventId) => {
             const current = store.state.headEventId;
 
             if (current === undefined || headEventId > current) {
@@ -182,64 +224,12 @@ export class SyncClient {
     }
 
     public static async create({
-        fs,
-        persistence,
-        transport,
-        webSocket,
-        clock = systemClock,
         logger = new Logger(),
-        historyLimit
-    }: {
-        fs: FileSystemOperations;
-        persistence: MetadataPersistenceProvider;
-        transport?: HttpTransport;
-        webSocket?: WebSocketConstructor;
-        clock?: SyncClock;
-        logger?: Logger;
-        historyLimit?: number;
-    }): Promise<SyncClient> {
-        const store = await ClientStore.load(persistence, logger);
-        const deviceId = createClientId();
+        ...options
+    }: SyncClientOptions): Promise<SyncClient> {
+        const store = await ClientStore.load(options.persistence, logger);
 
-        // Persisted settings can bypass setSettings. Check them on first use
-        // so a client can still open and repair an invalid configuration.
-        let validatedUri: string | undefined = undefined;
-
-        const getSettings = (): SyncSettings => {
-            const { settings } = store;
-
-            if (settings.remoteUri !== validatedUri) {
-                SyncClient.validateServerUrl(settings.remoteUri);
-                validatedUri = settings.remoteUri;
-            }
-
-            return settings;
-        };
-
-        const service = new SyncService(
-            deviceId,
-            getSettings,
-            transport,
-            clock
-        );
-        const websocket = new WebSocketManager(
-            deviceId,
-            logger,
-            getSettings,
-            webSocket,
-            clock
-        );
-        const history = new SyncHistory(logger, historyLimit);
-
-        return new SyncClient(
-            logger,
-            history,
-            store,
-            fs,
-            websocket,
-            service,
-            clock
-        );
+        return new SyncClient(store, logger, options);
     }
 
     public async start(): Promise<void> {
@@ -405,7 +395,12 @@ export class SyncClient {
         files: readonly IndexedFile[],
         dirty?: RelativePath
     ): { uploads: RelativePath[]; downloads: RelativePath[] } {
-        return pendingTransfers(this.store.state, files, dirty);
+        return pendingTransfers(
+            this.store.state,
+            files,
+            dirty,
+            this.excludedDocuments
+        );
     }
 
     public getSyncedDocument(
@@ -434,13 +429,10 @@ export class SyncClient {
     }
 
     public async getDocumentVersionContent(
-        version: Pick<
-            DocumentVersionWithoutContent,
-            "documentId" | "vaultUpdateId" | "stateTag"
-        >,
+        version: DocumentVersion,
         signal?: AbortSignal
     ): Promise<Uint8Array> {
-        return this.service.getDocumentVersionContent(version, signal);
+        return this.service.getDocumentVersionContent(version, { signal });
     }
 
     public async restoreDocumentVersion(
@@ -499,7 +491,6 @@ export class SyncClient {
         }
 
         this.phase = ClientPhase.DESTROYED;
-        this.session?.abort(new SyncResetError());
         const stopped = this.scheduler.pause();
 
         this.destroying = this.lifecycle.withLock(async () => {
@@ -527,14 +518,14 @@ export class SyncClient {
             history: this.history,
             signal,
             mergeableFileExtensions,
-            onScan: (ignored): void => {
-                this.ignoredFiles = ignored;
+            onScan: (excluded): void => {
+                this.excludedDocuments = excluded;
             },
             onHistoryReset: (): void => {
                 this.logger.warn(
                     "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
                 );
-                this.ignoredFiles = undefined;
+                this.excludedDocuments = undefined;
                 this.cursorTracker.resetHistory();
             }
         };
@@ -548,10 +539,9 @@ export class SyncClient {
             id === undefined ||
             state.headEventId === undefined ||
             state.pendingStateTag !== undefined ||
-            this.ignoredFiles === undefined ||
-            this.scheduler.isPathDirty(path) ||
-            this.ignoredFiles.has(path) ||
-            this.store.files.isIgnored(path)
+            this.excludedDocuments === undefined ||
+            this.excludedDocuments.has(id) ||
+            this.scheduler.isPathDirty(path)
         ) {
             return false;
         }
@@ -578,15 +568,14 @@ export class SyncClient {
 
     private resume(): void {
         if (this.running) {
-            this.session = new AbortController();
-            this.service.session = this.session.signal;
-            this.ignoredFiles = undefined;
-            this.scheduler.resume(this.session.signal);
+            const session = new AbortController();
+            this.service.session = session.signal;
+            this.excludedDocuments = undefined;
+            this.scheduler.resume(session);
         }
     }
 
     private async pause({ reconnect = true } = {}): Promise<void> {
-        this.session?.abort(new SyncResetError());
         const stopped = this.scheduler.pause();
 
         if (reconnect) {

@@ -2,29 +2,18 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
-import { MemoryPersistence } from "../test-helpers";
+import { MemoryPersistence, vaultDoc } from "../test-helpers";
 import { getVaultKey } from "../../src/persistence/settings";
 import { createEmptySyncState } from "../../src/persistence/state";
 import {
     documentExclusions,
     reconcileManifest,
-    resolvePaths,
     recordManifest
 } from "../../src/sync-operations/manifest";
 
 describe("manifest reconciliation", () => {
     it("merges independent local and remote changes and resolves path conflicts deterministically", () => {
         const state = createEmptySyncState("test");
-
-        state.remoteDocs = {
-            shared: {
-                path: "shared.md",
-                version: 1,
-                contentVersion: 1,
-                userId: "u",
-                contentSize: 5
-            }
-        };
 
         state.docs = {
             shared: {
@@ -40,27 +29,16 @@ describe("manifest reconciliation", () => {
             }
         };
 
-        const next = reconcileManifest(
-            state,
-            {
-                shared: {
-                    path: "shared.md",
-                    version: 1,
-                    contentVersion: 1,
-                    userId: "u",
-                    contentSize: 5
-                },
-                remoteNew: {
-                    path: "clash.md",
-                    version: 2,
-                    contentVersion: 2,
-                    userId: "u",
-                    contentSize: 5
-                }
+        const next = reconcileManifest(state, {
+            remoteDocs: {
+                shared: vaultDoc("shared", "shared.md", 1, "hello"),
+                remoteNew: vaultDoc("remoteNew", "clash.md", 2, "hello")
             },
-            new Set(),
-            new Set()
-        );
+            headEventId: 2,
+            stateTag: "2:h",
+            excluded: new Set(),
+            ignoredFiles: new Set()
+        });
 
         assert.equal(next.shared, "local-rename.md");
         assert.equal(next.remoteNew, "clash.md");
@@ -71,20 +49,8 @@ describe("manifest reconciliation", () => {
         const state = createEmptySyncState(getVaultKey(undefined));
 
         state.remoteDocs = {
-            secret: {
-                path: "private/secret.md",
-                version: 1,
-                contentVersion: 1,
-                userId: "u",
-                contentSize: 5
-            },
-            note: {
-                path: "note.md",
-                version: 2,
-                contentVersion: 2,
-                userId: "u",
-                contentSize: 5
-            }
+            secret: vaultDoc("secret", "private/secret.md", 1, "hello"),
+            note: vaultDoc("note", "note.md", 2, "world")
         };
 
         state.docs = {
@@ -109,13 +75,13 @@ describe("manifest reconciliation", () => {
 
         const remoteDocs = {
             ...state.remoteDocs,
-            secret: {
-                path: "private/moved-remotely.md",
-                version: 3,
-                contentVersion: 1,
-                userId: "u",
-                contentSize: 5
-            }
+            secret: vaultDoc(
+                "secret",
+                "private/moved-remotely.md",
+                3,
+                "hello",
+                1
+            )
         };
         const ignoredFiles = new Set<string>();
         const excluded = documentExclusions(
@@ -129,20 +95,16 @@ describe("manifest reconciliation", () => {
         );
         const journal = new SyncJournal(store);
 
-        const paths = reconcileManifest(
-            state,
-            remoteDocs,
-            excluded,
-            ignoredFiles
-        );
-        recordManifest(journal, {
-            paths,
+        const manifest = {
             remoteDocs,
             excluded,
             ignoredFiles,
             headEventId: 3,
             stateTag: "3:h"
-        });
+        };
+
+        const paths = reconcileManifest(state, manifest);
+        recordManifest(journal, manifest, paths, new Map());
 
         assert.equal(paths.secret, "private/secret.md");
         assert.equal(journal.state.remoteDocs.secret?.version, 3);
@@ -151,32 +113,35 @@ describe("manifest reconciliation", () => {
         assert.equal(journal.state.docs.secret.baseVersion, 1);
     });
 
+    it("allows a rename out of an ignored folder only when the old name is free", () => {
+        const state = createEmptySyncState("test");
+        state.docs.a = { basePath: "private/a", path: "a", observedHash: "a" };
+        state.docs.b = { basePath: "private/b", path: "b", observedHash: "b" };
+
+        const excluded = documentExclusions(
+            state,
+            {
+                a: vaultDoc("a", "private/a", 1, "a"),
+                b: vaultDoc("b", "private/b", 2, "b")
+            },
+            {
+                isIgnored: (path) => path.startsWith("private/"),
+                isOversized: () => false
+            },
+            new Set(["private/B"])
+        );
+
+        assert.deepEqual(excluded, new Set(["b"]));
+    });
+
     it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {
         const state = createEmptySyncState("test");
         state.docs.local = { path: "large/x", observedHash: "local" };
 
         const remote = {
-            small: {
-                path: "N.bin",
-                version: 1,
-                contentVersion: 1,
-                userId: "u",
-                contentSize: 4
-            },
-            large: {
-                path: "large",
-                version: 2,
-                contentVersion: 2,
-                userId: "u",
-                contentSize: 9
-            },
-            other: {
-                path: "other.md",
-                version: 3,
-                contentVersion: 3,
-                userId: "u",
-                contentSize: 4
-            }
+            small: vaultDoc("small", "N.bin", 1, "tiny"),
+            large: vaultDoc("large", "large", 2, "oversized"),
+            other: vaultDoc("other", "other.md", 3, "tiny")
         };
         const ignored = new Set(["n.bin"]);
         const excluded = documentExclusions(
@@ -188,7 +153,13 @@ describe("manifest reconciliation", () => {
 
         assert.deepEqual(excluded, new Set(["small", "large", "local"]));
 
-        const next = reconcileManifest(state, remote, excluded, ignored);
+        const next = reconcileManifest(state, {
+            remoteDocs: remote,
+            headEventId: 3,
+            stateTag: "3:h",
+            excluded,
+            ignoredFiles: ignored
+        });
 
         assert.equal(next.local, "large/x");
         assert.equal(next.small, undefined);
@@ -196,14 +167,22 @@ describe("manifest reconciliation", () => {
         assert.equal(next.other, "other.md");
     });
 
-    it("keeps reserved paths occupied by ignored local files", () => {
-        const resolved = resolvePaths(
-            { a: "ignored.md" },
-            {},
-            [],
-            ["ignored.md"]
-        );
+    it("reserves ignored paths and breaks local ties by ID regardless of scan order", () => {
+        const state = createEmptySyncState("test");
+        state.docs.z = { path: "Note.md", observedHash: "z" };
+        state.docs.a = { path: "note.md", observedHash: "a" };
+        state.docs.b = { path: "ignored.md", observedHash: "b" };
 
-        assert.equal(resolved.a, "ignored (conflict a).md");
+        const resolved = reconcileManifest(state, {
+            remoteDocs: {},
+            headEventId: 0,
+            stateTag: "0:h",
+            excluded: new Set(),
+            ignoredFiles: new Set(["ignored.md"])
+        });
+
+        assert.equal(resolved.a, "note.md");
+        assert.equal(resolved.z, "Note (conflict z).md");
+        assert.equal(resolved.b, "ignored (conflict b).md");
     });
 });

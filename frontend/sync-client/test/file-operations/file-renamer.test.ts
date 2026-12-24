@@ -4,7 +4,8 @@ import {
     bytes,
     fileFixture,
     MemoryDisk,
-    MemoryPersistence
+    MemoryPersistence,
+    vaultDoc
 } from "../test-helpers";
 import { ClientStore } from "../../src/persistence/store";
 import { createEmptySyncState } from "../../src/persistence/state";
@@ -20,10 +21,20 @@ test("a path swap uses a conflict path only as a temporary destination", async (
     await disk.userWrite("b.md", bytes("B"));
 
     const initial = createEmptySyncState(getVaultKey(undefined));
+    const hashA = await hash(bytes("A"));
+    const hashB = await hash(bytes("B"));
 
     initial.docs = {
-        a: { path: "a.md", observedHash: await hash(bytes("A")) },
-        b: { path: "b.md", observedHash: await hash(bytes("B")) }
+        a: {
+            path: "a.md",
+            observedHash: hashA,
+            baseContent: { version: 1, hash: hashA }
+        },
+        b: {
+            path: "b.md",
+            observedHash: hashB,
+            baseContent: { version: 2, hash: hashB }
+        }
     };
 
     const persistence = new MemoryPersistence({ sync: initial });
@@ -36,13 +47,12 @@ test("a path swap uses a conflict path only as a temporary destination", async (
         }
     };
 
-    const { context, journal, manifest } = fileFixture(disk, store);
-    const paths = { a: "b.md", b: "a.md" };
-
-    const { changes } = await applyFilePlan(context, journal, {
-        ...manifest,
-        paths
+    const { context, journal, manifest } = fileFixture(disk, store, {
+        a: vaultDoc("a", "b.md", 3, "A", 1),
+        b: vaultDoc("b", "a.md", 4, "B", 2)
     });
+
+    const { changes } = await applyFilePlan(context, journal, manifest);
 
     assert.equal(changes.size, 2);
     assert.deepEqual(changes.get("b"), {
@@ -84,16 +94,18 @@ test("a case-only remote move retains its spelling when the source occupies the 
 
     initial.docs.one = {
         path: "note.md",
+        baseContent: { version: 1, hash: await hash(bytes("original")) },
         observedHash: await hash(bytes("edited"))
     };
 
     const store = await ClientStore.load(
         new MemoryPersistence({ sync: initial })
     );
-    const { context, journal, manifest } = fileFixture(disk, store);
-    const paths = { one: "Note.md" };
+    const { context, journal, manifest } = fileFixture(disk, store, {
+        one: vaultDoc("one", "Note.md", 2, "original", 1)
+    });
 
-    await applyFilePlan(context, journal, { ...manifest, paths });
+    await applyFilePlan(context, journal, manifest);
 
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
     assert.equal(store.state.docs.one?.path, "Note.md");

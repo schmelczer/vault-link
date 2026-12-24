@@ -20,6 +20,28 @@ export const arePathAliases = (
 export const isInternalPath = (path: RelativePath): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
 
+export function matchesPathOrAncestor(
+    path: RelativePath,
+    matches: (entry: RelativePath) => boolean
+): boolean {
+    let entry = path;
+
+    while (entry) {
+        if (matches(entry)) {
+            return true;
+        }
+
+        const slash = entry.lastIndexOf("/");
+        if (slash < 0) {
+            break;
+        }
+
+        entry = entry.slice(0, slash);
+    }
+
+    return false;
+}
+
 /** True if two file paths cannot coexist (exact/alias match, file/dir prefix, or case-alias parent dir). */
 export function pathsConflict(
     left: RelativePath,
@@ -67,6 +89,10 @@ export class PathIndex<T = never> {
 
     public reserve(path: RelativePath, owner?: T): void {
         this.insert(path, "file", owner);
+    }
+
+    public conflicts(path: RelativePath): boolean {
+        return this.findConflict(path.split("/")) !== undefined;
     }
 
     public conflict(parts: readonly string[]): number | undefined {
@@ -182,20 +208,12 @@ export function validatePortablePaths(paths: Iterable<RelativePath>): void {
             throw new Error("Invalid portable path: " + path);
         }
 
-        if (occupied.conflict(path.split("/")) !== undefined) {
+        if (occupied.conflicts(path)) {
             throw new ConflictingPathError(path);
         }
 
         occupied.reserve(path);
     }
-}
-
-export function allocatePortablePath(
-    wanted: RelativePath,
-    id: DocumentId,
-    occupied: readonly RelativePath[]
-): RelativePath {
-    return new PathIndex(occupied).allocate(wanted, id);
 }
 
 /** Fit generated names to the portable component limit without splitting a code point. */

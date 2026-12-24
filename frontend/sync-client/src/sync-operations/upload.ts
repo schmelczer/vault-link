@@ -1,7 +1,7 @@
 import { inspectFile, type LocalFile } from "../file-operations/streams";
 import type { SyncJournal } from "../persistence/journal";
 import {
-    requireStateTag,
+    requireCheckpoint,
     type DocumentId,
     type InFlightDoc,
     type RelativePath,
@@ -19,7 +19,7 @@ import {
     SyncType,
     type SyncHistory
 } from "../tracing/sync-history";
-import { allocatePortablePath } from "../utils/portable-path";
+import { PathIndex } from "../utils/portable-path";
 import type { PassResult, SyncContext } from "./reconcile";
 import { planMoves } from "./moves";
 import { remoteDocMeta } from "./manifest";
@@ -27,7 +27,56 @@ import { remoteDocMeta } from "./manifest";
 interface UploadStep {
     id: DocumentId;
     path: RelativePath;
+    // History uses the original name even after a temporary rename.
+    from?: RelativePath | undefined;
     kind: "delete" | "park" | "rename" | "write";
+}
+
+interface PendingMove {
+    id: DocumentId;
+    from: RelativePath | undefined;
+    to: RelativePath;
+    kind: "write" | "rename";
+}
+
+// A scan updates the fingerprint before the server acknowledges the bytes.
+// The planner and the activity view must compare against the same merge base.
+export function pendingUpload(
+    state: SyncSnapshot,
+    id: DocumentId
+):
+    | PendingMove
+    | { kind: "delete"; id: DocumentId; path: RelativePath }
+    | undefined {
+    const doc = state.docs[id];
+    const remote = state.remoteDocs[id];
+
+    // During a download the disk can already have the new name while
+    // remoteDocs still describes the previous checkpoint.
+    const pathsCurrent = state.pendingStateTag === undefined;
+    if (doc?.path === undefined) {
+        return pathsCurrent && remote
+            ? { kind: "delete", id, path: remote.path }
+            : undefined;
+    }
+
+    const needsContent =
+        doc.observedHash !== undefined &&
+        (doc.observedHash !== doc.baseContent?.hash ||
+            (pathsCurrent && !remote));
+    const needsRename =
+        pathsCurrent && remote !== undefined && doc.path !== remote.path;
+
+    if (!needsContent && !needsRename) {
+        return undefined;
+    }
+
+    return {
+        id,
+        from: remote?.path,
+        to: doc.path,
+        kind: needsContent ? "write" : "rename"
+    };
 }
 
 // Persist each request before sending it. Its acknowledgement can share
@@ -120,47 +169,25 @@ function planUploads(
     excluded: ReadonlySet<DocumentId>
 ): UploadStep[] {
     const steps: UploadStep[] = [];
-    const pending: {
-        id: DocumentId;
-        to: RelativePath;
-        needsContent: boolean;
-    }[] = [];
+    const pending: PendingMove[] = [];
 
     for (const id of documentIds(state)) {
         if (excluded.has(id)) {
             continue;
         }
 
-        const doc = state.docs[id];
-        const remote = state.remoteDocs[id];
-
-        if (doc?.path === undefined) {
-            if (remote !== undefined) {
-                steps.push({ id, path: remote.path, kind: "delete" });
-            }
-
-            continue;
-        }
-
-        const needsContent =
-            doc.observedHash !== undefined &&
-            (remote === undefined ||
-                doc.observedHash !== doc.baseContent?.hash);
-        const needsRename = remote !== undefined && doc.path !== remote.path;
-
-        if (needsContent || needsRename) {
-            pending.push({ id, to: doc.path, needsContent });
+        const change = pendingUpload(state, id);
+        if (change?.kind === "delete") {
+            steps.push(change);
+        } else if (change) {
+            pending.push(change);
         }
     }
 
-    for (const { move, park } of planMoves(
-        pending,
-        (item) => state.remoteDocs[item.id]?.path
-    )) {
-        const { id, to, needsContent } = move;
-        const kind = needsContent ? "write" : "rename";
+    for (const { move, park } of planMoves(pending)) {
+        const { id, from, to, kind } = move;
 
-        steps.push({ id, path: to, kind: park ? "park" : kind });
+        steps.push({ id, from, path: to, kind: park ? "park" : kind });
     }
 
     return steps;
@@ -171,14 +198,19 @@ function parkingPath(
     state: SyncSnapshot,
     steps: readonly UploadStep[]
 ): RelativePath {
-    const destinations = steps
-        .filter((step) => step.kind === "write" || step.kind === "rename")
-        .map((step) => step.path);
+    const occupied = new PathIndex();
 
-    return allocatePortablePath(path, id, [
-        ...Object.values(state.remoteDocs).map((remote) => remote.path),
-        ...destinations
-    ]);
+    for (const remote of Object.values(state.remoteDocs)) {
+        occupied.reserve(remote.path);
+    }
+
+    for (const step of steps) {
+        if (step.kind === "write" || step.kind === "rename") {
+            occupied.reserve(step.path);
+        }
+    }
+
+    return occupied.allocate(path, id);
 }
 
 function uploadReceipt(
@@ -205,7 +237,7 @@ function uploadReceipt(
     return {
         kind: "upload",
         requestId: crypto.randomUUID(),
-        baseStateTag: requireStateTag(state),
+        baseStateTag: requireCheckpoint(state).stateTag,
         parentVersion,
         path: destination,
         ...(snapshot && { hash: snapshot.hash })
@@ -214,11 +246,13 @@ function uploadReceipt(
 
 function acknowledge(
     journal: SyncJournal,
-    { id, kind, path }: UploadStep,
+    { id, kind, path, from }: UploadStep,
     reply: DocumentUpdateResponse,
     history: SyncHistory,
     snapshot?: LocalFile
 ): PassResult {
+    const { headEventId, stateTag } = requireCheckpoint(journal.state);
+
     // A conflicted content write may have committed before a later change.
     // Keep its receipt for upload-status on the next pass.
     if (reply.type !== "Conflict" || !snapshot) {
@@ -226,7 +260,7 @@ function acknowledge(
     }
 
     if (reply.type === "Conflict") {
-        journal.setPendingStateTag(requireStateTag(journal.state));
+        journal.setPendingStateTag(stateTag);
         return "rescan";
     }
 
@@ -267,13 +301,12 @@ function acknowledge(
             })
         });
 
-        if (version <= (journal.state.headEventId ?? 0)) {
+        if (version <= headEventId) {
             // Incorporate the replayed base without replacing a newer snapshot.
-            journal.setPendingStateTag(requireStateTag(journal.state));
+            journal.setPendingStateTag(stateTag);
             return "rescan";
         }
 
-        const from = journal.state.remoteDocs[id]?.path;
         journal.setRemote(id, remoteDocMeta(document));
 
         if (kind !== "park") {
@@ -287,15 +320,13 @@ function acknowledge(
         }
     }
 
-    const head = journal.state.headEventId;
-
-    if (head !== undefined && version === head + 1) {
+    if (version === headEventId + 1) {
         journal.advance(version, reply.stateTag);
         return "complete";
     }
 
     // A gap means another document changed before this acknowledgement.
-    if (head !== undefined && version > head) {
+    if (version > headEventId) {
         journal.setPendingStateTag(reply.stateTag);
     }
 

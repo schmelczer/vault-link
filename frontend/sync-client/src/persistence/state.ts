@@ -80,10 +80,13 @@ export interface InFlightDoc {
     hash?: string;
 }
 
-export interface SyncState {
+export interface Checkpoint {
+    headEventId: VaultUpdateId;
+    stateTag: string;
+}
+
+export interface SyncState extends Partial<Checkpoint> {
     readonly vaultKey: string;
-    headEventId?: VaultUpdateId;
-    stateTag?: string;
 
     // A checkpoint covering operations newer than the last complete snapshot.
     pendingStateTag?: string;
@@ -135,14 +138,17 @@ export function documentIds(
     return new Set([...Object.keys(state.docs), ...Object.keys(remote)]);
 }
 
-export function requireStateTag(state: {
-    readonly stateTag?: string | undefined;
-}): string {
-    if (state.stateTag === undefined) {
+export function requireCheckpoint(
+    state: Partial<Checkpoint> | undefined
+): Checkpoint {
+    if (
+        typeof state?.headEventId !== "number" ||
+        typeof state.stateTag !== "string"
+    ) {
         throw new PermanentSyncError("Missing vault snapshot checkpoint");
     }
 
-    return state.stateTag;
+    return { headEventId: state.headEventId, stateTag: state.stateTag };
 }
 
 export function createEmptySyncState(vaultKey: string): SyncState {

@@ -3,6 +3,8 @@ import type { SyncJournal } from "../persistence/journal";
 import {
     documentIds,
     withoutFile,
+    type Checkpoint,
+    type DocState,
     type DocumentId,
     type RelativePath,
     type RemoteDocMeta,
@@ -13,11 +15,8 @@ import { PathIndex } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
-export interface Manifest {
-    readonly paths: Readonly<FileManifestEntries>;
+export interface Manifest extends Readonly<Checkpoint> {
     readonly remoteDocs: SyncSnapshot["remoteDocs"];
-    readonly stateTag: string | undefined;
-    readonly headEventId: number | undefined;
     readonly ignoredFiles: ReadonlySet<RelativePath>;
     readonly excluded: ReadonlySet<DocumentId>;
 }
@@ -43,155 +42,97 @@ export function documentExclusions(
     const excluded = new Set<DocumentId>();
     const protectedPaths = new PathIndex(ignoredFiles);
 
-    const unavailable = (path: RelativePath): boolean =>
-        protectedPaths.conflict(path.split("/")) !== undefined;
-
-    const ignored = (path: RelativePath): boolean =>
-        policy.isIgnored(path) || unavailable(path);
-
-    const oversizedPaths = new PathIndex(
-        Object.values(remoteDocs)
-            .filter((doc) => policy.isOversized(doc.contentSize))
-            .map((doc) => doc.path)
-    );
+    for (const remote of Object.values(remoteDocs)) {
+        if (policy.isOversized(remote.contentSize)) {
+            protectedPaths.reserve(remote.path);
+        }
+    }
 
     for (const id of documentIds(state, remoteDocs)) {
         const doc = state.docs[id];
-        const remote = remoteDocs[id];
         const localPath = doc?.path ?? doc?.basePath;
 
         if (
-            (remote && policy.isOversized(remote.contentSize)) ||
-            (localPath !== undefined &&
-                (ignored(localPath) ||
-                    oversizedPaths.conflict(localPath.split("/")) !==
-                        undefined))
+            localPath !== undefined &&
+            (policy.isIgnored(localPath) || protectedPaths.conflicts(localPath))
         ) {
             excluded.add(id);
-        } else if (remote && ignored(remote.path)) {
-            const movedOut =
-                doc?.observedHash !== undefined &&
-                doc.basePath === remote.path &&
-                !unavailable(remote.path);
+            continue;
+        }
 
-            if (!movedOut) {
-                excluded.add(id);
-            }
+        const remote = remoteDocs[id];
+        if (!remote) {
+            continue;
+        }
+
+        // Allow a local rename out of an ignored folder if the old name is free.
+        const movedOut =
+            doc?.observedHash !== undefined && doc.basePath === remote.path;
+
+        if (
+            protectedPaths.conflicts(remote.path) ||
+            (!movedOut && policy.isIgnored(remote.path))
+        ) {
+            excluded.add(id);
         }
     }
 
     return excluded;
 }
 
-export function resolvePaths(
-    proposed: FileManifestEntries,
-    remote: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    protectedIds: readonly DocumentId[] = [],
-    reservedPaths: readonly RelativePath[] = []
-): FileManifestEntries {
-    const result: FileManifestEntries = {};
-
-    for (const id of protectedIds) {
-        if (proposed[id] !== undefined) {
-            result[id] = proposed[id];
-        }
-    }
-
-    const occupied = new PathIndex([
-        ...Object.values(result),
-        ...reservedPaths
-    ]);
-
-    const entries = Object.entries(proposed).sort(
-        ([aId, aPath], [bId, bPath]) => {
-            // Preserve remote paths first, then break ties by document ID.
-            const aMatchesRemote = remote[aId]?.path === aPath;
-            const bMatchesRemote = remote[bId]?.path === bPath;
-
-            if (aMatchesRemote !== bMatchesRemote) {
-                return aMatchesRemote ? -1 : 1;
-            }
-
-            if (aId < bId) {
-                return -1;
-            }
-
-            if (aId > bId) {
-                return 1;
-            }
-
-            return 0;
-        }
-    );
-
-    for (const [id, path] of entries) {
-        if (result[id] !== undefined) {
-            continue;
-        }
-
-        result[id] = occupied.allocate(path, id);
-        occupied.reserve(result[id]);
-    }
-
-    return result;
-}
-
-/**
- * Reconcile incoming remote documents against local state.
- * Excluded documents keep their local paths and freeze `doc.basePath`/`doc.baseVersion`
- * so three-way reconciliation resumes accurately when they become eligible.
- */
 export function reconcileManifest(
     state: SyncSnapshot,
-    remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    excluded: ReadonlySet<DocumentId>,
-    ignoredFiles: ReadonlySet<RelativePath>
+    { remoteDocs, excluded, ignoredFiles }: Manifest
 ): FileManifestEntries {
-    const proposed: FileManifestEntries = {};
-    const protectedIds: DocumentId[] = [];
-    const excludedServerPaths: RelativePath[] = [];
+    const paths: FileManifestEntries = {};
+    const occupied = new PathIndex(ignoredFiles);
+    const retained: [DocumentId, RelativePath][] = [];
+    const local: [DocumentId, RelativePath][] = [];
 
-    for (const id of documentIds(state, remoteDocs)) {
+    // Break ties within each priority group by document ID.
+    for (const id of [...documentIds(state, remoteDocs)].sort()) {
         const doc = state.docs[id];
-        const oldPath = doc?.path;
-        const remoteDoc = remoteDocs[id];
-        const remotePath = remoteDoc?.path;
-        const remoteUnchanged =
-            remotePath === doc?.basePath &&
-            (oldPath !== undefined ||
-                remoteDoc === undefined ||
-                remoteDoc.contentVersion === doc?.baseContent?.version);
-        const chosen = remoteUnchanged ? oldPath : remotePath;
+        const remote = remoteDocs[id];
 
         if (excluded.has(id)) {
-            if (oldPath !== undefined) {
-                proposed[id] = oldPath;
-                protectedIds.push(id);
+            // Freeze both names until the document becomes eligible again.
+            if (doc?.path !== undefined) {
+                paths[id] = doc.path;
+                occupied.reserve(doc.path);
             }
 
-            if (remotePath !== undefined && remotePath !== oldPath) {
-                excludedServerPaths.push(remotePath);
+            if (remote && remote.path !== doc?.path) {
+                occupied.reserve(remote.path);
             }
 
             continue;
         }
 
-        if (chosen !== undefined) {
-            proposed[id] = chosen;
+        const path = preferredPath(doc, remote);
+        if (path !== undefined) {
+            const group = path === remote?.path ? retained : local;
+            group.push([id, path]);
         }
     }
 
-    return resolvePaths(proposed, remoteDocs, protectedIds, [
-        ...ignoredFiles,
-        ...excludedServerPaths
-    ]);
+    // Keep server names ahead of local renames and new files.
+    for (const group of [retained, local]) {
+        for (const [id, path] of group) {
+            paths[id] = occupied.allocate(path, id);
+            occupied.reserve(paths[id]);
+        }
+    }
+
+    return paths;
 }
 
 // Only acknowledge the remote namespace once every file is at its final path.
 // Deferred downloads keep their previous content base.
 export function recordManifest(
     journal: SyncJournal,
-    { paths, remoteDocs, excluded, headEventId, stateTag }: Manifest
+    { remoteDocs, excluded, headEventId, stateTag }: Manifest,
+    paths: Readonly<FileManifestEntries>,
+    deferred: ReadonlyMap<DocumentId, RelativePath>
 ): void {
     const { state } = journal;
 
@@ -217,12 +158,7 @@ export function recordManifest(
         const doc = state.docs[id];
         const path = paths[id];
         const remote = remoteDocs[id];
-        const version =
-            !remote ||
-            path === undefined ||
-            remote.contentVersion === doc?.baseContent?.version
-                ? remote?.version
-                : doc?.baseVersion;
+        const version = deferred.has(id) ? doc?.baseVersion : remote?.version;
 
         if (
             doc?.path === path &&
@@ -250,7 +186,24 @@ export function recordManifest(
         journal.setDoc(id, next);
     }
 
-    if (headEventId !== undefined && stateTag !== undefined) {
-        journal.advance(headEventId, stateTag);
+    journal.advance(headEventId, stateTag);
+}
+
+function preferredPath(
+    doc: DocState | undefined,
+    remote: RemoteDocMeta | undefined
+): RelativePath | undefined {
+    if (remote?.path !== doc?.basePath) {
+        return remote?.path;
     }
+
+    // A remote edit restores a local deletion but keeps a local rename.
+    if (
+        doc?.path === undefined &&
+        remote?.contentVersion !== doc?.baseContent?.version
+    ) {
+        return remote?.path;
+    }
+
+    return doc?.path;
 }

@@ -13,13 +13,14 @@ successful commit.
 
 1. **Scan.** Recover unfinished moves, read the server snapshot and
    [scan the disk](src/sync-operations/local-scan.ts). A 304 response reuses
-   the previous server snapshot. The scan records the edited file’s hash.
-   It can reuse a fingerprint for files the watcher left clean.
-2. **Apply remote changes.** The [manifest](src/sync-operations/manifest.ts)
-   proposes paths. The [file executor](src/file-operations/file-apply.ts)
-   updates existing content, frees occupied paths, then creates missing
-   files. It keeps a working copy of the paths so a late collision can
-   change the destination without changing the original proposal.
+   a complete cached checkpoint. The scan matches file identities before
+   recording each changed file with its path and hash. It can reuse a
+   fingerprint for files the watcher left clean.
+2. **Apply remote changes.** The [file executor](src/file-operations/file-apply.ts)
+   [assigns paths](src/sync-operations/manifest.ts), updates existing content,
+   frees occupied paths, then creates missing files. It recalculates paths
+   after preserving conflicting edits. A rename reads its source from the
+   journal so it can pick up a file parked under a temporary name.
 3. **Upload.** [`uploadChanges`](src/sync-operations/upload.ts) compares
    the observed hash with the last shared content hash. It verifies the
    bytes again, saves a request ID before the PUT and records the server’s
@@ -53,6 +54,15 @@ client to keep both conflicting edits under separate names.
 Hosts need Web Crypto with `crypto.randomUUID()` and either a global
 `WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 
+Filesystem adapters now take one options object in place of the positional
+`listFilesRecursively(root, skip, observe)` arguments. Return
+`{ files, blocked }` from `listFilesRecursively({ root, skip, unsupported })`.
+Call `skip` before including a file or descending into a folder. Each file
+has a `path` and an optional `stat`. Omit `stat` to request a fresh lookup,
+for example when an editor has unsaved changes. Reject unsupported entries
+by default. With `unsupported: "report"`, collect their paths in `blocked`
+so sync can protect them without following them.
+
 Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
 or `restoreDocumentVersion`. Its `stateTag` identifies the original history
 even if a backup restore reuses the version number.
@@ -77,6 +87,8 @@ Use `updateLocalCursors(cursors)` to publish a selection change immediately.
 Hosts with a live file index can listen to `onSyncStateChanged` and call
 `getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and
 revisions. Revisions must match the fingerprints reported by the adapter.
+The activity view uses the same upload decisions and document exclusions as
+the sync pass, then checks the live index for changes since the last scan.
 
 Filesystem adapters now require `writeIfUnchanged` and `deleteIfUnchanged`.
 The sync engine no longer calls the unguarded `write` or `deleteFile` methods.
@@ -84,6 +96,12 @@ Compare the expected bytes at the mutation boundary and throw
 `LocalChangesDuringReconciliation` if they changed. An undefined expectation
 requires an absent file. Adapters may also provide `atomicUpdateText` for
 live text edits and cursor preservation.
+
+If a guarded write or rename can report the exact revision it committed,
+return its `FileStat` from `writeIfUnchanged` or `renameIfUnchanged`. This
+keeps a completed download out of pending uploads without an extra scan.
+Otherwise return nothing. A separate `stat` after the operation could pick
+up a newer local edit and associate it with the wrong content hash.
 
 ## Main boundaries
 

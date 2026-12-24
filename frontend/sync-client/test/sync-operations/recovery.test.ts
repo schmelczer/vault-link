@@ -23,7 +23,7 @@ describe("Recovering interrupted syncs", () => {
         let serverVersion = 2;
 
         const f = await fixture(
-            { "a.md": v3 },
+            { "a.md": { id: "a", text: v3 } },
             {
                 getVaultSnapshot: async (ifNoneMatch) => {
                     if (ifNoneMatch === `"${serverVersion}:h"`) {
@@ -119,7 +119,7 @@ describe("Recovering interrupted syncs", () => {
         const originalHash = await hash(bytes(original));
 
         const f = await fixture(
-            { [path]: original },
+            { [path]: { id: "note", text: original } },
             {
                 getVaultSnapshot: async (ifNoneMatch) => {
                     const head = published ? 2 : 1;
@@ -245,7 +245,7 @@ describe("Recovering interrupted syncs", () => {
         const uploads: string[] = [];
 
         const f = await fixture(
-            { "a.md": "old" },
+            { "a.md": { id: "a", text: "old" } },
             {
                 putDocument: async (id, { content, path }) => {
                     assert.ok(content instanceof Uint8Array);
@@ -305,7 +305,7 @@ describe("Recovering interrupted syncs", () => {
     });
 
     it("retries an edited path after its scan could not be saved", async (context) => {
-        const f = await fixture({ "a.md": "v1" });
+        const f = await fixture({ "a.md": { id: "a", text: "v1" } });
         context.after(async () => f.client.destroy());
 
         await f.client.start();
@@ -357,7 +357,7 @@ describe("Recovering interrupted syncs", () => {
     });
 
     it("keeps a second edit to the same path while saving the first observation", async (context) => {
-        const f = await fixture({ "a.md": "v1" });
+        const f = await fixture({ "a.md": { id: "a", text: "v1" } });
         context.after(async () => f.client.destroy());
 
         await f.client.start();
@@ -391,7 +391,7 @@ describe("Recovering interrupted syncs", () => {
         let failDoc = 2;
 
         const f = await fixture(
-            { "a.md": "hello" },
+            { "a.md": { id: "a", text: "hello" } },
             {
                 getVaultSnapshot: async (etag) => {
                     if (failDoc === 2 || etag === '"2:peer"') {

@@ -1,10 +1,11 @@
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import { applyFilePlan } from "../file-operations/file-apply";
 import type { ClientStore } from "../persistence/store";
-import type {
-    DocumentId,
-    RelativePath,
-    SyncSnapshot
+import {
+    requireCheckpoint,
+    type DocumentId,
+    type RelativePath,
+    type SyncSnapshot
 } from "../persistence/state";
 import { SyncJournal } from "../persistence/journal";
 import type { VaultSnapshot } from "../services/types/VaultSnapshot";
@@ -13,12 +14,7 @@ import { SyncStatus, type SyncHistory } from "../tracing/sync-history";
 import { recoverFileMoves } from "../file-operations/rename";
 import { recoverUploads } from "./recovery";
 import { scanLocal } from "./local-scan";
-import {
-    documentExclusions,
-    reconcileManifest,
-    remoteDocMeta,
-    type Manifest
-} from "./manifest";
+import { documentExclusions, remoteDocMeta, type Manifest } from "./manifest";
 import { uploadChanges } from "./upload";
 import { validatePortablePaths } from "../utils/portable-path";
 
@@ -32,7 +28,7 @@ export interface SyncContext {
     signal: AbortSignal;
     mergeableFileExtensions: string[];
     onHistoryReset: () => void;
-    onScan: (ignoredFiles: ReadonlySet<RelativePath>) => void;
+    onScan: (excluded: ReadonlySet<DocumentId>) => void;
 }
 
 export async function reconcile(
@@ -85,13 +81,19 @@ async function scanVault(
 ): Promise<Manifest> {
     const { store, service } = context;
     const current = store.state;
-    const { pendingStateTag, stateTag, inFlight } = current;
-    const refresh = pendingStateTag !== undefined || inFlight !== undefined;
-    const snapshot = await service.getVaultSnapshot(
-        refresh ? undefined : stateTag,
-        pendingStateTag ?? stateTag
-    );
+    const { pendingStateTag, inFlight } = current;
+    const cached =
+        current.headEventId !== undefined &&
+        pendingStateTag === undefined &&
+        inFlight === undefined
+            ? current
+            : undefined;
 
+    const snapshot = await service.getVaultSnapshot(
+        cached?.stateTag,
+        pendingStateTag ?? current.stateTag
+    );
+    const checkpoint = requireCheckpoint(snapshot ?? cached);
     const remoteDocs = snapshot ? indexSnapshot(snapshot) : current.remoteDocs;
     const reset = snapshot !== undefined && historyChanged(current, snapshot);
 
@@ -109,7 +111,6 @@ async function scanVault(
     );
 
     context.signal.throwIfAborted();
-    context.onScan(ignoredFiles);
 
     if (reset) {
         rememberDiscardedBranch(journal, current);
@@ -122,32 +123,16 @@ async function scanVault(
         ignoredFiles
     );
 
-    if (snapshot) {
-        await recoverUploads(
-            journal,
-            remoteDocs,
-            snapshot.stateTag,
-            service,
-            excluded
-        );
-    }
+    context.onScan(excluded);
 
-    preserveLocalEdits(journal, remoteDocs, excluded);
+    const manifest = { ...checkpoint, remoteDocs, ignoredFiles, excluded };
+
+    await recoverUploads(journal, manifest, service);
+    preserveLocalEdits(journal, manifest);
+
     await journal.commit();
 
-    return {
-        paths: reconcileManifest(
-            journal.state,
-            remoteDocs,
-            excluded,
-            ignoredFiles
-        ),
-        remoteDocs,
-        stateTag: snapshot?.stateTag ?? stateTag,
-        headEventId: snapshot?.headEventId ?? current.headEventId,
-        ignoredFiles,
-        excluded
-    };
+    return manifest;
 }
 
 function indexSnapshot(snapshot: VaultSnapshot): SyncSnapshot["remoteDocs"] {
@@ -192,8 +177,7 @@ function rememberDiscardedBranch(
 
 function preserveLocalEdits(
     journal: SyncJournal,
-    remoteDocs: SyncSnapshot["remoteDocs"],
-    excluded: ReadonlySet<DocumentId>
+    { remoteDocs, excluded }: Manifest
 ): void {
     // A remote deletion may race a local edit made from its parent. The
     // deleted identity stays deleted; publish the surviving local work anew.

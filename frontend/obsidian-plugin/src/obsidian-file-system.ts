@@ -5,6 +5,8 @@ import {
 } from "sync-client";
 import type { Editor, EditorPosition } from "obsidian";
 import type {
+    FileListing,
+    FileListOptions,
     FileSystemOperations,
     FileSnapshot,
     TextWithCursors
@@ -72,21 +74,18 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
     }
 
     public async listFilesRecursively(
-        root?: string,
-        skip?: (path: string) => boolean,
-        observe?: Parameters<FileSystemOperations["listFilesRecursively"]>[2]
-    ): Promise<string[]> {
+        options?: FileListOptions
+    ): Promise<FileListing> {
+        const listing = await this.disk.listFilesRecursively(options);
+
         // Open notes need a fresh editor stat. Never reuse their on-disk fingerprint.
-        return this.disk.listFilesRecursively(
-            root,
-            skip,
-            observe &&
-                ((name, info): void => {
-                    if (!info || !this.findOpenNote(name)) {
-                        observe(name, info);
-                    }
-                })
-        );
+        for (const file of listing.files) {
+            if (file.stat && this.findOpenNote(file.path)) {
+                delete file.stat;
+            }
+        }
+
+        return listing;
     }
 
     public async createDirectory(path: string): Promise<void> {

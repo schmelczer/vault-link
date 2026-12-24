@@ -19,6 +19,25 @@ export interface FileStat {
     localId?: string;
 }
 
+export interface FileListOptions {
+    root?: RelativePath;
+
+    // Check each file before including it and each directory before descending.
+    skip?: (path: RelativePath) => boolean;
+
+    // Sync needs to protect blocked paths. Other callers fail on unsupported entries by default.
+    unsupported?: "throw" | "report";
+}
+
+export interface FileListing {
+    // Omit stat when the scanner needs to read fresh metadata.
+    files: { path: RelativePath; stat?: FileStat }[];
+    blocked: RelativePath[];
+}
+
+// Only adapters that know the exact committed revision can return its metadata.
+type FileMutation = Promise<void> | Promise<FileStat | undefined>;
+
 /** Filesystem operations act on the current user-owned namespace.
  * Paths are vault-relative. Never follow symlinks (including ancestor symlinks).
  * Only independent regular files are supported; reject hardlinks/special files.
@@ -26,11 +45,7 @@ export interface FileStat {
 export interface FileSystemOperations {
     readonly streams?: FileStreams;
 
-    listFilesRecursively: (
-        root?: RelativePath,
-        skip?: (path: RelativePath) => boolean,
-        observe?: (path: RelativePath, stat?: FileStat) => void
-    ) => Promise<RelativePath[]>;
+    listFilesRecursively: (options?: FileListOptions) => Promise<FileListing>;
 
     // Return undefined on missing file.
     read: (path: RelativePath) => Promise<FileSnapshot | undefined>;
@@ -47,11 +62,12 @@ export interface FileSystemOperations {
     createDirectory: (path: RelativePath) => Promise<void>;
 
     // Compare the bytes at the adapter's mutation boundary. Undefined expects an absent file.
+    // Only return metadata captured by the same write. A later stat may describe another edit.
     writeIfUnchanged: (
         path: RelativePath,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot
-    ) => Promise<void>;
+    ) => FileMutation;
 
     deleteIfUnchanged: (
         path: RelativePath,
@@ -67,11 +83,12 @@ export interface FileSystemOperations {
     // Move a file without replacing an existing destination.
     rename: (from: RelativePath, to: RelativePath) => Promise<void>;
 
+    // A guarded move can return the new metadata for the verified revision.
     renameIfUnchanged?: (
         from: RelativePath,
         to: RelativePath,
         expected: Pick<FileStat, "localId" | "fingerprint">
-    ) => Promise<void>;
+    ) => FileMutation;
 
     // For copy-based moves, the caller persists this ticket before publication.
     // Recovery returns true if the intended file reached its destination.

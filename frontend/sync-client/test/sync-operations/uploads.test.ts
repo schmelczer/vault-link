@@ -8,7 +8,7 @@ import {
 import type { MetadataPersistenceProvider } from "../../src/persistence/store";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus } from "../../src/sync-client";
-import type { VaultDocument } from "../../src/services/types/VaultDocument";
+import { SyncType } from "../../src/tracing/sync-history";
 
 describe("Publishing local changes", () => {
     it("hashes an upload once during the scan and once to verify the bytes before sending", async (context) => {
@@ -30,7 +30,7 @@ describe("Publishing local changes", () => {
         let notModifiedResponses = 0;
 
         const f = await fixture(
-            { "a.md": "v1", "b.md": "untouched" },
+            { "a.md": { id: "a", text: "v1" }, "b.md": "untouched" },
             {
                 getDocumentVersionContent: async () =>
                     assert.fail("Uploading an edit must not download its base"),
@@ -80,7 +80,7 @@ describe("Publishing local changes", () => {
 
     it("saves only the edited document at scan, upload and acknowledgement", async (context) => {
         const { client, disk, persistence } = await fixture({
-            "a.md": "before",
+            "a.md": { id: "a", text: "before" },
             "b.md": "untouched"
         });
         context.after(async () => client.destroy());
@@ -175,7 +175,7 @@ describe("Publishing local changes", () => {
         const requests: string[] = [];
         let deleted = false;
         const f = await fixture(
-            { "old.md": "old" },
+            { "old.md": { id: "old", text: "old" } },
             {
                 getVaultSnapshot: async (etag, checkpoint) => {
                     if (!deleted) {
@@ -244,89 +244,42 @@ describe("Publishing local changes", () => {
     it("parks a swap at a path freed by an earlier delete in the same pass", async (context) => {
         const sentPaths: { id: string; path: string | null }[] = [];
         const parking = "a (conflict b).md";
-        let eventId = 3;
-        const serverDocs = new Map<string, VaultDocument>([
-            ["a", vaultDoc("a", "a.md", 1, "alpha")],
-            ["b", vaultDoc("b", "b.md", 2, "beta")],
-            ["c", vaultDoc("c", parking, 3, "gone")]
-        ]);
 
         const swapped = await fixture(
-            { "b.md": "alpha", "a.md": "beta" },
             {
-                getVaultSnapshot: async (ifNoneMatch) => {
-                    if (ifNoneMatch === `"${eventId}:h"`) {
-                        return undefined;
-                    }
-
-                    return {
-                        headEventId: eventId,
-                        stateTag: `${eventId}:h`,
-                        documents: [...serverDocs.values()]
-                    };
-                },
-                putDocument: async (id, req) => {
-                    sentPaths.push({ id, path: req.path });
-
-                    if (req.path === null) {
-                        serverDocs.delete(id);
-                        eventId++;
-
-                        return {
-                            type: "Deleted",
-                            documentId: id,
-                            vaultUpdateId: eventId,
-                            stateTag: `${eventId}:h`
-                        };
-                    }
-
-                    // Reject if another document currently holds req.path on the server.
-                    for (const [otherId, otherDoc] of serverDocs) {
-                        if (otherId !== id && otherDoc.path === req.path) {
-                            return { type: "Conflict", headEventId: eventId };
-                        }
-                    }
-
-                    eventId++;
-
-                    const existing = serverDocs.get(id);
-                    const doc: VaultDocument = {
-                        ...(existing ?? vaultDoc(id, req.path, eventId, "")),
-                        path: req.path,
-                        version: eventId
-                    };
-
-                    serverDocs.set(id, doc);
-
-                    return {
-                        type: "Accepted",
-                        document: doc,
-                        stateTag: `${eventId}:h`
-                    };
+                "b.md": { id: "b", text: "alpha" },
+                "a.md": { id: "a", text: "beta" }
+            },
+            {
+                observePut: (id, { path }) => {
+                    sentPaths.push({ id, path });
                 }
             },
             (initial) => {
-                initial.headEventId = eventId;
-                initial.stateTag = `${eventId}:h`;
-                initial.remoteDocs = Object.fromEntries(serverDocs);
+                initial.headEventId = 3;
+                initial.stateTag = "3:h";
+                initial.remoteDocs = {
+                    a: vaultDoc("a", "a.md", 1, "alpha"),
+                    b: vaultDoc("b", "b.md", 2, "beta"),
+                    c: vaultDoc("c", parking, 3, "gone")
+                };
 
-                const hashAlpha = initial.docs.b?.observedHash ?? "";
-                const hashBeta = initial.docs.a?.observedHash ?? "";
+                const { a, b } = initial.docs;
+                assert.ok(a?.observedHash !== undefined);
+                assert.ok(b?.observedHash !== undefined);
 
                 initial.docs = {
                     a: {
-                        path: "b.md",
+                        ...b,
                         basePath: "a.md",
                         baseVersion: 1,
-                        observedHash: hashAlpha,
-                        baseContent: { version: 1, hash: hashAlpha }
+                        baseContent: { version: 1, hash: b.observedHash }
                     },
                     b: {
-                        path: "a.md",
+                        ...a,
                         basePath: "b.md",
                         baseVersion: 2,
-                        observedHash: hashBeta,
-                        baseContent: { version: 2, hash: hashBeta }
+                        baseContent: { version: 2, hash: a.observedHash }
                     },
                     c: {
                         basePath: parking,
@@ -346,8 +299,18 @@ describe("Publishing local changes", () => {
             { id: "a", path: "b.md" },
             { id: "b", path: "a.md" }
         ]);
-        assert.equal(serverDocs.has("c"), false);
-        assert.equal(serverDocs.get("a")?.path, "b.md");
-        assert.equal(serverDocs.get("b")?.path, "a.md");
+
+        const remote = swapped.persistence.snapshot().sync?.remoteDocs;
+        assert.equal(remote?.c, undefined);
+        assert.equal(remote?.a?.path, "b.md");
+        assert.equal(remote.b?.path, "a.md");
+
+        const moves = swapped.client.history.entries
+            .map((entry) => entry.details)
+            .filter((details) => details.type === SyncType.MOVE);
+        assert.deepEqual(moves, [
+            { type: SyncType.MOVE, movedFrom: "b.md", relativePath: "a.md" },
+            { type: SyncType.MOVE, movedFrom: "a.md", relativePath: "b.md" }
+        ]);
     });
 });

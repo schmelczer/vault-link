@@ -182,26 +182,30 @@ describe("Scheduling and status", () => {
     });
 
     it("reports a matching document as syncing until its upload receipt clears", async (context) => {
-        const { client } = await fixture({ "a.md": "hello" }, {}, (state) => {
-            state.headEventId = 2;
-            state.stateTag = "2:h";
-            state.remoteDocs.a = vaultDoc("a", "a.md", 2, "hello");
-            const doc = state.docs.a;
-            assert.ok(doc?.observedHash !== undefined);
+        const { client } = await fixture(
+            { "a.md": { id: "a", text: "hello" } },
+            {},
+            (state) => {
+                state.headEventId = 2;
+                state.stateTag = "2:h";
+                state.remoteDocs.a = vaultDoc("a", "a.md", 2, "hello");
+                const doc = state.docs.a;
+                assert.ok(doc?.observedHash !== undefined);
 
-            doc.basePath = "a.md";
-            doc.baseVersion = 2;
-            doc.baseContent = { version: 2, hash: doc.observedHash };
-            state.inFlight = {
-                a: {
-                    kind: "upload",
-                    baseStateTag: "2:h",
-                    requestId: "r1",
-                    parentVersion: 2,
-                    path: "a.md"
-                }
-            };
-        });
+                doc.basePath = "a.md";
+                doc.baseVersion = 2;
+                doc.baseContent = { version: 2, hash: doc.observedHash };
+                state.inFlight = {
+                    a: {
+                        kind: "upload",
+                        baseStateTag: "2:h",
+                        requestId: "r1",
+                        parentVersion: 2,
+                        path: "a.md"
+                    }
+                };
+            }
+        );
         context.after(async () => client.destroy());
 
         const statuses: DocumentSyncStatus[] = [];

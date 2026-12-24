@@ -15,6 +15,11 @@ function present<T>(value: T | undefined): T {
     return value;
 }
 
+async function listedPaths(disk: NodeFileSystemOperations): Promise<string[]> {
+    const { files } = await disk.listFilesRecursively();
+    return files.map((file) => file.path);
+}
+
 test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-files-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
@@ -178,13 +183,15 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
         path.join(root, "private", "link")
     );
 
+    const { files, blocked } = await disk.listFilesRecursively({
+        skip: createIgnoreMatcher(["private/**"])
+    });
+
     assert.deepEqual(
-        await disk.listFilesRecursively(
-            "",
-            createIgnoreMatcher(["private/**"])
-        ),
+        files.map((file) => file.path),
         ["note.md"]
     );
+    assert.deepEqual(blocked, []);
     await assert.rejects(disk.listFilesRecursively(), /private.*link/);
 });
 
@@ -372,7 +379,7 @@ test("a scan cleans up a published move after the caller commits", async (t) => 
         await disk.recoverableRename("source", "target", ticket, false),
         true
     );
-    assert.deepEqual(await disk.listFilesRecursively(), ["target"]);
+    assert.deepEqual(await listedPaths(disk), ["target"]);
     assert.deepEqual(await fs.readdir(root), ["target"]);
 });
 
@@ -390,7 +397,7 @@ test("a scan preserves the staged copy when the published destination was replac
     await fs.writeFile(path.join(root, "edit"), "external edit");
     await fs.rename(path.join(root, "edit"), path.join(root, "target"));
 
-    assert.deepEqual(await disk.listFilesRecursively(), [
+    assert.deepEqual(await listedPaths(disk), [
         `recovered-${ticket}`,
         "target"
     ]);
@@ -456,7 +463,7 @@ test("a scan retains the last copy from an orphaned cross-volume move", async (t
 
     const disk = new NodeFileSystemOperations(root);
 
-    assert.deepEqual(await disk.listFilesRecursively(), [`recovered-${id}`]);
+    assert.deepEqual(await listedPaths(disk), [`recovered-${id}`]);
     assert.equal(
         await fs.readFile(path.join(root, `recovered-${id}`), "utf8"),
         "only copy"
@@ -498,16 +505,16 @@ test("a scan reclaims abandoned writes and reports protected links", async (t) =
 
     await fs.symlink(path.join(root, "missing"), path.join(root, "private"));
 
-    const blocked: string[] = [];
     const disk = new NodeFileSystemOperations(root);
 
-    const files = await disk.listFilesRecursively("", undefined, (p, stat) => {
-        if (!stat) {
-            blocked.push(p);
-        }
+    const { files, blocked } = await disk.listFilesRecursively({
+        unsupported: "report"
     });
 
-    assert.deepEqual(files, ["note.md"]);
+    assert.deepEqual(
+        files.map((file) => file.path),
+        ["note.md"]
+    );
     assert.deepEqual(blocked, ["private"]);
     assert.equal(
         await fs.readFile(path.join(root, "note.md"), "utf8"),
@@ -532,18 +539,17 @@ test("a subtree scan only recovers supported staging files", async (t) => {
     await fs.writeFile(path.join(root, "outside.md"), "outside the scan");
 
     const disk = new NodeFileSystemOperations(root);
-    const sizes = new Map<string, number | undefined>();
 
-    const files = await disk.listFilesRecursively(
-        "notes",
-        createIgnoreMatcher([]),
-        (file, stat) => {
-            sizes.set(file, stat?.size);
-        }
+    const { files } = await disk.listFilesRecursively({
+        root: "notes",
+        skip: createIgnoreMatcher([])
+    });
+
+    assert.deepEqual(
+        files.map((file) => file.path),
+        ["notes/one.md"]
     );
-
-    assert.deepEqual(files, ["notes/one.md"]);
-    assert.equal(sizes.get("notes/one.md"), "new".length);
+    assert.equal(files[0]?.stat?.size, "new".length);
     assert.equal(
         await fs.readFile(path.join(privateDir, "one.md"), "utf8"),
         "private"

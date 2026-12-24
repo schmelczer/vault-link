@@ -6,6 +6,8 @@ import * as path from "node:path";
 import {
     FileKind,
     LocalChangesDuringReconciliation,
+    type FileListing,
+    type FileListOptions,
     type FileSnapshot,
     type FileStat,
     type FileSystemOperations,
@@ -70,14 +72,15 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         return { content: await handle.readFile() };
     }
 
-    public async listFilesRecursively(
+    public async listFilesRecursively({
         root = "",
-        skip?: (path: string) => boolean,
-        observe?: (path: string, stat?: FileStat) => void
-    ): Promise<string[]> {
+        skip,
+        unsupported = "throw"
+    }: FileListOptions = {}): Promise<FileListing> {
         await this.resolve(root);
 
-        const files: string[] = [];
+        const files: FileListing["files"] = [];
+        const blocked: string[] = [];
         const directories = [root];
 
         for (;;) {
@@ -107,10 +110,9 @@ export class NodeFileSystemOperations implements FileSystemOperations {
                 if (entry.isDirectory()) {
                     directories.push(relative);
                 } else if (isIndependentFile(entry)) {
-                    files.push(relative);
-                    observe?.(relative, describe(entry));
-                } else if (observe) {
-                    observe(relative);
+                    files.push({ path: relative, stat: describe(entry) });
+                } else if (unsupported === "report") {
+                    blocked.push(relative);
                     this.probes.unsupported?.(relative);
                 } else {
                     throw unsupportedEntry(relative);
@@ -119,7 +121,9 @@ export class NodeFileSystemOperations implements FileSystemOperations {
         }
 
         this.verifyRoot();
-        return files.sort();
+        files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+        return { files, blocked };
     }
 
     public async createDirectory(relative: string): Promise<void> {

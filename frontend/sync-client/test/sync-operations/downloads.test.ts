@@ -100,16 +100,14 @@ describe("Applying remote changes", () => {
     });
 
     it("fetches only edited peer documents, defers oversized heads, and skips download on remote rename-only", async (context) => {
-        const files = Object.fromEntries(
-            Array.from({ length: 50 }, (_, i) => [`note-${i}.md`, "original"])
-        );
+        const files: Record<string, { id: string; text: string }> = {};
         const serverDocs = new Map<string, VaultDocument>();
 
         for (let i = 0; i < 50; i++) {
-            serverDocs.set(
-                `note-${i}`,
-                vaultDoc(`note-${i}`, `note-${i}.md`, 1, "original")
-            );
+            const id = `note-${i}`;
+            const path = `${id}.md`;
+            files[path] = { id, text: "original" };
+            serverDocs.set(id, vaultDoc(id, path, 1, "original"));
         }
 
         // note-9 has an oversized remote version 2.

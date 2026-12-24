@@ -10,9 +10,12 @@ import {
 import type { SyncJournal } from "../persistence/journal";
 import { moveFile } from "./rename";
 import { deleteFile } from "./streams";
-import { FileKind, type FileSystemOperations } from "./filesystem-operations";
 import {
-    requireStateTag,
+    FileKind,
+    type FileStat,
+    type FileSystemOperations
+} from "./filesystem-operations";
+import {
     withDownloadedContent,
     type DocumentId,
     type RelativePath
@@ -68,16 +71,18 @@ export async function applyFilePlan(
     journal: SyncJournal,
     manifest: Manifest
 ): Promise<FileChanges> {
-    const { remoteDocs, excluded, ignoredFiles, stateTag } = manifest;
+    const { remoteDocs, excluded, stateTag } = manifest;
+    let paths = reconcileManifest(journal.state, manifest);
 
-    if (stateTag !== undefined && stateTag !== journal.state.stateTag) {
+    if (stateTag !== journal.state.stateTag) {
         journal.setPendingStateTag(stateTag);
     }
 
     const { changes, deferred, preserved } = await updateExistingFiles(
         context,
         journal,
-        manifest
+        manifest,
+        paths
     );
 
     // Fork unsent branches together before assigning any final destinations.
@@ -87,11 +92,8 @@ export async function applyFilePlan(
         }
 
         await journal.commit();
+        paths = reconcileManifest(journal.state, manifest);
     }
-
-    const paths = preserved.size
-        ? reconcileManifest(journal.state, remoteDocs, excluded, ignoredFiles)
-        : { ...manifest.paths };
 
     await applyPathChanges(context.fs, journal, paths, excluded, changes);
 
@@ -110,7 +112,7 @@ export async function applyFilePlan(
             context,
             journal,
             paths,
-            { id, path, remote, stateTag: requireStateTag(manifest) },
+            { id, path, remote, stateTag },
             preserved.get(id)?.cached
         );
 
@@ -122,7 +124,7 @@ export async function applyFilePlan(
         }
     }
 
-    recordManifest(journal, { ...manifest, paths });
+    recordManifest(journal, manifest, paths, deferred);
     await journal.commit();
 
     return { changes, deferred };
@@ -131,9 +133,9 @@ export async function applyFilePlan(
 async function updateExistingFiles(
     context: DownloadContext,
     journal: SyncJournal,
-    manifest: Manifest
+    { remoteDocs, excluded, stateTag }: Manifest,
+    paths: Readonly<FileManifestEntries>
 ): Promise<FileChanges & { preserved: Map<DocumentId, PreservedFile> }> {
-    const { remoteDocs, excluded } = manifest;
     const changes = new Map<DocumentId, SyncDetails>();
     const deferred = new Map<DocumentId, RelativePath>();
     const preserved = new Map<DocumentId, PreservedFile>();
@@ -141,7 +143,7 @@ async function updateExistingFiles(
 
     for (const [id, doc] of Object.entries(journal.state.docs)) {
         const remote = remoteDocs[id];
-        const path = manifest.paths[id];
+        const path = paths[id];
 
         if (
             doc.observedHash === undefined ||
@@ -153,11 +155,11 @@ async function updateExistingFiles(
             continue;
         }
 
-        const result = await applyContent(context, journal, manifest.paths, {
+        const result = await applyContent(context, journal, paths, {
             id,
             path,
             remote,
-            stateTag: requireStateTag(manifest)
+            stateTag
         });
 
         if (result.kind === "written") {
@@ -207,15 +209,15 @@ async function applyContent(
         return { kind: "deferred", path: localPath };
     }
 
-    const { write, content } = download;
-    const doc = withDownloadedContent(before ?? {}, localPath, content);
-
-    if (!write) {
-        await journal.finishFile(id, doc);
-        return { kind: "unchanged" };
-    }
+    const { source, write, content } = download;
 
     try {
+        if (!write) {
+            const doc = withDownloadedContent(before ?? {}, localPath, content);
+            await journal.finishFile(id, doc);
+            return { kind: "unchanged" };
+        }
+
         if (write.kind === "preserve") {
             return {
                 kind: "preserve",
@@ -237,31 +239,38 @@ async function applyContent(
             await createParentDirectory(fs, destination);
         }
 
+        let committed: FileStat | undefined = undefined;
+
         try {
-            await writePlannedContent(fs, destination, write);
+            committed = await writePlannedContent(fs, destination, write);
         } catch (error) {
             rethrowUnlessQuotaExceeded(error);
             await journal.finishFile(id, journal.state.docs[id]);
             return { kind: "deferred", path: destination };
         }
 
-        doc.path = destination;
-        delete doc.fingerprint;
+        const doc = withDownloadedContent(before ?? {}, destination, content);
 
-        if (!current) {
-            const localId = (await fs.stat(destination))?.localId;
-            if (localId !== undefined) {
-                doc.localId = localId;
-            }
+        if (committed?.fingerprint !== undefined) {
+            doc.fingerprint = committed.fingerprint;
+        } else {
+            delete doc.fingerprint;
         }
+
+        const localId =
+            committed?.localId ??
+            (current ? undefined : (await fs.stat(destination))?.localId);
+        if (localId !== undefined) {
+            doc.localId = localId;
+        }
+
+        await journal.finishFile(id, doc);
+        return { kind: "written", path: destination };
     } finally {
-        if ("dispose" in write.replacement) {
-            write.replacement.dispose();
+        if ("dispose" in source) {
+            source.dispose();
         }
     }
-
-    await journal.finishFile(id, doc);
-    return { kind: "written", path: doc.path };
 }
 
 function rethrowUnlessQuotaExceeded(error: unknown): void {
@@ -278,9 +287,8 @@ async function applyPathChanges(
     changes: Map<DocumentId, SyncDetails>
 ): Promise<void> {
     const pendingMoves: PendingMove[] = [];
-    const current = journal.state;
 
-    for (const [id, doc] of Object.entries(current.docs)) {
+    for (const [id, doc] of Object.entries(journal.state.docs)) {
         const to = paths[id];
 
         if (
@@ -312,11 +320,7 @@ async function applyPathChanges(
         await removeEmptyParents(fs, doc.path);
     }
 
-    for (const { move, park } of planMoves(
-        pendingMoves,
-        (item) => item.from,
-        true
-    )) {
+    for (const { move, park } of planMoves(pendingMoves, true)) {
         const { id, from, to } = move;
         const destination = await resolveDestination(
             fs,
@@ -326,15 +330,11 @@ async function applyPathChanges(
             park
         );
 
-        await createParentDirectory(fs, destination);
-        await moveFile(fs, journal, id, from, destination);
-        await removeEmptyParents(fs, from);
-
-        changes.set(id, describeWrite(current.docs[id]?.path, destination));
-        move.from = destination;
+        await moveFile(fs, journal, id, destination);
 
         if (!park) {
             paths[id] = destination;
+            changes.set(id, describeWrite(from, destination));
         }
     }
 }
@@ -343,7 +343,7 @@ async function writePlannedContent(
     fs: FileSystemOperations,
     path: RelativePath,
     write: Exclude<PlannedContentWrite, { kind: "preserve" }>
-): Promise<void> {
+): Promise<FileStat | undefined> {
     const { kind, expected, replacement } = write;
 
     if (kind === "text" && fs.atomicUpdateText) {
@@ -363,14 +363,17 @@ async function writePlannedContent(
             return { text: updated, cursors };
         });
 
-        return;
+        return undefined;
     }
 
     if ("publish" in replacement) {
-        return replacement.publish(path, expected?.hash);
+        await replacement.publish(path, expected?.hash);
+        return undefined;
     }
 
-    await fs.writeIfUnchanged(path, expected?.content, {
+    const committed = await fs.writeIfUnchanged(path, expected?.content, {
         content: replacement.content
     });
+
+    return committed ?? undefined;
 }

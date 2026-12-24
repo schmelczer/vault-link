@@ -17,7 +17,7 @@ test("parking always frees a cycle member, including with multiple blockers", ()
 
     for (let start = 0; start < moves.length; start++) {
         const order = moves.slice(start).concat(moves.slice(0, start));
-        const steps = planMoves(order, (move) => move.from);
+        const steps = planMoves(order);
         const occupied = new Set(moves.map((move) => move.from));
         const parked = new Set<string>();
 
@@ -47,16 +47,10 @@ test("local moves through their own alias need a parking step", () => {
     for (const to of ["A", "a/child"]) {
         const move = { from: "a", to };
 
-        assert.deepEqual(
-            planMoves([move], (item) => item.from, true),
-            [
-                { move, park: true },
-                { move, park: false }
-            ]
-        );
-        assert.deepEqual(
-            planMoves([move], (item) => item.from),
-            [{ move, park: false }]
-        );
+        assert.deepEqual(planMoves([move], true), [
+            { move, park: true },
+            { move, park: false }
+        ]);
+        assert.deepEqual(planMoves([move]), [{ move, park: false }]);
     }
 });

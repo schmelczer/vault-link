@@ -23,6 +23,8 @@ export {
 
 export {
     FileKind,
+    type FileListing,
+    type FileListOptions,
     type FileStat,
     type FileSystemOperations
 } from "./file-operations/filesystem-operations";

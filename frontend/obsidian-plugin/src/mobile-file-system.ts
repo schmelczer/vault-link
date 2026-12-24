@@ -1,6 +1,8 @@
 import { FileKind, LocalChangesDuringReconciliation } from "sync-client";
 import type { DataAdapter } from "obsidian";
 import type {
+    FileListing,
+    FileListOptions,
     FileSystemOperations,
     FileSnapshot,
     TextWithCursors
@@ -28,20 +30,31 @@ export class MobileFileSystemOperations implements FileSystemOperations {
               };
     }
 
-    public async listFilesRecursively(
+    public async listFilesRecursively({
         root = "",
-        skip?: (path: string) => boolean
-    ): Promise<string[]> {
-        const entries = await this.adapter.list(this.check(root));
-        const files = entries.files.filter((path) => !(skip?.(path) ?? false));
+        skip
+    }: FileListOptions = {}): Promise<FileListing> {
+        const files: FileListing["files"] = [];
 
-        for (const folder of entries.folders) {
-            if (!(skip?.(folder) ?? false)) {
-                files.push(...(await this.listFilesRecursively(folder, skip)));
+        const visit = async (directory: string): Promise<void> => {
+            const entries = await this.adapter.list(this.check(directory));
+
+            for (const path of entries.files) {
+                if (!(skip?.(path) ?? false)) {
+                    files.push({ path });
+                }
             }
-        }
 
-        return files;
+            for (const folder of entries.folders) {
+                if (!(skip?.(folder) ?? false)) {
+                    await visit(folder);
+                }
+            }
+        };
+
+        await visit(root);
+
+        return { files, blocked: [] };
     }
 
     public async read(path: string): Promise<FileSnapshot | undefined> {

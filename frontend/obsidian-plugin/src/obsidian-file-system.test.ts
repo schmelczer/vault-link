@@ -70,8 +70,10 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
     const diskReads = t.mock.method(disk, "read");
     const saves = t.mock.method(note, "save");
 
+    const listing = await adapter.listFilesRecursively();
     const snapshot = await adapter.read("note.md");
 
+    assert.deepEqual(listing.files, [{ path: "note.md" }]);
     assert.equal(diskReads.mock.callCount(), 0);
     assert.equal(saves.mock.callCount(), 0);
 
@@ -308,13 +310,15 @@ test("a desktop scan prunes ignored folders before inspecting their contents", a
 
     await adapter.write("note.md", { content: bytes("visible") });
 
+    const { files } = await adapter.listFilesRecursively({
+        skip: createIgnoreMatcher([".obsidian/**"])
+    });
+
     assert.deepEqual(
-        await adapter.listFilesRecursively(
-            "",
-            createIgnoreMatcher([".obsidian/**"])
-        ),
+        files.map((file) => file.path),
         ["note.md"]
     );
+    assert.equal(files[0]?.stat?.size, "visible".length);
 });
 
 // A storage host with Obsidian's documented semantics: writes replace, copies
@@ -374,6 +378,28 @@ async function mobile(
 
     return { adapter: new MobileFileSystemOperations(host), host };
 }
+
+test("a mobile scan visits only included folders under the requested root", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    const { adapter, host } = await mobile(root);
+    await fs.mkdir(path.join(root, "notes", "private"), { recursive: true });
+    await fs.mkdir(path.join(root, "notes", "public"));
+    await fs.writeFile(path.join(root, "notes", "public", "note.md"), "text");
+    const list = t.mock.method(host, "list");
+
+    const listing = await adapter.listFilesRecursively({
+        root: "notes",
+        skip: createIgnoreMatcher(["notes/private/**"])
+    });
+
+    assert.deepEqual(listing.files, [{ path: "notes/public/note.md" }]);
+    assert.deepEqual(
+        list.mock.calls.map((call) => call.arguments[0]),
+        ["notes", "notes/public"]
+    );
+});
 
 for (const platform of ["desktop", "mobile"] as const) {
     test(`${platform} guarded writes and deletes preserve intervening edits`, async (t) => {

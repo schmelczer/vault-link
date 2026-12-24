@@ -5,6 +5,8 @@ import { openDB, unwrap, type DBSchema, type IDBPDatabase } from "idb";
 import {
     FileKind,
     LocalChangesDuringReconciliation,
+    type FileListing,
+    type FileListOptions,
     type FileSystemOperations,
     type FileStat,
     planSyncedPath,
@@ -237,14 +239,13 @@ export class Vault implements FileSystemOperations {
         return links.find(target, files, wiki, signal);
     }
 
-    public async listFilesRecursively(
+    public async listFilesRecursively({
         root = "",
-        skip?: (path: string) => boolean,
-        observe?: (path: string, stat: FileStat) => void
-    ): Promise<string[]> {
+        skip
+    }: FileListOptions = {}): Promise<FileListing> {
         await this.tail;
 
-        const paths: string[] = [];
+        const files: FileListing["files"] = [];
 
         for (const file of this.entries.values()) {
             if (
@@ -254,11 +255,10 @@ export class Vault implements FileSystemOperations {
                 continue;
             }
 
-            paths.push(file.path);
-            observe?.(file.path, this.fileStat(file));
+            files.push({ path: file.path, stat: this.fileStat(file) });
         }
 
-        return paths;
+        return { files, blocked: [] };
     }
 
     public async stat(path: string): Promise<FileStat | undefined> {
@@ -356,10 +356,12 @@ export class Vault implements FileSystemOperations {
         path: string,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot
-    ): Promise<void> {
+    ): Promise<FileStat> {
         return this.serialize(async () => {
             await this.compareBytes(path, expected);
-            await this.put(path, replacement.content, "engine");
+
+            const entry = await this.put(path, replacement.content, "engine");
+            return this.fileStat(entry);
         });
     }
 
@@ -617,7 +619,7 @@ export class Vault implements FileSystemOperations {
         from: string,
         to: string,
         expected: Pick<FileStat, "localId" | "fingerprint">
-    ): Promise<void> {
+    ): Promise<FileStat | undefined> {
         return this.serialize(async () => {
             const file = this.entries.get(from);
 
@@ -631,6 +633,11 @@ export class Vault implements FileSystemOperations {
             }
 
             await this.move(from, to, "engine");
+
+            // An engine move preserves the revision. Only a verified revision can reuse the hash.
+            return expected.fingerprint === file.revision
+                ? this.fileStat(file)
+                : undefined;
         });
     }
 

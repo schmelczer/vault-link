@@ -46,10 +46,22 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
     assert.equal((await reopened.stat("Media"))?.kind, FileKind.Directory);
     assert.equal(await reopened.stat("Photos"), undefined);
     assert.equal((await reopened.snapshot(file.id))?.entry.starred, true);
-    assert.deepEqual(await reopened.listFilesRecursively("Media"), [
-        "Media/photo.png"
+
+    const listing = await reopened.listFilesRecursively({ root: "Media" });
+
+    assert.deepEqual(listing.files, [
+        {
+            path: "Media/photo.png",
+            stat: await reopened.stat("Media/photo.png")
+        }
     ]);
-    assert.deepEqual(await reopened.listFilesRecursively("", () => true), []);
+    assert.deepEqual(
+        await reopened.listFilesRecursively({ skip: () => true }),
+        {
+            files: [],
+            blocked: []
+        }
+    );
     assert.equal(await reopened.removeEmptyDirectory("Media"), false);
 
     await reopened.deleteFile("Media/photo.png");
@@ -532,6 +544,7 @@ test("empty folders persist alongside folders inferred from files", async () => 
 
     await vault.createFolder("Trips/Plans/Ideas");
     const reopened = await Vault.open(name);
+    const { files } = await reopened.listFilesRecursively();
 
     assert.deepEqual(reopened.entry(entry.id), entry);
     assert.deepEqual(reopened.folders, [
@@ -540,7 +553,10 @@ test("empty folders persist alongside folders inferred from files", async () => 
         "Trips/Plans",
         "Trips/Plans/Ideas"
     ]);
-    assert.deepEqual(await reopened.listFilesRecursively(), [entry.path]);
+    assert.deepEqual(
+        files.map((file) => file.path),
+        [entry.path]
+    );
     assert.equal(
         await reopened.removeEmptyDirectory("Trips/Plans/Ideas"),
         false
@@ -661,9 +677,10 @@ test("moving a folder preserves mixed files, local identities, empty subfolders 
 
     await reopened.deleteFolder("Archive/TRIP");
     const after = await Vault.open(name);
+    const { files } = await after.listFilesRecursively();
 
     assert.deepEqual(after.folders, ["Archive", "Tripod"]);
-    assert.deepEqual((await after.listFilesRecursively()).sort(), [
+    assert.deepEqual(files.map((file) => file.path).sort(), [
         "Home.md",
         "Tripod/keep.txt"
     ]);

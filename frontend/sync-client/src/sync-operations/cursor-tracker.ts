@@ -27,7 +27,7 @@ export class CursorTracker {
 
     private latestRemoteCursors: ClientCursors[] = [];
     private lastCursorMessage = "[]";
-    private localCursors: Record<RelativePath, CursorSpan[]> = {};
+    private localCursors: [RelativePath, CursorSpan[]][] = [];
     private cancelHeartbeat: (() => void) | undefined;
 
     public constructor(
@@ -48,7 +48,7 @@ export class CursorTracker {
 
             if (!connected) {
                 this.resetHistory();
-            } else if (this.hasLocalCursors()) {
+            } else if (this.localCursors.length) {
                 this.startHeartbeat();
                 this.publishLocalCursors(true);
             }
@@ -69,16 +69,16 @@ export class CursorTracker {
     public sendLocalCursorsToServer(
         documentToCursors: Record<RelativePath, CursorSpan[]>
     ): void {
-        this.localCursors = structuredClone(documentToCursors);
+        this.localCursors = Object.entries(documentToCursors).map(
+            ([path, spans]) => [path, spans.map(orderedSpan)]
+        );
 
         if (!this.webSocketManager.isWebSocketConnected) {
             return;
         }
 
-        if (this.hasLocalCursors()) {
-            if (this.cancelHeartbeat === undefined) {
-                this.startHeartbeat();
-            }
+        if (this.localCursors.length) {
+            this.startHeartbeat();
         } else {
             this.stopHeartbeat();
         }
@@ -88,7 +88,7 @@ export class CursorTracker {
 
     public refresh(): void {
         if (
-            this.hasLocalCursors() &&
+            this.localCursors.length &&
             this.webSocketManager.isWebSocketConnected
         ) {
             this.publishLocalCursors(false);
@@ -113,17 +113,13 @@ export class CursorTracker {
         this.onRemoteCursorsUpdated.trigger([]);
     }
 
-    private hasLocalCursors(): boolean {
-        return Object.keys(this.localCursors).length > 0;
-    }
-
     private stopHeartbeat(): void {
         this.cancelHeartbeat?.();
         this.cancelHeartbeat = undefined;
     }
 
     private startHeartbeat(): void {
-        this.cancelHeartbeat = this.clock.every(
+        this.cancelHeartbeat ??= this.clock.every(
             CURSOR_HEARTBEAT_INTERVAL_MS,
             () => {
                 this.publishLocalCursors(true);
@@ -135,7 +131,7 @@ export class CursorTracker {
     private publishLocalCursors(force: boolean): void {
         const documentsWithCursors: DocumentWithCursors[] = [];
 
-        for (const [path, cursors] of Object.entries(this.localCursors)) {
+        for (const [path, cursors] of this.localCursors) {
             const id = this.store.findDocumentId(path);
             if (id === undefined) {
                 continue;
@@ -155,10 +151,7 @@ export class CursorTracker {
                 vaultUpdateId: this.isCleanAtVersion(id, base.version)
                     ? base.version
                     : null,
-                cursors: cursors.map(({ start, end }) => ({
-                    start: Math.min(start, end),
-                    end: Math.max(start, end)
-                }))
+                cursors
             });
         }
 
@@ -196,7 +189,6 @@ export class CursorTracker {
                 }
 
                 if (
-                    version > document.vaultUpdateId ||
                     !this.isCleanAtVersion(
                         document.documentId,
                         document.vaultUpdateId
@@ -240,4 +232,8 @@ export class CursorTracker {
             !this.isPathDirty(doc.path)
         );
     }
+}
+
+function orderedSpan({ start, end }: CursorSpan): CursorSpan {
+    return { start: Math.min(start, end), end: Math.max(start, end) };
 }
