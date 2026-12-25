@@ -21,7 +21,7 @@ jobs:
       - name: Check release version
         run: scripts/release/check-version.sh
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version-file: .nvmrc
 
