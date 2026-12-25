@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: ${{ github.event_name == 'schedule' && 600 || 90 }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
