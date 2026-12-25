@@ -3,12 +3,178 @@ import { describe, it } from "node:test";
 import {
     createClientFixture as fixture,
     bytes,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
 describe("Recovering interrupted syncs", () => {
+    it("recovers a parked swap even when conflict names are ignored", async (context) => {
+        const f = await fixture(
+            { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },
+            { observePut: () => assert.fail("A remote swap needs no upload") },
+            (state) => {
+                state.headEventId = 5;
+                state.stateTag = "5:h";
+                setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
+                setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
+                state.remoteDocs.a = vaultDoc("a", "b.md", 4, "A", 1);
+                state.remoteDocs.b = vaultDoc("b", "a.md", 5, "B", 2);
+            }
+        );
+        context.after(async () => f.client.destroy());
+        await f.client.setSettings({ ignorePatterns: ["**/*conflict*"] });
+
+        f.disk.boundary = (label): void => {
+            if (label.startsWith("durable:rename:")) {
+                throw new Error("interrupted");
+            }
+        };
+
+        await assert.rejects(f.client.start(), /interrupted/u);
+        await f.client.destroy();
+
+        f.disk.boundary = (): void => undefined;
+        await f.recreateClient();
+        await f.client.start();
+
+        assert.deepEqual(
+            f.disk.userFiles(),
+            new Map([
+                ["a.md", bytes("B")],
+                ["b.md", bytes("A")]
+            ])
+        );
+    });
+
+    for (const timing of ["before the guarded write", "after a crash"]) {
+        it(`keeps a note created ${timing} separate from the first download`, async (context) => {
+            const uploaded: string[] = [];
+            const f = await fixture(
+                {},
+                {
+                    getDocumentVersionContent: async () => bytes("REMOTE"),
+                    observePut: (id) => {
+                        uploaded.push(id);
+                    }
+                },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:h";
+                    state.remoteDocs.peer = vaultDoc(
+                        "peer",
+                        "note.md",
+                        1,
+                        "REMOTE"
+                    );
+                }
+            );
+            context.after(async () => f.client.destroy());
+
+            f.disk.boundary = async (label): Promise<void> => {
+                if (label !== "read:snapshot:note.md") {
+                    return;
+                }
+
+                f.disk.boundary = (): void => undefined;
+                if (timing === "after a crash") {
+                    throw new Error("interrupted");
+                }
+
+                await f.disk.userWrite("note.md", bytes("LOCAL"));
+            };
+
+            if (timing === "after a crash") {
+                await assert.rejects(f.client.start(), /interrupted/u);
+                await f.client.destroy();
+                await f.disk.userWrite("note.md", bytes("LOCAL"));
+                await f.recreateClient();
+            }
+
+            await f.client.start();
+
+            const files = f.disk.userFiles();
+            assert.deepEqual(files.get("note.md"), bytes("REMOTE"));
+            assert.equal(files.size, 2);
+            assert.deepEqual(
+                new Set(files.values()),
+                new Set([bytes("LOCAL"), bytes("REMOTE")])
+            );
+            assert.equal(uploaded.length, 1);
+            assert.notEqual(uploaded[0], "peer");
+        });
+    }
+
+    for (const operation of ["rename", "unlink"]) {
+        for (const recovery of ["second interruption", "history reset"]) {
+            it(`frees a former folder name after ${operation} and a ${recovery}`, async (context) => {
+                const source = "box/nested/a.md";
+                const documents = [vaultDoc("b", "box", 3, "B")];
+                const uploads: string[] = [];
+                let restored = false;
+
+                if (operation === "rename") {
+                    documents.push(vaultDoc("a", "else.md", 2, "A", 1));
+                }
+
+                const f = await fixture(
+                    { [source]: { id: "a", text: "A" } },
+                    {
+                        getVaultSnapshot: async () => ({
+                            documents,
+                            headEventId: 3,
+                            stateTag: restored ? "3:restored" : "3:h",
+                            historyReset: restored
+                        }),
+                        getDocumentVersionContent: async ({ vaultUpdateId }) =>
+                            bytes(vaultUpdateId === 1 ? "A" : "B"),
+                        observePut: (id) => {
+                            uploads.push(id);
+                        }
+                    },
+                    (state) => {
+                        state.headEventId = 1;
+                        state.stateTag = "1:h";
+                        setSyncBase(state, vaultDoc("a", source, 1, "A"));
+                    }
+                );
+                context.after(async () => f.client.destroy());
+
+                const stops = ["durable:rmdir:box/nested"];
+                if (recovery === "second interruption") {
+                    stops.unshift(`durable:${operation}:${source}`);
+                }
+
+                for (const stop of stops) {
+                    f.disk.boundary = (label): void => {
+                        if (label.startsWith(stop)) {
+                            throw new Error("interrupted");
+                        }
+                    };
+
+                    await assert.rejects(f.client.start(), /interrupted/u);
+                    await f.client.destroy();
+                    await f.recreateClient();
+                }
+
+                restored = recovery === "history reset";
+                f.disk.boundary = (): void => undefined;
+                await f.client.start();
+
+                assert.deepEqual(uploads, []);
+                assert.deepEqual(f.disk.userFiles().get("box"), bytes("B"));
+
+                if (operation === "rename") {
+                    assert.deepEqual(
+                        f.disk.userFiles().get("else.md"),
+                        bytes("A")
+                    );
+                }
+            });
+        }
+    }
+
     it("recovers a lost upload acknowledgement without overwriting a newer offline local edit", async (context) => {
         const v1 = "line1\n";
         const v2 = "line1\nline2\n";
@@ -215,7 +381,7 @@ describe("Recovering interrupted syncs", () => {
             }
         };
 
-        f.client.syncLocallyUpdatedFile({ relativePath: path });
+        f.client.syncLocallyUpdatedFiles([path]);
 
         await assert.rejects(
             f.client.waitUntilFinished(),
@@ -324,7 +490,7 @@ describe("Recovering interrupted syncs", () => {
             }
         };
 
-        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFiles(["a.md"]);
 
         await assert.rejects(
             f.client.waitUntilFinished(),
@@ -372,12 +538,12 @@ describe("Recovering interrupted syncs", () => {
                 );
 
                 await f.disk.userWrite("a.md", bytes("v3"));
-                f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+                f.client.syncLocallyUpdatedFiles(["a.md"]);
             }
         };
 
         await f.disk.userWrite("a.md", bytes("v2"));
-        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFiles(["a.md"]);
         await f.client.waitUntilFinished();
 
         assert.equal(

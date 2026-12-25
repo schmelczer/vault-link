@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-    planSyncedPath,
     suggestPath,
     validatePath
 } from "../../src/file-operations/local-paths";
@@ -107,21 +106,4 @@ test("suggestions fall back to the nearest usable parent and retry there", () =>
 
     assert.equal(path, "Journal/Note (draft 2).md");
     validatePath(path, files, folders);
-});
-
-test("incoming files align empty folders only when no file or folder blocks the write", () => {
-    const folders = ["Notes", "Notes/Empty"];
-    const path = "notes/Note.md";
-
-    const plan = planSyncedPath(path, [], folders);
-    const file = planSyncedPath(path, ["Notes/Other.md"], folders);
-    const folder = planSyncedPath("notes/Empty", [], folders);
-
-    assert.deepEqual(plan, { add: ["notes", "notes/Empty"], remove: folders });
-    assert.deepEqual(file, {
-        collision: "Notes/Other.md",
-        add: [],
-        remove: []
-    });
-    assert.deepEqual(folder, { collision: "notes/Empty", add: [], remove: [] });
 });

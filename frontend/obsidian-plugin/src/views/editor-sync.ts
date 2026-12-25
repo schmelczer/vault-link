@@ -233,7 +233,7 @@ function registerFileChanges(
     // Keep the two paths of a rename together.
     plugin.registerEvent(
         vault.on("rename", (file, oldPath) => {
-            client.syncLocallyUpdatedFile({ oldPath, relativePath: file.path });
+            client.syncLocallyUpdatedFiles([oldPath, file.path]);
             refresh();
         })
     );

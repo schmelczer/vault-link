@@ -320,13 +320,6 @@ export class SyncClient {
         }
     }
 
-    public async setSetting<K extends keyof SyncSettings>(
-        key: K,
-        value: SyncSettings[K]
-    ): Promise<void> {
-        await this.setSettings({ [key]: value });
-    }
-
     // Applying new credentials already starts a config request. A standalone
     // connection test always probes the server, including while paused.
     public async checkConnection({
@@ -347,20 +340,15 @@ export class SyncClient {
         this.scheduler.requestSync();
     }
 
-    public syncLocallyUpdatedFile({
-        oldPath = "",
-        relativePath
-    }: {
-        oldPath?: RelativePath;
-        relativePath: RelativePath;
-    }): void {
-        this.syncLocallyUpdatedFiles(
-            oldPath ? [oldPath, relativePath] : [relativePath]
-        );
-    }
-
-    public syncLocallyUpdatedFiles(paths: Iterable<RelativePath>): void {
+    public syncLocallyUpdatedFiles(
+        paths: readonly RelativePath[] | ReadonlySet<RelativePath>
+    ): void {
         this.assertNotDestroyed();
+
+        if (!Array.isArray(paths) && !(paths instanceof Set)) {
+            throw new TypeError("Expected an array or set of file paths.");
+        }
+
         this.scheduler.localFilesChanged(paths);
     }
 

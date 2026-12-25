@@ -5,9 +5,16 @@ import type {
     LocalOperation,
     DocumentId
 } from "../persistence/state";
-import { LocalChangesDuringReconciliation } from "../errors/errors";
+import {
+    LocalChangesDuringReconciliation,
+    rethrowUnlessStorageFull
+} from "../errors/errors";
 import { inspectFile } from "./streams";
-import { createParentDirectory, removeEmptyParents } from "./file-paths";
+import {
+    createParentDirectory,
+    removeEmptyParents,
+    type Destination
+} from "./file-paths";
 
 type Move = Extract<LocalOperation, { kind: "move" }>;
 
@@ -15,8 +22,8 @@ export async function moveFile(
     fs: FileSystemOperations,
     journal: SyncJournal,
     id: DocumentId,
-    path: string
-): Promise<void> {
+    { path, folders }: Destination
+): Promise<boolean> {
     // A previous step may have parked this file under a temporary name.
     const { path: from, observedHash, ...expected } = journal.requireFile(id);
     const op: Move = {
@@ -25,38 +32,61 @@ export async function moveFile(
         from,
         path,
         expectedHash: observedHash,
-        recoverable: !fs.renameIfUnchanged && fs.recoverableRename !== undefined
+        recoverable: fs.recoverableRename !== undefined
     };
 
-    await createParentDirectory(fs, path);
+    try {
+        await createParentDirectory(fs, path);
+    } catch (error) {
+        rethrowUnlessStorageFull(error);
+        return false;
+    }
+
     await journal.beginFile(id, op);
 
     let committedFingerprint: string | undefined = undefined;
 
-    if (fs.renameIfUnchanged) {
-        const committed = await fs.renameIfUnchanged(from, path, expected);
-        committedFingerprint = committed?.fingerprint;
-    } else if (op.recoverable) {
-        if (!(await publishMove(fs, op, false))) {
-            throw new LocalChangesDuringReconciliation(from);
+    try {
+        if (fs.renameIfUnchanged) {
+            const committed = await fs.renameIfUnchanged(
+                from,
+                path,
+                expected,
+                folders
+            );
+            committedFingerprint = committed?.fingerprint;
+        } else if (op.recoverable) {
+            if (!(await publishMove(fs, op, false))) {
+                throw new LocalChangesDuringReconciliation(from);
+            }
+        } else {
+            await fs.rename(from, path);
         }
-    } else {
-        await fs.rename(from, path);
+    } catch (error) {
+        // The file may already have moved. Keep its receipt for recovery.
+        rethrowUnlessStorageFull(error);
+        return false;
     }
 
     await finishMove(fs, journal, id, op, true, committedFingerprint);
-    await removeEmptyParents(fs, from);
+    return true;
 }
 
-export async function recoverFileMoves(
+export async function recoverPathChanges(
     fs: FileSystemOperations,
     journal: SyncJournal
 ): Promise<void> {
     for (const [id, op] of Object.entries(journal.state.inFlight ?? {})) {
-        if (op.kind === "move") {
+        const doc = journal.state.docs[id];
+
+        if (op.kind === "delete" && doc?.path !== undefined) {
+            // A history reset can discard the receipt before the scan.
+            // If the file survived, its parent is still occupied.
+            await removeEmptyParents(fs, doc.path);
+        } else if (op.kind === "move") {
             const published = op.recoverable
                 ? await publishMove(fs, op, true)
-                : await wasMoved(fs, op, journal.state.docs[id]);
+                : await wasMoved(fs, op, doc);
 
             await finishMove(fs, journal, id, op, published);
         }
@@ -103,6 +133,8 @@ async function finishMove(
         } else {
             next.fingerprint = fingerprint;
         }
+
+        await removeEmptyParents(fs, op.from);
     }
 
     await journal.finishFile(id, next);

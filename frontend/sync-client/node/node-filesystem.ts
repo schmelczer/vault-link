@@ -10,7 +10,6 @@ import {
     type FileListOptions,
     type FileSnapshot,
     type FileStat,
-    type FileSystemOperations,
     type TextWithCursors
 } from "sync-client";
 import {
@@ -36,7 +35,7 @@ import {
 
 export type { NativeFileProbes } from "./file-staging";
 
-export class NodeFileSystemOperations implements FileSystemOperations {
+export class NodeFileSystemOperations {
     public readonly verifyRoot: () => void;
 
     public constructor(

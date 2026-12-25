@@ -21,7 +21,7 @@ import {
 } from "../tracing/sync-history";
 import { PathIndex } from "../utils/portable-path";
 import type { PassResult, SyncContext } from "./reconcile";
-import { planMoves } from "./moves";
+import { allocateParkingPath, planMoves } from "./moves";
 import { remoteDocMeta } from "./manifest";
 
 interface UploadStep {
@@ -84,9 +84,11 @@ export function pendingUpload(
 export async function uploadChanges(
     { service, fs, history, signal }: SyncContext,
     journal: SyncJournal,
-    excluded: ReadonlySet<DocumentId>
+    excluded: ReadonlySet<DocumentId>,
+    deferred: ReadonlyMap<DocumentId, RelativePath>
 ): Promise<PassResult> {
-    const steps = planUploads(journal.state, excluded);
+    const skipped = new Set([...excluded, ...deferred.keys()]);
+    const steps = planUploads(journal, skipped);
 
     for (const planned of steps) {
         if (signal.aborted) {
@@ -99,7 +101,7 @@ export async function uploadChanges(
             planned.kind === "park"
                 ? {
                       ...planned,
-                      path: parkingPath(planned, journal.state, steps)
+                      path: parkingPath(planned, journal, steps)
                   }
                 : planned;
         const { id, path, kind } = step;
@@ -146,14 +148,15 @@ export async function uploadChanges(
                 throw error;
             });
 
-        if (acknowledge(journal, step, reply, history, snapshot) === "rescan") {
+        const result = acknowledge(journal, step, reply, history, snapshot);
+        if (result !== "complete") {
             await journal.commit();
-            return "rescan";
+            return result;
         }
     }
 
     for (const id of Object.keys(journal.state.inFlight ?? {})) {
-        if (!excluded.has(id)) {
+        if (!skipped.has(id)) {
             journal.setOperation(id, undefined);
         }
     }
@@ -165,27 +168,38 @@ export async function uploadChanges(
 
 // Plan against one snapshot. Deletes free their paths before any moves.
 function planUploads(
-    state: SyncSnapshot,
-    excluded: ReadonlySet<DocumentId>
+    { state, files }: SyncJournal,
+    skipped: Set<DocumentId>
 ): UploadStep[] {
     const steps: UploadStep[] = [];
     const pending: PendingMove[] = [];
 
     for (const id of documentIds(state)) {
-        if (excluded.has(id)) {
-            continue;
-        }
-
         const change = pendingUpload(state, id);
         if (change?.kind === "delete") {
-            steps.push(change);
+            if (!skipped.has(id)) {
+                steps.push(change);
+            }
         } else if (change) {
             pending.push(change);
         }
     }
 
-    for (const { move, park } of planMoves(pending)) {
+    const plan = planMoves(pending);
+
+    // A conflict name chosen after the scan may itself be ignored.
+    for (const move of pending) {
+        if (skipped.has(move.id) || files.isIgnored(move.to)) {
+            plan.block(move);
+        }
+    }
+
+    for (const { move, park } of plan.steps) {
         const { id, from, to, kind } = move;
+        if (plan.blocked.has(move)) {
+            skipped.add(id);
+            continue;
+        }
 
         steps.push({ id, from, path: to, kind: park ? "park" : kind });
     }
@@ -195,7 +209,7 @@ function planUploads(
 
 function parkingPath(
     { id, path }: UploadStep,
-    state: SyncSnapshot,
+    { state, files }: SyncJournal,
     steps: readonly UploadStep[]
 ): RelativePath {
     const occupied = new PathIndex();
@@ -210,7 +224,7 @@ function parkingPath(
         }
     }
 
-    return occupied.allocate(path, id);
+    return allocateParkingPath(occupied, path, id, files);
 }
 
 function uploadReceipt(
@@ -261,7 +275,7 @@ function acknowledge(
 
     if (reply.type === "Conflict") {
         journal.setPendingStateTag(stateTag);
-        return "rescan";
+        return { conflict: path, stateTag };
     }
 
     if ((kind === "delete") !== (reply.type === "Deleted")) {

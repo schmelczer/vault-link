@@ -64,7 +64,7 @@ test("Obsidian snapshots include unsaved editor text and restore merged selectio
         }
     };
 
-    const adapter = new ObsidianFileSystemOperations(disk, (file) =>
+    const adapter = ObsidianFileSystemOperations.create(disk, (file) =>
         file === openPath ? note : undefined
     );
     const diskReads = t.mock.method(disk, "read");
@@ -202,7 +202,7 @@ test("a remote edit stays pending until Obsidian saves, even after switching tab
         rename: async (): Promise<never> => assert.fail("unexpected rename")
     };
 
-    const adapter = new ObsidianFileSystemOperations(disk, (file) =>
+    const adapter = ObsidianFileSystemOperations.create(disk, (file) =>
         open && file === "note.md" ? note : undefined
     );
     let applied = false;
@@ -260,7 +260,7 @@ test("an open LF editor preserves CRLF file content and serialized cursor offset
         rename: async (): Promise<never> => assert.fail("unexpected rename")
     };
 
-    const adapter = new ObsidianFileSystemOperations(disk, () => note);
+    const adapter = ObsidianFileSystemOperations.create(disk, () => note);
 
     await adapter.atomicUpdateText("note.md", ({ text: saved, cursors }) => {
         assert.equal(saved, "a\r\nb");
@@ -303,7 +303,7 @@ test("a desktop scan prunes ignored folders before inspecting their contents", a
     await fs.mkdir(plugins, { recursive: true });
     await fs.symlink(root, path.join(plugins, "dev-plugin"), "junction");
 
-    const adapter = new ObsidianFileSystemOperations(
+    const adapter = ObsidianFileSystemOperations.create(
         new NodeFileSystemOperations(root),
         () => undefined
     );
@@ -379,6 +379,38 @@ async function mobile(
     return { adapter: new MobileFileSystemOperations(host), host };
 }
 
+test("the editor adapter exposes both rename recovery hooks only on desktop", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-recovery-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const ticket = crypto.randomUUID();
+    const desktop = ObsidianFileSystemOperations.create(
+        new NodeFileSystemOperations(root),
+        () => undefined
+    );
+    const phone = ObsidianFileSystemOperations.create(
+        (await mobile(root)).adapter,
+        () => undefined
+    );
+
+    assert.equal(phone.recoverableRename, undefined);
+    assert.equal(phone.finishRename, undefined);
+    assert.ok(desktop.recoverableRename);
+
+    await desktop.write("a.md", { content: bytes("note") });
+    await desktop.recoverableRename("a.md", "b.md", ticket, false);
+
+    const recovered = await desktop.recoverableRename(
+        "a.md",
+        "b.md",
+        ticket,
+        true
+    );
+    await desktop.finishRename("b.md", ticket);
+
+    assert.equal(recovered, true);
+    assert.deepEqual(await fs.readdir(root), ["b.md"]);
+});
+
 test("a mobile scan visits only included folders under the requested root", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
@@ -410,7 +442,10 @@ for (const platform of ["desktop", "mobile"] as const) {
             platform === "desktop"
                 ? new NodeFileSystemOperations(root)
                 : (await mobile(root)).adapter;
-        const adapter = new ObsidianFileSystemOperations(disk, () => undefined);
+        const adapter = ObsidianFileSystemOperations.create(
+            disk,
+            () => undefined
+        );
         const replacement = { content: bytes("replacement") };
         await adapter.writeIfUnchanged("note.md", undefined, {
             content: bytes("newer")
@@ -448,7 +483,10 @@ for (const platform of ["desktop", "mobile"] as const) {
             platform === "desktop"
                 ? new NodeFileSystemOperations(root)
                 : (await mobile(root)).adapter;
-        const adapter = new ObsidianFileSystemOperations(disk, () => undefined);
+        const adapter = ObsidianFileSystemOperations.create(
+            disk,
+            () => undefined
+        );
 
         await adapter.write("note.md", { content: bytes("LOCAL DOCUMENT") });
         await adapter.write("moved.md", { content: bytes("OCCUPIED") });
@@ -603,7 +641,7 @@ test("a guarded replacement observes typing during the editor lookup", async (t)
         listSelections: () => []
     } as unknown as Editor;
 
-    const adapter = new ObsidianFileSystemOperations(disk, () => ({
+    const adapter = ObsidianFileSystemOperations.create(disk, () => ({
         editor,
         save: async (): Promise<void> =>
             disk.write("note.md", { content: bytes(value) }),
@@ -657,7 +695,7 @@ test("opening a note during a disk read returns the editor text and selections",
         rename: async (): Promise<never> =>
             assert.fail("snapshot moved the note")
     };
-    const adapter = new ObsidianFileSystemOperations(disk, () =>
+    const adapter = ObsidianFileSystemOperations.create(disk, () =>
         open ? note : undefined
     );
     const pending = adapter.read("note.md");
@@ -704,7 +742,7 @@ test("a guarded delete preserves typing while the previous editor save is pendin
         rename: async (): Promise<never> => assert.fail("unexpected move")
     };
 
-    const adapter = new ObsidianFileSystemOperations(disk, () => note);
+    const adapter = ObsidianFileSystemOperations.create(disk, () => note);
     const deletion = adapter.deleteIfUnchanged("note.md", bytes("base"));
 
     await saving.promise;

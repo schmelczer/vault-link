@@ -15,8 +15,8 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVER = ROOT / "sync-server/target/release/sync_server"
-CLI = ROOT / "frontend/local-client-cli/dist/cli.js"
+SERVER = Path(os.getenv("VAULTLINK_TEST_SERVER", ROOT / "sync-server/target/release/sync_server")).resolve()
+CLI = Path(os.getenv("VAULTLINK_TEST_CLI", ROOT / "frontend/local-client-cli/dist/cli.js")).resolve()
 
 MIB = 1024 * 1024
 BUDGET = 128_000_000
@@ -353,7 +353,7 @@ def main():
         parser.error("--timeout must be positive")
 
     if (not args.cgroup and not SERVER.is_file()) or not CLI.is_file():
-        parser.error("build the release sync-server and local-client-cli first (see README.md)")
+        parser.error("check VAULTLINK_TEST_SERVER and VAULTLINK_TEST_CLI (see README.md)")
 
     maximum = 0
     maximum_label = None

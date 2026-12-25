@@ -50,7 +50,7 @@ it("withdraws ignored selections and resumes with the latest selection when elig
 
     assert.equal(latest()?.[0]?.relativePath, path);
 
-    await client.setSetting("ignorePatterns", ["private/**"]);
+    await client.setSettings({ ignorePatterns: ["private/**"] });
 
     assert.deepEqual(latest(), []);
     const count = sent.mock.callCount();
@@ -60,7 +60,7 @@ it("withdraws ignored selections and resumes with the latest selection when elig
 
     assert.equal(sent.mock.callCount(), count);
 
-    await client.setSetting("ignorePatterns", []);
+    await client.setSettings({ ignorePatterns: [] });
 
     assert.deepEqual(latest()?.[0]?.cursors, [{ start: 2, end: 3 }]);
 });
@@ -71,7 +71,7 @@ it("filters excluded documents before checking remote cursor versions", async (c
         "private/note.md": { id: "hidden", text: "text" }
     });
     context.after(async () => client.destroy());
-    await client.setSetting("ignorePatterns", ["private/**"]);
+    await client.setSettings({ ignorePatterns: ["private/**"] });
     await client.start();
 
     let visible: MaybeOutdatedClientCursors[] = [];
@@ -118,7 +118,7 @@ it("filters excluded documents before checking remote cursor versions", async (c
     assert.equal(visible[0]?.isOutdated, false);
     assert.deepEqual(visible[0].documentsWithCursors, [selection]);
 
-    await client.setSetting("maxFileSizeMB", 0);
+    await client.setSettings({ maxFileSizeMB: 0 });
 
     assert.deepEqual(visible, []);
 });

@@ -633,10 +633,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 const notify = async () => {
                     await point("before watcher notify " + a);
 
-                    activeClient().syncLocallyUpdatedFile({
-                        relativePath: a,
-                        ...(b !== undefined && { oldPath: b })
-                    });
+                    activeClient().syncLocallyUpdatedFiles(b ? [b, a] : [a]);
                 };
 
                 if (latency) {

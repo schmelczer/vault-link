@@ -97,7 +97,7 @@ it("publishes saved settings and allows listeners to update them again", async (
         next.ignorePatterns.push("listener mutation");
 
         if (old.maxFileSizeMB === 7) {
-            await client.setSetting("maxFileSizeMB", 10);
+            await client.setSettings({ maxFileSizeMB: 10 });
         }
     });
 
@@ -107,7 +107,10 @@ it("publishes saved settings and allows listeners to update them again", async (
         }
     };
 
-    await assert.rejects(client.setSetting("maxFileSizeMB", 8), /save failed/u);
+    await assert.rejects(
+        client.setSettings({ maxFileSizeMB: 8 }),
+        /save failed/u
+    );
     assert.equal(client.settings.maxFileSizeMB, 7);
     assert.deepEqual(notifications, []);
 

@@ -15,7 +15,7 @@ FROM node:26-alpine
 
 LABEL org.opencontainers.image.title="VaultLink Local CLI"
 LABEL org.opencontainers.image.description="Standalone CLI for VaultLink sync client"
-LABEL org.opencontainers.image.source="https://github.com/schmelczer/vault-link"
+LABEL org.opencontainers.image.source="https://git.schmelczer.dev/andras/vault-link"
 LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.authors="andras@schmelczer.dev"
 

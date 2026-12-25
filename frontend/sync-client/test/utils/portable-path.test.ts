@@ -7,12 +7,27 @@ import collisions from "../../../../sync-server/src/utils/portable_path/collisio
 import { ConflictingPathError } from "../../src/errors/errors";
 import {
     PathIndex,
+    PortablePathIndex,
     validatePortablePaths,
     arePathAliases,
     pathsConflict,
     isInternalPath,
     normalizePath
 } from "../../src/utils/portable-path";
+
+test("the live file index finds server collisions and releases empty prefixes", () => {
+    const paths = new PortablePathIndex("file");
+
+    for (const { left, right, conflict } of collisions) {
+        paths.add(left);
+
+        assert.deepEqual([...paths.candidates(right)], conflict ? [left] : []);
+
+        paths.delete(left);
+
+        assert.deepEqual([...paths.candidates(left)], []);
+    }
+});
 
 test("validation and allocation agree with server PUTs in both orders", () => {
     for (const { left, right, conflict } of collisions) {

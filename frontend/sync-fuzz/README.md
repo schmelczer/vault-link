@@ -4,9 +4,12 @@ A scenario is a TypeScript module exporting a typed sequence of user actions and
 
 ## Run
 
-Use Node 26 and a Linux Docker engine with cgroup v2. On macOS with Colima, set `DOCKER_CONTEXT=colima` for the runner if needed. From the repository root:
+Use Node 26 and a Linux Docker engine with cgroup v2. On macOS with Colima, set `DOCKER_CONTEXT=colima` for the runner if needed. Run the following commands from the repository root.
 
 ```sh
+export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
+docker pull "$SYNC_FUZZ_IMAGE"
+
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
 npm --prefix frontend run check:fuzz
 node --test frontend/sync-fuzz/*.test.ts
@@ -18,7 +21,7 @@ node frontend/sync-fuzz/run.ts --duration-seconds 14400 --artifacts /tmp/vault-l
 node frontend/sync-fuzz/run.ts --cases 1 --seed 360 --clients 6 --join-files 28 --file-bytes 32768
 ```
 
-`--cases` chooses the number of generated programs, `--rounds` the number of edit/fault rounds per program. The initial client seeds a shared note. The other clients bring their own inventories and start concurrently. The final reader joins with empty disk and metadata. Omitting the seed picks a fresh one and prints it. The runner builds the server image from the checkout. `SYNC_FUZZ_IMAGE` selects a previously built release image. Server syscall scenarios also use the C compiler in the Dockerfile's Linux builder image.
+`--cases` chooses the number of generated programs, `--rounds` the number of edit/fault rounds per program. The initial client seeds a shared note. The other clients bring their own inventories and start concurrently. The final reader joins with empty disk and metadata. Omitting the seed picks a fresh one and prints it. `SYNC_FUZZ_IMAGE` selects the server image for each scenario. Server syscall scenarios also use the C compiler in the Dockerfile's Linux builder image.
 
 A timed campaign starts its monotonic clock after any requested corpus, race and sweep checks. Each generated seed runs to completion. `campaign.json` records elapsed time, attempted seeds, consecutive passes and final status. An assertion failure stops the timed run after automatic replay.
 

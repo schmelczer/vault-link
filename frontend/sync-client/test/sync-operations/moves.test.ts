@@ -3,6 +3,18 @@ import { test } from "node:test";
 import { planMoves } from "../../src/sync-operations/moves";
 import { pathsConflict } from "../../src/utils/portable-path";
 
+test("a blocked swap also holds its dependent writes, leaving other moves free", () => {
+    const a = { from: "a", to: "b/one" };
+    const b = { from: "b", to: "a" };
+    const write = { from: undefined, to: "b/two" };
+    const other = { from: "c", to: "d" };
+    const plan = planMoves([write, a, b, other]);
+
+    plan.block(a);
+
+    assert.deepEqual(plan.blocked, new Set([a, b, write]));
+});
+
 test("parking always frees a cycle member, including with multiple blockers", () => {
     const moves = [
         { from: "0", to: "b/three" },
@@ -17,7 +29,7 @@ test("parking always frees a cycle member, including with multiple blockers", ()
 
     for (let start = 0; start < moves.length; start++) {
         const order = moves.slice(start).concat(moves.slice(0, start));
-        const steps = planMoves(order);
+        const { steps } = planMoves(order);
         const occupied = new Set(moves.map((move) => move.from));
         const parked = new Set<string>();
 
@@ -47,10 +59,10 @@ test("local moves through their own alias need a parking step", () => {
     for (const to of ["A", "a/child"]) {
         const move = { from: "a", to };
 
-        assert.deepEqual(planMoves([move], true), [
+        assert.deepEqual(planMoves([move], true).steps, [
             { move, park: true },
             { move, park: false }
         ]);
-        assert.deepEqual(planMoves([move]), [{ move, park: false }]);
+        assert.deepEqual(planMoves([move]).steps, [{ move, park: false }]);
     }
 });

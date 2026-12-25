@@ -2,7 +2,7 @@ import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
-import { FileKind } from "sync-client";
+import { FileKind, LocalChangesDuringReconciliation } from "sync-client";
 import { Vault, type Schema } from "../src/storage";
 import {
     encoder,
@@ -21,6 +21,53 @@ function present<T>(value: T | undefined): T {
     assert.ok(value !== undefined, "Expected the entry to exist");
     return value;
 }
+
+test("destination lookups visit only conflicting paths across moves and restarts", async (t) => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    const data = encoder.encode("text");
+
+    await vault.createFolder("Notes/Empty");
+
+    for (let i = 0; i < 100; i++) {
+        const path = `Notes/${i}.md`;
+        const { files, folders } = await vault.listPortablePaths(path);
+
+        assert.deepEqual([...files], []);
+        assert.deepEqual([...folders], []);
+
+        await vault.writeIfUnchanged(path, undefined, { content: data });
+    }
+
+    await vault.moveFolder("Notes", "NOTES");
+    await vault.deleteFile("NOTES/0.md");
+
+    const freed = await vault.listPortablePaths("NOTES/0.md");
+    assert.deepEqual([...freed.files], []);
+    assert.deepEqual([...freed.folders], []);
+
+    await vault.close();
+
+    const reopened = await Vault.open(name);
+    t.after(async () => reopened.close());
+
+    const missing = await reopened.listPortablePaths("NOTES/0.md");
+    const same = await reopened.listPortablePaths("NOTES/1.MD");
+    const renamed = await reopened.listPortablePaths("notes/new.md");
+
+    assert.deepEqual([...missing.files], []);
+    assert.deepEqual([...same.files], ["NOTES/1.md"]);
+    assert.equal([...renamed.files].length, 99);
+    assert.deepEqual(
+        new Set(renamed.folders),
+        new Set(["NOTES", "NOTES/Empty"])
+    );
+
+    await assert.rejects(
+        reopened.writeIfUnchanged("notes/new.md", undefined, { content: data }),
+        LocalChangesDuringReconciliation
+    );
+});
 
 test("binary files, fingerprints and sync metadata survive reopening", async () => {
     const name = crypto.randomUUID();
@@ -142,7 +189,12 @@ test("overwrite, alias and prefix collisions leave both files intact", async () 
         );
     }
 
-    await assert.rejects(vault.rename(one.path, "B.md"), /conflicts/u);
+    await assert.rejects(vault.rename(one.path, "B.md", "local"), /conflicts/u);
+    await assert.rejects(
+        vault.renameIfUnchanged(one.path, "B.md", { localId: one.id }),
+        LocalChangesDuringReconciliation
+    );
+
     await assert.rejects(
         vault.create(one.path, new Uint8Array()),
         /already exists/u
@@ -562,26 +614,21 @@ test("empty folders persist alongside folders inferred from files", async () => 
         false
     );
 
-    const target = {};
+    for (const [wanted, expected] of [
+        ["Trips/Plans/new.pdf", "Trips/Plans/new.pdf"],
+        ["Trips/PLANS/new.pdf", "Trips/PLANS/new.pdf"],
+        ["trips/other", "trips (conflict remote)/other"],
+        ["Trips/PLANS/Ideas", "Trips/PLANS/Ideas (conflict remote)"]
+    ] as const) {
+        const { path } = await resolveDestination(
+            reopened,
+            {},
+            "remote",
+            wanted
+        );
 
-    assert.equal(
-        await resolveDestination(
-            reopened,
-            target,
-            "remote",
-            "Trips/Plans/new.pdf"
-        ),
-        "Trips/Plans/new.pdf"
-    );
-    assert.equal(
-        await resolveDestination(
-            reopened,
-            target,
-            "remote",
-            "Trips/PLANS/new.pdf"
-        ),
-        "Trips/PLANS/new.pdf"
-    );
+        assert.equal(path, expected);
+    }
 
     for (const path of ["Trips/Plans", "trips/other", "Trips/PLANS/note.md"]) {
         await assert.rejects(reopened.create(path, new Blob()), /conflicts/);
@@ -740,52 +787,6 @@ test("a failed folder move rolls back every file, link and folder before notifyi
 
     await vault.moveFolder("Old", "New");
     assert.equal(changed.mock.callCount(), 1);
-});
-
-test("sync adopts parent spelling only for empty folder metadata and preserves empty descendants", async () => {
-    const name = crypto.randomUUID();
-    const vault = await Vault.open(name);
-
-    await vault.createFolder("Notes/Trip/Empty");
-    await vault.createFolder("Notes/Other");
-
-    const note = await vault.create("Notes/Trip/A.md", new Blob(["one"]));
-    assert.equal(await vault.findPathCollision("notes/trip/B.md"), note.path);
-
-    await vault.rename(note.path, "parked.md");
-
-    assert.equal(await vault.findPathCollision("notes/trip/B.md"), undefined);
-    assert.equal(
-        await vault.findPathCollision("notes/trip/Empty"),
-        "notes/trip/Empty"
-    );
-    await assert.rejects(
-        vault.create("notes/trip/B.md", new Blob()),
-        /conflicts/u
-    );
-
-    await vault.rename("parked.md", "notes/trip/A.md");
-    const reopened = await Vault.open(name);
-
-    assert.deepEqual(reopened.folders, [
-        "notes",
-        "notes/Other",
-        "notes/trip",
-        "notes/trip/Empty"
-    ]);
-    assert.equal(reopened.entry(note.id)?.path, "notes/trip/A.md");
-
-    await reopened.deleteFile("notes/trip/A.md");
-    await reopened.write("NOTES/Other/B.md", {
-        content: encoder.encode("two")
-    });
-
-    assert.deepEqual((await Vault.open(name)).folders, [
-        "NOTES",
-        "NOTES/Other",
-        "NOTES/trip",
-        "NOTES/trip/Empty"
-    ]);
 });
 
 test("delete checks the confirmed file identity, revision, and folder contents inside the queue", async () => {

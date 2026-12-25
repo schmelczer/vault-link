@@ -70,10 +70,17 @@ assets="$work/assets"
 mkdir "$assets"
 
 cp frontend/obsidian-plugin/dist/{main.js,manifest.json,styles.css} "$assets/"
+(cd "$assets" && zip -q vault-link.zip main.js manifest.json styles.css)
+(cd frontend/web-app/dist && zip -qr "$assets/vaultlink-web.zip" .)
+
+# Pack the exact bundle already built for the ARM64 archive.
+npm --prefix frontend pack -w local-client-cli --ignore-scripts --pack-destination "$work"
+mv "$work"/vault-link-cli-*.tgz "$assets/vault-link-cli.tgz"
+
 build_servers "$@"
 package_arm64_cli
 
-(cd "$assets" && sha256sum sync-server-* local-client-cli-linux-aarch64.tar.gz > SHA256SUMS)
+(cd "$assets" && sha256sum * > SHA256SUMS)
 
 # Drop old targets only after all the new assets are ready.
 rm -f release/sync-server-*

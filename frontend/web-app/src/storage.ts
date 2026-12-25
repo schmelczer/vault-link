@@ -5,11 +5,11 @@ import { openDB, unwrap, type DBSchema, type IDBPDatabase } from "idb";
 import {
     FileKind,
     LocalChangesDuringReconciliation,
+    PortablePathIndex,
     type FileListing,
     type FileListOptions,
-    type FileSystemOperations,
     type FileStat,
-    planSyncedPath,
+    type FolderChanges,
     suggestPath,
     validatePath,
     type FileSnapshot,
@@ -123,23 +123,20 @@ interface ContentUpdate {
     blob: Blob;
 }
 
-interface FolderChanges {
-    add: string[];
-    remove: string[];
-}
-
 export interface FolderSnapshot {
     path: string;
     files: Entry[];
     folders: string[];
 }
 
-export class Vault implements FileSystemOperations {
+export class Vault {
     public readonly properties = new PropertyIndex(this);
     public onUndo?: (action: UndoAction) => void;
     public onChange?: (changes: Change[], origin: Origin | "metadata") => void;
 
     private readonly entries = new Map<string, Entry>();
+    private readonly filePaths = new PortablePathIndex("file");
+    private readonly folderPaths = new PortablePathIndex("folder");
     private explicitFolders = new Set<string>();
     private tail = Promise.resolve();
     private closed = false;
@@ -208,6 +205,9 @@ export class Vault implements FileSystemOperations {
         }
 
         vault.explicitFolders = new Set(await db.getAllKeys("folders"));
+        for (const path of vault.explicitFolders) {
+            vault.folderPaths.add(path);
+        }
 
         return vault;
     }
@@ -276,11 +276,16 @@ export class Vault implements FileSystemOperations {
         return undefined;
     }
 
-    public async findPathCollision(path: string): Promise<string | undefined> {
+    public async listPortablePaths(path: string): Promise<{
+        files: Iterable<string>;
+        folders: Iterable<string>;
+    }> {
         await this.tail;
 
-        return planSyncedPath(path, this.entries.keys(), this.explicitFolders)
-            .collision;
+        return {
+            files: this.filePaths.candidates(path),
+            folders: this.folderPaths.candidates(path)
+        };
     }
 
     public async read(path: string): Promise<FileSnapshot | undefined> {
@@ -355,12 +360,18 @@ export class Vault implements FileSystemOperations {
     public async writeIfUnchanged(
         path: string,
         expected: Uint8Array | undefined,
-        replacement: FileSnapshot
+        replacement: FileSnapshot,
+        folders?: FolderChanges
     ): Promise<FileStat> {
         return this.serialize(async () => {
             await this.compareBytes(path, expected);
 
-            const entry = await this.put(path, replacement.content, "engine");
+            const entry = await this.put(
+                path,
+                replacement.content,
+                "engine",
+                folders
+            );
             return this.fileStat(entry);
         });
     }
@@ -618,7 +629,8 @@ export class Vault implements FileSystemOperations {
     public async renameIfUnchanged(
         from: string,
         to: string,
-        expected: Pick<FileStat, "localId" | "fingerprint">
+        expected: Pick<FileStat, "localId" | "fingerprint">,
+        folders?: FolderChanges
     ): Promise<FileStat | undefined> {
         return this.serialize(async () => {
             const file = this.entries.get(from);
@@ -632,7 +644,7 @@ export class Vault implements FileSystemOperations {
                 throw new LocalChangesDuringReconciliation(from);
             }
 
-            await this.move(from, to, "engine");
+            await this.move(from, to, "engine", file.id, folders);
 
             // An engine move preserves the revision. Only a verified revision can reuse the hash.
             return expected.fingerprint === file.revision
@@ -732,22 +744,38 @@ export class Vault implements FileSystemOperations {
 
     private validateDestination(
         path: string,
-        paths: Iterable<string>,
-        origin: Origin
-    ): FolderChanges | undefined {
-        if (origin === "local" || !this.explicitFolders.size) {
-            validatePath(path, paths, this.explicitFolders);
-            return;
+        origin: Origin,
+        changes?: FolderChanges,
+        from?: string
+    ): void {
+        // A local edit may have changed the folder records since sync chose this path.
+        const paths = new Set(this.filePaths.candidates(path));
+        if (from !== undefined) {
+            paths.delete(from);
         }
 
-        validatePath(path, paths);
+        const folders = new Set(this.folderPaths.candidates(path));
+        if (changes) {
+            for (const oldPath of changes.remove) {
+                if (!folders.delete(oldPath)) {
+                    throw new LocalChangesDuringReconciliation(path);
+                }
+            }
 
-        const plan = planSyncedPath(path, [], this.explicitFolders);
-        if (plan.collision !== undefined) {
-            throw new LocalChangesDuringReconciliation(path);
+            for (const newPath of changes.add) {
+                folders.add(newPath);
+            }
         }
 
-        return plan.add.length ? plan : undefined;
+        try {
+            validatePath(path, paths, folders);
+        } catch (error) {
+            if (origin === "engine") {
+                throw new LocalChangesDuringReconciliation(path);
+            }
+
+            throw error;
+        }
     }
 
     private matches(expected: Entry): boolean {
@@ -771,8 +799,8 @@ export class Vault implements FileSystemOperations {
             this.links?.forget(prior.path);
         }
 
-        if (prior && prior.path !== entry.path) {
-            this.entries.delete(prior.path);
+        if (prior?.path !== entry.path) {
+            this.filePaths.add(entry.path);
         }
 
         this.totalBytes += entry.size - (prior?.size ?? 0);
@@ -993,10 +1021,20 @@ export class Vault implements FileSystemOperations {
         if (folders) {
             for (const path of folders.remove) {
                 this.explicitFolders.delete(path);
+                this.folderPaths.delete(path);
             }
 
             for (const path of folders.add) {
                 this.explicitFolders.add(path);
+                this.folderPaths.add(path);
+            }
+        }
+
+        // Vacate all old spellings before indexing a batch of folder moves.
+        for (const { oldPath } of changes) {
+            if (oldPath !== undefined) {
+                this.entries.delete(oldPath);
+                this.filePaths.delete(oldPath);
             }
         }
 
@@ -1004,6 +1042,7 @@ export class Vault implements FileSystemOperations {
             this.links?.forget(file.path);
             this.properties.forget(file.id);
             this.entries.delete(file.path);
+            this.filePaths.delete(file.path);
             this.byId.delete(file.id);
             this.totalBytes -= file.size;
         }
@@ -1029,12 +1068,14 @@ export class Vault implements FileSystemOperations {
     private async put(
         path: string,
         content: Uint8Array | Blob,
-        origin: Origin
+        origin: Origin,
+        folders?: FolderChanges
     ): Promise<Entry> {
         const prior = this.entries.get(path);
-        const folders = prior
-            ? undefined
-            : this.validateDestination(path, this.entries.keys(), origin);
+        if (!prior) {
+            this.validateDestination(path, origin, folders);
+        }
+
         const blob = asBlob(content);
         const entry = this.nextEntry(path, blob, prior);
 
@@ -1047,7 +1088,8 @@ export class Vault implements FileSystemOperations {
         from: string,
         to: string,
         origin: Origin,
-        expectedId?: string
+        expectedId?: string,
+        folders?: FolderChanges
     ): Promise<void> {
         this.existing(from, expectedId);
 
@@ -1055,10 +1097,8 @@ export class Vault implements FileSystemOperations {
             return;
         }
 
-        const remaining = new Set(this.entries.keys());
-        remaining.delete(from);
+        this.validateDestination(to, origin, folders, from);
 
-        const folders = this.validateDestination(to, remaining, origin);
         await this.moveFiles(new Map([[from, to]]), origin, folders);
     }
 

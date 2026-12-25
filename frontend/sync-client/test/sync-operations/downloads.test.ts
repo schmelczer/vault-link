@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
     createClientFixture as fixture,
     bytes,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import { SyncService } from "../../src/services/sync-service";
@@ -10,6 +11,228 @@ import { SyncType } from "../../src/tracing/sync-history";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
 
 describe("Applying remote changes", () => {
+    for (const stop of [
+        "before:mkdir:folder",
+        "before:rename:a.md",
+        "durable:rename:a.md"
+    ]) {
+        it(`defers only dependent transfers when space runs out at ${stop}`, async (context) => {
+            const uploads: string[] = [];
+            const downloads: string[] = [];
+            const f = await fixture(
+                {
+                    "a.md": { id: "a", text: "A" },
+                    "b.md": { id: "b", text: "B" },
+                    "local.md": "local"
+                },
+                {
+                    getDocumentVersionContent: async ({ documentId }) => {
+                        downloads.push(documentId);
+                        return bytes(documentId);
+                    },
+                    observePut: (_, request) => {
+                        assert.ok(request.path !== null);
+                        uploads.push(request.path);
+                    }
+                },
+                (state) => {
+                    state.headEventId = 6;
+                    state.stateTag = "6:h";
+                    setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
+                    setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
+
+                    state.remoteDocs.a = vaultDoc(
+                        "a",
+                        "folder/a.md",
+                        3,
+                        "A",
+                        1
+                    );
+                    state.remoteDocs.b = vaultDoc("b", "a.md", 4, "B", 2);
+                    state.remoteDocs.c = vaultDoc("c", "b.md", 5, "c");
+                    state.remoteDocs.d = vaultDoc("d", "d.md", 6, "d");
+                }
+            );
+            context.after(async () => f.client.destroy());
+
+            f.disk.boundary = (label): void => {
+                if (label.startsWith(stop)) {
+                    throw stop.startsWith("before:mkdir")
+                        ? Object.assign(new Error("Full"), { code: "ENOSPC" })
+                        : new DOMException("Full", "QuotaExceededError");
+                }
+            };
+
+            await assert.rejects(f.client.start(), /Insufficient storage/u);
+
+            assert.deepEqual(uploads, ["local.md"]);
+            assert.deepEqual(downloads, ["d"]);
+            assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("B"));
+            assert.equal(
+                f.persistence.snapshot().sync?.docs.b?.basePath,
+                "b.md"
+            );
+
+            await f.client.destroy();
+            f.disk.boundary = (): void => undefined;
+            await f.recreateClient();
+            await f.client.start();
+
+            assert.deepEqual(uploads, ["local.md"]);
+            assert.deepEqual(downloads, ["d", "c"]);
+            assert.equal(f.persistence.snapshot().sync?.inFlight, undefined);
+            assert.deepEqual(f.disk.userFiles().get("folder/a.md"), bytes("A"));
+            assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("B"));
+            assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("c"));
+        });
+    }
+
+    it("defers a chain of uploads waiting on a quota-blocked rename", async (context) => {
+        const uploads: string[] = [];
+        const { client, disk, persistence } = await fixture(
+            {
+                "moved.bin": { id: "a", text: "a" },
+                "a.bin": { id: "b", text: "b" },
+                "B.bin/note": { id: "c", text: "c" },
+                "c.bin": { id: "new", text: "new" },
+                "independent.md": { id: "other", text: "note" }
+            },
+            {
+                getDocumentVersionContent: async () => bytes("peer edit"),
+                observePut: (id) => {
+                    uploads.push(id);
+                    assert.ok(uploads.length <= 5, "repeated a blocked upload");
+                }
+            },
+            (state) => {
+                state.headEventId = 4;
+                state.stateTag = "4:h";
+
+                setSyncBase(state, vaultDoc("a", "a.bin", 1, "a"));
+                setSyncBase(state, vaultDoc("b", "b.bin", 2, "b"));
+                setSyncBase(state, vaultDoc("c", "c.bin", 3, "c"));
+                state.remoteDocs.a = vaultDoc("a", "a.bin", 4, "peer edit");
+            }
+        );
+        context.after(async () => client.destroy());
+
+        disk.boundary = (label): void => {
+            if (label === "before:write:moved.bin") {
+                throw new DOMException("Full", "QuotaExceededError");
+            }
+        };
+
+        await assert.rejects(client.start(), /Insufficient storage/u);
+
+        assert.deepEqual(uploads, ["other"]);
+        assert.equal(persistence.snapshot().sync?.inFlight, undefined);
+
+        disk.boundary = (): void => undefined;
+        client.requestSync();
+        await client.waitUntilFinished();
+
+        assert.deepEqual(uploads, ["other", "a", "b", "c", "new"]);
+        assert.deepEqual(disk.userFiles().get("moved.bin"), bytes("peer edit"));
+        assert.equal(
+            persistence.snapshot().sync?.remoteDocs.c?.path,
+            "B.bin/note"
+        );
+    });
+
+    for (const failure of ["download", "write"]) {
+        it(`keeps a concurrent local note separate when storage fills during ${failure}`, async (context) => {
+            const conflict = "note (conflict a).md";
+            let first = true;
+            const f = await fixture(
+                {},
+                {
+                    getDocumentVersionContent: async () => {
+                        if (first) {
+                            first = false;
+                            await f.disk.userWrite("note.md", bytes("local"));
+
+                            if (failure === "download") {
+                                throw new DOMException(
+                                    "Full",
+                                    "QuotaExceededError"
+                                );
+                            }
+                        }
+
+                        return bytes("peer");
+                    }
+                },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:h";
+                    state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+                }
+            );
+            context.after(async () => f.client.destroy());
+
+            f.disk.boundary = (label): void => {
+                if (label === "before:write:" + conflict) {
+                    throw new DOMException("Full", "QuotaExceededError");
+                }
+            };
+
+            await assert.rejects(f.client.start(), /Insufficient storage/u);
+            await f.client.destroy();
+
+            f.disk.boundary = (): void => undefined;
+            await f.recreateClient();
+            await f.client.start();
+
+            assert.deepEqual(f.disk.userFiles().get("note.md"), bytes("local"));
+            assert.deepEqual(f.disk.userFiles().get(conflict), bytes("peer"));
+            assert.equal(
+                f.persistence.snapshot().sync?.remoteDocs.a?.path,
+                conflict
+            );
+        });
+    }
+
+    for (const local of ["different", "identical"]) {
+        it(`handles ${local} text created while the first download waits for space`, async (context) => {
+            const { client, disk } = await fixture(
+                {},
+                { getDocumentVersionContent: async () => bytes("peer") },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:h";
+                    state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+                }
+            );
+            context.after(async () => client.destroy());
+
+            disk.boundary = (label): void => {
+                if (label === "before:write:note.md") {
+                    throw new DOMException("Full", "QuotaExceededError");
+                }
+            };
+
+            await assert.rejects(client.start(), /Insufficient storage/u);
+
+            disk.boundary = (): void => undefined;
+            await disk.userWrite(
+                "note.md",
+                bytes(local === "identical" ? "peer" : "local")
+            );
+
+            client.requestSync();
+            await client.waitUntilFinished();
+
+            const files = disk.userFiles();
+            assert.deepEqual(files.get("note.md"), bytes("peer"));
+            assert.deepEqual(
+                [...files.values()]
+                    .map((data) => new TextDecoder().decode(data))
+                    .sort(),
+                local === "identical" ? ["peer"] : ["local", "peer"]
+            );
+        });
+    }
+
     it("counts a quota-blocked creation only after it succeeds on retry", async (context) => {
         const { client, disk } = await fixture(
             {},
@@ -164,7 +387,7 @@ describe("Applying remote changes", () => {
             }
         );
         context.after(async () => f.client.destroy());
-        await f.client.setSetting("maxFileSizeMB", 10);
+        await f.client.setSettings({ maxFileSizeMB: 10 });
 
         await f.client.start();
 

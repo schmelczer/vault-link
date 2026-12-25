@@ -15,7 +15,7 @@ import type {
     MetadataPersistenceProvider,
     StoredClient
 } from "../src/persistence/store";
-import { createEmptySyncState } from "../src/persistence/state";
+import { createEmptySyncState, type SyncState } from "../src/persistence/state";
 import { getVaultKey } from "../src/persistence/settings";
 import { SyncJournal } from "../src/persistence/journal";
 import type { DownloadContext } from "../src/sync-operations/content";
@@ -33,7 +33,7 @@ type Entry = FileSnapshot | null;
 export const bytes = (text: string): Uint8Array =>
     new TextEncoder().encode(text);
 
-export class MemoryDisk implements FileSystemOperations {
+export class MemoryDisk {
     private readonly entries = new Map<string, Entry>([["", null]]);
     private readonly revs = new Map<string, number>();
     private nextRev = 1;
@@ -215,6 +215,10 @@ export class MemoryDisk implements FileSystemOperations {
     }
 
     public async removeEmptyDirectory(path: string): Promise<boolean> {
+        if (!this.entries.has(path)) {
+            return true;
+        }
+
         if (this.entries.get(path) !== null) {
             return false;
         }
@@ -393,6 +397,18 @@ export function vaultDoc(
         userId: "u",
         deviceId: "peer"
     };
+}
+
+// The file's current bytes match this version, but it may have moved locally.
+export function setSyncBase(state: SyncState, remote: VaultDocument): void {
+    const { documentId, path, version, contentVersion } = remote;
+    const doc = state.docs[documentId];
+    assert.ok(doc?.observedHash !== undefined);
+
+    doc.basePath = path;
+    doc.baseVersion = version;
+    doc.baseContent = { version: contentVersion, hash: doc.observedHash };
+    state.remoteDocs[documentId] = remote;
 }
 
 export async function createClientFixture(

@@ -22,7 +22,10 @@ import {
     type RelativePath
 } from "../persistence/state";
 import { decodeText, type HashedSnapshot } from "../utils/content-utils";
-import { LocalChangesDuringReconciliation } from "../errors/errors";
+import {
+    LocalChangesDuringReconciliation,
+    rethrowUnlessStorageFull
+} from "../errors/errors";
 import { planMoves } from "../sync-operations/moves";
 import {
     prepareDownload,
@@ -38,12 +41,13 @@ import {
 import {
     createParentDirectory,
     removeEmptyParents,
-    resolveDestination
+    resolveDestination,
+    type Destination
 } from "./file-paths";
 
 interface PendingMove {
     id: DocumentId;
-    from: RelativePath;
+    from: RelativePath | undefined;
     to: RelativePath;
 }
 
@@ -65,7 +69,7 @@ export async function applyFilePlan(
     journal: SyncJournal,
     manifest: Manifest
 ): Promise<FileChanges> {
-    const { remoteDocs, excluded, stateTag } = manifest;
+    const { remoteDocs, stateTag } = manifest;
     let paths = reconcileManifest(journal.state, manifest);
 
     if (stateTag !== journal.state.stateTag) {
@@ -89,7 +93,20 @@ export async function applyFilePlan(
         paths = reconcileManifest(journal.state, manifest);
     }
 
-    await applyPathChanges(context.fs, journal, paths, excluded, changes);
+    const blocked = await applyPathChanges(
+        context.fs,
+        journal,
+        paths,
+        manifest.excluded,
+        changes
+    );
+    const excluded = blocked.size
+        ? new Set([...manifest.excluded, ...blocked.keys()])
+        : manifest.excluded;
+
+    for (const [id, path] of blocked) {
+        deferred.set(id, path);
+    }
 
     for (const [id, path] of Object.entries(paths)) {
         const remote = remoteDocs[id];
@@ -110,15 +127,22 @@ export async function applyFilePlan(
             preserved.get(id)
         );
 
+        if (!("path" in result)) {
+            continue;
+        }
+
+        // A new local file may have taken the requested path during download.
+        // Keep the resolved name even if the write must wait for space.
+        paths[id] = result.path;
         if (result.kind === "written") {
-            paths[id] = result.path;
             changes.set(id, describeWrite(undefined, result.path));
-        } else if (result.kind === "deferred") {
+        } else {
             deferred.set(id, result.path);
         }
     }
 
-    recordManifest(journal, manifest, paths, deferred);
+    // Blocked moves retain their actual local path and previous server name.
+    recordManifest(journal, { ...manifest, excluded }, paths, deferred);
     await journal.commit();
 
     return { changes, deferred };
@@ -186,7 +210,7 @@ async function applyContent(
     cached?: HashedSnapshot
 ): Promise<ContentResult> {
     const { fs } = context;
-    const { id, path } = target;
+    const { id, path: wanted } = target;
     const before = journal.state.docs[id] ?? {};
     const current = before.observedHash === undefined ? undefined : before;
 
@@ -197,15 +221,20 @@ async function applyContent(
         current,
         journal.files,
         cached
-    ).catch(rethrowUnlessQuotaExceeded);
-
-    if (!download) {
-        return { kind: "deferred", path: current?.path ?? path };
-    }
-
-    const { source, write, content } = download;
+    ).catch(rethrowUnlessStorageFull);
 
     try {
+        const destination = current
+            ? { path: current.path }
+            : await resolveDestination(fs, paths, id, wanted);
+        const { path } = destination;
+
+        if (!download) {
+            return { kind: "deferred", path };
+        }
+
+        const { source, write, content } = download;
+
         if (!write) {
             const file = journal.requireFile(id);
             await journal.finishFile(id, withFile(before, file, content));
@@ -219,55 +248,39 @@ async function applyContent(
             };
         }
 
-        const destination =
-            current?.path ?? (await resolveDestination(fs, paths, id, path));
-        await journal.beginFile(id, {
-            kind: "write",
-            path: destination,
-            ...content
-        });
-
-        if (!current) {
-            await createParentDirectory(fs, destination);
-        }
+        await journal.beginFile(id, { kind: "write", path, ...content });
 
         let committed: FileStat | undefined = undefined;
 
         try {
+            if (!current) {
+                await createParentDirectory(fs, path);
+            }
+
             committed = await writePlannedContent(fs, destination, write);
         } catch (error) {
-            rethrowUnlessQuotaExceeded(error);
+            rethrowUnlessStorageFull(error);
             await journal.finishFile(id, journal.state.docs[id]);
-            return { kind: "deferred", path: destination };
+            return { kind: "deferred", path };
         }
 
-        const file = observedFile(
-            destination,
-            content.resultHash,
-            committed ?? {}
-        );
+        const file = observedFile(path, content.resultHash, committed ?? {});
 
         // A later stat can supply a new file's stable ID. Its fingerprint
         // might already describe another edit.
         if (!current && file.localId === undefined) {
-            const created = await fs.stat(destination);
+            const created = await fs.stat(path);
             if (created?.localId !== undefined) {
                 file.localId = created.localId;
             }
         }
 
         await journal.finishFile(id, withFile(before, file, content));
-        return { kind: "written", path: destination };
+        return { kind: "written", path };
     } finally {
-        if ("dispose" in source) {
-            source.dispose();
+        if (download && "dispose" in download.source) {
+            download.source.dispose();
         }
-    }
-}
-
-function rethrowUnlessQuotaExceeded(error: unknown): void {
-    if (!(error instanceof Error) || error.name !== "QuotaExceededError") {
-        throw error;
     }
 }
 
@@ -277,7 +290,7 @@ async function applyPathChanges(
     paths: FileManifestEntries,
     excluded: ReadonlySet<DocumentId>,
     changes: Map<DocumentId, SyncDetails>
-): Promise<void> {
+): Promise<Map<DocumentId, RelativePath>> {
     const pendingMoves: PendingMove[] = [];
 
     for (const [id, doc] of Object.entries(journal.state.docs)) {
@@ -306,34 +319,65 @@ async function applyPathChanges(
 
         await journal.beginFile(id, { kind: "delete" });
         await deleteFile(fs, doc.path, doc.observedHash);
+        await removeEmptyParents(fs, doc.path);
 
         changes.set(id, { type: SyncType.DELETE, relativePath: doc.path });
         await journal.finishFile(id, undefined);
-        await removeEmptyParents(fs, doc.path);
     }
 
-    for (const { move, park } of planMoves(pendingMoves, true)) {
+    const blocked = new Map<DocumentId, RelativePath>();
+    if (!pendingMoves.length) {
+        return blocked;
+    }
+
+    // Include creations in the dependency graph. A failed rename can leave
+    // a file at a path needed by a later download.
+    for (const [id, to] of Object.entries(paths)) {
+        if (
+            !excluded.has(id) &&
+            journal.state.docs[id]?.observedHash === undefined
+        ) {
+            pendingMoves.push({ id, from: undefined, to });
+        }
+    }
+
+    const plan = planMoves(pendingMoves, true);
+
+    for (const { move, park } of plan.steps) {
         const { id, from, to } = move;
+        if (from === undefined || plan.blocked.has(move)) {
+            continue;
+        }
+
         const destination = await resolveDestination(
             fs,
             paths,
             id,
             park ? posix.basename(from) : to,
-            park
+            park ? journal.files : undefined
         );
 
-        await moveFile(fs, journal, id, destination);
+        if (!(await moveFile(fs, journal, id, destination))) {
+            plan.block(move);
+            continue;
+        }
 
         if (!park) {
-            paths[id] = destination;
-            changes.set(id, describeWrite(from, destination));
+            paths[id] = destination.path;
+            changes.set(id, describeWrite(from, destination.path));
         }
     }
+
+    for (const { id, to } of plan.blocked) {
+        blocked.set(id, to);
+    }
+
+    return blocked;
 }
 
 async function writePlannedContent(
     fs: FileSystemOperations,
-    path: RelativePath,
+    { path, folders }: Destination,
     write: Exclude<PlannedContentWrite, { kind: "preserve" }>
 ): Promise<FileStat | undefined> {
     const { kind, expected, replacement } = write;
@@ -363,9 +407,12 @@ async function writePlannedContent(
         return undefined;
     }
 
-    const committed = await fs.writeIfUnchanged(path, expected?.content, {
-        content: replacement.content
-    });
+    const committed = await fs.writeIfUnchanged(
+        path,
+        expected?.content,
+        { content: replacement.content },
+        folders
+    );
 
     return committed ?? undefined;
 }

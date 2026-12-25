@@ -11,11 +11,11 @@ Start with [`reconcile`](src/sync-operations/reconcile.ts). A pass uses one
 `journal.state` is the working copy. Readers see `store.state` only after a
 successful commit.
 
-1. **Scan.** Recover unfinished moves, read the server snapshot and
-   [scan the disk](src/sync-operations/local-scan.ts). A 304 response reuses
-   a complete cached checkpoint. The scan matches file identities before
-   recording each changed file with its path and hash. It can reuse a
-   fingerprint for files the watcher left clean.
+1. **Scan.** Finish cleanup for interrupted moves and deletes, read the
+   server snapshot and [scan the disk](src/sync-operations/local-scan.ts).
+   A 304 response reuses a complete cached checkpoint. The scan matches
+   file identities before recording each changed file with its path and
+   hash. It can reuse a fingerprint for files the watcher left clean.
 2. **Apply remote changes.** The [file executor](src/file-operations/file-apply.ts)
    [assigns paths](src/sync-operations/manifest.ts), updates existing content,
    frees occupied paths, then creates missing files. It recalculates paths
@@ -30,9 +30,14 @@ successful commit.
 A server conflict, a gap in server versions or a concurrent local edit
 requests another pass within the same sync attempt. The scheduler keeps
 the status at `SYNCING` and carries any newly dirty paths into the next pass.
-If the same path changes again before a pass succeeds, the attempt reports
-`FAILED` and keeps the dirty paths for the next retry. The configured
-`networkRetryIntervalMs` controls the delay.
+If the same local path changes again or the server rejects the same path
+twice at an unchanged checkpoint, the attempt reports `FAILED`. The scheduler
+keeps the dirty paths and retries after `networkRetryIntervalMs`.
+
+When storage fills during a download or rename, the client defers the
+operation and any transfers waiting for it to free a path. Independent
+transfers can still finish before the client reports the storage error.
+A failed metadata save stops the pass so the client can recover safely.
 
 For a single local edit the three saves record the scan, the pending request
 and its acknowledgement. With several uploads, an acknowledgement can share
@@ -44,11 +49,14 @@ The default HTTP transport uses global `fetch`. To supply a custom fetch
 implementation, pass `transport: fetchTransport(customFetch)` to
 `SyncClient.create`. A host can also provide an `HttpTransport` directly.
 
-Node hosts import `NodeFileSystemOperations` and `ClientPersistence` from
-`sync-client/node`. The browser entry point stays independent of the Node APIs.
-The CLI supplies `FileStreams` and an HTTP transport to hash, transfer and
-stage content incrementally. Each PUT uses `multipart/form-data` with the
-client's `deviceId` in the JSON `metadata` field. Creates and edits include the
+Node hosts import `NodeFileSystemOperations`, `StreamingFiles` and
+`ClientPersistence` from `sync-client/node`. Use `NodeFileSystemOperations`
+when the host reads whole files. The CLI pairs `StreamingFiles` with its
+HTTP transport to hash, transfer and stage content incrementally. The
+browser entry point stays independent of the Node APIs.
+
+Each PUT uses `multipart/form-data` with the client's `deviceId` in the
+JSON `metadata` field. Creates and edits include the
 binary `file` and its `sha256` digest, even when the file is empty. Renames and
 deletions send only `metadata`.
 Concurrent text edits are merged only when each input fits in 16 KiB.
@@ -72,6 +80,7 @@ even if a backup restore reuses the version number.
 
 `start()`, `reset()` and settings changes that request a sync wait for it to
 finish by default. Disabling sync can cancel that work while the caller waits.
+Use `setSettings({ isSyncEnabled: false })` to change a single setting.
 Use `setSettings(change, { waitForSync: false })` to return after the settings
 are saved and listeners have run. Ignore patterns and size limits trigger a
 rescan while keeping the current connection. Timeout and interval changes
@@ -81,9 +90,10 @@ After applying credentials, `checkConnection({ useSession: true })` can
 report the session's configuration result, including an immediate failure.
 `checkConnection()` always makes a fresh request and also works while paused.
 
-Use `syncLocallyUpdatedFiles(paths)` for a batch of paths or
-`syncLocallyUpdatedFile({ relativePath, oldPath })` for one edit or rename.
-Both mark files dirty synchronously and skip internal paths individually.
+Pass an array or set of paths to `syncLocallyUpdatedFiles`. Use
+`syncLocallyUpdatedFiles([path])` for one edit and
+`syncLocallyUpdatedFiles([oldPath, newPath])` for a rename.
+The client marks files dirty synchronously and skips internal paths individually.
 Renaming across the `.vault-link-sync` boundary still syncs the visible side.
 
 Use `updateLocalCursors(cursors)` to report a selection change. The client
@@ -103,6 +113,17 @@ Compare the expected bytes at the mutation boundary and throw
 `LocalChangesDuringReconciliation` if they changed. An undefined expectation
 requires an absent file. Adapters may also provide `atomicUpdateText` for
 live text edits and cursor preservation.
+
+`FileSystemOperations` is a union of supported adapter configurations.
+For class-based adapters, remove `implements FileSystemOperations` and
+check the instance when passing it to `SyncClient.create`. TypeScript
+also checks an expression like `new Disk(root) satisfies FileSystemOperations`.
+
+The client uses `rename` by default. Adapters can provide either
+`renameIfUnchanged` to check the source revision or the pair
+`recoverableRename` and `finishRename` to resume interrupted copies.
+The client persists the recovery ticket before the move and releases it
+after committing the file identity.
 
 If a guarded write or rename can report the exact revision it committed,
 return its `FileStat` from `writeIfUnchanged` or `renameIfUnchanged`. This
@@ -154,15 +175,19 @@ stable local IDs first, then existing paths. A unique non-empty hash can link
 a missing file to a new path when the adapter has no stable ID. On initial
 sync, remaining files can claim a matching server path. Other new files get
 fresh IDs. The scanner then records the observations and checks interrupted
-writes against the observed bytes.
+writes against the observed bytes. If a different file occupies the name
+reserved for a first download, it gets a separate identity. This keeps
+unrelated notes from merging after a crash.
 
 Concurrent binary edits receive separate identities in one batch, then the
 client recalculates paths once before moving any files.
 
 The same [move planner](src/sync-operations/moves.ts) orders local and remote
 renames. It temporarily moves a member of each blocked cycle outside all
-final destinations. Excluded files keep their paths on both sides. Reserved
-Windows device names get an underscore prefix on disk and on the server.
+final destinations. Temporary names must remain visible to the next scan.
+The planner checks ignore patterns again after generating conflict names.
+Excluded files keep their paths on both sides. Reserved Windows device
+names get an underscore prefix on disk and on the server.
 For example, `AUX.md` becomes `_AUX.md` when that path is free.
 
 Hosts can use the [local path helpers](src/file-operations/local-paths.ts)
@@ -173,9 +198,17 @@ For a folder move, pass the source folder as the fourth argument.
 back to the nearest usable parent if the original folder is blocked. Check
 the destination again when writing because a suggestion reserves nothing.
 
-For incoming files, `planSyncedPath(path, files, folders)` reports a collision
-or lists the local folder records to add and remove so empty folders follow
-the server's capitalization.
+Virtual filesystems that store empty folders separately can implement
+`listPortablePaths(destination)` to return the files and explicit folders
+that might conflict with a destination. The web app uses `PortablePathIndex`
+to maintain these candidates as transactions commit. Small adapters can
+return all paths.
+
+Sync chooses a free destination and adjusts empty folder names to match
+the incoming path's capitalization. These adapters must implement
+`renameIfUnchanged` and apply the supplied folder changes in the same
+transaction as the write or rename. They cannot use `streams` because
+staged downloads bypass `writeIfUnchanged`.
 
 ## Verification
 

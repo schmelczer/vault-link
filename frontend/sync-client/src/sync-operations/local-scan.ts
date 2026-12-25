@@ -314,6 +314,16 @@ function recordObservations(
         }
 
         journal.setDoc(id, withFile(doc, file, download));
+
+        // A first write reserves a name before it publishes any bytes. A
+        // different file found there belongs to a separate local document.
+        if (
+            operation?.kind === "write" &&
+            !download &&
+            doc.observedHash === undefined
+        ) {
+            journal.fork(id);
+        }
     }
 }
 

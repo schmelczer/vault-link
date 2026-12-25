@@ -1,5 +1,5 @@
 {
-    "name": "local-client-cli",
+    "name": "vault-link-cli",
     "version": "0.14.0",
     "description": "Standalone CLI for VaultLink sync client",
     "private": false,

@@ -22,6 +22,25 @@ cleanup() {
     rm -rf "$work"
 }
 
+check_downloads() (
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+
+    cd "$release"
+    sha256sum -c SHA256SUMS
+
+    unzip -q vault-link.zip -d "$work/plugin"
+    for file in main.js manifest.json styles.css; do
+        cmp "$file" "$work/plugin/$file"
+    done
+
+    unzip -q vaultlink-web.zip -d "$work/web"
+    diff -qr "$web_dist" "$work/web"
+
+    npm install --global --prefix "$work" --offline --no-audit --no-fund ./vault-link-cli.tgz
+    test "$("$work/bin/vaultlink" --version)" = "$(jq -r .version manifest.json)"
+)
+
 check_cli() {
     local url=$1 attempt
     shift
@@ -90,7 +109,6 @@ check_server() (
     fi
 )
 
-(cd "$release" && sha256sum -c SHA256SUMS)
-
+check_downloads
 check_server armv7 qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
 check_server aarch64 qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu

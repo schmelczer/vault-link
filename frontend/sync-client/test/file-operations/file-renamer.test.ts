@@ -121,8 +121,33 @@ test("a destination collision is checked only once before trying alternatives", 
         probes.push(label);
     };
 
-    const path = await resolveDestination(disk, target, "a", "a.md");
+    const { path } = await resolveDestination(disk, target, "a", "a.md");
 
     assert.equal(path, "a (conflict a) (1).md");
     assert.deepEqual(probes, ["read:stat:a.md", "read:stat:" + path]);
+});
+
+test("only the selected destination can change the casing of empty folders", async () => {
+    const folders = ["Notes", "Notes/Empty"];
+    const files: string[] = [];
+    const disk = Object.assign(new MemoryDisk(), {
+        listPortablePaths: async () => ({ files, folders }),
+        renameIfUnchanged: async () => assert.fail("Unexpected rename")
+    });
+
+    const incoming = await resolveDestination(disk, {}, "a", "notes/A.md");
+    const blocked = await resolveDestination(disk, {}, "b", "notes/Empty");
+
+    const changes = { add: ["notes", "notes/Empty"], remove: folders };
+    assert.deepEqual(incoming, { path: "notes/A.md", folders: changes });
+    assert.deepEqual(blocked, {
+        path: "notes/Empty (conflict b)",
+        folders: changes
+    });
+
+    files.push("Notes/Other.md");
+
+    const occupied = await resolveDestination(disk, {}, "c", "notes/C.md");
+
+    assert.deepEqual(occupied, { path: "notes (conflict c)/C.md" });
 });

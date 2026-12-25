@@ -31,32 +31,38 @@ export interface OpenNote {
 }
 
 /** Obsidian owns the identity and saves of open notes, including background tabs. */
-export class ObsidianFileSystemOperations implements FileSystemOperations {
-    public readonly recoverableRename?: NonNullable<
-        FileSystemOperations["recoverableRename"]
-    >;
-
+export class ObsidianFileSystemOperations {
     private readonly serializedNotes = new WeakMap<
         NoteEditor,
         { path: string; text: string; hostText: string | undefined }
     >();
 
-    public constructor(
+    private constructor(
         private readonly disk: ObsidianDisk,
         private readonly findOpenNote: (path: string) => OpenNote | undefined
-    ) {
-        const recover = disk.recoverableRename?.bind(disk);
+    ) {}
 
-        if (recover) {
-            this.recoverableRename = async (
-                from,
-                to,
-                ticket,
-                recovering
-            ): Promise<boolean> => {
-                const note = this.findOpenNote(from);
+    public static create(
+        disk: ObsidianDisk,
+        findOpenNote: (path: string) => OpenNote | undefined
+    ): ObsidianDisk {
+        const adapter = new ObsidianFileSystemOperations(disk, findOpenNote);
+        if (!disk.recoverableRename) {
+            return adapter;
+        }
+
+        const recover = disk.recoverableRename.bind(disk);
+
+        return Object.assign(adapter, {
+            async recoverableRename(
+                from: string,
+                to: string,
+                ticket: string,
+                recovering: boolean
+            ): Promise<boolean> {
+                const note = findOpenNote(from);
                 if (!recovering && note) {
-                    await this.rename(from, to);
+                    await adapter.rename(from, to);
                     return true;
                 }
 
@@ -65,12 +71,10 @@ export class ObsidianFileSystemOperations implements FileSystemOperations {
                 }
 
                 return recover(from, to, ticket, recovering);
-            };
-        }
-    }
+            },
 
-    public async finishRename(to: string, ticket: string): Promise<void> {
-        await this.disk.finishRename?.(to, ticket);
+            finishRename: disk.finishRename.bind(disk)
+        });
     }
 
     public async listFilesRecursively(

@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { LocalChangesDuringReconciliation } from "sync-client";
 import { Vault } from "../src/storage";
 import { applyFilePlan } from "../../sync-client/src/file-operations/file-apply";
 import { ClientStore } from "../../sync-client/src/persistence/store";
@@ -53,6 +54,100 @@ test("downloaded files, edits and renames clear pending transfers without a resc
     }
 
     assert.deepEqual(uploads, []);
+});
+
+test("sync updates empty folders with incoming moves and downloads", async (t) => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    t.after(async () => vault.close());
+    const store = await ClientStore.load(vault.persistence);
+
+    await vault.createFolder("Notes/Trip/Empty");
+    await vault.createFolder("Notes/Other");
+
+    await assert.rejects(
+        vault.create("notes/trip/B.md", new Blob()),
+        /conflicts/u
+    );
+
+    const initial = fileFixture(
+        vault,
+        store,
+        { a: vaultDoc("a", "Notes/Trip/A.md", 1, "one") },
+        { 1: bytes("one") }
+    );
+
+    await applyFilePlan(initial.context, initial.journal, initial.manifest);
+
+    const note = vault.entryAtPath("Notes/Trip/A.md");
+    assert.ok(note);
+
+    const move = fileFixture(vault, store, {
+        a: vaultDoc("a", "notes/trip/A.md", 2, "one", 1)
+    });
+
+    await applyFilePlan(move.context, move.journal, move.manifest);
+
+    const reopened = await Vault.open(name);
+
+    assert.deepEqual(reopened.folders, [
+        "notes",
+        "notes/Other",
+        "notes/trip",
+        "notes/trip/Empty"
+    ]);
+    assert.equal(reopened.entry(note.id)?.path, "notes/trip/A.md");
+
+    await reopened.close();
+
+    const download = fileFixture(
+        vault,
+        store,
+        { b: vaultDoc("b", "NOTES/Other/B.md", 3, "two") },
+        { 3: bytes("two") }
+    );
+
+    await applyFilePlan(download.context, download.journal, download.manifest);
+
+    const after = await Vault.open(name);
+    t.after(async () => after.close());
+
+    assert.deepEqual(after.folders, [
+        "NOTES",
+        "NOTES/Other",
+        "NOTES/trip",
+        "NOTES/trip/Empty"
+    ]);
+    assert.deepEqual(
+        (await after.read("NOTES/Other/B.md"))?.content,
+        bytes("two")
+    );
+});
+
+test("a download cannot recreate a folder deleted after destination selection", async (t) => {
+    const vault = await Vault.open(crypto.randomUUID());
+    t.after(async () => vault.close());
+    const store = await ClientStore.load(vault.persistence);
+    await vault.createFolder("Notes/Empty");
+
+    const { context, journal, manifest } = fileFixture(
+        vault,
+        store,
+        { a: vaultDoc("a", "notes/A.md", 1, "one") },
+        { 1: bytes("one") }
+    );
+
+    t.mock.method(vault, "createDirectory", async () => {
+        await vault.deleteFolder("Notes/Empty");
+    });
+
+    await assert.rejects(
+        applyFilePlan(context, journal, manifest),
+        LocalChangesDuringReconciliation
+    );
+
+    assert.deepEqual(vault.folders, ["Notes"]);
+    assert.deepEqual(vault.files, []);
 });
 
 for (const change of ["delete", "edit"]) {

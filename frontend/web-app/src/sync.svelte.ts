@@ -122,7 +122,7 @@ export class VaultSync {
                 try {
                     serverURL(client.settings.remoteUri);
                 } catch (error) {
-                    await client.setSetting("isSyncEnabled", false);
+                    await client.setSettings({ isSyncEnabled: false });
                     this.report(error);
                 }
             }

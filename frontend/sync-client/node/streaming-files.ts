@@ -3,7 +3,6 @@ import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
-    MERGE_LIMIT,
     LocalChangesDuringReconciliation,
     type FileSnapshot,
     type FileStreams,
@@ -11,15 +10,16 @@ import {
     type UploadSource,
     type Download
 } from "sync-client";
+import { MERGE_LIMIT } from "../src/consts";
+import { NodeFileSystemOperations } from "./node-filesystem";
+import { publishDownload } from "./file-staging";
 import {
-    NodeFileSystemOperations,
-    publishDownload,
     entryAtSync,
     isIndependentFile,
     sameFile,
     sameVersion,
     type VaultPath
-} from "sync-client/node";
+} from "./fs-utils";
 
 const CHUNK = 64 * 1024;
 const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;

@@ -1,8 +1,17 @@
+import { posix } from "path";
+import { PermanentSyncError } from "../errors/errors";
+import type { FilePolicy } from "../persistence/settings";
 import { PathIndex, pathsConflict } from "../utils/portable-path";
 
 interface MoveStep<T> {
-    readonly move: Readonly<T>;
+    readonly move: T;
     readonly park: boolean;
+}
+
+interface MovePlan<T> {
+    steps: readonly MoveStep<T>[];
+    blocked: ReadonlySet<T>;
+    block: (move: T) => void;
 }
 
 // Parking releases the source but leaves the final destination pending.
@@ -10,7 +19,7 @@ interface MoveStep<T> {
 export function planMoves<T extends { from: string | undefined; to: string }>(
     moves: readonly T[],
     parkAliases = false
-): readonly MoveStep<T>[] {
+): MovePlan<T> {
     const sources = new PathIndex<T>();
 
     for (const move of moves) {
@@ -67,11 +76,53 @@ export function planMoves<T extends { from: string | undefined; to: string }>(
                 ready.push(other);
             }
         }
-
-        dependents.delete(move);
     }
 
-    return steps;
+    // A skipped move leaves its source occupied. Follow the same dependencies
+    // used for ordering, including moves waiting on a whole directory.
+    const blocked = new Set<T>();
+
+    function block(move: T): void {
+        const queue = [move];
+
+        for (const item of queue) {
+            if (blocked.has(item)) {
+                continue;
+            }
+
+            blocked.add(item);
+            for (const other of dependents.get(item) ?? []) {
+                queue.push(other);
+            }
+        }
+    }
+
+    return { steps, blocked, block };
+}
+
+// Temporary names must still be visible to the next scan after a crash.
+export function allocateParkingPath(
+    occupied: PathIndex,
+    wanted: string,
+    id: string,
+    files: Pick<FilePolicy, "isIgnored">
+): string {
+    const candidate = occupied.allocate(wanted, id);
+    if (!files.isIgnored(candidate)) {
+        return candidate;
+    }
+
+    const fallback = occupied.allocate(
+        "vaultlink-move-" + id.replaceAll("/", "_") + posix.extname(wanted),
+        id
+    );
+    if (files.isIgnored(fallback)) {
+        throw new PermanentSyncError(
+            `Ignore patterns block temporary names for “${wanted}”. Adjust them to finish the rename.`
+        );
+    }
+
+    return fallback;
 }
 
 function cycleMember<T>(waiting: ReadonlyMap<T, Set<T>>): T {

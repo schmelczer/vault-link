@@ -4,17 +4,14 @@ Syncs an Obsidian vault with the VaultLink server, including open editor text,
 selections, remote cursors, history and connection status.
 The vault configuration directory, Git metadata and trash are ignored by default.
 
-From `frontend`:
+Download the [latest plugin ZIP](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vault-link.zip) and extract it into `.obsidian/plugins/vault-link/` in each vault.
+[Connect Obsidian to the server](../../docs/guide/obsidian-plugin.md)
 
-```sh
-npm run build -w sync-client -w vault-link-obsidian-plugin
-npm run test -w vault-link-obsidian-plugin
-```
+## Development
 
-The production bundle is in `obsidian-plugin/dist`: `main.js`, `manifest.json`
-and `styles.css`. Copy those files into the vault's plugin directory to install.
+Run `npm run test -w vault-link-obsidian-plugin` from `frontend` to test the plugin.
 
-For development, run `npm run dev` from `frontend` to watch the client and plugin.
+Run `npm run dev` from `frontend` to watch the client and plugin.
 Set `VAULTLINK_OBSIDIAN_PLUGIN_DIRS` to one or more plugin directories to copy
 successful development builds there and create a `.hotreload` marker. Separate
 directories with `:` on macOS and Linux or `;` on Windows. By default, builds

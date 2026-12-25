@@ -48,9 +48,12 @@ compatibility before changing the Rust toolchain or Unicode tables.
 
 ## Sync fault and recovery tests
 
-From the repository root, build the client and run the pull request scenarios with Node 26 and a Linux Docker engine using cgroup v2.
+From the repository root, run the pull request scenarios against the latest server with Node 26 and a Linux Docker engine using cgroup v2.
 
 ```sh
+export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
+docker pull "$SYNC_FUZZ_IMAGE"
+
 (cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
 node frontend/sync-fuzz/run.ts --corpus --races --cases 4
 ```
@@ -230,8 +233,10 @@ an exclusive OS lock on `vaults/.server.lock` for the lifetime of the process.
 The file stays in place after exit. The OS releases the lock even after a crash.
 Leave the lock file in place and use a filesystem that supports file locking.
 
-Stop the server before backing up or restoring database files (or use SQLite's
-online backup API for a single vault).
+For a running server, we recommend a [read-only Btrfs snapshot](../docs/config/server.md#back-up-the-server)
+of the entire data subvolume. You can also use SQLite's online backup API for
+a single vault. Stop the server before copying live database files directly
+or restoring a backup.
 
 ## Transfer limits
 

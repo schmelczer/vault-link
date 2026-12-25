@@ -139,7 +139,13 @@ export async function prepareDownload(
         stateTag
     };
 
-    const mergeable = isFileTypeMergeable(path, mergeableFileExtensions);
+    // A deferred first download reserves a name without sharing any bytes.
+    // A local file created there while waiting is an independent document.
+    const awaitingFirstDownload =
+        current?.basePath !== undefined && current.baseContent === undefined;
+    const mergeable =
+        !awaitingFirstDownload &&
+        isFileTypeMergeable(path, mergeableFileExtensions);
     const forMerge =
         fs.streams !== undefined &&
         currentPath !== undefined &&

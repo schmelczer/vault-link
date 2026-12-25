@@ -14,6 +14,7 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
     });
 
     const status: boolean[] = [];
+    const updates: string[][] = [];
     let scans = 0;
 
     const stop = watchVault(
@@ -23,7 +24,9 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
             requestSync: () => {
                 scans++;
             },
-            syncLocallyUpdatedFile: () => undefined
+            syncLocallyUpdatedFiles: (paths) => {
+                updates.push([...paths]);
+            }
         },
         [],
         (ready) => {
@@ -34,6 +37,7 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
 
     assert.ok(watchers[0]);
     watchers[0].emit("ready");
+    watchers[0].emit("all", "change", "/vault/notes/A.md");
     watchers[0].emit("error", Error("watch limit"));
     t.mock.timers.tick(3000);
 
@@ -45,6 +49,7 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
     t.mock.timers.tick(3000);
 
     assert.deepEqual(status, [true, false, true, false]);
+    assert.deepEqual(updates, [["notes/A.md"]]);
     assert.equal(scans, 2);
     assert.equal(watchers.length, 2);
 });

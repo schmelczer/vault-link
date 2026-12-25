@@ -230,16 +230,16 @@ describe("applyFilePlan", () => {
         });
     }
 
-    it("reports deferred downloads separately and finishes other files", async () => {
+    it("defers a download when creating its folder exceeds quota and finishes other files", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const target = {
-            a: vaultDoc("a", "large.md", 1, "large"),
+            a: vaultDoc("a", "folder/large.md", 1, "large"),
             b: vaultDoc("b", "small.md", 2, "small")
         };
 
         disk.boundary = (label): void => {
-            if (label === "before:write:large.md") {
+            if (label === "before:mkdir:folder") {
                 throw new DOMException("Full", "QuotaExceededError");
             }
         };
@@ -264,7 +264,7 @@ describe("applyFilePlan", () => {
             [...changes.values()],
             [{ type: SyncType.CREATE, relativePath: "small.md" }]
         );
-        assert.deepEqual([...deferred], [["a", "large.md"]]);
+        assert.deepEqual([...deferred], [["a", "folder/large.md"]]);
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.docs.a?.observedHash, undefined);
         assert.equal(store.state.docs.a?.baseVersion, undefined);

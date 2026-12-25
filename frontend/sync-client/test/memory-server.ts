@@ -47,9 +47,15 @@ export function memoryServer(
     let lastEventId = initial.headEventId ?? 0;
     let currentStateTag = initial.stateTag ?? "0:empty";
     const serverDocs = new Map<string, VaultDocument>();
+    const firstVersion = new Map<string, number>();
+    const receipts = new Map<string, number>();
+    const checkpoints = new Map([
+        ["0:empty", 0],
+        [currentStateTag, lastEventId]
+    ]);
 
     for (const [id, meta] of Object.entries(initial.remoteDocs)) {
-        serverDocs.set(id, {
+        rememberDocument({
             documentId: id,
             path: meta.path,
             version: meta.version,
@@ -61,8 +67,12 @@ export function memoryServer(
         });
     }
 
-    const history = new Set(serverDocs.keys());
-    const receipts = new Map<string, number>();
+    function rememberDocument(doc: VaultDocument): void {
+        serverDocs.set(doc.documentId, doc);
+        if (!firstVersion.has(doc.documentId)) {
+            firstVersion.set(doc.documentId, doc.contentVersion);
+        }
+    }
 
     function put(
         id: string,
@@ -73,7 +83,7 @@ export function memoryServer(
 
         if (
             (existing?.version ?? null) !== parentVersionId ||
-            (!existing && history.has(id))
+            (!existing && firstVersion.has(id))
         ) {
             return { type: "Conflict", headEventId: lastEventId };
         }
@@ -150,13 +160,25 @@ export function memoryServer(
                     return new Response(null, { status: 304 });
                 }
 
+                if (
+                    result.historyReset === true ||
+                    result.headEventId < lastEventId ||
+                    (result.headEventId === lastEventId &&
+                        result.stateTag !== currentStateTag)
+                ) {
+                    firstVersion.clear();
+                    receipts.clear();
+                    checkpoints.clear();
+                    checkpoints.set("0:empty", 0);
+                }
+
                 lastEventId = result.headEventId;
                 currentStateTag = result.stateTag;
+                checkpoints.set(currentStateTag, lastEventId);
                 serverDocs.clear();
 
                 for (const doc of result.documents) {
-                    serverDocs.set(doc.documentId, doc);
-                    history.add(doc.documentId);
+                    rememberDocument(doc);
                 }
 
                 return Response.json(result);
@@ -176,17 +198,37 @@ export function memoryServer(
         if (operation === "upload-status") {
             const requestId = searchParams.get("requestId");
 
-            return Response.json(
-                (await handlers.getUploadStatus?.({
-                    documentId: id,
-                    requestId,
-                    baseStateTag
-                })) ??
-                    ({
-                        version: receipts.get(id + "/" + requestId) ?? null,
-                        hasHistory: history.has(id)
-                    } satisfies UploadStatus)
-            );
+            if (handlers.getUploadStatus) {
+                return Response.json(
+                    await handlers.getUploadStatus({
+                        documentId: id,
+                        requestId,
+                        baseStateTag
+                    })
+                );
+            }
+
+            const through = checkpoints.get(baseStateTag ?? "");
+            if (through === undefined) {
+                return Response.json(
+                    {
+                        errorType: "HistoryReset",
+                        message: "Refresh the vault snapshot."
+                    },
+                    { status: 409 }
+                );
+            }
+
+            const written = receipts.get(id + "/" + requestId);
+            const first = firstVersion.get(id);
+
+            return Response.json({
+                version:
+                    written !== undefined && written <= through
+                        ? written
+                        : null,
+                hasHistory: first !== undefined && first <= through
+            } satisfies UploadStatus);
         }
 
         if (operation === "history") {
@@ -230,16 +272,19 @@ export function memoryServer(
 
         if (result.type !== "Conflict") {
             if (result.type === "Accepted") {
-                serverDocs.set(id, result.document);
+                rememberDocument(result.document);
                 lastEventId = result.document.version;
+
+                if (request.content !== undefined) {
+                    receipts.set(id + "/" + request.requestId, lastEventId);
+                }
             } else {
                 serverDocs.delete(id);
                 lastEventId = result.vaultUpdateId;
             }
 
             currentStateTag = result.stateTag;
-            history.add(id);
-            receipts.set(id + "/" + request.requestId, lastEventId);
+            checkpoints.set(currentStateTag, lastEventId);
         }
 
         return Response.json(result);

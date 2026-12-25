@@ -8,7 +8,7 @@ import {
     SyncAttemptStatus,
     SyncClient
 } from "sync-client";
-import { StreamingFiles } from "./streaming-files";
+import { StreamingFiles } from "sync-client/node";
 import { nodeTransport } from "./http";
 import { loadClientConfig } from "./config";
 import { parseArgs } from "./args";

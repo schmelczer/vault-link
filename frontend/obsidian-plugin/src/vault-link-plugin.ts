@@ -139,7 +139,7 @@ export default class VaultLinkPlugin extends Plugin {
         const { disk, persistence } = await this.storageAdapters(metadataPath);
 
         const client = await SyncClient.create({
-            fs: new ObsidianFileSystemOperations(disk, (path) =>
+            fs: ObsidianFileSystemOperations.create(disk, (path) =>
                 this.findOpenNote(path)
             ),
             persistence: {

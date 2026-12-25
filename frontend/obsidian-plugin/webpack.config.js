@@ -18,6 +18,7 @@ module.exports = (env, argv) => ({
         "node:fs": "commonjs node:fs",
         "node:path": "commonjs node:path",
         "node:crypto": "commonjs node:crypto",
+        "node:timers/promises": "commonjs node:timers/promises",
         obsidian: "commonjs obsidian",
         electron: "commonjs electron",
         "@codemirror/autocomplete": "commonjs @codemirror/autocomplete",

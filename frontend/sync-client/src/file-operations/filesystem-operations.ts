@@ -29,6 +29,11 @@ export interface FileListing {
     blocked: RelativePath[];
 }
 
+export interface FolderChanges {
+    add: RelativePath[];
+    remove: RelativePath[];
+}
+
 // Only adapters that know the exact committed revision can return its metadata.
 type FileMutation = Promise<void> | Promise<FileStat | undefined>;
 
@@ -36,9 +41,13 @@ type FileMutation = Promise<void> | Promise<FileStat | undefined>;
  * Paths are vault-relative. Never follow symlinks (including ancestor symlinks).
  * Only independent regular files are supported; reject hardlinks/special files.
  */
-export interface FileSystemOperations {
-    readonly streams?: FileStreams;
+export type FileSystemOperations = FileOperations &
+    (
+        | (DiskPaths & (PlainRename | RecoverableRename | GuardedRename))
+        | (PortablePaths & GuardedRename)
+    );
 
+interface FileOperations {
     listFilesRecursively: (options?: FileListOptions) => Promise<FileListing>;
 
     // Return undefined on missing file.
@@ -46,11 +55,6 @@ export interface FileSystemOperations {
 
     // File/directory metadata; undefined when absent.
     stat: (path: RelativePath) => Promise<FileStat | undefined>;
-
-    // Adapters with a portable namespace can also report collisions with differently spelled paths.
-    findPathCollision?: (
-        path: RelativePath
-    ) => Promise<RelativePath | undefined>;
 
     // Recursive, idempotent directory creation.
     createDirectory: (path: RelativePath) => Promise<void>;
@@ -60,7 +64,8 @@ export interface FileSystemOperations {
     writeIfUnchanged: (
         path: RelativePath,
         expected: Uint8Array | undefined,
-        replacement: FileSnapshot
+        replacement: FileSnapshot,
+        folders?: FolderChanges
     ) => FileMutation;
 
     deleteIfUnchanged: (
@@ -77,16 +82,52 @@ export interface FileSystemOperations {
     // Move a file without replacing an existing destination.
     rename: (from: RelativePath, to: RelativePath) => Promise<void>;
 
+    // Remove a single directory only if it is empty. Return false if occupied.
+    removeEmptyDirectory: (path: RelativePath) => Promise<boolean>;
+}
+
+interface DiskPaths {
+    readonly streams?: FileStreams;
+    listPortablePaths?: never;
+}
+
+// Staged downloads bypass writeIfUnchanged. A virtual filesystem must commit
+// explicit folder changes together with the file in both guarded operations.
+interface PortablePaths {
+    readonly streams?: never;
+
+    // Return all paths that may collide with this destination or need a
+    // folder spelling change. Adapters without an index can list everything.
+    listPortablePaths: (path: RelativePath) => Promise<{
+        files: Iterable<RelativePath>;
+        folders: Iterable<RelativePath>;
+    }>;
+}
+
+interface PlainRename {
+    renameIfUnchanged?: never;
+    recoverableRename?: never;
+    finishRename?: never;
+}
+
+interface GuardedRename {
     // A guarded move can return the new metadata for the verified revision.
-    renameIfUnchanged?: (
+    renameIfUnchanged: (
         from: RelativePath,
         to: RelativePath,
-        expected: FileRevision
+        expected: FileRevision,
+        folders?: FolderChanges
     ) => FileMutation;
 
-    // For copy-based moves, the caller persists this ticket before publication.
-    // Recovery returns true if the intended file reached its destination.
-    recoverableRename?: (
+    recoverableRename?: never;
+    finishRename?: never;
+}
+
+interface RecoverableRename {
+    renameIfUnchanged?: never;
+
+    // Persist the ticket before publication. Recovery checks whether the file arrived.
+    recoverableRename: (
         from: RelativePath,
         to: RelativePath,
         ticket: string,
@@ -94,8 +135,5 @@ export interface FileSystemOperations {
     ) => Promise<boolean>;
 
     // Release the publication evidence after the identity commit succeeds.
-    finishRename?: (to: RelativePath, ticket: string) => Promise<void>;
-
-    // Remove a single directory only if it is empty. Return false if occupied.
-    removeEmptyDirectory: (path: RelativePath) => Promise<boolean>;
+    finishRename: (to: RelativePath, ticket: string) => Promise<void>;
 }

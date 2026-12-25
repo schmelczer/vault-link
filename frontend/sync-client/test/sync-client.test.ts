@@ -11,6 +11,19 @@ import {
     vaultDoc
 } from "./test-helpers";
 
+test("a single path cannot be mistaken for a batch of characters", async (context) => {
+    const client = await SyncClient.create({
+        fs: new MemoryDisk(),
+        persistence: new MemoryPersistence()
+    });
+    context.after(async () => client.destroy());
+
+    assert.throws(() => {
+        // @ts-expect-error JavaScript callers can pass a bare string.
+        client.syncLocallyUpdatedFiles("note.md");
+    }, TypeError);
+});
+
 test("server URLs are validated before changing settings, even while paused", async (context) => {
     const persistence = new MemoryPersistence();
     const client = await SyncClient.create({
@@ -20,10 +33,10 @@ test("server URLs are validated before changing settings, even while paused", as
     context.after(async () => client.destroy());
 
     await client.start();
-    await client.setSetting("syncIntervalMs", 1000);
+    await client.setSettings({ syncIntervalMs: 1000 });
 
     await assert.rejects(
-        client.setSetting("isSyncEnabled", true),
+        client.setSettings({ isSyncEnabled: true }),
         /server URL/u
     );
     assert.equal(client.settings.isSyncEnabled, false);
@@ -32,7 +45,7 @@ test("server URLs are validated before changing settings, even while paused", as
         "https://Host.test/prefix/",
         "http://[::1]:3000"
     ]) {
-        await client.setSetting("remoteUri", remoteUri);
+        await client.setSettings({ remoteUri });
 
         assert.equal(client.settings.remoteUri, remoteUri);
     }
@@ -67,7 +80,7 @@ test("an invalid server URL does not interrupt a live connection", async (contex
     const changed = context.mock.fn();
     client.onWebSocketStatusChanged.add(changed);
 
-    await assert.rejects(client.setSetting("remoteUri", ""), /server URL/u);
+    await assert.rejects(client.setSettings({ remoteUri: "" }), /server URL/u);
 
     assert.equal(client.isWebSocketConnected, true);
     assert.equal(changed.mock.callCount(), 0);
@@ -89,7 +102,7 @@ test("invalid saved URLs block sync and standalone connection tests before any r
     context.after(async () => client.destroy());
 
     await assert.rejects(client.start(), /server URL/u);
-    await client.setSetting("isSyncEnabled", false);
+    await client.setSettings({ isSyncEnabled: false });
     const result = await client.checkConnection();
 
     assert.equal(result.isSuccessful, false);
@@ -174,7 +187,7 @@ test("destroy during startup metadata work cannot restart the client", async () 
         }
     });
 
-    const updating = client.setSetting("vaultName", "other");
+    const updating = client.setSettings({ vaultName: "other" });
 
     await saving.promise;
 
@@ -225,7 +238,7 @@ for (const action of ["start", "reset", "enable"]) {
         }
 
         if (action === "enable") {
-            await client.setSetting("isSyncEnabled", false);
+            await client.setSettings({ isSyncEnabled: false });
         }
 
         stall = true;
@@ -234,9 +247,9 @@ for (const action of ["start", "reset", "enable"]) {
                 ? client.start()
                 : action === "reset"
                   ? client.reset()
-                  : client.setSetting("isSyncEnabled", true);
+                  : client.setSettings({ isSyncEnabled: true });
         const signal = await entered.promise;
-        const disabling = client.setSetting("isSyncEnabled", false);
+        const disabling = client.setSettings({ isSyncEnabled: false });
         await setImmediate();
 
         assert.equal(signal.aborted, true);
@@ -283,9 +296,9 @@ test("local settings only rescan for eligibility changes and preserve the connec
 
     assert.equal(snapshots, 1);
 
-    await client.setSetting("maxFileSizeMB", 3);
-    await client.setSetting("ignorePatterns", ["private/**"]);
-    await client.setSetting("ignorePatterns", ["private/**"]);
+    await client.setSettings({ maxFileSizeMB: 3 });
+    await client.setSettings({ ignorePatterns: ["private/**"] });
+    await client.setSettings({ ignorePatterns: ["private/**"] });
 
     assert.equal(snapshots, 3);
     assert.equal(configs, 1);
@@ -320,8 +333,8 @@ test("changing the polling interval replaces the existing timer", async (context
     context.after(async () => client.destroy());
     await client.start();
 
-    await client.setSetting("syncIntervalMs", 100);
-    await client.setSetting("syncIntervalMs", 200);
+    await client.setSettings({ syncIntervalMs: 100 });
+    await client.setSettings({ syncIntervalMs: 200 });
     context.mock.timers.tick(100);
     await client.waitUntilFinished();
 
@@ -332,7 +345,7 @@ test("changing the polling interval replaces the existing timer", async (context
 
     assert.equal(snapshots, 2);
 
-    await client.setSetting("syncIntervalMs", undefined);
+    await client.setSettings({ syncIntervalMs: undefined });
     context.mock.timers.tick(500);
     await client.waitUntilFinished();
 
@@ -393,11 +406,11 @@ test("a stalled pass can be replaced under new file rules without reconnecting",
 
     const starting = client.start();
     const signal = await entered.promise;
-    await client.setSetting("requestTimeoutMs", 6000);
+    await client.setSettings({ requestTimeoutMs: 6000 });
 
     assert.equal(signal.aborted, false);
 
-    const filtering = client.setSetting("ignorePatterns", ["private.md"]);
+    const filtering = client.setSettings({ ignorePatterns: ["private.md"] });
     await setImmediate();
 
     assert.equal(signal.aborted, true);
@@ -488,7 +501,7 @@ test("pending transfers skip ignored drafts and new files until the rules change
     const path = "private/draft.md";
     const files = [{ id: "new", path, revision: "1" }];
     await disk.userWrite(path, bytes("private"));
-    await client.setSetting("ignorePatterns", ["private/**"]);
+    await client.setSettings({ ignorePatterns: ["private/**"] });
 
     assert.deepEqual(client.getPendingTransfers(files, path).uploads, []);
 
@@ -500,7 +513,7 @@ test("pending transfers skip ignored drafts and new files until the rules change
         []
     );
 
-    await client.setSetting("ignorePatterns", []);
+    await client.setSettings({ ignorePatterns: [] });
 
     assert.equal(client.documentCount, 1);
     assert.deepEqual(client.getPendingTransfers([], path).uploads, [path]);
@@ -509,7 +522,7 @@ test("pending transfers skip ignored drafts and new files until the rules change
 test("pending transfers respect blocked parents and oversized files without document IDs", async (context) => {
     const { client, disk } = await createClientFixture({});
     context.after(async () => client.destroy());
-    await client.setSetting("maxFileSizeMB", 0);
+    await client.setSettings({ maxFileSizeMB: 0 });
     await disk.userWrite("large.bin", bytes("large"));
     const files = [
         { id: "blocked", path: "private/file", revision: "1" },

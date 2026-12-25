@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
     createClientFixture as fixture,
     bytes,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import type { MetadataPersistenceProvider } from "../../src/persistence/store";
@@ -11,6 +12,71 @@ import { DocumentSyncStatus } from "../../src/sync-client";
 import { SyncType } from "../../src/tracing/sync-history";
 
 describe("Publishing local changes", () => {
+    it("avoids ignored names even for temporary server moves", async (context) => {
+        const uploads: (string | null)[] = [];
+        const { client, persistence } = await fixture(
+            { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },
+            {
+                observePut: (_, request) => {
+                    uploads.push(request.path);
+                }
+            },
+            (state) => {
+                state.headEventId = 2;
+                state.stateTag = "2:h";
+                setSyncBase(state, vaultDoc("a", "b.md", 1, "A"));
+                setSyncBase(state, vaultDoc("b", "a.md", 2, "B"));
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
+
+        await client.start();
+
+        assert.equal(uploads.length, 3);
+        assert.ok(
+            uploads.every((path) => path !== null && !path.includes("conflict"))
+        );
+
+        const remote = persistence.snapshot().sync?.remoteDocs;
+        assert.equal(remote?.a?.path, "a.md");
+        assert.equal(remote.b?.path, "b.md");
+    });
+
+    it("applies ignore patterns to generated conflict names before upload", async (context) => {
+        const uploads: string[] = [];
+        const { client, disk } = await fixture(
+            { "doc.md": { id: "local", text: "local" }, "other.md": "other" },
+            {
+                getDocumentVersionContent: async () => bytes("peer"),
+                observePut: (_, request) => {
+                    assert.ok(request.path !== null);
+                    uploads.push(request.path);
+                }
+            },
+            (state) => {
+                state.headEventId = 1;
+                state.stateTag = "1:h";
+                state.remoteDocs.peer = vaultDoc("peer", "doc.md", 1, "peer");
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
+
+        await client.start();
+        client.requestSync();
+        await client.waitUntilFinished();
+
+        const conflict = "doc (conflict local).md";
+        assert.deepEqual(uploads, ["other.md"]);
+        assert.deepEqual(disk.userFiles().get(conflict), bytes("local"));
+        assert.deepEqual(disk.userFiles().get("doc.md"), bytes("peer"));
+
+        await client.setSettings({ ignorePatterns: [] });
+
+        assert.deepEqual(uploads, ["other.md", conflict]);
+    });
+
     it("hashes an upload once during the scan and once to verify the bytes before sending", async (context) => {
         const { client } = await fixture({ "note.md": "sample" });
         context.after(async () => client.destroy());
@@ -60,7 +126,7 @@ describe("Publishing local changes", () => {
         };
 
         await f.disk.userWrite("a.md", bytes("v2"));
-        f.client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        f.client.syncLocallyUpdatedFiles(["a.md"]);
         await f.client.waitUntilFinished();
 
         assert.equal(notModifiedResponses >= 1, true);
@@ -92,7 +158,7 @@ describe("Publishing local changes", () => {
         const digest = await hash(edited);
 
         await disk.userWrite("a.md", edited);
-        client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        client.syncLocallyUpdatedFiles(["a.md"]);
         await client.waitUntilFinished();
 
         const commits = save.mock.calls.map(({ arguments: [data, ids] }) => {
@@ -123,7 +189,7 @@ describe("Publishing local changes", () => {
         await f.client.start();
 
         await f.disk.userWrite("new.md", bytes("v1"));
-        f.client.syncLocallyUpdatedFile({ relativePath: "new.md" });
+        f.client.syncLocallyUpdatedFiles(["new.md"]);
         await f.client.waitUntilFinished();
 
         const savedAfterCreate = f.persistence.snapshot().sync;
@@ -138,10 +204,7 @@ describe("Publishing local changes", () => {
         // Pure local rename -> single rename-only PUT (no content payload).
         await f.disk.userRename("new.md", "moved.md");
 
-        f.client.syncLocallyUpdatedFile({
-            oldPath: "new.md",
-            relativePath: "moved.md"
-        });
+        f.client.syncLocallyUpdatedFiles(["new.md", "moved.md"]);
 
         await f.client.waitUntilFinished();
 
@@ -153,7 +216,7 @@ describe("Publishing local changes", () => {
 
         // Local edit -> single PUT advancing contentVersion.
         await f.disk.userWrite("moved.md", bytes("v2"));
-        f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
+        f.client.syncLocallyUpdatedFiles(["moved.md"]);
         await f.client.waitUntilFinished();
 
         assert.equal(f.persistence.snapshot().sync?.headEventId, 3);
@@ -164,7 +227,7 @@ describe("Publishing local changes", () => {
 
         // Local delete -> single delete PUT clearing remoteDocs.
         await f.disk.userDelete("moved.md");
-        f.client.syncLocallyUpdatedFile({ relativePath: "moved.md" });
+        f.client.syncLocallyUpdatedFiles(["moved.md"]);
         await f.client.waitUntilFinished();
 
         assert.equal(f.persistence.snapshot().sync?.headEventId, 4);
@@ -217,13 +280,7 @@ describe("Publishing local changes", () => {
             (state) => {
                 state.headEventId = 1;
                 state.stateTag = "1:old";
-                const { old } = state.docs;
-                assert.ok(old?.observedHash !== undefined);
-
-                old.basePath = "old.md";
-                old.baseVersion = 1;
-                old.baseContent = { version: 1, hash: old.observedHash };
-                state.remoteDocs.old = vaultDoc("old", "old.md", 1, "old");
+                setSyncBase(state, vaultDoc("old", "old.md", 1, "old"));
             }
         );
         context.after(async () => f.client.destroy());

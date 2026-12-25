@@ -4,8 +4,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { LocalChangesDuringReconciliation, MERGE_LIMIT } from "sync-client";
-import { StreamingFiles } from "./streaming-files";
+import { LocalChangesDuringReconciliation } from "sync-client";
+import { MERGE_LIMIT } from "../../src/consts";
+import { StreamingFiles } from "../../node/streaming-files";
 
 async function vault(t: TestContext): Promise<StreamingFiles> {
     const root = await mkdtemp(join(tmpdir(), "vaultlink-stream-"));

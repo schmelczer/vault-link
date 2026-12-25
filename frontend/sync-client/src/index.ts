@@ -1,4 +1,4 @@
-export { CLIENT_DATA_FILENAME, MERGE_LIMIT } from "./consts";
+export { CLIENT_DATA_FILENAME } from "./consts";
 
 export {
     SyncType,
@@ -26,7 +26,8 @@ export {
     type FileListing,
     type FileListOptions,
     type FileStat,
-    type FileSystemOperations
+    type FileSystemOperations,
+    type FolderChanges
 } from "./file-operations/filesystem-operations";
 export { tryDecodeText, type FileSnapshot } from "./utils/content-utils";
 export type { CursorSpan } from "./services/types/CursorSpan";
@@ -44,12 +45,8 @@ export {
 export type { TextWithCursors, CursorPosition } from "reconcile-text";
 export type { SyncClock } from "./services/clock";
 
-export { normalizePath } from "./utils/portable-path";
-export {
-    planSyncedPath,
-    suggestPath,
-    validatePath
-} from "./file-operations/local-paths";
+export { normalizePath, PortablePathIndex } from "./utils/portable-path";
+export { suggestPath, validatePath } from "./file-operations/local-paths";
 
 export {
     isPermanentFailure,

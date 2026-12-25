@@ -45,6 +45,19 @@ export class LocalChangesDuringReconciliation extends Error {
     }
 }
 
+export function rethrowUnlessStorageFull(error: unknown): void {
+    if (
+        error instanceof Error &&
+        (error.name === "QuotaExceededError" ||
+            ("code" in error &&
+                (error.code === "ENOSPC" || error.code === "EDQUOT")))
+    ) {
+        return;
+    }
+
+    throw error;
+}
+
 export function isPermanentFailure(error: unknown): boolean {
     return (
         error instanceof PermanentSyncError ||

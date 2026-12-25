@@ -4,24 +4,20 @@ Sync a folder bidirectionally with a VaultLink server. The CLI watches local cha
 
 ## Installation
 
-Use the matching Linux ARM64 release archive, the Docker image, or build from the checkout. The archive includes Node and the bundled CLI. [Installation, YAML configuration and service examples](../../docs/guide/cli-client.md)
-
-From the repository root, build and optionally install the npm tarball locally.
+With Node.js 26 or later, install or update the CLI from Forgejo.
 
 ```sh
-cd frontend
-npm ci
-npm run build -w sync-client -w local-client-cli
-node local-client-cli/dist/cli.js --help
-
-cd local-client-cli
-npm pack
-npm install -g ./local-client-cli-0.14.0.tgz
+npm install --global --registry=https://git.schmelczer.dev/api/packages/andras/npm/ vault-link-cli@latest
+vaultlink --version
 ```
 
-The package requires Node.js 26 or later. Set the token in the environment and start the client with a new folder.
+For Docker, Linux ARM64 with bundled Node.js and YAML configuration, see the [CLI guide](https://git.schmelczer.dev/andras/vault-link/src/branch/main/docs/guide/cli-client.md).
+
+Set the token in the environment and start the client with a new folder.
 
 ```sh
+export VAULTLINK_TOKEN='replace-with-your-access-token'
+
 vaultlink --local-path ./notes --remote-uri https://sync.example.com --vault-name notes
 ```
 
@@ -46,7 +42,7 @@ The client excludes Git, Obsidian and VaultLink metadata directories at every de
 
 ## Storage and recovery
 
-The CLI streams file contents and computes hashes incrementally by default. Concurrent text edits become separate files if any merge input exceeds 16 KiB. Allow room for staged downloads and the destination copy. See [running the server and CLI in 128 MB](../../docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb).
+The CLI streams file contents and computes hashes incrementally by default. Concurrent text edits become separate files if any merge input exceeds 16 KiB. Allow room for staged downloads and the destination copy. See [running the server and CLI in 128 MB](https://git.schmelczer.dev/andras/vault-link/src/branch/main/docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb).
 
 The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. If the SQLite checkpoint is missing, the CLI starts a fresh sync with the files on disk. It leaves unrelated metadata alone.
 
@@ -63,5 +59,4 @@ Guarded deletes compare the live bytes immediately before unlinking. Replacement
 ```sh
 cd frontend
 npm test -w local-client-cli
-docker build -f local-client-cli/Dockerfile -t vaultlink-cli .
 ```

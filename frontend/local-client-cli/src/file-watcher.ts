@@ -6,7 +6,7 @@ export function watchVault(
     root: string,
     client: Pick<
         SyncClient,
-        "logger" | "requestSync" | "syncLocallyUpdatedFile"
+        "logger" | "requestSync" | "syncLocallyUpdatedFiles"
     >,
     patterns: string[],
     status: (ready: boolean) => void
@@ -41,7 +41,7 @@ export function watchVault(
 
         active.on("all", (_event: string, name: string) => {
             if (watcher === active) {
-                client.syncLocallyUpdatedFile({ relativePath: relative(name) });
+                client.syncLocallyUpdatedFiles([relative(name)]);
             }
         });
 

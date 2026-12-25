@@ -9,7 +9,7 @@ import type {
 } from "sync-client";
 
 // Mobile storage delegates content updates and moves to the host adapter.
-export class MobileFileSystemOperations implements FileSystemOperations {
+export class MobileFileSystemOperations {
     public constructor(private readonly adapter: DataAdapter) {}
 
     public async stat(path: string): ReturnType<FileSystemOperations["stat"]> {

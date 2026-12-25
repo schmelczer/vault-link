@@ -50,6 +50,13 @@ export function pathsConflict(
     return findConflictIndex(left.split("/"), right.split("/")) !== undefined;
 }
 
+export function conflictsWithFolder(
+    path: RelativePath,
+    folder: RelativePath
+): boolean {
+    return !path.startsWith(folder + "/") && pathsConflict(path, folder);
+}
+
 const encoder = new TextEncoder();
 
 export function isPortableSegment(part: string): boolean {
@@ -66,7 +73,7 @@ interface PathNode<T> {
     spelling: string;
     file: boolean;
     children: Map<string, PathNode<T>>;
-    owners?: T[];
+    owners?: Set<T>;
 }
 
 // A prefix may be reserved more than once, including by incompatible local
@@ -87,8 +94,32 @@ export class PathIndex<T = never> {
         }
     }
 
-    public reserve(path: RelativePath, owner?: T): void {
-        this.insert(path, "file", owner);
+    public reserve(
+        path: RelativePath,
+        owner?: T,
+        kind: "file" | "folder" = "file"
+    ): void {
+        this.insert(path, kind, owner);
+    }
+
+    // Only a portable namespace with one owner per entry can remove paths.
+    public release(path: RelativePath, owner: T): void {
+        let parent = this.root;
+
+        for (const part of path.split("/")) {
+            const key = getPathKey(part);
+            const node = parent.get(key);
+            if (node?.owners?.delete(owner) !== true) {
+                return;
+            }
+
+            if (!node.owners.size) {
+                parent.delete(key);
+                return;
+            }
+
+            parent = node.children;
+        }
     }
 
     public conflicts(path: RelativePath): boolean {
@@ -101,7 +132,7 @@ export class PathIndex<T = never> {
 
     // A mixed-spelling local directory can contain both matching and
     // conflicting descendants. Callers check these candidates individually.
-    public candidates(path: RelativePath): readonly T[] {
+    public candidates(path: RelativePath): Iterable<T> {
         return this.findConflict(path.split("/"))?.node.owners ?? [];
     }
 
@@ -155,7 +186,7 @@ export class PathIndex<T = never> {
             }
 
             if (owner !== undefined) {
-                (node.owners ??= []).push(owner);
+                (node.owners ??= new Set()).add(owner);
             }
 
             if (
@@ -193,6 +224,26 @@ export class PathIndex<T = never> {
         }
 
         return undefined;
+    }
+}
+
+// Maintain one index per kind. A folder can be a parent of a new file,
+// while a file at the same prefix blocks every descendant.
+export class PortablePathIndex {
+    private readonly paths = new PathIndex<RelativePath>();
+
+    public constructor(private readonly kind: "file" | "folder") {}
+
+    public add(path: RelativePath): void {
+        this.paths.reserve(path, path, this.kind);
+    }
+
+    public delete(path: RelativePath): void {
+        this.paths.release(path, path);
+    }
+
+    public candidates(path: RelativePath): Iterable<RelativePath> {
+        return this.paths.candidates(path);
     }
 }
 

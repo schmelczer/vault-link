@@ -5,8 +5,66 @@ import {
     bytes,
     vaultDoc
 } from "../test-helpers";
+import { hash } from "../../src/utils/content-utils";
 
 describe("Server history resets", () => {
+    for (const scenario of ["published", "unrelated", "different ID"]) {
+        it(`verifies an interrupted first write across a restore (${scenario})`, async (context) => {
+            const published = scenario === "published";
+            const id = scenario === "different ID" ? "new" : "peer";
+            const digest = await hash(bytes("discarded"));
+            const uploads: string[] = [];
+            const { client, disk } = await fixture(
+                {
+                    "note.md": {
+                        id: "peer",
+                        text: published ? "discarded" : "local"
+                    }
+                },
+                {
+                    getVaultSnapshot: async () => ({
+                        headEventId: 1,
+                        stateTag: "1:restored",
+                        historyReset: true,
+                        documents: [vaultDoc(id, "note.md", 1, "restored")]
+                    }),
+                    getDocumentVersionContent: async () => bytes("restored"),
+                    observePut: (documentId) => {
+                        uploads.push(documentId);
+                    }
+                },
+                (state) => {
+                    state.pendingStateTag = "2:discarded";
+                    state.docs.peer = { path: "note.md" };
+                    state.inFlight = {
+                        peer: {
+                            kind: "write",
+                            path: "note.md",
+                            resultHash: digest,
+                            basePath: "note.md",
+                            baseVersion: 2,
+                            base: { version: 2, hash: digest }
+                        }
+                    };
+                }
+            );
+            context.after(async () => client.destroy());
+
+            await client.start();
+
+            const files = disk.userFiles();
+            assert.deepEqual(files.get("note.md"), bytes("restored"));
+            assert.equal(files.size, published ? 1 : 2);
+            assert.equal(uploads.length, published ? 0 : 1);
+            assert.ok(!uploads.includes(id));
+
+            if (!published) {
+                files.delete("note.md");
+                assert.deepEqual([...files.values()], [bytes("local")]);
+            }
+        });
+    }
+
     it("requests a full snapshot when only the cached state tag is present", async (context) => {
         const f = await fixture(
             {},

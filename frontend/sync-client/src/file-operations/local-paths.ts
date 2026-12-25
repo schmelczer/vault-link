@@ -4,7 +4,7 @@ import { createIgnoreMatcher } from "../persistence/settings";
 import {
     PathIndex,
     appendSuffix,
-    arePathAliases,
+    conflictsWithFolder,
     getPathKey,
     isPortableSegment,
     normalizePath,
@@ -108,53 +108,4 @@ export function suggestPath(
             return candidate;
         }
     }
-}
-
-/** Local-only folders follow incoming parent spelling, but files always take precedence. */
-export function planSyncedPath(
-    path: RelativePath,
-    files: Iterable<RelativePath>,
-    folders: Iterable<RelativePath>
-): { collision?: RelativePath; add: RelativePath[]; remove: RelativePath[] } {
-    for (const file of files) {
-        if (pathsConflict(path, file)) {
-            return { collision: file, add: [], remove: [] };
-        }
-    }
-
-    const parents = path.split("/").slice(0, -1);
-    const add: RelativePath[] = [];
-    const remove: RelativePath[] = [];
-
-    for (const folder of folders) {
-        const parts = folder.split("/");
-
-        for (const [index, part] of parts.entries()) {
-            const parent = parents[index];
-            if (parent === undefined || !arePathAliases(part, parent)) {
-                break;
-            }
-
-            parts[index] = parent;
-        }
-
-        const aligned = parts.join("/");
-        if (conflictsWithFolder(path, aligned)) {
-            return { collision: aligned, add: [], remove: [] };
-        }
-
-        if (folder !== aligned) {
-            remove.push(folder);
-            add.push(aligned);
-        }
-    }
-
-    return { add, remove };
-}
-
-function conflictsWithFolder(
-    path: RelativePath,
-    folder: RelativePath
-): boolean {
-    return !path.startsWith(folder + "/") && pathsConflict(path, folder);
 }

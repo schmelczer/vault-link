@@ -4,6 +4,7 @@ import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import {
     createClientFixture as fixture,
     bytes,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
@@ -42,7 +43,7 @@ describe("Scheduling and status", () => {
         context.mock.timers.enable({ apis: ["setTimeout"] });
         const { client, disk } = await fixture({ "note.md": "old" });
         context.after(async () => client.destroy());
-        await client.setSetting("networkRetryIntervalMs", 100);
+        await client.setSettings({ networkRetryIntervalMs: 100 });
         await client.start();
 
         const list = context.mock.method(
@@ -56,7 +57,7 @@ describe("Scheduling and status", () => {
         );
 
         await disk.userWrite("note.md", bytes("new"));
-        client.syncLocallyUpdatedFile({ relativePath: "note.md" });
+        client.syncLocallyUpdatedFiles(["note.md"]);
         await assert.rejects(
             client.waitUntilFinished(),
             new LocalChangesDuringReconciliation("missing.md")
@@ -78,6 +79,79 @@ describe("Scheduling and status", () => {
             client.getDocumentSyncingStatus("note.md"),
             DocumentSyncStatus.UP_TO_DATE
         );
+    });
+
+    for (const headEventId of [0, 1]) {
+        it(`backs off at an unchanged snapshot when a conflict reports head ${headEventId}`, async (context) => {
+            context.mock.timers.enable({ apis: ["setTimeout"] });
+            const requests: string[] = [];
+            const { client } = await fixture(
+                { "note.md": "edit" },
+                {
+                    putDocument: async (id, request) => {
+                        requests.push(request.requestId);
+
+                        return requests.length <= 2
+                            ? { type: "Conflict", headEventId }
+                            : {
+                                  type: "Accepted",
+                                  stateTag: "1:h",
+                                  document: vaultDoc(id, "note.md", 1, "edit")
+                              };
+                    }
+                }
+            );
+            context.after(async () => client.destroy());
+            await client.setSettings({ networkRetryIntervalMs: 100 });
+
+            await assert.rejects(
+                client.start(),
+                /Repeated upload conflict.*note\.md/u
+            );
+            context.mock.timers.tick(99);
+
+            assert.equal(requests.length, 2);
+            assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+
+            context.mock.timers.tick(1);
+            await client.waitUntilFinished();
+
+            assert.equal(requests.length, 3);
+            assert.equal(new Set(requests).size, 1);
+            assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+        });
+    }
+
+    it("retries immediately while each conflict advances the server checkpoint", async (context) => {
+        let head = 0;
+        const { client } = await fixture(
+            { "note.md": "edit" },
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: head,
+                    stateTag: head === 0 ? "0:empty" : head + ":h",
+                    documents: []
+                }),
+                putDocument: async (id) => {
+                    head++;
+                    if (head < 3) {
+                        return { type: "Conflict", headEventId: head };
+                    }
+
+                    return {
+                        type: "Accepted",
+                        stateTag: "3:h",
+                        document: vaultDoc(id, "note.md", 3, "edit")
+                    };
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+
+        await client.start();
+
+        assert.equal(head, 3);
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
     });
 
     it("rescans distinct disappearing paths in the same attempt", async (context) => {
@@ -129,7 +203,7 @@ describe("Scheduling and status", () => {
         client.updateLocalCursors({ "note.md": [{ start: 2, end: 2 }] });
 
         await disk.userWrite("note.md", bytes("edited"));
-        client.syncLocallyUpdatedFile({ relativePath: "note.md" });
+        client.syncLocallyUpdatedFiles(["note.md"]);
         await client.waitUntilFinished();
 
         assert.equal(
@@ -154,7 +228,7 @@ describe("Scheduling and status", () => {
         const scan = context.mock.method(disk, "listFilesRecursively");
 
         for (let i = 0; i < 100; i++) {
-            client.syncLocallyUpdatedFile({ relativePath: i + ".md" });
+            client.syncLocallyUpdatedFiles([i + ".md"]);
         }
 
         await client.waitUntilFinished();
@@ -202,10 +276,7 @@ describe("Scheduling and status", () => {
         const list = context.mock.method(disk, "listFilesRecursively");
 
         await disk.userRename(hidden, visible);
-        client.syncLocallyUpdatedFile({
-            oldPath: hidden,
-            relativePath: visible
-        });
+        client.syncLocallyUpdatedFiles([hidden, visible]);
         await client.waitUntilFinished();
 
         assert.equal(
@@ -215,19 +286,13 @@ describe("Scheduling and status", () => {
         assert.equal(list.mock.callCount(), 1);
 
         await disk.userRename(visible, hidden);
-        client.syncLocallyUpdatedFile({
-            oldPath: visible,
-            relativePath: hidden
-        });
+        client.syncLocallyUpdatedFiles([visible, hidden]);
         await client.waitUntilFinished();
 
         assert.deepEqual(persistence.snapshot().sync?.remoteDocs, {});
         assert.equal(list.mock.callCount(), 2);
 
-        client.syncLocallyUpdatedFile({
-            oldPath: hidden,
-            relativePath: ".VAULT-LINK-SYNC/other.md"
-        });
+        client.syncLocallyUpdatedFiles([hidden, ".VAULT-LINK-SYNC/other.md"]);
         await client.waitUntilFinished();
 
         assert.equal(list.mock.callCount(), 2);
@@ -273,13 +338,13 @@ describe("Scheduling and status", () => {
         const { client, disk } = await fixture({});
         context.after(async () => client.destroy());
 
-        await client.setSetting("isSyncEnabled", false);
+        await client.setSettings({ isSyncEnabled: false });
         await client.start();
 
         await assert.rejects(client.start(), /already been started/u);
 
         await disk.userWrite("a.md", bytes("new"));
-        client.syncLocallyUpdatedFile({ relativePath: "a.md" });
+        client.syncLocallyUpdatedFiles(["a.md"]);
         await client.waitUntilFinished();
 
         assert.equal(client.documentCount, 0);
@@ -288,7 +353,7 @@ describe("Scheduling and status", () => {
             DocumentSyncStatus.SYNCING_IS_DISABLED
         );
 
-        await client.setSetting("isSyncEnabled", true);
+        await client.setSettings({ isSyncEnabled: true });
 
         assert.equal(
             client.getDocumentSyncingStatus("a.md"),
@@ -336,13 +401,7 @@ describe("Scheduling and status", () => {
             (state) => {
                 state.headEventId = 2;
                 state.stateTag = "2:h";
-                state.remoteDocs.a = vaultDoc("a", "a.md", 2, "hello");
-                const doc = state.docs.a;
-                assert.ok(doc?.observedHash !== undefined);
-
-                doc.basePath = "a.md";
-                doc.baseVersion = 2;
-                doc.baseContent = { version: 2, hash: doc.observedHash };
+                setSyncBase(state, vaultDoc("a", "a.md", 2, "hello"));
                 state.inFlight = {
                     a: {
                         kind: "upload",

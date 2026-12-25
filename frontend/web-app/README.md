@@ -27,11 +27,9 @@ On iPhone or iPad, AirDrop `rootCA.pem`, install the downloaded profile in Setti
 
 ## Install and use offline
 
-```sh
-npm run build -w vaultlink-web
-```
+Open the [VaultLink server](../../docs/guide/server-setup.md) in your browser. It includes the web app, which caches the editor and other assets after the first online visit. [Connect your vault and work offline](../../docs/guide/web-app.md)
 
-Serve the contents of `web-app/dist/` from a directory on an HTTPS static host, or use localhost. The production build caches the app and its editor after the first online visit. The workspace reports an installation failure if a required asset cannot be cached. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. When hosting separately from the sync server, include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
+To host the app separately, download the [latest web app ZIP](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vaultlink-web.zip) and serve the extracted files from the root of an HTTPS site. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. Include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
 
 On iPhone or iPad, open the app in Safari and choose **Share → Add to Home Screen**. Connect the vault inside the installed app. Safari and the installed app can use separate storage partitions. The app targets modern browsers with IndexedDB, Web Locks, and the APIs used by sync-client, including `AbortSignal.any`.
 
@@ -85,14 +83,4 @@ IndexedDB enforces the quota when it commits a write. If a save fails, the previ
 
 ## Verify
 
-From `frontend/`, run the web checks. The browser suite uses isolated Chromium and WebKit profiles and a disposable local sync server.
-
-```sh
-npm run build -w vaultlink-web
-npm run check -w vaultlink-web
-npm run test -w vaultlink-web
-(cd ../sync-server && cargo build --locked)
-npx playwright install chromium webkit
-npm run test:browser -w vaultlink-web
-VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web
-```
+From the repository root, run `scripts/check-browser.sh` to test the web app in isolated Chromium and WebKit profiles with a disposable local sync server. For the workspace checks and unit tests, run `npm run check -w vaultlink-web` and `npm run test -w vaultlink-web` from `frontend/`.

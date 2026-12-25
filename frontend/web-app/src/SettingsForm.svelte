@@ -55,7 +55,7 @@
             }
 
             if (pause) {
-                await client.setSetting("isSyncEnabled", false);
+                await client.setSettings({ isSyncEnabled: false });
             } else {
                 const name = connection.vaultName.trim();
 

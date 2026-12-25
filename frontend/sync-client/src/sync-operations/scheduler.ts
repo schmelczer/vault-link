@@ -1,4 +1,4 @@
-import { reconcile, type SyncContext } from "./reconcile";
+import { reconcile, type PassResult, type SyncContext } from "./reconcile";
 import type { RelativePath } from "../persistence/state";
 import { isInternalPath } from "../utils/portable-path";
 import { systemClock, type SyncClock } from "../services/clock";
@@ -177,6 +177,7 @@ export class SyncScheduler {
     private async runAttempt(signal: AbortSignal): Promise<void> {
         const context = await this.hooks.startAttempt(signal);
         const retriedPaths = new Set<RelativePath | undefined>();
+        let previous: PassResult = "complete";
 
         while (this.pendingPaths !== undefined && !signal.aborted) {
             const paths = this.pendingPaths;
@@ -187,7 +188,21 @@ export class SyncScheduler {
                 const result = await reconcile(context, paths);
                 retriedPaths.clear();
 
-                if (result === "rescan") {
+                // One fresh snapshot can resolve a lost acknowledgement.
+                // Repeating the same conflict without progress needs backoff.
+                if (
+                    typeof result === "object" &&
+                    typeof previous === "object" &&
+                    result.stateTag === previous.stateTag &&
+                    result.conflict === previous.conflict
+                ) {
+                    throw new Error(
+                        `Repeated upload conflict for “${result.conflict}”`
+                    );
+                }
+
+                previous = result;
+                if (result !== "complete") {
                     this.pendingPaths ??= new Set();
                 }
             } catch (error) {
