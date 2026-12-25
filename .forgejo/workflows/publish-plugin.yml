@@ -1,4 +1,4 @@
-name: Draft VaultLink release
+name: Publish VaultLink release
 
 on:
   push:
@@ -10,13 +10,16 @@ env:
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
-  publish-plugin:
+  release:
     runs-on: ubuntu-latest
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Check release version
+        run: scripts/release/check-version.sh
 
       - uses: actions/setup-node@v4
         with:
@@ -32,13 +35,14 @@ jobs:
       - name: Install cross-compilation and smoke-test tools
         run: scripts/release/install-tools.sh
 
-      - name: Build plugin, server binaries and Linux ARM64 CLI
+      - name: Package the plugin, web app, server binaries and CLI
         run: scripts/release/build.sh
 
-      - name: Smoke-test Raspberry Pi servers and CLI
+      - name: Test the downloads and npm installation
         run: scripts/release/smoke-test.sh
 
-      - name: Create draft release and upload assets
+      - name: Publish downloads and CLI to Forgejo
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
         run: scripts/release/publish.sh
