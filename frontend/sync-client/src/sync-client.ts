@@ -39,7 +39,6 @@ import {
 import { EventListeners } from "./utils/data-structures/event-listeners";
 import type { CursorSpan } from "./services/types/CursorSpan";
 import { Lock } from "./utils/data-structures/locks";
-import { isInternalPath } from "./utils/portable-path";
 import { createClientId } from "./utils/create-client-id";
 
 export { SyncAttemptStatus } from "./sync-operations/scheduler";
@@ -145,6 +144,7 @@ export class SyncClient {
             store,
             this.webSocketManager,
             (path) => this.scheduler.isPathDirty(path),
+            this.isDocumentExcluded.bind(this),
             clock
         );
 
@@ -347,21 +347,14 @@ export class SyncClient {
         this.scheduler.requestSync();
     }
 
-    public syncLocallyUpdatedFile(change: {
+    public syncLocallyUpdatedFile({
+        oldPath = "",
+        relativePath
+    }: {
         oldPath?: RelativePath;
         relativePath: RelativePath;
     }): void {
-        this.assertNotDestroyed();
-
-        const { oldPath = "", relativePath } = change;
-        if (
-            oldPath &&
-            (isInternalPath(oldPath) || isInternalPath(relativePath))
-        ) {
-            return;
-        }
-
-        this.scheduler.localFilesChanged(
+        this.syncLocallyUpdatedFiles(
             oldPath ? [oldPath, relativePath] : [relativePath]
         );
     }
@@ -527,6 +520,15 @@ export class SyncClient {
         };
     }
 
+    private isDocumentExcluded(id: DocumentId, path: RelativePath): boolean {
+        // Wait for the scan to check blocked paths and file sizes.
+        return (
+            this.exclusions === undefined ||
+            this.exclusions.documents.has(id) ||
+            this.exclusions.excludesPath(path)
+        );
+    }
+
     private isDocumentUpToDate(path: RelativePath): boolean {
         const { state } = this.store;
         const id = this.store.findDocumentId(path);
@@ -535,8 +537,7 @@ export class SyncClient {
             id === undefined ||
             state.headEventId === undefined ||
             state.pendingStateTag !== undefined ||
-            this.exclusions === undefined ||
-            this.exclusions.documents.has(id) ||
+            this.isDocumentExcluded(id, path) ||
             this.scheduler.isPathDirty(path)
         ) {
             return false;
@@ -564,6 +565,12 @@ export class SyncClient {
 
     private resume(): void {
         this.exclusions = undefined;
+
+        // A settings rescan can keep the socket open. Withdraw selections
+        // from the old policy even if fetching the new snapshot stalls.
+        if (this.isWebSocketConnected) {
+            this.cursorTracker.refresh();
+        }
 
         if (this.running) {
             const session = new AbortController();

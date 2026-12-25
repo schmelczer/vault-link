@@ -41,6 +41,10 @@ export class CursorTracker {
         >,
         private readonly isPathDirty: (path: RelativePath) => boolean = () =>
             false,
+        private readonly isExcluded: (
+            id: DocumentId,
+            path: RelativePath
+        ) => boolean = () => false,
         private readonly clock: SyncClock = systemClock
     ) {
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
@@ -49,7 +53,6 @@ export class CursorTracker {
             if (!connected) {
                 this.resetHistory();
             } else if (this.localCursors.length) {
-                this.startHeartbeat();
                 this.publishLocalCursors(true);
             }
         });
@@ -73,17 +76,9 @@ export class CursorTracker {
             ([path, spans]) => [path, spans.map(orderedSpan)]
         );
 
-        if (!this.webSocketManager.isWebSocketConnected) {
-            return;
+        if (this.webSocketManager.isWebSocketConnected) {
+            this.publishLocalCursors(false);
         }
-
-        if (this.localCursors.length) {
-            this.startHeartbeat();
-        } else {
-            this.stopHeartbeat();
-        }
-
-        this.publishLocalCursors(false);
     }
 
     public refresh(): void {
@@ -133,7 +128,7 @@ export class CursorTracker {
 
         for (const [path, cursors] of this.localCursors) {
             const id = this.store.findDocumentId(path);
-            if (id === undefined) {
+            if (id === undefined || this.isExcluded(id, path)) {
                 continue;
             }
 
@@ -155,8 +150,18 @@ export class CursorTracker {
             });
         }
 
+        // Send one empty update to withdraw the last visible selection.
+        if (documentsWithCursors.length) {
+            this.startHeartbeat();
+        } else {
+            this.stopHeartbeat();
+        }
+
         const message = JSON.stringify(documentsWithCursors);
-        if (!force && this.lastCursorMessage === message) {
+        if (
+            this.lastCursorMessage === message &&
+            (!force || !documentsWithCursors.length)
+        ) {
             return;
         }
 
@@ -168,52 +173,41 @@ export class CursorTracker {
         const visible: MaybeOutdatedClientCursors[] = [];
 
         for (const client of this.latestRemoteCursors) {
+            const documentsWithCursors: DocumentWithCursors[] = [];
             let isAhead = false;
             let isOutdated = false;
 
             for (const document of client.documentsWithCursors) {
-                if (document.vaultUpdateId === null) {
-                    isOutdated = true;
+                const { documentId, vaultUpdateId } = document;
+                const doc = this.store.state.docs[documentId];
+                const relativePath = doc?.path ?? document.relativePath;
+
+                if (this.isExcluded(documentId, relativePath)) {
                     continue;
                 }
 
-                const doc = this.store.state.docs[document.documentId];
                 const version = doc?.baseContent?.version ?? 0;
-
                 if (
-                    doc?.path === undefined ||
-                    version < document.vaultUpdateId
+                    vaultUpdateId !== null &&
+                    (doc?.path === undefined || version < vaultUpdateId)
                 ) {
                     isAhead = true;
                     break;
                 }
 
                 if (
-                    !this.isCleanAtVersion(
-                        document.documentId,
-                        document.vaultUpdateId
-                    )
+                    vaultUpdateId === null ||
+                    !this.isCleanAtVersion(documentId, vaultUpdateId)
                 ) {
                     isOutdated = true;
                 }
+
+                documentsWithCursors.push({ ...document, relativePath });
             }
 
-            if (isAhead) {
-                continue;
+            if (!isAhead && documentsWithCursors.length) {
+                visible.push({ ...client, documentsWithCursors, isOutdated });
             }
-
-            visible.push({
-                ...client,
-                documentsWithCursors: client.documentsWithCursors.map(
-                    (document) => ({
-                        ...document,
-                        relativePath:
-                            this.store.state.docs[document.documentId]?.path ??
-                            document.relativePath
-                    })
-                ),
-                isOutdated
-            });
         }
 
         this.onRemoteCursorsUpdated.trigger(visible);

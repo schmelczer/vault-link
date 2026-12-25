@@ -30,6 +30,9 @@ successful commit.
 A server conflict, a gap in server versions or a concurrent local edit
 requests another pass within the same sync attempt. The scheduler keeps
 the status at `SYNCING` and carries any newly dirty paths into the next pass.
+If the same path changes again before a pass succeeds, the attempt reports
+`FAILED` and keeps the dirty paths for the next retry. The configured
+`networkRetryIntervalMs` controls the delay.
 
 For a single local edit the three saves record the scan, the pending request
 and its acknowledgement. With several uploads, an acknowledgement can share
@@ -80,9 +83,13 @@ report the session's configuration result, including an immediate failure.
 
 Use `syncLocallyUpdatedFiles(paths)` for a batch of paths or
 `syncLocallyUpdatedFile({ relativePath, oldPath })` for one edit or rename.
-Both mark the files dirty synchronously. The client coalesces cursor refreshes
-for file notifications in the same turn and refreshes again after each pass.
-Use `updateLocalCursors(cursors)` to publish a selection change immediately.
+Both mark files dirty synchronously and skip internal paths individually.
+Renaming across the `.vault-link-sync` boundary still syncs the visible side.
+
+Use `updateLocalCursors(cursors)` to report a selection change. The client
+shares and displays cursors only for eligible documents. It coalesces cursor
+refreshes for file notifications in the same turn and refreshes again after
+each pass.
 
 Hosts with a live file index can listen to `onSyncStateChanged` and call
 `getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and

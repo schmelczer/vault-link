@@ -38,13 +38,8 @@ export class PermanentSyncError extends Error {
     }
 }
 
-/**
- * Retry reconciliation against fresh local state. Raised when a local file
- * changes concurrently during planning or apply. The scheduler queues another
- * pass without reporting this as a sync failure.
- */
+// A concurrent edit needs a fresh scan, even if the fingerprint is unchanged.
 export class LocalChangesDuringReconciliation extends Error {
-    // A detected edit must be re-read even if the adapter reports the old fingerprint.
     public constructor(public readonly path?: string) {
         super(path);
     }

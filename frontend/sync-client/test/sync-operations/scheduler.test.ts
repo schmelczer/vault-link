@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
 import {
     createClientFixture as fixture,
     bytes,
@@ -36,6 +37,71 @@ describe("Scheduling and status", () => {
             ]);
         });
     }
+
+    it("delays a repeated local race and retries pending edits when the timer fires", async (context) => {
+        context.mock.timers.enable({ apis: ["setTimeout"] });
+        const { client, disk } = await fixture({ "note.md": "old" });
+        context.after(async () => client.destroy());
+        await client.setSetting("networkRetryIntervalMs", 100);
+        await client.start();
+
+        const list = context.mock.method(
+            disk,
+            "listFilesRecursively",
+            async () => ({
+                files: [{ path: "missing.md" }],
+                blocked: []
+            }),
+            { times: 2 }
+        );
+
+        await disk.userWrite("note.md", bytes("new"));
+        client.syncLocallyUpdatedFile({ relativePath: "note.md" });
+        await assert.rejects(
+            client.waitUntilFinished(),
+            new LocalChangesDuringReconciliation("missing.md")
+        );
+        context.mock.timers.tick(99);
+
+        assert.equal(list.mock.callCount(), 2);
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+        assert.equal(
+            client.getDocumentSyncingStatus("note.md"),
+            DocumentSyncStatus.SYNCING
+        );
+
+        context.mock.timers.tick(1);
+        await client.waitUntilFinished();
+
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+        assert.equal(
+            client.getDocumentSyncingStatus("note.md"),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+    });
+
+    it("rescans distinct disappearing paths in the same attempt", async (context) => {
+        const { client, disk } = await fixture({});
+        context.after(async () => client.destroy());
+        const missing = ["a.md", "b.md"];
+        const list = context.mock.method(
+            disk,
+            "listFilesRecursively",
+            async () => {
+                const path = missing.shift();
+
+                return {
+                    files: path === undefined ? [] : [{ path }],
+                    blocked: []
+                };
+            }
+        );
+
+        await client.start();
+
+        assert.equal(list.mock.callCount(), 3);
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+    });
 
     it("reports a read failure without retrying it as a disappearing file", async (context) => {
         const { client, disk } = await fixture({ "locked.md": "text" });
@@ -126,6 +192,47 @@ describe("Scheduling and status", () => {
         }
     });
 
+    it("syncs the visible side of a rename across the internal directory boundary", async (context) => {
+        const { client, disk, persistence } = await fixture({});
+        context.after(async () => client.destroy());
+        const hidden = ".vault-link-sync/note.md";
+        const visible = "note.md";
+        await disk.userWrite(hidden, bytes("note"));
+        await client.start();
+        const list = context.mock.method(disk, "listFilesRecursively");
+
+        await disk.userRename(hidden, visible);
+        client.syncLocallyUpdatedFile({
+            oldPath: hidden,
+            relativePath: visible
+        });
+        await client.waitUntilFinished();
+
+        assert.equal(
+            client.getDocumentSyncingStatus(visible),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+        assert.equal(list.mock.callCount(), 1);
+
+        await disk.userRename(visible, hidden);
+        client.syncLocallyUpdatedFile({
+            oldPath: visible,
+            relativePath: hidden
+        });
+        await client.waitUntilFinished();
+
+        assert.deepEqual(persistence.snapshot().sync?.remoteDocs, {});
+        assert.equal(list.mock.callCount(), 2);
+
+        client.syncLocallyUpdatedFile({
+            oldPath: hidden,
+            relativePath: ".VAULT-LINK-SYNC/other.md"
+        });
+        await client.waitUntilFinished();
+
+        assert.equal(list.mock.callCount(), 2);
+    });
+
     it("lets a status listener wait for requests coalesced during a pass", async (context) => {
         let snapshots = 0;
 
@@ -214,7 +321,7 @@ describe("Scheduling and status", () => {
         };
 
         const snapshotsBefore = snapshotCalls;
-        f.emitVaultChanged(1);
+        f.emitServerMessage({ type: "vaultChanged", headEventId: 1 });
 
         await f.client.waitUntilFinished();
 

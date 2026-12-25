@@ -176,6 +176,7 @@ export class SyncScheduler {
 
     private async runAttempt(signal: AbortSignal): Promise<void> {
         const context = await this.hooks.startAttempt(signal);
+        const retriedPaths = new Set<RelativePath | undefined>();
 
         while (this.pendingPaths !== undefined && !signal.aborted) {
             const paths = this.pendingPaths;
@@ -184,6 +185,7 @@ export class SyncScheduler {
 
             try {
                 const result = await reconcile(context, paths);
+                retriedPaths.clear();
 
                 if (result === "rescan") {
                     this.pendingPaths ??= new Set();
@@ -196,11 +198,16 @@ export class SyncScheduler {
 
                 this.pendingPaths = paths;
 
-                if (!(error instanceof LocalChangesDuringReconciliation)) {
+                // Retry each local race once before using the normal delay.
+                // A stale listing can otherwise keep requesting snapshots.
+                if (
+                    !(error instanceof LocalChangesDuringReconciliation) ||
+                    retriedPaths.has(error.path)
+                ) {
                     throw error;
                 }
 
-                // A local race needs a fresh scan within this same attempt.
+                retriedPaths.add(error.path);
                 if (error.path !== undefined) {
                     paths.add(error.path);
                 }

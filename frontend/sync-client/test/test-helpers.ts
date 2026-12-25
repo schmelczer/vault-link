@@ -24,6 +24,7 @@ import { SyncClient } from "../src/sync-client";
 import { memoryServer, type FakeServerHandlers } from "./memory-server";
 import { isInternalPath } from "../src/utils/portable-path";
 import type { VaultDocument } from "../src/services/types/VaultDocument";
+import type { WebSocketServerMessage } from "../src/services/types/WebSocketServerMessage";
 
 export type Boundary = (label: string) => void | Promise<void>;
 
@@ -328,7 +329,7 @@ export interface ClientFixture {
     disk: MemoryDisk;
     persistence: MemoryPersistence;
     client: SyncClient;
-    emitVaultChanged: (headEventId: number) => void;
+    emitServerMessage: (message: WebSocketServerMessage) => void;
     recreateClient: () => Promise<SyncClient>;
 }
 
@@ -473,11 +474,9 @@ export async function createClientFixture(
         disk,
         persistence,
         client: await create(),
-        emitVaultChanged: (headEventId: number): void => {
+        emitServerMessage: (message): void => {
             sockets.active?.onmessage?.(
-                new MessageEvent("message", {
-                    data: JSON.stringify({ type: "vaultChanged", headEventId })
-                })
+                new MessageEvent("message", { data: JSON.stringify(message) })
             );
         },
         recreateClient: async (): Promise<SyncClient> => {

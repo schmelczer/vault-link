@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
+import { CURSOR_HEARTBEAT_INTERVAL_MS } from "../../src/consts";
 import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
 import { createEmptySyncState } from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
 import type { ClientCursors } from "../../src/services/types/ClientCursors";
 import type { CursorPositionFromClient } from "../../src/services/types/CursorPositionFromClient";
+import { WebSocketManager } from "../../src/services/websocket-manager";
 import { EventListeners } from "../../src/utils/data-structures/event-listeners";
-import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
+import {
+    CursorTracker,
+    type MaybeOutdatedClientCursors
+} from "../../src/sync-operations/cursor-tracker";
+import { createClientFixture } from "../test-helpers";
 
 type CursorTransport = ConstructorParameters<typeof CursorTracker>[1];
 
@@ -26,6 +32,96 @@ async function createStore(digest = "hash-v1"): Promise<ClientStore> {
         save: async () => undefined
     });
 }
+
+it("withdraws ignored selections and resumes with the latest selection when eligible", async (context) => {
+    context.mock.timers.enable({ apis: ["setInterval"] });
+    const { client } = await createClientFixture({ "private/note.md": "text" });
+    context.after(async () => client.destroy());
+    const sent = context.mock.method(
+        WebSocketManager.prototype,
+        "updateLocalCursors"
+    );
+    const latest = (): ClientCursors["documentsWithCursors"] | undefined =>
+        sent.mock.calls.at(-1)?.arguments[0].documentsWithCursors;
+    const path = "private/note.md";
+
+    await client.start();
+    client.updateLocalCursors({ [path]: [{ start: 1, end: 1 }] });
+
+    assert.equal(latest()?.[0]?.relativePath, path);
+
+    await client.setSetting("ignorePatterns", ["private/**"]);
+
+    assert.deepEqual(latest(), []);
+    const count = sent.mock.callCount();
+
+    client.updateLocalCursors({ [path]: [{ start: 2, end: 3 }] });
+    context.mock.timers.tick(CURSOR_HEARTBEAT_INTERVAL_MS);
+
+    assert.equal(sent.mock.callCount(), count);
+
+    await client.setSetting("ignorePatterns", []);
+
+    assert.deepEqual(latest()?.[0]?.cursors, [{ start: 2, end: 3 }]);
+});
+
+it("filters excluded documents before checking remote cursor versions", async (context) => {
+    const { client, emitServerMessage } = await createClientFixture({
+        "visible.md": { id: "visible", text: "text" },
+        "private/note.md": { id: "hidden", text: "text" }
+    });
+    context.after(async () => client.destroy());
+    await client.setSetting("ignorePatterns", ["private/**"]);
+    await client.start();
+
+    let visible: MaybeOutdatedClientCursors[] = [];
+    client.onRemoteCursorsUpdated.add((clients) => {
+        visible = clients;
+    });
+
+    const selection = {
+        documentId: "visible",
+        relativePath: "visible.md",
+        vaultUpdateId: 1,
+        cursors: [{ start: 1, end: 1 }]
+    };
+    const hidden = {
+        ...selection,
+        documentId: "hidden",
+        relativePath: "old-name.md",
+        vaultUpdateId: 100
+    };
+    const draft = {
+        ...selection,
+        documentId: "unknown",
+        relativePath: "private/draft.md",
+        vaultUpdateId: null
+    };
+
+    emitServerMessage({
+        type: "cursorPositions",
+        clients: [
+            {
+                userName: "Other",
+                deviceId: "one",
+                documentsWithCursors: [hidden, draft, selection]
+            },
+            {
+                userName: "Other",
+                deviceId: "two",
+                documentsWithCursors: [draft]
+            }
+        ]
+    });
+
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0]?.isOutdated, false);
+    assert.deepEqual(visible[0].documentsWithCursors, [selection]);
+
+    await client.setSetting("maxFileSizeMB", 0);
+
+    assert.deepEqual(visible, []);
+});
 
 it("stays idle with zero heartbeats when no cursors or listeners exist", async (context) => {
     context.mock.timers.enable({ apis: ["setInterval"] });
