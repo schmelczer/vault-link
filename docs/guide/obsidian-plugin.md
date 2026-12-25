@@ -4,22 +4,20 @@ You'll need the server address, a token and the remote vault name. If you host t
 
 ## Install in your vault
 
-Get `main.js`, `manifest.json` and `styles.css` from whoever runs your server. Copy all three into `.obsidian/plugins/vault-link/` inside your vault on each device. Create the directory if needed. Reload Obsidian, allow community plugins and enable **VaultLink** under **Settings → Community plugins**.
+1. Download the [latest VaultLink plugin ZIP](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vault-link.zip) from Forgejo.
+2. Create `.obsidian/plugins/vault-link/` inside your vault. Extract the ZIP there so that `main.js`, `manifest.json` and `styles.css` sit directly in that folder.
+3. Reload Obsidian, allow community plugins and enable **VaultLink** under **Settings → Community plugins**.
 
-To build the plugin yourself, use Node.js 26 and run these commands from the repository root. The three files will be in `obsidian-plugin/dist/`.
+Repeat these steps on each device. To update, close Obsidian and replace just those three files, keeping your existing `data.json`.
 
-```sh
-cd frontend
-npm ci
-npm run build -w sync-client -w vault-link-obsidian-plugin
-```
+You can also download the files individually from Forgejo. Save [main.js](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/main.js), [manifest.json](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/manifest.json) and [styles.css](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/styles.css) in the same plugin folder.
 
 ## Start syncing
 
 Use an empty local vault when joining an existing remote vault. If both already contain a different attachment at the same path, the first sync can replace the local copy. [How VaultLink handles conflicting edits](../architecture/#when-two-devices-edit-the-same-file)
 
 1. Open **Settings → VaultLink**. Enter the HTTP or HTTPS base URL in **Server address**, such as `http://localhost:3000` for a local server or `https://sync.example.com` for a hosted server. For a remote server, use the HTTPS address supplied by its operator.
-2. Paste your **Access token** and set **Vault name** to the name on the server, such as `notes`. The local folder can have a different name.
+2. Paste your **Access token**. For **Vault name**, choose a name for a new vault or enter the name used on your other devices. The local folder can have a different name.
 3. Select **Apply & test connection**. When the connection succeeds, turn on **Enable sync**.
 
 To check sync, create a note on one device and open it on the other. Edit it there and check that the change appears on the first device.

@@ -13,7 +13,7 @@ docker cp vaultlink:/data/config.yml ./config.yml
 After editing, install the file and restart the container. Check the logs if the server fails to start.
 
 ```sh
-docker run --rm -i -v vaultlink-data:/data --entrypoint sh vaultlink-server \
+docker exec -i vaultlink sh \
   -c 'umask 077 && cat > /data/config.new && mv /data/config.new /data/config.yml' < config.yml
 docker restart vaultlink
 docker logs --tail 20 vaultlink
@@ -49,4 +49,18 @@ Run one server per database directory. The server takes an exclusive lock on `va
 
 ## Back up the server
 
-Stop the server before copying the entire data directory, including `config.yml` and `databases/`. Restart it once the copy finishes. To restore, stop the server and put the saved directory back in place. Keep the backup private. It contains both vault contents and access tokens.
+Back up `config.yml` and the entire database directory (`databases/` by default). Keep backups private because they contain vault contents and access tokens.
+
+**While the server is running**, we recommend a [read-only Btrfs snapshot](https://btrfs.readthedocs.io/en/latest/btrfs-subvolume.html). Keep the configuration, databases and [SQLite write-ahead logs](https://sqlite.org/wal.html#the_wal_file) (`-wal` files) in one subvolume. A snapshot skips the contents of nested subvolumes.
+
+For example, if `/srv/vaultlink` is the data subvolume and `/srv/backups` is an existing directory on the same Btrfs filesystem, run this on the host.
+
+```sh
+sudo btrfs subvolume snapshot -r /srv/vaultlink "/srv/backups/vaultlink-$(date +%Y%m%d-%H%M%S)"
+```
+
+Copy the snapshot's contents to a separate disk or another host so you can recover if the original disk fails.
+
+**Without a snapshot**, stop the server before copying the data directory. Restart it once the copy finishes.
+
+**To restore**, stop the server, replace the data directory with a writable copy of the backup, then restart the server.

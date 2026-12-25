@@ -2,45 +2,33 @@
 
 Run the CLI on a machine where you want a local copy of the vault. It watches the folder while you work in any editor. Use a separate folder if the Obsidian plugin is already syncing on this machine.
 
-## Install the Linux ARM64 package
+## Install with npm
 
-For 64-bit Raspberry Pi OS, you can use the package built by `scripts/release/build.sh`. Copy `local-client-cli-linux-aarch64.tar.gz` and `SHA256SUMS` from `release/` to the Pi. If the Pi will also run the server, copy `sync-server-linux-aarch64` into the same directory. Verify the files before extracting the client.
-
-```sh
-sha256sum --check --ignore-missing SHA256SUMS
-mkdir -p local-client-cli
-tar -xzf local-client-cli-linux-aarch64.tar.gz -C local-client-cli
-cd local-client-cli
-./node cli.js --version
-```
-
-The archive includes a Linux ARM64 Node runtime and the CLI with its built-in HTTP health probe. Use `./node` for both commands. For other platforms, build the client from source.
-
-If the runtime reports a missing `libatomic.so.1` on Raspberry Pi OS, install it with `sudo apt install libatomic1`.
-
-## Build the client
-
-Install Node.js 26 and [get the source](./server-setup#start-with-docker). Run these commands from the repository root.
+With Node.js 26 or later, install the latest CLI from the Forgejo npm registry. Run the same command to update it.
 
 ```sh
-cd frontend
-npm ci
-npm run build -w sync-client -w local-client-cli
+npm install --global --registry=https://git.schmelczer.dev/api/packages/andras/npm/ vault-link-cli@latest
+vaultlink --version
 ```
+
+For an offline install, download [vault-link-cli.tgz](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vault-link-cli.tgz), then run `npm install --global ./vault-link-cli.tgz` in the download directory.
+
+You can also [run the Docker image](#run-the-cli-with-docker) or [download the Linux ARM64 package](#install-the-linux-arm64-package). Both include Node.js.
 
 ## Connect the folder
 
-From `frontend/`, read your access token into the environment. In Bash or Zsh, run the first line, paste the token and press Enter.
+Set `VAULTLINK_TOKEN` to your server access token. To keep it out of shell history, use a [private YAML file](#run-with-a-yaml-config) instead.
 
 ```sh
-read -rs VAULTLINK_TOKEN
-export VAULTLINK_TOKEN
+export VAULTLINK_TOKEN='replace-with-your-access-token'
 ```
+
+For `--vault-name`, choose a name for a new vault or use the name of an existing vault. The examples use `notes`. The local folder can have a different name.
 
 To join an existing remote vault, choose a new or empty local folder. A different attachment at the same path can be replaced on first sync. This example connects to a server on the same machine. For another host, use its HTTPS URL.
 
 ```sh
-node local-client-cli/dist/cli.js \
+vaultlink \
   --local-path "$HOME/notes" \
   --remote-uri http://127.0.0.1:3000 \
   --vault-name notes \
@@ -78,11 +66,11 @@ health_port: 8374
 Start the client and run the probe from another terminal once the client connects.
 
 ```sh
-./node cli.js --config client.yaml
+vaultlink --config client.yaml
 ```
 
 ```sh
-./node cli.js healthcheck --config client.yaml
+vaultlink healthcheck --config client.yaml
 ```
 
 You can also select the YAML file with `VAULTLINK_CONFIG`. Command-line options override environment variables, and environment variables override YAML. You can omit `token` from the file and supply `VAULTLINK_TOKEN` instead. A relative `local_path` in YAML resolves beside the config file. Paths supplied on the command line or in the environment resolve from the working directory.
@@ -95,13 +83,30 @@ To skip large files, set a limit in MiB with `--max-file-size-mb`, `VAULTLINK_MA
 
 ## Run the CLI with Docker
 
-From the repository root, build the client and start it with a writable vault volume. Set `VAULTLINK_TOKEN` in the host environment first.
+Set `VAULTLINK_TOKEN` on the host, then pull the latest CLI image and run it with a writable vault volume. Replace the example URL with an address the container can reach.
 
 ```sh
-docker build -f frontend/local-client-cli/Dockerfile -t vaultlink-cli frontend
+docker pull git.schmelczer.dev/andras/vault-link-cli:latest
 docker run --rm -v vaultlink-notes:/vault -e VAULTLINK_TOKEN \
   -e VAULTLINK_REMOTE_URI=https://sync.example.com \
-  -e VAULTLINK_VAULT_NAME=notes vaultlink-cli
+  -e VAULTLINK_VAULT_NAME=notes \
+  git.schmelczer.dev/andras/vault-link-cli:latest
 ```
 
 The container runs as UID 1000 by default. For a Linux bind mount, use `--user "$(id -u):$(id -g)"` to create downloaded files as the directory owner.
+
+## Install the Linux ARM64 package
+
+On 64-bit Raspberry Pi OS, download the latest [CLI archive](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/local-client-cli-linux-aarch64.tar.gz) and [SHA256SUMS](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/SHA256SUMS) from Forgejo into the same directory. Verify the archive before extracting it.
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+mkdir -p local-client-cli
+tar -xzf local-client-cli-linux-aarch64.tar.gz -C local-client-cli
+cd local-client-cli
+./node cli.js --version
+```
+
+From this directory, use `./node cli.js` in place of `vaultlink` in the examples above, including the health check.
+
+If the runtime reports a missing `libatomic.so.1` on Raspberry Pi OS, install it with `sudo apt install libatomic1`.
