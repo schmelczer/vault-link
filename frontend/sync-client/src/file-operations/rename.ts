@@ -18,18 +18,13 @@ export async function moveFile(
     path: string
 ): Promise<void> {
     // A previous step may have parked this file under a temporary name.
-    const doc = journal.state.docs[id];
-    if (doc?.observedHash === undefined) {
-        throw new LocalChangesDuringReconciliation(doc?.path);
-    }
-
-    const from = doc.path;
+    const { path: from, observedHash, ...expected } = journal.requireFile(id);
     const op: Move = {
         kind: "move",
         requestId: crypto.randomUUID(),
         from,
         path,
-        expectedHash: doc.observedHash,
+        expectedHash: observedHash,
         recoverable: !fs.renameIfUnchanged && fs.recoverableRename !== undefined
     };
 
@@ -39,12 +34,7 @@ export async function moveFile(
     let committedFingerprint: string | undefined = undefined;
 
     if (fs.renameIfUnchanged) {
-        const { localId, fingerprint } = doc;
-
-        const committed = await fs.renameIfUnchanged(from, path, {
-            ...(localId !== undefined && { localId }),
-            ...(fingerprint !== undefined && { fingerprint })
-        });
+        const committed = await fs.renameIfUnchanged(from, path, expected);
         committedFingerprint = committed?.fingerprint;
     } else if (op.recoverable) {
         if (!(await publishMove(fs, op, false))) {

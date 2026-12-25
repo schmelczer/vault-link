@@ -1,10 +1,13 @@
 import {
     createEmptySyncState,
     hasPendingOperations,
+    observedFile,
     withoutFile,
     type LocalOperation,
     type DocState,
     type DocumentId,
+    type FileRevision,
+    type MaterializedFile,
     type PendingOperation,
     type RemoteDocMeta,
     type SyncSnapshot,
@@ -36,7 +39,7 @@ export class SyncJournal {
     // The scan reads the committed path index before matching any moves.
     public cachedHash(
         path: string,
-        fingerprint: string | undefined
+        { localId, fingerprint }: FileRevision
     ): string | undefined {
         const id = this.store.findDocumentId(path);
 
@@ -50,7 +53,9 @@ export class SyncJournal {
 
         const doc = this.next.docs[id];
 
-        return doc?.path === path && doc.fingerprint === fingerprint
+        return doc?.path === path &&
+            doc.localId === localId &&
+            doc.fingerprint === fingerprint
             ? doc.observedHash
             : undefined;
     }
@@ -91,8 +96,18 @@ export class SyncJournal {
         );
     }
 
-    public fork(id: DocumentId, path: string, observedHash: string): void {
-        this.setDoc(crypto.randomUUID(), { path, observedHash });
+    public requireFile(id: DocumentId): MaterializedFile {
+        const doc = this.next.docs[id];
+        if (doc?.observedHash === undefined) {
+            throw new LocalChangesDuringReconciliation(doc?.path);
+        }
+
+        return observedFile(doc.path, doc.observedHash, doc);
+    }
+
+    // The file stays on disk. Only its server identity and history change.
+    public fork(id: DocumentId): void {
+        this.setDoc(crypto.randomUUID(), this.requireFile(id));
         this.setDoc(id, undefined);
         this.setOperation(id, undefined);
     }

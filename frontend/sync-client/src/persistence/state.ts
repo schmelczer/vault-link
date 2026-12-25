@@ -24,29 +24,28 @@ export interface DocumentBase {
     discardedBranchHash?: string;
 }
 
-export interface MaterializedFile {
-    path: RelativePath;
-    observedHash: string;
+export interface FileRevision {
+    // Stable adapter identity across edits and moves, unique within the vault.
+    localId?: string;
+
+    // A change token can be reused by a different file.
     fingerprint?: string;
 }
 
-interface Placeholder {
+export interface MaterializedFile extends FileRevision {
     path: RelativePath;
+    observedHash: string;
+}
+
+// A missing file can still reserve a path for a pending download.
+interface MissingFile {
+    path?: RelativePath;
+    localId?: string;
     observedHash?: never;
     fingerprint?: never;
 }
 
-interface Missing {
-    path?: never;
-    observedHash?: never;
-    fingerprint?: never;
-}
-
-export type DocState = DocumentBase & { localId?: string } & (
-        | MaterializedFile
-        | Placeholder
-        | Missing
-    );
+export type DocState = DocumentBase & (MaterializedFile | MissingFile);
 
 export type PendingOperation = InFlightDoc | LocalOperation;
 
@@ -99,21 +98,37 @@ type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
 
 export type SyncSnapshot = DeepReadonly<SyncState>;
 
-export function withDownloadedContent(
-    doc: DocState,
+// Keep the same local fields whether the source is a stat or a stored document.
+export function observedFile(
     path: RelativePath,
-    content: DownloadedContent
-): DocState {
-    const next: DocState = {
-        ...doc,
+    observedHash: string,
+    { localId, fingerprint }: FileRevision
+): MaterializedFile {
+    return {
         path,
-        observedHash: content.resultHash,
-        baseContent: content.base,
-        baseVersion: content.baseVersion
+        observedHash,
+        ...(localId !== undefined && { localId }),
+        ...(fingerprint !== undefined && { fingerprint })
     };
+}
 
-    if (content.basePath !== undefined) {
-        next.basePath = content.basePath;
+// Scans and completed downloads record the same file. A verified download
+// also establishes the next merge base.
+export function withFile(
+    doc: DocState,
+    file: MaterializedFile,
+    download?: DownloadedContent
+): DocState {
+    const next = { ...withoutFile(doc), ...file };
+
+    if (!download) {
+        return next;
+    }
+
+    next.baseContent = download.base;
+    next.baseVersion = download.baseVersion;
+    if (download.basePath !== undefined) {
+        next.basePath = download.basePath;
     }
 
     delete next.discardedBranchHash;

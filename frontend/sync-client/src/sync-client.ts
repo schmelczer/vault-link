@@ -29,6 +29,7 @@ import {
     type IndexedFile
 } from "./sync-operations/pending-transfers";
 import type { SyncContext } from "./sync-operations/reconcile";
+import type { ScanExclusions } from "./sync-operations/manifest";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
 import type { DocumentVersionWithoutContent } from "./services/types/DocumentVersionWithoutContent";
 import {
@@ -81,7 +82,7 @@ export class SyncClient {
     private destroying: Promise<void> | undefined;
     private phase = ClientPhase.CREATED;
 
-    private excludedDocuments: ReadonlySet<DocumentId> | undefined;
+    private exclusions: ScanExclusions | undefined;
     private readonly fs: FileSystemOperations;
     private readonly service: SyncService;
     private readonly webSocketManager: WebSocketManager;
@@ -395,12 +396,7 @@ export class SyncClient {
         files: readonly IndexedFile[],
         dirty?: RelativePath
     ): { uploads: RelativePath[]; downloads: RelativePath[] } {
-        return pendingTransfers(
-            this.store.state,
-            files,
-            dirty,
-            this.excludedDocuments
-        );
+        return pendingTransfers(this.store, files, dirty, this.exclusions);
     }
 
     public getSyncedDocument(
@@ -518,14 +514,14 @@ export class SyncClient {
             history: this.history,
             signal,
             mergeableFileExtensions,
-            onScan: (excluded): void => {
-                this.excludedDocuments = excluded;
+            onScan: (exclusions): void => {
+                this.exclusions = exclusions;
             },
             onHistoryReset: (): void => {
                 this.logger.warn(
                     "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
                 );
-                this.excludedDocuments = undefined;
+                this.exclusions = undefined;
                 this.cursorTracker.resetHistory();
             }
         };
@@ -539,8 +535,8 @@ export class SyncClient {
             id === undefined ||
             state.headEventId === undefined ||
             state.pendingStateTag !== undefined ||
-            this.excludedDocuments === undefined ||
-            this.excludedDocuments.has(id) ||
+            this.exclusions === undefined ||
+            this.exclusions.documents.has(id) ||
             this.scheduler.isPathDirty(path)
         ) {
             return false;
@@ -567,10 +563,11 @@ export class SyncClient {
     }
 
     private resume(): void {
+        this.exclusions = undefined;
+
         if (this.running) {
             const session = new AbortController();
             this.service.session = session.signal;
-            this.excludedDocuments = undefined;
             this.scheduler.resume(session);
         }
     }

@@ -1,14 +1,17 @@
 import { EMPTY_HASH } from "../consts";
+import { LocalChangesDuringReconciliation } from "../errors/errors";
 import {
     FileKind,
     type FileSystemOperations
 } from "../file-operations/filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
 import {
-    withDownloadedContent,
+    observedFile,
+    withFile,
     withoutFile,
     type DocState,
     type DocumentId,
+    type MaterializedFile,
     type RelativePath,
     type SyncSnapshot
 } from "../persistence/state";
@@ -19,20 +22,13 @@ import {
     matchesPathOrAncestor
 } from "../utils/portable-path";
 
-interface FileObservation {
-    path: RelativePath;
-    hash: string;
-    fingerprint: string | undefined;
-    localId: string | undefined;
-}
-
 type ScanFileSystem = Pick<
     FileSystemOperations,
     "listFilesRecursively" | "stat" | "read" | "streams"
 >;
 
 interface LocalScan {
-    files: ReadonlyMap<RelativePath, FileObservation>;
+    files: ReadonlyMap<RelativePath, MaterializedFile>;
     pathsById: ReadonlyMap<string, RelativePath>;
     ignoredFiles: Set<RelativePath>;
     isIgnored: (path: RelativePath) => boolean;
@@ -95,7 +91,7 @@ async function scanFiles(
         blocked.size > 0 &&
         matchesPathOrAncestor(getPathKey(path), (key) => blocked.has(key));
 
-    const files = new Map<RelativePath, FileObservation>();
+    const files = new Map<RelativePath, MaterializedFile>();
     const pathsById = new Map<string, RelativePath>();
 
     for (const { path, stat } of listing.files) {
@@ -108,11 +104,11 @@ async function scanFiles(
         // Capture stat BEFORE read so concurrent modifications can only cause safe misses.
         const info = stat ?? (await fs.stat(path));
         if (info?.kind !== FileKind.File) {
-            throw new Error(`File changed during scan: ${path}`);
+            throw new LocalChangesDuringReconciliation(path);
         }
 
         // A file can move and grow past the size limit in the same scan.
-        const { localId, fingerprint } = info;
+        const { localId } = info;
         if (localId !== undefined) {
             pathsById.set(localId, path);
         }
@@ -122,26 +118,27 @@ async function scanFiles(
             continue;
         }
 
-        let hash =
+        const cached =
             dirtyPaths?.has(path) === true
                 ? undefined
-                : journal.cachedHash(path, fingerprint);
+                : journal.cachedHash(path, info);
 
-        if (hash === undefined) {
-            const snapshot = await inspectFile(fs, path);
-            if (snapshot === undefined) {
-                throw new Error(`File changed during scan: ${path}`);
-            }
-
-            if (policy.isOversized(snapshot.size)) {
-                ignoredFiles.add(path);
-                continue;
-            }
-
-            ({ hash } = snapshot);
+        if (cached !== undefined) {
+            files.set(path, observedFile(path, cached, info));
+            continue;
         }
 
-        files.set(path, { path, hash, fingerprint, localId });
+        const snapshot = await inspectFile(fs, path);
+        if (snapshot === undefined) {
+            throw new LocalChangesDuringReconciliation(path);
+        }
+
+        if (policy.isOversized(snapshot.size)) {
+            ignoredFiles.add(path);
+            continue;
+        }
+
+        files.set(path, observedFile(path, snapshot.hash, info));
     }
 
     return {
@@ -222,9 +219,11 @@ function matchFileIdentities(
     }
 
     // Prefer a unique move, then an unclaimed server path on first sync.
-    for (const { path, hash } of unclaimed) {
+    for (const { path, observedHash } of unclaimed) {
         const id =
-            moves.get(hash) ?? availableRemoteId(path) ?? crypto.randomUUID();
+            moves.get(observedHash) ??
+            availableRemoteId(path) ??
+            crypto.randomUUID();
         matches.set(id, path);
         missing.delete(id);
     }
@@ -239,7 +238,7 @@ function matchFileIdentities(
 // Only non-empty content unique on both sides can identify a move.
 function uniqueMovesByHash(
     missing: ReadonlyMap<DocumentId, DocState>,
-    unclaimed: readonly FileObservation[]
+    unclaimed: readonly MaterializedFile[]
 ): Map<string, DocumentId | undefined> {
     const candidates = new Map<string, DocumentId | undefined>();
 
@@ -257,7 +256,7 @@ function uniqueMovesByHash(
 
     const seen = new Set<string>();
 
-    for (const { hash } of unclaimed) {
+    for (const { observedHash: hash } of unclaimed) {
         if (!candidates.has(hash)) {
             continue;
         }
@@ -294,17 +293,18 @@ function recordObservations(
             continue;
         }
 
-        const { hash: observedHash, fingerprint } = file;
+        const { observedHash, fingerprint } = file;
         const localId = file.localId ?? doc.localId;
 
         // A write receipt proves the new merge base only when its bytes reached disk.
         const operation = journal.state.inFlight?.[id];
-        const recovered =
-            operation?.kind === "write" &&
-            operation.resultHash === observedHash;
+        const download =
+            operation?.kind === "write" && operation.resultHash === observedHash
+                ? operation
+                : undefined;
 
         if (
-            !recovered &&
+            !download &&
             doc.path === path &&
             doc.observedHash === observedHash &&
             doc.fingerprint === fingerprint &&
@@ -313,20 +313,7 @@ function recordObservations(
             continue;
         }
 
-        const observed = {
-            ...withoutFile(doc),
-            path,
-            observedHash,
-            ...(localId !== undefined && { localId }),
-            ...(fingerprint !== undefined && { fingerprint })
-        };
-
-        journal.setDoc(
-            id,
-            recovered
-                ? withDownloadedContent(observed, path, operation)
-                : observed
-        );
+        journal.setDoc(id, withFile(doc, file, download));
     }
 }
 

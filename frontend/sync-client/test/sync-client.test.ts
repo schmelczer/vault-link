@@ -482,6 +482,54 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
     assert.deepEqual(client.getPendingTransfers(files).uploads, [path]);
 });
 
+test("pending transfers skip ignored drafts and new files until the rules change", async (context) => {
+    const { client, disk } = await createClientFixture({});
+    context.after(async () => client.destroy());
+    const path = "private/draft.md";
+    const files = [{ id: "new", path, revision: "1" }];
+    await disk.userWrite(path, bytes("private"));
+    await client.setSetting("ignorePatterns", ["private/**"]);
+
+    assert.deepEqual(client.getPendingTransfers(files, path).uploads, []);
+
+    await client.start();
+
+    assert.equal(client.documentCount, 0);
+    assert.deepEqual(
+        client.getPendingTransfers(files, "private/new.md").uploads,
+        []
+    );
+
+    await client.setSetting("ignorePatterns", []);
+
+    assert.equal(client.documentCount, 1);
+    assert.deepEqual(client.getPendingTransfers([], path).uploads, [path]);
+});
+
+test("pending transfers respect blocked parents and oversized files without document IDs", async (context) => {
+    const { client, disk } = await createClientFixture({});
+    context.after(async () => client.destroy());
+    await client.setSetting("maxFileSizeMB", 0);
+    await disk.userWrite("large.bin", bytes("large"));
+    const files = [
+        { id: "blocked", path: "private/file", revision: "1" },
+        { id: "large", path: "large.bin", revision: "1" },
+        { id: "empty", path: "empty", revision: "1", size: 0 },
+        { id: "new", path: "new", revision: "1", size: 1 }
+    ];
+    context.mock.method(disk, "listFilesRecursively", async () => ({
+        files: [{ path: "large.bin" }],
+        blocked: ["PRIVATE"]
+    }));
+
+    await client.start();
+
+    assert.deepEqual(
+        client.getPendingTransfers(files, "private/draft").uploads,
+        ["empty"]
+    );
+});
+
 test("a local edit stays pending from the live revision through the scan and upload receipt", async (context) => {
     const { client, disk } = await createClientFixture({ "note.md": "old" });
     context.after(async () => client.destroy());
@@ -506,6 +554,9 @@ test("a local edit stays pending from the live revision through the scan and upl
     await client.waitUntilFinished();
 
     assert.deepEqual(observed, [["note.md"], ["note.md"], ["note.md"], []]);
+    assert.deepEqual(client.getPendingTransfers(files, "note.md").uploads, [
+        "note.md"
+    ]);
 });
 
 test("pending transfers compare local revisions and server versions without reloading metadata", async (context) => {

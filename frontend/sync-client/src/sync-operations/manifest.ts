@@ -21,6 +21,11 @@ export interface Manifest extends Readonly<Checkpoint> {
     readonly excluded: ReadonlySet<DocumentId>;
 }
 
+export interface ScanExclusions {
+    documents: ReadonlySet<DocumentId>;
+    excludesPath: (path: RelativePath, size?: number) => boolean;
+}
+
 export function remoteDocMeta({
     path,
     version,
@@ -37,8 +42,8 @@ export function documentExclusions(
     state: SyncSnapshot,
     remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
     policy: Pick<FilePolicy, "isIgnored" | "isOversized">,
-    ignoredFiles: ReadonlySet<RelativePath>
-): Set<DocumentId> {
+    ignoredFiles?: ReadonlySet<RelativePath>
+): ScanExclusions {
     const excluded = new Set<DocumentId>();
     const protectedPaths = new PathIndex(ignoredFiles);
 
@@ -48,14 +53,16 @@ export function documentExclusions(
         }
     }
 
+    const excludesPath = (path: RelativePath, size?: number): boolean =>
+        (size !== undefined && policy.isOversized(size)) ||
+        policy.isIgnored(path) ||
+        protectedPaths.conflicts(path);
+
     for (const id of documentIds(state, remoteDocs)) {
         const doc = state.docs[id];
         const localPath = doc?.path ?? doc?.basePath;
 
-        if (
-            localPath !== undefined &&
-            (policy.isIgnored(localPath) || protectedPaths.conflicts(localPath))
-        ) {
+        if (localPath !== undefined && excludesPath(localPath)) {
             excluded.add(id);
             continue;
         }
@@ -77,7 +84,7 @@ export function documentExclusions(
         }
     }
 
-    return excluded;
+    return { documents: excluded, excludesPath };
 }
 
 export function reconcileManifest(

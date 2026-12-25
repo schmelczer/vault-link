@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { HISTORY_MERGE_INTERVAL_MS } from "../../src/consts";
 import { Logger } from "../../src/tracing/logger";
 import {
     SyncHistory,
@@ -39,6 +40,33 @@ test("history events identify both replaced and evicted entries", () => {
     assert.deepEqual(
         rows.map((entry) => entry.details.relativePath),
         ["c.md", "a.md"]
+    );
+});
+
+test("only consecutive edits merge at the exact history interval", () => {
+    const history = new SyncHistory(new Logger());
+
+    function update(relativePath: string, time: number): void {
+        history.addHistoryEntry({
+            status: SyncStatus.SUCCESS,
+            message: relativePath,
+            timestamp: new Date(time),
+            details: { type: SyncType.UPDATE, relativePath }
+        });
+    }
+
+    update("a.md", 0);
+    update("a.md", HISTORY_MERGE_INTERVAL_MS);
+    update("b.md", HISTORY_MERGE_INTERVAL_MS);
+    update("a.md", 2 * HISTORY_MERGE_INTERVAL_MS);
+
+    assert.deepEqual(
+        history.entries.map((entry) => entry.details.relativePath),
+        ["a.md", "b.md", "a.md"]
+    );
+    assert.equal(
+        history.entries[2]?.timestamp.getTime(),
+        HISTORY_MERGE_INTERVAL_MS
     );
 });
 

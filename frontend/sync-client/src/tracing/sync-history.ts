@@ -21,10 +21,10 @@ export type SyncDetails =
     | { type: SyncType.CREATE; relativePath: RelativePath }
     | { type: SyncType.UPDATE; relativePath: RelativePath }
     | {
-        type: SyncType.MOVE;
-        relativePath: RelativePath;
-        movedFrom: RelativePath;
-    }
+          type: SyncType.MOVE;
+          relativePath: RelativePath;
+          movedFrom: RelativePath;
+      }
     | { type: SyncType.DELETE; relativePath: RelativePath }
     | { type: SyncType.SKIPPED; relativePath: RelativePath };
 
@@ -56,7 +56,7 @@ export class SyncHistory {
     public constructor(
         private readonly logger: Logger,
         private readonly limit = MAX_HISTORY_ENTRY_COUNT
-    ) { }
+    ) {}
 
     public get stats(): Readonly<HistoryStats> {
         return this.totals;
@@ -69,22 +69,19 @@ export class SyncHistory {
     public addHistoryEntry(
         entry: Omit<HistoryEntry, "timestamp"> & { timestamp?: Date }
     ): void {
-        const historyEntry: HistoryEntry = {
-            ...entry,
-            timestamp: entry.timestamp ?? new Date()
-        };
-
+        const { timestamp = new Date(), details, message, status } = entry;
+        const { relativePath, type } = details;
         let removed: HistoryEntry | undefined = undefined;
 
-        if (historyEntry.details.type === SyncType.UPDATE) {
+        if (type === SyncType.UPDATE) {
+            // Consecutive edits always share a row. Interleaved edits only
+            // share one inside the merge interval.
+            const cutoff = timestamp.getTime() - HISTORY_MERGE_INTERVAL_MS;
             const existingIndex = this._entries.findIndex(
                 (item, index) =>
                     item.details.type === SyncType.UPDATE &&
-                    item.details.relativePath ===
-                    historyEntry.details.relativePath &&
-                    (index === 0 ||
-                        item.timestamp.getTime() + HISTORY_MERGE_INTERVAL_MS >
-                        historyEntry.timestamp.getTime())
+                    item.details.relativePath === relativePath &&
+                    (index === 0 || item.timestamp.getTime() > cutoff)
             );
 
             if (existingIndex !== -1) {
@@ -93,16 +90,16 @@ export class SyncHistory {
         }
 
         if (this.limit > 0) {
-            this._entries.unshift(historyEntry);
+            this._entries.unshift({ ...entry, timestamp });
 
             if (this._entries.length > this.limit) {
                 removed = this._entries.pop();
             }
         }
 
-        const label = `${historyEntry.details.relativePath} - ${historyEntry.message} (${historyEntry.details.type.toLocaleLowerCase()})`;
+        const label = `${relativePath} - ${message} (${type.toLocaleLowerCase()})`;
 
-        if (historyEntry.status === SyncStatus.SUCCESS) {
+        if (status === SyncStatus.SUCCESS) {
             this.totals.success++;
             this.logger.info(`History entry: ${label}`);
         } else {

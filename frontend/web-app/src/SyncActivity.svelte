@@ -41,9 +41,13 @@
         const historyChanged = client.history.onHistoryUpdated.add(schedule);
         const stateChanged = client.onSyncStateChanged.add(schedule);
 
+        // A scan can change exclusions without committing any documents.
+        const attemptChanged = client.onSyncAttemptStatusChanged.add(schedule);
+
         return () => {
             historyChanged();
             stateChanged();
+            attemptChanged();
             clearTimeout(timer);
         };
     });

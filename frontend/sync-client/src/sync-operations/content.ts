@@ -153,10 +153,10 @@ export async function prepareDownload(
             : await inspectFile(fs, currentPath, forMerge);
 
     if (
-        currentPath !== undefined &&
-        (!local || policy.isOversized(local.size))
+        current &&
+        (local?.hash !== current.observedHash || policy.isOversized(local.size))
     ) {
-        throw new LocalChangesDuringReconciliation(currentPath);
+        throw new LocalChangesDuringReconciliation(current.path);
     }
 
     async function download(): Promise<RemoteContent> {

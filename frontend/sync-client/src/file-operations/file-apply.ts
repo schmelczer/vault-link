@@ -16,7 +16,8 @@ import {
     type FileSystemOperations
 } from "./filesystem-operations";
 import {
-    withDownloadedContent,
+    observedFile,
+    withFile,
     type DocumentId,
     type RelativePath
 } from "../persistence/state";
@@ -50,14 +51,7 @@ type ContentResult =
     | { kind: "unchanged" }
     | { kind: "written"; path: RelativePath }
     | { kind: "deferred"; path: RelativePath }
-    | PreservedFile;
-
-interface PreservedFile {
-    kind: "preserve";
-    path: RelativePath;
-    hash: string;
-    cached?: HashedSnapshot;
-}
+    | { kind: "preserve"; cached: HashedSnapshot | undefined };
 
 interface FileChanges {
     changes: Map<DocumentId, SyncDetails>;
@@ -87,8 +81,8 @@ export async function applyFilePlan(
 
     // Fork unsent branches together before assigning any final destinations.
     if (preserved.size) {
-        for (const [id, { path, hash }] of preserved) {
-            journal.fork(id, path, hash);
+        for (const id of preserved.keys()) {
+            journal.fork(id);
         }
 
         await journal.commit();
@@ -113,7 +107,7 @@ export async function applyFilePlan(
             journal,
             paths,
             { id, path, remote, stateTag },
-            preserved.get(id)?.cached
+            preserved.get(id)
         );
 
         if (result.kind === "written") {
@@ -135,10 +129,12 @@ async function updateExistingFiles(
     journal: SyncJournal,
     { remoteDocs, excluded, stateTag }: Manifest,
     paths: Readonly<FileManifestEntries>
-): Promise<FileChanges & { preserved: Map<DocumentId, PreservedFile> }> {
+): Promise<
+    FileChanges & { preserved: Map<DocumentId, HashedSnapshot | undefined> }
+> {
     const changes = new Map<DocumentId, SyncDetails>();
     const deferred = new Map<DocumentId, RelativePath>();
-    const preserved = new Map<DocumentId, PreservedFile>();
+    const preserved = new Map<DocumentId, HashedSnapshot | undefined>();
     let remaining = MERGE_LIMIT;
 
     for (const [id, doc] of Object.entries(journal.state.docs)) {
@@ -169,14 +165,13 @@ async function updateExistingFiles(
         } else if (result.kind === "preserve") {
             // Keep small conflicts within a single budget. Larger versions
             // can be streamed again once the original files have moved.
-            const size = result.cached?.content.length ?? 0;
-            if (size > remaining) {
-                delete result.cached;
+            const { cached } = result;
+            if (cached && cached.content.length <= remaining) {
+                preserved.set(id, cached);
+                remaining -= cached.content.length;
             } else {
-                remaining -= size;
+                preserved.set(id, undefined);
             }
-
-            preserved.set(id, result);
         }
     }
 
@@ -192,9 +187,8 @@ async function applyContent(
 ): Promise<ContentResult> {
     const { fs } = context;
     const { id, path } = target;
-    const before = journal.state.docs[id];
-    const current = before?.observedHash === undefined ? undefined : before;
-    const localPath = current?.path ?? path;
+    const before = journal.state.docs[id] ?? {};
+    const current = before.observedHash === undefined ? undefined : before;
 
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
     const download = await prepareDownload(
@@ -206,24 +200,22 @@ async function applyContent(
     ).catch(rethrowUnlessQuotaExceeded);
 
     if (!download) {
-        return { kind: "deferred", path: localPath };
+        return { kind: "deferred", path: current?.path ?? path };
     }
 
     const { source, write, content } = download;
 
     try {
         if (!write) {
-            const doc = withDownloadedContent(before ?? {}, localPath, content);
-            await journal.finishFile(id, doc);
+            const file = journal.requireFile(id);
+            await journal.finishFile(id, withFile(before, file, content));
             return { kind: "unchanged" };
         }
 
         if (write.kind === "preserve") {
             return {
                 kind: "preserve",
-                path: localPath,
-                hash: write.expected.hash,
-                ...(write.replacement.content && { cached: write.replacement })
+                cached: source.content ? source : undefined
             };
         }
 
@@ -249,22 +241,22 @@ async function applyContent(
             return { kind: "deferred", path: destination };
         }
 
-        const doc = withDownloadedContent(before ?? {}, destination, content);
+        const file = observedFile(
+            destination,
+            content.resultHash,
+            committed ?? {}
+        );
 
-        if (committed?.fingerprint !== undefined) {
-            doc.fingerprint = committed.fingerprint;
-        } else {
-            delete doc.fingerprint;
+        // A later stat can supply a new file's stable ID. Its fingerprint
+        // might already describe another edit.
+        if (!current && file.localId === undefined) {
+            const created = await fs.stat(destination);
+            if (created?.localId !== undefined) {
+                file.localId = created.localId;
+            }
         }
 
-        const localId =
-            committed?.localId ??
-            (current ? undefined : (await fs.stat(destination))?.localId);
-        if (localId !== undefined) {
-            doc.localId = localId;
-        }
-
-        await journal.finishFile(id, doc);
+        await journal.finishFile(id, withFile(before, file, content));
         return { kind: "written", path: destination };
     } finally {
         if ("dispose" in source) {

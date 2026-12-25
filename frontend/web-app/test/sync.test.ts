@@ -5,9 +5,13 @@ import { Vault } from "../src/storage";
 import { applyFilePlan } from "../../sync-client/src/file-operations/file-apply";
 import { ClientStore } from "../../sync-client/src/persistence/store";
 import { SyncJournal } from "../../sync-client/src/persistence/journal";
+import { createEmptySyncState } from "../../sync-client/src/persistence/state";
+import { WebSocketManager } from "../../sync-client/src/services/websocket-manager";
+import { SyncClient } from "../../sync-client/src/sync-client";
 import { scanLocal } from "../../sync-client/src/sync-operations/local-scan";
 import { pendingTransfers } from "../../sync-client/src/sync-operations/pending-transfers";
 import { hash } from "../../sync-client/src/utils/content-utils";
+import { memoryServer } from "../../sync-client/test/memory-server";
 import {
     bytes,
     fileFixture,
@@ -21,7 +25,7 @@ test("downloaded files, edits and renames clear pending transfers without a resc
 
     const uploads: string[] = [];
     store.onSyncStateChanged.add(() => {
-        uploads.push(...pendingTransfers(store.state, vault.files).uploads);
+        uploads.push(...pendingTransfers(store, vault.files).uploads);
     });
 
     for (const remote of [
@@ -41,7 +45,7 @@ test("downloaded files, edits and renames clear pending transfers without a resc
 
         await applyFilePlan(context, journal, manifest);
 
-        assert.deepEqual(pendingTransfers(store.state, vault.files), {
+        assert.deepEqual(pendingTransfers(store, vault.files), {
             uploads: [],
             downloads: []
         });
@@ -50,6 +54,75 @@ test("downloaded files, edits and renames clear pending transfers without a resc
 
     assert.deepEqual(uploads, []);
 });
+
+for (const change of ["delete", "edit"]) {
+    test(`a concurrent remote ${change} preserves the local file's identity after upload`, async (t) => {
+        const vault = await Vault.open(crypto.randomUUID());
+        t.mock.method(WebSocketManager.prototype, "start", () => undefined);
+        const path = "file.bin";
+        const uploads: string[] = [];
+
+        let snapshot = {
+            headEventId: 1,
+            stateTag: "1:base",
+            documents: [vaultDoc("original", path, 1, "base")]
+        };
+        const transport = memoryServer(createEmptySyncState("test"), {
+            getVaultSnapshot: async () => snapshot,
+            getDocumentVersionContent: async ({ vaultUpdateId }) =>
+                bytes(vaultUpdateId === 1 ? "base" : "peer"),
+            observePut: (id) => {
+                uploads.push(id);
+            }
+        });
+        const client = await SyncClient.create({
+            fs: vault,
+            persistence: vault.persistence,
+            transport
+        });
+        t.after(async () => {
+            await client.destroy();
+            await vault.close();
+        });
+
+        await client.setSettings({
+            remoteUri: "http://test",
+            isSyncEnabled: true
+        });
+        await client.start();
+        const [original] = vault.files;
+        assert.ok(original);
+
+        await vault.edit(original.id, original.revision, "mine");
+        snapshot = {
+            headEventId: 2,
+            stateTag: "2:peer",
+            documents:
+                change === "delete"
+                    ? []
+                    : [vaultDoc("original", path, 2, "peer")]
+        };
+
+        client.requestSync();
+        await client.waitUntilFinished();
+
+        const local = vault.entry(original.id);
+        assert.ok(local);
+        assert.deepEqual(
+            (await vault.read(local.path))?.content,
+            bytes("mine")
+        );
+
+        const synced = client.getSyncedDocument(local.path, local.id);
+        assert.ok(synced);
+        assert.notEqual(synced.documentId, "original");
+        assert.deepEqual(uploads, [synced.documentId]);
+        assert.deepEqual(client.getPendingTransfers(vault.files), {
+            uploads: [],
+            downloads: []
+        });
+    });
+}
 
 test("a save immediately after publication is still pending and gets scanned", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
@@ -79,9 +152,7 @@ test("a save immediately after publication is still pending and gets scanned", a
 
     await applyFilePlan(context, journal, manifest);
 
-    assert.deepEqual(pendingTransfers(store.state, vault.files).uploads, [
-        "note.md"
-    ]);
+    assert.deepEqual(pendingTransfers(store, vault.files).uploads, ["note.md"]);
     assert.notEqual(store.state.docs.a?.fingerprint, vault.files[0]?.revision);
 
     const next = new SyncJournal(store);

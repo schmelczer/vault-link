@@ -10,6 +10,47 @@ import { WebSocketManager } from "../../src/services/websocket-manager";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
 describe("Scheduling and status", () => {
+    for (const read of ["stat", "snapshot"]) {
+        it(`rescans a file that disappears before ${read} within the same attempt`, async (context) => {
+            const { client, disk } = await fixture({ "gone.md": "old" });
+            context.after(async () => client.destroy());
+            const statuses: SyncAttemptStatus[] = [];
+            client.onSyncAttemptStatusChanged.add((status) =>
+                statuses.push(status)
+            );
+            const list = context.mock.method(disk, "listFilesRecursively");
+
+            disk.boundary = async (label): Promise<void> => {
+                if (label === `read:${read}:gone.md`) {
+                    await disk.userDelete("gone.md");
+                }
+            };
+
+            await client.start();
+
+            assert.equal(list.mock.callCount(), 2);
+            assert.equal(client.documentCount, 0);
+            assert.deepEqual(statuses, [
+                SyncAttemptStatus.SYNCING,
+                SyncAttemptStatus.IDLE
+            ]);
+        });
+    }
+
+    it("reports a read failure without retrying it as a disappearing file", async (context) => {
+        const { client, disk } = await fixture({ "locked.md": "text" });
+        context.after(async () => client.destroy());
+        const denied = new Error("Permission denied");
+        const read = context.mock.method(disk, "read", async () => {
+            throw denied;
+        });
+
+        await assert.rejects(client.start(), denied);
+
+        assert.equal(read.mock.callCount(), 1);
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+    });
+
     it("publishes the committed cursor version without waiting for another selection or heartbeat", async (context) => {
         const { client, disk } = await fixture({ "note.md": "old" });
         context.after(async () => client.destroy());

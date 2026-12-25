@@ -371,7 +371,31 @@ describe("applyFilePlan", () => {
         );
     });
 
-    it("rejects concurrent edits in Phase 1 before executing deletes or renames", async () => {
+    it("rescans before preserving bytes that changed since the scan", async () => {
+        const disk = new MemoryDisk();
+        const store = await ClientStore.load(new MemoryPersistence());
+        const path = "file.bin";
+        const { context, journal, manifest } = fileFixture(disk, store, {
+            note: vaultDoc("note", path, 2, "theirs")
+        });
+        journal.setDoc("note", {
+            path,
+            observedHash: "old hash",
+            localId: "local",
+            fingerprint: "old revision"
+        });
+        await disk.userWrite(path, bytes("mine"));
+
+        await assert.rejects(
+            applyFilePlan(context, journal, manifest),
+            new LocalChangesDuringReconciliation(path)
+        );
+
+        assert.deepEqual(disk.userFiles().get(path), bytes("mine"));
+        assert.equal(store.state.headEventId, undefined);
+    });
+
+    it("rejects concurrent edits before executing deletes or renames", async () => {
         const disk = new MemoryDisk();
         const gone = await toHashedSnapshot({ content: bytes("gone") });
         const oldNote = await toHashedSnapshot({ content: bytes("old") });

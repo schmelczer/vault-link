@@ -120,18 +120,20 @@ describe("scanLocal", () => {
         assert.deepEqual(readPaths, ["b.md"]);
     });
 
-    it("follows stable local IDs through a swap even when both files changed", async (context) => {
+    it("follows stable IDs through a swap even when the files have identical revision tokens", async (context) => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
         journal.setDoc("one", {
             path: "a.md",
             localId: "1",
+            fingerprint: "revision",
             observedHash: "old-a"
         });
         journal.setDoc("two", {
             path: "b.md",
             localId: "2",
+            fingerprint: "revision",
             observedHash: "old-b"
         });
         await journal.commit();
@@ -141,7 +143,13 @@ describe("scanLocal", () => {
         const stat = disk.stat.bind(disk);
         context.mock.method(disk, "stat", async (path: string) => {
             const info = await stat(path);
-            return info && { ...info, localId: path === "a.md" ? "2" : "1" };
+            return (
+                info && {
+                    ...info,
+                    localId: path === "a.md" ? "2" : "1",
+                    fingerprint: "revision"
+                }
+            );
         });
         const writes = context.mock.method(journal, "setDoc");
 

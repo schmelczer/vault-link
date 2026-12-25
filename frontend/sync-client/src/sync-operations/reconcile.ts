@@ -3,7 +3,6 @@ import { applyFilePlan } from "../file-operations/file-apply";
 import type { ClientStore } from "../persistence/store";
 import {
     requireCheckpoint,
-    type DocumentId,
     type RelativePath,
     type SyncSnapshot
 } from "../persistence/state";
@@ -14,7 +13,12 @@ import { SyncStatus, type SyncHistory } from "../tracing/sync-history";
 import { recoverFileMoves } from "../file-operations/rename";
 import { recoverUploads } from "./recovery";
 import { scanLocal } from "./local-scan";
-import { documentExclusions, remoteDocMeta, type Manifest } from "./manifest";
+import {
+    documentExclusions,
+    remoteDocMeta,
+    type Manifest,
+    type ScanExclusions
+} from "./manifest";
 import { uploadChanges } from "./upload";
 import { validatePortablePaths } from "../utils/portable-path";
 
@@ -28,7 +32,7 @@ export interface SyncContext {
     signal: AbortSignal;
     mergeableFileExtensions: string[];
     onHistoryReset: () => void;
-    onScan: (excluded: ReadonlySet<DocumentId>) => void;
+    onScan: (exclusions: ScanExclusions) => void;
 }
 
 export async function reconcile(
@@ -116,16 +120,21 @@ async function scanVault(
         rememberDiscardedBranch(journal, current);
     }
 
-    const excluded = documentExclusions(
+    const exclusions = documentExclusions(
         journal.state,
         remoteDocs,
         store.files,
         ignoredFiles
     );
 
-    context.onScan(excluded);
+    context.onScan(exclusions);
 
-    const manifest = { ...checkpoint, remoteDocs, ignoredFiles, excluded };
+    const manifest = {
+        ...checkpoint,
+        remoteDocs,
+        ignoredFiles,
+        excluded: exclusions.documents
+    };
 
     await recoverUploads(journal, manifest, service);
     preserveLocalEdits(journal, manifest);
@@ -190,7 +199,7 @@ function preserveLocalEdits(
                 doc.path !== doc.basePath) &&
             !excluded.has(id)
         ) {
-            journal.fork(id, doc.path, doc.observedHash);
+            journal.fork(id);
         }
     }
 }

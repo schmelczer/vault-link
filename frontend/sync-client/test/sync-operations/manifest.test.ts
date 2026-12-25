@@ -84,7 +84,7 @@ describe("manifest reconciliation", () => {
             )
         };
         const ignoredFiles = new Set<string>();
-        const excluded = documentExclusions(
+        const { documents: excluded } = documentExclusions(
             state,
             remoteDocs,
             { isIgnored, isOversized: () => false },
@@ -118,7 +118,7 @@ describe("manifest reconciliation", () => {
         state.docs.a = { basePath: "private/a", path: "a", observedHash: "a" };
         state.docs.b = { basePath: "private/b", path: "b", observedHash: "b" };
 
-        const excluded = documentExclusions(
+        const { documents: excluded } = documentExclusions(
             state,
             {
                 a: vaultDoc("a", "private/a", 1, "a"),
@@ -144,7 +144,7 @@ describe("manifest reconciliation", () => {
             other: vaultDoc("other", "other.md", 3, "tiny")
         };
         const ignored = new Set(["n.bin"]);
-        const excluded = documentExclusions(
+        const { documents: excluded } = documentExclusions(
             state,
             remote,
             { isIgnored: () => false, isOversized: (size) => size > 5 },

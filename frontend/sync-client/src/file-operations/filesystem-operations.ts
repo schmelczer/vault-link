@@ -1,6 +1,6 @@
 import type { FileStreams } from "./streams";
 import type { TextWithCursors } from "reconcile-text";
-import type { RelativePath } from "../persistence/state";
+import type { FileRevision, RelativePath } from "../persistence/state";
 import type { FileSnapshot } from "../utils/content-utils";
 
 export enum FileKind {
@@ -8,15 +8,9 @@ export enum FileKind {
     Directory = "directory"
 }
 
-export interface FileStat {
+export interface FileStat extends FileRevision {
     kind: FileKind;
     size: number;
-
-    // Optional change token (e.g. ino:size:mtime:ctime) to skip re-reading unchanged files.
-    fingerprint?: string;
-
-    // Stable adapter identity across edits and moves, unique within this vault.
-    localId?: string;
 }
 
 export interface FileListOptions {
@@ -87,7 +81,7 @@ export interface FileSystemOperations {
     renameIfUnchanged?: (
         from: RelativePath,
         to: RelativePath,
-        expected: Pick<FileStat, "localId" | "fingerprint">
+        expected: FileRevision
     ) => FileMutation;
 
     // For copy-based moves, the caller persists this ticket before publication.

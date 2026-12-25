@@ -1,30 +1,35 @@
-import {
-    documentIds,
-    type DocumentId,
-    type RelativePath,
-    type SyncSnapshot
-} from "../persistence/state";
+import { documentIds, type RelativePath } from "../persistence/state";
+import type { ClientStore } from "../persistence/store";
+import { documentExclusions, type ScanExclusions } from "./manifest";
 import { pendingUpload } from "./upload";
 
 export interface IndexedFile {
     id: string;
     path: RelativePath;
     revision: string;
+    size?: number;
 }
 
 // Relate the committed server versions and outstanding file operations to
 // the current local directory. Keep the two directions separate for conflicts.
 export function pendingTransfers(
-    state: SyncSnapshot,
+    { state, files: policy }: Pick<ClientStore, "state" | "files">,
     files: readonly IndexedFile[],
     dirty?: RelativePath,
-    excluded?: ReadonlySet<DocumentId>
+    scan: ScanExclusions = documentExclusions(state, state.remoteDocs, policy)
 ): { uploads: string[]; downloads: string[] } {
+    const { documents, excludesPath } = scan;
     const uploads = new Set<string>();
     const downloads = new Set<string>();
     const untracked = new Map(files.map((f) => [f.id, f]));
 
-    if (dirty !== undefined) {
+    // A draft may not have an index entry yet. Indexed edits follow the
+    // same size and document exclusions as saved files below.
+    if (
+        dirty !== undefined &&
+        !files.some((file) => file.path === dirty) &&
+        !excludesPath(dirty)
+    ) {
         uploads.add(dirty);
     }
 
@@ -34,14 +39,9 @@ export function pendingTransfers(
     }
 
     for (const id of ids) {
-        const doc = Object.hasOwn(state.docs, id) ? state.docs[id] : undefined;
-        const remote = Object.hasOwn(state.remoteDocs, id)
-            ? state.remoteDocs[id]
-            : undefined;
-        const operation =
-            state.inFlight && Object.hasOwn(state.inFlight, id)
-                ? state.inFlight[id]
-                : undefined;
+        const doc = lookup(state.docs, id);
+        const remote = lookup(state.remoteDocs, id);
+        const operation = lookup(state.inFlight, id);
         const file =
             doc?.localId !== undefined ? untracked.get(doc.localId) : undefined;
 
@@ -49,11 +49,7 @@ export function pendingTransfers(
             untracked.delete(file.id);
         }
 
-        if (excluded?.has(id) === true) {
-            if (file) {
-                uploads.delete(file.path);
-            }
-
+        if (documents.has(id) || (file && excludesPath(file.path, file.size))) {
             continue;
         }
 
@@ -77,6 +73,7 @@ export function pendingTransfers(
             // The live index can already contain another edit or rename.
             if (
                 change ||
+                file.path === dirty ||
                 file.revision !== doc.fingerprint ||
                 file.path !== doc.path
             ) {
@@ -92,8 +89,17 @@ export function pendingTransfers(
     }
 
     for (const entry of untracked.values()) {
-        uploads.add(entry.path);
+        if (!excludesPath(entry.path, entry.size)) {
+            uploads.add(entry.path);
+        }
     }
 
     return { uploads: [...uploads], downloads: [...downloads] };
+}
+
+function lookup<T>(
+    records: Readonly<Record<string, T>> | undefined,
+    id: string
+): T | undefined {
+    return records && Object.hasOwn(records, id) ? records[id] : undefined;
 }
