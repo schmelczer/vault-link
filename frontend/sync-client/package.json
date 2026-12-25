@@ -30,7 +30,7 @@
     },
     "devDependencies": {
         "@types/node": "^26.6.12",
-        "minimatch": "^10.0.1",
+        "minimatch": "^11.0.0",
         "path-browserify": "^1.0.1",
         "reconcile-text": "^0.13.2",
         "ts-loader": "10.0.0",
