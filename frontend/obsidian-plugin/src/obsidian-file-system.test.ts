@@ -357,6 +357,8 @@ async function mobile(
                 path.join(root, to),
                 constants.COPYFILE_EXCL
             ),
+        rename: async (from: string, to: string) =>
+            fs.rename(path.join(root, from), path.join(root, to)),
         mkdir: async (p: string) => disk.createDirectory(p),
         remove: async (p: string) => disk.deleteFile(p),
         rmdir: async (p: string) => fs.rmdir(path.join(root, p)),
@@ -593,6 +595,41 @@ test("mobile updates files directly and moves preserve occupied destinations", a
     await assert.rejects(
         adapter.write("../escape", { content: bytes("bad") }),
         /Unsafe/
+    );
+});
+
+test("a mobile move preserves an edit made at source removal", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const { adapter, host } = await mobile(root);
+    await adapter.write("source.md", { content: bytes("first") });
+
+    t.mock.method(host, "rename", async (from: string, to: string) => {
+        await fs.writeFile(path.join(root, from), "unsent");
+        await fs.rename(path.join(root, from), path.join(root, to));
+        await fs.writeFile(path.join(root, from), "next edit");
+    });
+
+    await assert.rejects(
+        adapter.rename("source.md", "destination.md"),
+        LocalChangesDuringReconciliation
+    );
+
+    const names = await fs.readdir(root);
+    const recovered = present(
+        names.find((name) => name.startsWith("recovered-"))
+    );
+    assert.equal(
+        await fs.readFile(path.join(root, recovered), "utf8"),
+        "unsent"
+    );
+    assert.equal(
+        await fs.readFile(path.join(root, "source.md"), "utf8"),
+        "next edit"
+    );
+    assert.equal(
+        await fs.readFile(path.join(root, "destination.md"), "utf8"),
+        "first"
     );
 });
 

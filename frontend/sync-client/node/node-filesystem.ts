@@ -10,13 +10,17 @@ import {
     type FileListOptions,
     type FileSnapshot,
     type FileStat,
+    type FolderChanges,
+    type RecordPublication,
     type TextWithCursors
 } from "sync-client";
 import {
     hashFile,
+    identity,
     moveFile,
     finishMove,
     readDirectoryAfterRecovery,
+    recoverStagedLink,
     replaceFile,
     type NativeFileProbes,
     type WriteCondition
@@ -186,14 +190,17 @@ export class NodeFileSystemOperations {
     public async writeIfUnchanged(
         relative: string,
         expected: Uint8Array | undefined,
-        snapshot: FileSnapshot
+        snapshot: FileSnapshot,
+        _folders?: FolderChanges,
+        recordPublication?: RecordPublication
     ): Promise<void> {
-        return this.write(relative, snapshot, { expected });
+        return this.write(relative, snapshot, { expected, recordPublication });
     }
 
     public async atomicUpdateText(
         relative: string,
-        updater: (current: TextWithCursors) => TextWithCursors
+        updater: (current: TextWithCursors) => TextWithCursors,
+        recordPublication?: RecordPublication
     ): Promise<string> {
         const file = await this.resolve(relative);
         const snapshot = await this.read(relative);
@@ -210,7 +217,10 @@ export class NodeFileSystemOperations {
 
         const result = updater({ text, cursors: [] });
         if (text !== result.text) {
-            await replaceFile(file, result.text, this.probes, { expected });
+            await replaceFile(file, result.text, this.probes, {
+                expected,
+                recordPublication
+            });
         }
 
         return result.text;
@@ -287,7 +297,7 @@ export class NodeFileSystemOperations {
         recovering: boolean
     ): Promise<boolean> {
         const source = await this.resolve(from);
-        const destination = await this.resolve(to);
+        const destination = await this.resolve(to, recovering);
 
         return moveFile(
             source,
@@ -304,7 +314,10 @@ export class NodeFileSystemOperations {
         finishMove(parent, ticket);
     }
 
-    protected async resolve(relative: string): Promise<VaultPath> {
+    protected async resolve(
+        relative: string,
+        recovering = false
+    ): Promise<VaultPath> {
         const parts = validatedParts(relative);
         this.verifyRoot();
 
@@ -320,6 +333,16 @@ export class NodeFileSystemOperations {
             }
 
             if (!entry.isDirectory() && !isIndependentFile(entry)) {
+                if (
+                    recovering &&
+                    current === absolute &&
+                    entry.isFile() &&
+                    entry.nlink === 2n &&
+                    recoverStagedLink(absolute, entry)
+                ) {
+                    continue;
+                }
+
                 throw unsupportedEntry(current);
             }
         }
@@ -365,6 +388,7 @@ function describe(entry: BigIntStats): FileStat {
     return {
         kind: FileKind.File,
         size,
+        publicationId: identity(entry),
         fingerprint: `${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}`
     };
 }

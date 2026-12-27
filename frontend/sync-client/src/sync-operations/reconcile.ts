@@ -2,7 +2,9 @@ import type { FileSystemOperations } from "../file-operations/filesystem-operati
 import { applyFilePlan } from "../file-operations/file-apply";
 import type { ClientStore } from "../persistence/store";
 import {
+    observedFile,
     requireCheckpoint,
+    sharedContentHash,
     type RelativePath,
     type SyncSnapshot
 } from "../persistence/state";
@@ -48,7 +50,7 @@ export async function reconcile(
     await recoverPathChanges(fs, journal);
     const manifest = await scanVault(context, journal, dirtyPaths);
 
-    const { changes, deferred } = await applyFilePlan(
+    const { changes, deferred, ignoredConflict } = await applyFilePlan(
         context,
         journal,
         manifest
@@ -73,7 +75,17 @@ export async function reconcile(
         deferred
     );
 
-    if (deferred.size && result === "complete") {
+    if (result !== "complete") {
+        return result;
+    }
+
+    if (ignoredConflict !== undefined) {
+        throw new Error(
+            `Ignore rules block the conflict name for “${ignoredConflict}”. Free the original path or adjust the rules to retry.`
+        );
+    }
+
+    if (deferred.size) {
         throw new Error(
             `Insufficient storage for “${deferred.values().next().value}” (${deferred.size} deferred). Free space to retry.`
         );
@@ -108,21 +120,20 @@ async function scanVault(
 
     if (reset) {
         context.onHistoryReset();
-        journal.reset();
     }
 
-    const initial = journal.state.headEventId === undefined;
     const ignoredFiles = await scanLocal(
         context.fs,
         journal,
         dirtyPaths,
-        initial ? remoteDocs : undefined
+        remoteDocs,
+        reset
     );
 
     context.signal.throwIfAborted();
 
     if (reset) {
-        rememberDiscardedBranch(journal, store);
+        resetHistory(journal, remoteDocs);
     }
 
     const exclusions = documentExclusions(
@@ -172,45 +183,57 @@ function historyChanged(
     );
 }
 
-function rememberDiscardedBranch(
+// Match files and verify interrupted writes against the old identities first.
+// Only server versions and receipts belong to the discarded history.
+function resetHistory(
     journal: SyncJournal,
-    store: ClientStore
+    remoteDocs: SyncSnapshot["remoteDocs"]
 ): void {
-    for (const [id, doc] of Object.entries(journal.state.docs)) {
-        if (doc.observedHash === undefined) {
+    const previous = journal.state;
+    journal.reset();
+
+    for (const [id, doc] of Object.entries(previous.docs)) {
+        if (doc.path === undefined) {
             continue;
         }
 
-        const previousId = store.findDocumentId(doc.path);
-        if (previousId === undefined) {
+        const file =
+            doc.observedHash === undefined
+                ? { path: doc.path }
+                : observedFile(doc.path, doc.observedHash, doc);
+
+        if (!remoteDocs[id]) {
+            // A different document may now own this name. Keep surviving
+            // local files separate and never reuse a deleted server ID.
+            if (doc.observedHash !== undefined) {
+                journal.setDoc(crypto.randomUUID(), file);
+            }
+
             continue;
         }
 
-        const prior = store.state.docs[previousId];
-        const operation = store.state.inFlight?.[previousId];
+        const digest = sharedContentHash(doc);
+        const pending = previous.inFlight?.[id];
 
-        // A restore may assign the reserved name to a different server ID.
-        // A first download only owns the bytes if its receipt matches.
-        if (prior && prior.observedHash === undefined && !prior.baseContent) {
-            const published =
-                operation?.kind === "write" &&
-                operation.resultHash === doc.observedHash;
-            journal.setDoc(id, {
-                ...doc,
-                basePath: doc.path,
-                ...(previousId === id &&
-                    published && { discardedBranchHash: doc.observedHash })
-            });
-            continue;
-        }
+        // An excluded file may still be awaiting its first scan after a crash.
+        const writeHash =
+            pending?.kind === "write" &&
+            pending.resultHash === pending.base.hash
+                ? pending.resultHash
+                : doc.discardedWriteHash;
 
-        const digest = prior?.discardedBranchHash ?? prior?.baseContent?.hash;
-        if (digest !== undefined && previousId === id) {
-            journal.setDoc(id, {
-                ...doc,
-                discardedBranchHash: digest
-            });
-        }
+        // The last shared name distinguishes an offline rename from a remote
+        // move. A first download may only have reserved its destination.
+        const basePath =
+            doc.basePath ??
+            (doc.observedHash === undefined ? doc.path : undefined);
+
+        journal.setDoc(id, {
+            ...file,
+            ...(basePath !== undefined && { basePath }),
+            ...(digest !== undefined && { discardedBranchHash: digest }),
+            ...(writeHash !== undefined && { discardedWriteHash: writeHash })
+        });
     }
 }
 
@@ -218,14 +241,14 @@ function preserveLocalEdits(
     journal: SyncJournal,
     { remoteDocs, excluded }: Manifest
 ): void {
-    // A remote deletion may race a local edit made from its parent. The
-    // deleted identity stays deleted; publish the surviving local work anew.
+    // A remote deletion may race a local edit made from its parent.
+    // Publish surviving local work under a fresh identity.
     for (const [id, doc] of Object.entries(journal.state.docs)) {
         if (
             !remoteDocs[id] &&
             doc.basePath !== undefined &&
             doc.observedHash !== undefined &&
-            (doc.observedHash !== doc.baseContent?.hash ||
+            (doc.observedHash !== sharedContentHash(doc) ||
                 doc.path !== doc.basePath) &&
             !excluded.has(id)
         ) {

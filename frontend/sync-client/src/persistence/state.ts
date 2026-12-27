@@ -21,7 +21,15 @@ export interface DocumentBase {
     basePath?: RelativePath;
     baseVersion?: VaultUpdateId;
     baseContent?: ContentBase;
+
+    // Earlier requests can still commit against the same parent after a
+    // timeout, even if a new edit (or a revert) superseded their payload.
+    unconfirmed?: readonly InFlightDoc[];
+
+    // A restore invalidates server versions. Keep the last shared digest and,
+    // for a skipped file, the possible result of an interrupted clean write.
     discardedBranchHash?: string;
+    discardedWriteHash?: string;
 }
 
 export interface FileRevision {
@@ -59,7 +67,11 @@ export interface DownloadedContent {
 }
 
 export type LocalOperation =
-    | ({ kind: "write"; path: RelativePath } & DownloadedContent)
+    | ({
+          kind: "write";
+          path: RelativePath;
+          publicationId?: string;
+      } & DownloadedContent)
     | { kind: "delete" }
     | {
           kind: "move";
@@ -98,6 +110,10 @@ type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
 
 export type SyncSnapshot = DeepReadonly<SyncState>;
 
+export function sharedContentHash(doc: DocumentBase): string | undefined {
+    return doc.baseContent?.hash ?? doc.discardedBranchHash;
+}
+
 // Keep the same local fields whether the source is a stat or a stored document.
 export function observedFile(
     path: RelativePath,
@@ -120,6 +136,12 @@ export function withFile(
     download?: DownloadedContent
 ): DocState {
     const next = { ...withoutFile(doc), ...file };
+
+    if (next.discardedWriteHash === file.observedHash) {
+        next.discardedBranchHash = file.observedHash;
+    }
+
+    delete next.discardedWriteHash;
 
     if (!download) {
         return next;

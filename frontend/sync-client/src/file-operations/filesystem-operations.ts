@@ -11,7 +11,12 @@ export enum FileKind {
 export interface FileStat extends FileRevision {
     kind: FileKind;
     size: number;
+    // Identifies the last published replacement even after in-place edits.
+    publicationId?: string;
 }
+
+// Save the identity of the staged replacement before making it visible.
+export type RecordPublication = (id: string) => Promise<void>;
 
 export interface FileListOptions {
     root?: RelativePath;
@@ -65,7 +70,8 @@ interface FileOperations {
         path: RelativePath,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot,
-        folders?: FolderChanges
+        folders?: FolderChanges,
+        recordPublication?: RecordPublication
     ) => FileMutation;
 
     deleteIfUnchanged: (
@@ -76,7 +82,8 @@ interface FileOperations {
     // Optional atomic text update (e.g. live editor buffer); otherwise use writeIfUnchanged.
     atomicUpdateText?: (
         path: RelativePath,
-        updater: (current: TextWithCursors) => TextWithCursors
+        updater: (current: TextWithCursors) => TextWithCursors,
+        recordPublication?: RecordPublication
     ) => Promise<string>;
 
     // Move a file without replacing an existing destination.

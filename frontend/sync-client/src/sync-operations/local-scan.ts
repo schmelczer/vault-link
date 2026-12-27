@@ -27,8 +27,10 @@ type ScanFileSystem = Pick<
     "listFilesRecursively" | "stat" | "read" | "streams"
 >;
 
+type ScannedFile = MaterializedFile & { publicationId?: string };
+
 interface LocalScan {
-    files: ReadonlyMap<RelativePath, MaterializedFile>;
+    files: ReadonlyMap<RelativePath, ScannedFile>;
     pathsById: ReadonlyMap<string, RelativePath>;
     ignoredFiles: Set<RelativePath>;
     isIgnored: (path: RelativePath) => boolean;
@@ -38,17 +40,19 @@ export async function scanLocal(
     fs: ScanFileSystem,
     journal: SyncJournal,
     dirtyPaths?: ReadonlySet<RelativePath>,
-    initialRemote?: SyncSnapshot["remoteDocs"]
+    remoteDocs: SyncSnapshot["remoteDocs"] = journal.state.remoteDocs,
+    historyReset = false
 ): Promise<Set<RelativePath>> {
     const scan = await scanFiles(fs, journal, dirtyPaths);
 
     const matches = matchFileIdentities(
-        journal.state.docs,
+        journal.state,
         scan,
-        initialRemote
+        remoteDocs,
+        historyReset
     );
 
-    recordObservations(journal, matches, scan.files);
+    recordObservations(journal, matches, scan, historyReset);
     clearScannedOperations(journal, scan);
 
     return scan.ignoredFiles;
@@ -91,7 +95,7 @@ async function scanFiles(
         blocked.size > 0 &&
         matchesPathOrAncestor(getPathKey(path), (key) => blocked.has(key));
 
-    const files = new Map<RelativePath, MaterializedFile>();
+    const files = new Map<RelativePath, ScannedFile>();
     const pathsById = new Map<string, RelativePath>();
 
     for (const { path, stat } of listing.files) {
@@ -138,7 +142,12 @@ async function scanFiles(
             continue;
         }
 
-        files.set(path, observedFile(path, snapshot.hash, info));
+        const file: ScannedFile = observedFile(path, snapshot.hash, info);
+        if (info.publicationId !== undefined) {
+            file.publicationId = info.publicationId;
+        }
+
+        files.set(path, file);
     }
 
     return {
@@ -151,30 +160,22 @@ async function scanFiles(
 
 // Match against a single snapshot. An undefined match clears a previous owner.
 function matchFileIdentities(
-    docs: SyncSnapshot["docs"],
+    { docs, remoteDocs: previous, headEventId }: SyncSnapshot,
     scan: LocalScan,
-    initialRemote?: SyncSnapshot["remoteDocs"]
+    remoteDocs: SyncSnapshot["remoteDocs"],
+    historyReset: boolean
 ): Map<DocumentId, RelativePath | undefined> {
     const matches = new Map<DocumentId, RelativePath | undefined>();
-    const claimed = new Set<RelativePath>();
     const missing = new Map<DocumentId, DocState>();
     const entries = Object.entries(docs);
+    const claimed = stablePathOwners(entries, scan.pathsById);
 
     // Stable IDs take priority over paths, including when two files trade names.
-    if (scan.pathsById.size) {
-        for (const [id, doc] of entries) {
-            if (doc.localId === undefined || doc.observedHash === undefined) {
-                continue;
-            }
-
-            const path = scan.pathsById.get(doc.localId);
-            if (path !== undefined && !scan.isIgnored(doc.path)) {
-                matches.set(id, path);
-                claimed.add(path);
-            }
-        }
+    for (const [path, id] of claimed) {
+        matches.set(id, path);
     }
 
+    // Match the remaining paths before inferring moves from file contents.
     for (const [id, doc] of entries) {
         if (doc.path === undefined || matches.has(id)) {
             continue;
@@ -185,7 +186,7 @@ function matchFileIdentities(
             matches.set(id, undefined);
         } else if (scan.files.has(doc.path)) {
             matches.set(id, doc.path);
-            claimed.add(doc.path);
+            claimed.set(doc.path, id);
         } else if (
             doc.observedHash !== undefined &&
             !wasSkipped(scan, doc.path)
@@ -198,18 +199,27 @@ function matchFileIdentities(
         (file) => !claimed.has(file.path)
     );
     const moves = uniqueMovesByHash(missing, unclaimed);
-    const initialByPath = new Map<string, DocumentId>();
+    const remoteByPath = new Map<string, DocumentId>();
 
-    for (const [id, { path }] of Object.entries(initialRemote ?? {})) {
-        initialByPath.set(getPathKey(path), id);
+    // After initial sync, only match previously skipped server paths.
+    // Two new files with the same name are independent creations.
+    if (unclaimed.length) {
+        const initial = historyReset || headEventId === undefined;
+
+        for (const [id, { path }] of Object.entries(remoteDocs)) {
+            const skipped = !docs[id] && previous[id]?.path === path;
+            if (initial || skipped) {
+                remoteByPath.set(getPathKey(path), id);
+            }
+        }
     }
 
     function availableRemoteId(path: RelativePath): DocumentId | undefined {
-        if (!initialByPath.size) {
+        if (!remoteByPath.size) {
             return undefined;
         }
 
-        const id = initialByPath.get(getPathKey(path));
+        const id = remoteByPath.get(getPathKey(path));
         if (id === undefined) {
             return undefined;
         }
@@ -218,7 +228,7 @@ function matchFileIdentities(
         return current === undefined ? id : undefined;
     }
 
-    // Prefer a unique move, then an unclaimed server path on first sync.
+    // Prefer a unique move, then an unclaimed server path.
     for (const { path, observedHash } of unclaimed) {
         const id =
             moves.get(observedHash) ??
@@ -233,6 +243,37 @@ function matchFileIdentities(
     }
 
     return matches;
+}
+
+function stablePathOwners(
+    entries: readonly [DocumentId, DocState][],
+    pathsById: LocalScan["pathsById"]
+): Map<RelativePath, DocumentId> {
+    const owners = new Map<RelativePath, DocumentId>();
+    if (!pathsById.size) {
+        return owners;
+    }
+
+    for (const [id, doc] of entries) {
+        if (doc.localId === undefined || doc.observedHash === undefined) {
+            continue;
+        }
+
+        // The destination passed the scan's ignore rules even if the
+        // original name is now ignored.
+        const path = pathsById.get(doc.localId);
+        if (path === undefined) {
+            continue;
+        }
+
+        // Older clients could assign the same local ID twice after a move
+        // out of an ignored folder. Prefer the current path owner.
+        if (!owners.has(path) || doc.path === path) {
+            owners.set(path, id);
+        }
+    }
+
+    return owners;
 }
 
 // Only non-empty content unique on both sides can identify a move.
@@ -274,12 +315,18 @@ function uniqueMovesByHash(
 function recordObservations(
     journal: SyncJournal,
     matches: ReadonlyMap<DocumentId, RelativePath | undefined>,
-    files: LocalScan["files"]
+    { files, pathsById }: LocalScan,
+    historyReset: boolean
 ): void {
     for (const [id, path] of matches) {
         const doc = journal.state.docs[id] ?? {};
+
         if (path === undefined) {
-            journal.setDoc(id, withoutFile(doc));
+            // A stale claim on a file that still exists is not a deletion.
+            // Reacquire that document from the server when eligible.
+            const duplicate =
+                doc.localId !== undefined && pathsById.has(doc.localId);
+            journal.setDoc(id, duplicate ? undefined : withoutFile(doc));
             continue;
         }
 
@@ -293,18 +340,23 @@ function recordObservations(
             continue;
         }
 
-        const { observedHash, fingerprint } = file;
+        const { observedHash, fingerprint, publicationId } = file;
         const localId = file.localId ?? doc.localId;
 
-        // A write receipt proves the new merge base only when its bytes reached disk.
+        // The published file may have been edited before recovery. Its
+        // replacement identity survives edits that change the result hash.
         const operation = journal.state.inFlight?.[id];
         const download =
-            operation?.kind === "write" && operation.resultHash === observedHash
+            operation?.kind === "write" &&
+            (operation.resultHash === observedHash ||
+                (publicationId !== undefined &&
+                    operation.publicationId === publicationId))
                 ? operation
                 : undefined;
 
         if (
             !download &&
+            doc.discardedWriteHash === undefined &&
             doc.path === path &&
             doc.observedHash === observedHash &&
             doc.fingerprint === fingerprint &&
@@ -313,14 +365,33 @@ function recordObservations(
             continue;
         }
 
-        journal.setDoc(id, withFile(doc, file, download));
+        const observed = observedFile(path, observedHash, file);
+        const next = withFile(doc, observed, download);
 
-        // A first write reserves a name before it publishes any bytes. A
-        // different file found there belongs to a separate local document.
+        // A skipped path has no shared bytes yet. Reserve the name as for
+        // a deferred first download so different contents stay separate.
+        if (
+            !historyReset &&
+            !journal.state.docs[id] &&
+            journal.state.remoteDocs[id]
+        ) {
+            next.basePath = path;
+        }
+
+        journal.setDoc(id, next);
+
+        // An editor can publish a replacement inode, even to revert to the
+        // old bytes. Without proof of which version it edited, keep both.
+        // A restored history already discards both bases.
+        const edited =
+            doc.observedHash !== observedHash ||
+            (doc.fingerprint !== undefined &&
+                doc.fingerprint !== fingerprint) ||
+            (doc.localId !== undefined && doc.localId !== localId);
         if (
             operation?.kind === "write" &&
             !download &&
-            doc.observedHash === undefined
+            (doc.observedHash === undefined || (!historyReset && edited))
         ) {
             journal.fork(id);
         }

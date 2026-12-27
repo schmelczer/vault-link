@@ -27,6 +27,7 @@ export {
     type FileListOptions,
     type FileStat,
     type FileSystemOperations,
+    type RecordPublication,
     type FolderChanges
 } from "./file-operations/filesystem-operations";
 export { tryDecodeText, type FileSnapshot } from "./utils/content-utils";

@@ -6,7 +6,8 @@ import { EventListeners } from "../utils/data-structures/event-listeners";
 import {
     isPermanentFailure,
     LocalChangesDuringReconciliation,
-    SyncResetError
+    SyncResetError,
+    UploadSizeError
 } from "../errors/errors";
 
 export enum SyncAttemptStatus {
@@ -155,12 +156,15 @@ export class SyncScheduler {
         }
 
         // A notification may arrive as the last pass finishes.
-        if (this.pendingPaths !== undefined && this.failure === undefined) {
+        const failed =
+            this.failure !== undefined &&
+            !(this.failure instanceof UploadSizeError);
+        if (this.pendingPaths !== undefined && !failed) {
             this.requestSync();
             return;
         }
 
-        const intervalMs = this.hooks.interval(this.failure !== undefined);
+        const intervalMs = this.hooks.interval(failed);
 
         if (intervalMs !== undefined && intervalMs !== 0) {
             this.cancelRetry = this.clock.after(intervalMs, () => {
@@ -175,11 +179,12 @@ export class SyncScheduler {
     }
 
     private async runAttempt(signal: AbortSignal): Promise<void> {
-        const context = await this.hooks.startAttempt(signal);
         const retriedPaths = new Set<RelativePath | undefined>();
         let previous: PassResult = "complete";
 
         while (this.pendingPaths !== undefined && !signal.aborted) {
+            // A reconnect during a pass can invalidate the cached configuration.
+            const context = await this.hooks.startAttempt(signal);
             const paths = this.pendingPaths;
             this.pendingPaths = undefined;
             this.scanningPaths = paths;
@@ -206,6 +211,12 @@ export class SyncScheduler {
                     this.pendingPaths ??= new Set();
                 }
             } catch (error) {
+                if (error instanceof UploadSizeError) {
+                    // The rest of the pass finished. Only replay notifications
+                    // received since the scan, not this same batch of paths.
+                    throw error;
+                }
+
                 // Retry the failed scan together with edits received during the pass.
                 for (const path of this.pendingPaths ?? []) {
                     paths.add(path);

@@ -38,6 +38,14 @@ export class PermanentSyncError extends Error {
     }
 }
 
+// One file needs attention. Other paths can still sync on the normal schedule.
+export class UploadSizeError extends Error {
+    public constructor(path: string, cause: PermanentSyncError) {
+        super(`Upload too large for “${path}” (${cause.message})`, { cause });
+        this.name = "UploadSizeError";
+    }
+}
+
 // A concurrent edit needs a fresh scan, even if the fingerprint is unchanged.
 export class LocalChangesDuringReconciliation extends Error {
     public constructor(public readonly path?: string) {

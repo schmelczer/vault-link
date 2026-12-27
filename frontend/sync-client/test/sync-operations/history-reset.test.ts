@@ -3,12 +3,291 @@ import { describe, it } from "node:test";
 import {
     createClientFixture as fixture,
     bytes,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import { hash } from "../../src/utils/content-utils";
 
 describe("Server history resets", () => {
-    for (const scenario of ["published", "unrelated", "different ID"]) {
+    for (const edited of [false, true]) {
+        it(`keeps notes separate when a restore swaps their names (edited: ${edited})`, async (context) => {
+            const uploads: string[] = [];
+            const { client, disk } = await fixture(
+                {
+                    "a.md": { id: "a", text: "AAAA" },
+                    "b.md": { id: "b", text: "BBBB" }
+                },
+                {
+                    getVaultSnapshot: async () => ({
+                        headEventId: 2,
+                        stateTag: "2:restored",
+                        historyReset: true,
+                        documents: [
+                            vaultDoc("a", "b.md", 1, "AAAA"),
+                            vaultDoc("b", "a.md", 2, "BBBB")
+                        ]
+                    }),
+                    getDocumentVersionContent: async ({ documentId }) =>
+                        bytes(documentId === "a" ? "AAAA" : "BBBB"),
+                    observePut: (id) => {
+                        uploads.push(id);
+                    }
+                },
+                (state) => {
+                    state.headEventId = 5;
+                    state.stateTag = "5:old";
+                    setSyncBase(state, vaultDoc("a", "a.md", 4, "AAAA", 1));
+                    setSyncBase(state, vaultDoc("b", "b.md", 5, "BBBB", 2));
+                }
+            );
+            context.after(async () => client.destroy());
+
+            if (edited) {
+                await disk.userWrite("a.md", bytes("AAAAedit"));
+            }
+
+            await client.start();
+
+            assert.deepEqual(disk.userFiles().get("a.md"), bytes("BBBB"));
+            assert.deepEqual(
+                disk.userFiles().get("b.md"),
+                bytes(edited ? "AAAAedit" : "AAAA")
+            );
+            assert.deepEqual(uploads, edited ? ["a"] : []);
+        });
+    }
+
+    it("preserves an offline rename when the restored name is unchanged", async (context) => {
+        const uploads: (string | null)[] = [];
+        const note = vaultDoc("a", "old.md", 1, "text");
+        const { client, disk } = await fixture(
+            { "old.md": { id: "a", text: "text" } },
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: 1,
+                    stateTag: "1:restored",
+                    historyReset: true,
+                    documents: [note]
+                }),
+                getDocumentVersionContent: async () => bytes("text"),
+                observePut: (id, request) => {
+                    assert.equal(id, "a");
+                    uploads.push(request.path);
+                }
+            },
+            (state) => {
+                state.headEventId = 2;
+                state.stateTag = "2:old";
+                setSyncBase(state, note);
+            }
+        );
+        context.after(async () => client.destroy());
+        await disk.userRename("old.md", "new.md");
+
+        await client.start();
+
+        assert.deepEqual(uploads, ["new.md"]);
+        assert.deepEqual(disk.userFiles().get("new.md"), bytes("text"));
+    });
+
+    for (const restored of ["old", "restored"]) {
+        it(`keeps an ignored note's identity across a restore and restart (${restored})`, async (context) => {
+            const f = await fixture(
+                { "note.md": { id: "a", text: "old" } },
+                {
+                    getVaultSnapshot: async (tag) =>
+                        tag === '"1:restored"'
+                            ? undefined
+                            : {
+                                  headEventId: 1,
+                                  stateTag: "1:restored",
+                                  historyReset: true,
+                                  documents: [
+                                      vaultDoc("a", "note.md", 1, restored)
+                                  ]
+                              },
+                    getDocumentVersionContent: async () => bytes(restored),
+                    observePut: () =>
+                        assert.fail("Unexpected upload of an ignored note")
+                },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:old";
+                    setSyncBase(state, vaultDoc("a", "note.md", 1, "old"));
+                }
+            );
+            context.after(async () => f.client.destroy());
+            await f.client.setSettings({ ignorePatterns: ["note.md"] });
+
+            await f.client.start();
+            await f.client.destroy();
+
+            assert.deepEqual(f.disk.userFiles().get("note.md"), bytes("old"));
+
+            await f.recreateClient();
+            await f.client.setSettings({ ignorePatterns: [] });
+            await f.client.start();
+
+            assert.deepEqual(
+                f.disk.userFiles(),
+                new Map([["note.md", bytes(restored)]])
+            );
+            assert.equal(f.persistence.snapshot().sync?.docs.a?.baseVersion, 1);
+        });
+    }
+
+    for (const edited of [false, true]) {
+        it(`handles deletion after a restore while the file was ignored (edited: ${edited})`, async (context) => {
+            const uploads: string[] = [];
+            const note = vaultDoc("a", "note.md", 1, "old");
+            const { client, disk } = await fixture(
+                { "note.md": { id: "a", text: "old" } },
+                {
+                    getVaultSnapshot: async (tag) =>
+                        tag === '"1:old"'
+                            ? {
+                                  headEventId: 1,
+                                  stateTag: "1:restored",
+                                  historyReset: true,
+                                  documents: [note]
+                              }
+                            : {
+                                  headEventId: 2,
+                                  stateTag: "2:deleted",
+                                  documents: []
+                              },
+                    observePut: (id) => {
+                        uploads.push(id);
+                    }
+                },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:old";
+                    setSyncBase(state, note);
+                }
+            );
+            context.after(async () => client.destroy());
+            await client.setSettings({ ignorePatterns: ["note.md"] });
+            await client.start();
+
+            if (edited) {
+                await disk.userWrite("note.md", bytes("offline"));
+            }
+
+            await client.setSettings({ ignorePatterns: [] });
+
+            assert.deepEqual(
+                disk.userFiles().get("note.md"),
+                edited ? bytes("offline") : undefined
+            );
+            assert.equal(uploads.length, edited ? 1 : 0);
+            assert.ok(!uploads.includes("a"));
+        });
+    }
+
+    for (const scenario of [
+        "clean",
+        "ignored",
+        "merged",
+        "edited after the crash"
+    ]) {
+        it(`recovers an interrupted update across a restore (${scenario})`, async (context) => {
+            const original = "first\nmiddle\nlast";
+            const discarded = "first\nmiddle\nDISCARDED";
+            const uploads: string[] = [];
+            let snapshot = {
+                headEventId: 2,
+                stateTag: "2:discarded",
+                historyReset: false,
+                documents: [vaultDoc("a", "note.md", 2, discarded)]
+            };
+
+            const f = await fixture(
+                { "note.md": { id: "a", text: original } },
+                {
+                    getVaultSnapshot: async (tag) =>
+                        tag === '"' + snapshot.stateTag + '"'
+                            ? undefined
+                            : snapshot,
+                    getDocumentVersionContent: async ({ vaultUpdateId }) => {
+                        if (snapshot.historyReset) {
+                            return bytes("RESTORED");
+                        }
+
+                        return bytes(
+                            vaultUpdateId === 1 ? original : discarded
+                        );
+                    },
+                    observePut: (id) => {
+                        uploads.push(id);
+                    }
+                },
+                (state) => {
+                    state.headEventId = 1;
+                    state.stateTag = "1:original";
+                    setSyncBase(state, vaultDoc("a", "note.md", 1, original));
+                }
+            );
+            context.after(async () => f.client.destroy());
+
+            if (scenario === "merged") {
+                await f.disk.userWrite("note.md", bytes("LOCAL\nmiddle\nlast"));
+            }
+
+            f.disk.boundary = (label): void => {
+                if (label === "durable:write:note.md") {
+                    throw new Error("interrupted");
+                }
+            };
+
+            await assert.rejects(f.client.start(), /interrupted/u);
+            await f.client.destroy();
+
+            if (scenario === "edited after the crash") {
+                await f.disk.userWrite("note.md", bytes("LOCAL"));
+            }
+
+            snapshot = {
+                headEventId: 1,
+                stateTag: "1:restored",
+                historyReset: true,
+                documents: [vaultDoc("a", "note.md", 1, "RESTORED")]
+            };
+            f.disk.boundary = (): void => undefined;
+
+            await f.recreateClient();
+
+            if (scenario === "ignored") {
+                await f.client.setSettings({ ignorePatterns: ["note.md"] });
+            }
+
+            await f.client.start();
+
+            if (scenario === "ignored") {
+                await f.client.setSettings({ ignorePatterns: [] });
+            }
+
+            const text = new TextDecoder().decode(
+                f.disk.userFiles().get("note.md")
+            );
+
+            if (scenario === "clean" || scenario === "ignored") {
+                assert.equal(text, "RESTORED");
+                assert.deepEqual(uploads, []);
+            } else {
+                assert.match(text, /LOCAL/u);
+                assert.match(text, /RESTORED/u);
+                assert.deepEqual(uploads, ["a"]);
+            }
+        });
+    }
+
+    for (const scenario of [
+        "published",
+        "unrelated",
+        "ignored",
+        "different ID"
+    ]) {
         it(`verifies an interrupted first write across a restore (${scenario})`, async (context) => {
             const published = scenario === "published";
             const id = scenario === "different ID" ? "new" : "peer";
@@ -22,12 +301,17 @@ describe("Server history resets", () => {
                     }
                 },
                 {
-                    getVaultSnapshot: async () => ({
-                        headEventId: 1,
-                        stateTag: "1:restored",
-                        historyReset: true,
-                        documents: [vaultDoc(id, "note.md", 1, "restored")]
-                    }),
+                    getVaultSnapshot: async (tag) =>
+                        tag === '"1:restored"'
+                            ? undefined
+                            : {
+                                  headEventId: 1,
+                                  stateTag: "1:restored",
+                                  historyReset: true,
+                                  documents: [
+                                      vaultDoc(id, "note.md", 1, "restored")
+                                  ]
+                              },
                     getDocumentVersionContent: async () => bytes("restored"),
                     observePut: (documentId) => {
                         uploads.push(documentId);
@@ -50,7 +334,15 @@ describe("Server history resets", () => {
             );
             context.after(async () => client.destroy());
 
+            if (scenario === "ignored") {
+                await client.setSettings({ ignorePatterns: ["note.md"] });
+            }
+
             await client.start();
+
+            if (scenario === "ignored") {
+                await client.setSettings({ ignorePatterns: [] });
+            }
 
             const files = disk.userFiles();
             assert.deepEqual(files.get("note.md"), bytes("restored"));

@@ -10,6 +10,59 @@ import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
 describe("Recovering interrupted syncs", () => {
+    it("repairs duplicate local IDs from a previously ignored move without deleting either server file", async (context) => {
+        const { client, disk } = await fixture(
+            {
+                "hidden.md": { id: "old", text: "original" },
+                "visible.md": { id: "new", text: "edited" }
+            },
+            {
+                getDocumentVersionContent: async ({ documentId }) => {
+                    assert.equal(documentId, "old");
+                    return bytes("original");
+                },
+                observePut: () => assert.fail("Recovery should only download")
+            },
+            (state) => {
+                state.headEventId = 2;
+                state.stateTag = "2:h";
+                setSyncBase(state, vaultDoc("old", "hidden.md", 1, "original"));
+                setSyncBase(state, vaultDoc("new", "visible.md", 2, "edited"));
+
+                for (const doc of Object.values(state.docs)) {
+                    doc.localId = "same";
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+
+        await disk.userDelete("hidden.md");
+        const stat = disk.stat.bind(disk);
+        context.mock.method(disk, "stat", async (path: string) => {
+            const info = await stat(path);
+            const localId = path === "visible.md" ? "same" : "restored";
+            return info && { ...info, localId };
+        });
+        await client.setSettings({ ignorePatterns: ["hidden.md"] });
+
+        await client.start();
+
+        assert.equal(disk.userFiles().size, 1);
+
+        await client.setSettings({ ignorePatterns: [] });
+
+        assert.deepEqual(disk.userFiles().get("visible.md"), bytes("edited"));
+        assert.deepEqual(disk.userFiles().get("hidden.md"), bytes("original"));
+        assert.equal(
+            client.getSyncedDocument("visible.md", "same")?.documentId,
+            "new"
+        );
+        assert.equal(
+            client.getSyncedDocument("hidden.md", "restored")?.documentId,
+            "old"
+        );
+    });
+
     it("recovers a parked swap even when conflict names are ignored", async (context) => {
         const f = await fixture(
             { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },

@@ -991,6 +991,32 @@ test("wiki links follow local moves, preserve aliases and ignore literal example
     );
 });
 
+for (const target of ["My #1.md", "Plan [2].md", " Leading.md"]) {
+    test(`renaming to ${target} keeps aliases, headings, embeds and undo`, async (t) => {
+        const vault = await Vault.open(crypto.randomUUID());
+        t.after(async () => vault.close());
+
+        const original = "[[Old#First day|Alias]] ![[Old]]";
+        const note = await vault.create("Note.md", new Blob([original]));
+        await vault.create("Old.md", new Blob());
+        const actions: (() => Promise<void>)[] = [];
+        vault.onUndo = (action): void => {
+            actions.push(action.run);
+        };
+
+        await vault.rename("Old.md", target, "local");
+
+        const text = present((await vault.snapshot(note.id))?.text);
+        const href = encodeURIComponent(target);
+        assert.equal(text, `[Alias](<${href}#First%20day>) ![Old](<${href}>)`);
+        assert.deepEqual([...linkedPaths(text, note.path)], [target]);
+
+        await present(actions[0])();
+
+        assert.equal((await vault.snapshot(note.id))?.text, original);
+    });
+}
+
 test("moving a wiki link into a folder with a duplicate title keeps the original destination", async () => {
     const vault = await Vault.open(crypto.randomUUID());
     const note = await vault.create("A/Note.md", new Blob(["[[Project]]"]));

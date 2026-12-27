@@ -12,6 +12,15 @@ import type { WebSocketManager } from "../services/websocket-manager";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { CURSOR_HEARTBEAT_INTERVAL_MS } from "../consts";
 
+// Keep these budgets in sync with sync-server/src/consts.rs. The socket
+// limit includes JSON escaping, the message type and document metadata.
+const MAX_DOCUMENTS = 128;
+const MAX_SPANS = 1024;
+const MAX_PATH_BYTES = 4096;
+const MAX_TOTAL_PATH_BYTES = 16 * 1024;
+const MAX_MESSAGE_BYTES = 64 * 1024;
+const encoder = new TextEncoder();
+
 export interface MaybeOutdatedClientCursors extends ClientCursors {
     isOutdated: boolean;
 }
@@ -73,7 +82,10 @@ export class CursorTracker {
         documentToCursors: Record<RelativePath, CursorSpan[]>
     ): void {
         this.localCursors = Object.entries(documentToCursors).map(
-            ([path, spans]) => [path, spans.map(orderedSpan)]
+            ([path, spans]) => [
+                path,
+                spans.filter(validSpan).slice(0, MAX_SPANS).map(orderedSpan)
+            ]
         );
 
         if (this.webSocketManager.isWebSocketConnected) {
@@ -125,8 +137,22 @@ export class CursorTracker {
 
     private publishLocalCursors(force: boolean): void {
         const documentsWithCursors: DocumentWithCursors[] = [];
+        let spansLeft = MAX_SPANS;
+        let pathBytesLeft = MAX_TOTAL_PATH_BYTES;
+        let bytesLeft =
+            MAX_MESSAGE_BYTES -
+            encoder.encode(
+                JSON.stringify({
+                    type: "cursorPositions",
+                    documentsWithCursors
+                })
+            ).length;
 
         for (const [path, cursors] of this.localCursors) {
+            if (documentsWithCursors.length === MAX_DOCUMENTS || !spansLeft) {
+                break;
+            }
+
             const id = this.store.findDocumentId(path);
             if (id === undefined || this.isExcluded(id, path)) {
                 continue;
@@ -136,18 +162,40 @@ export class CursorTracker {
             const relativePath = doc?.path;
             const base = doc?.baseContent;
 
-            if (relativePath === undefined || base === undefined) {
+            if (
+                relativePath === undefined ||
+                relativePath.length === 0 ||
+                !base ||
+                /\p{Cc}/u.test(relativePath) ||
+                !cursors.length
+            ) {
                 continue;
             }
 
-            documentsWithCursors.push({
+            const size = encoder.encode(relativePath).length;
+            if (size > MAX_PATH_BYTES || size > pathBytesLeft) {
+                continue;
+            }
+
+            const selection = {
                 relativePath,
                 documentId: id,
                 vaultUpdateId: this.isCleanAtVersion(id, base.version)
                     ? base.version
                     : null,
-                cursors
-            });
+                cursors: cursors.slice(0, spansLeft)
+            };
+            const cost =
+                encoder.encode(JSON.stringify(selection)).length +
+                (documentsWithCursors.length ? 1 : 0);
+            if (cost > bytesLeft) {
+                continue;
+            }
+
+            documentsWithCursors.push(selection);
+            bytesLeft -= cost;
+            pathBytesLeft -= size;
+            spansLeft -= selection.cursors.length;
         }
 
         // Send one empty update to withdraw the last visible selection.
@@ -226,6 +274,15 @@ export class CursorTracker {
             !this.isPathDirty(doc.path)
         );
     }
+}
+
+function validSpan({ start, end }: CursorSpan): boolean {
+    return (
+        Number.isSafeInteger(start) &&
+        start >= 0 &&
+        Number.isSafeInteger(end) &&
+        end >= 0
+    );
 }
 
 function orderedSpan({ start, end }: CursorSpan): CursorSpan {

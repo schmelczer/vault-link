@@ -8,8 +8,74 @@ import {
     createClientFixture,
     MemoryDisk,
     MemoryPersistence,
+    setSyncBase,
     vaultDoc
 } from "./test-helpers";
+
+for (const notified of [true, false]) {
+    test(`restoring a version stops if the note is edited during the download (watcher notified: ${notified})`, async (context) => {
+        const resumeScan = Promise.withResolvers<undefined>();
+        const uploads: string[] = [];
+        const { client, disk } = await createClientFixture(
+            { "note.md": { id: "a", text: "saved" } },
+            {
+                getDocumentVersionContent: async () => {
+                    await disk.userWrite("note.md", bytes("local"));
+                    if (notified) {
+                        client.syncLocallyUpdatedFiles(["note.md"]);
+                    }
+
+                    return bytes("original");
+                },
+                observePut: (id) => {
+                    uploads.push(id);
+                }
+            },
+            (state) => {
+                state.headEventId = 2;
+                state.stateTag = "2:h";
+                setSyncBase(state, vaultDoc("a", "note.md", 2, "saved"));
+            }
+        );
+        context.after(async () => {
+            resumeScan.resolve(undefined);
+            await client.destroy();
+        });
+
+        // An edit can leave both the file size and the cached fingerprint intact.
+        const stat = disk.stat.bind(disk);
+        context.mock.method(disk, "stat", async (path: string) => {
+            const info = await stat(path);
+            return info && { ...info, fingerprint: "unchanged" };
+        });
+        await client.start();
+
+        disk.boundary = async (label): Promise<void> => {
+            if (label === "read:list:") {
+                await resumeScan.promise;
+            }
+        };
+
+        const version = {
+            ...vaultDoc("a", "note.md", 1, "original"),
+            vaultUpdateId: 1,
+            stateTag: "1:h"
+        };
+
+        await assert.rejects(
+            client.restoreDocumentVersion(version, 2),
+            /Wait for the current file to sync/u
+        );
+
+        assert.deepEqual(uploads, []);
+
+        resumeScan.resolve(undefined);
+        await client.waitUntilFinished();
+
+        assert.deepEqual(uploads, ["a"]);
+        assert.deepEqual(disk.userFiles().get("note.md"), bytes("local"));
+    });
+}
 
 test("a single path cannot be mistaken for a batch of characters", async (context) => {
     const client = await SyncClient.create({
@@ -315,6 +381,27 @@ test("local settings only rescan for eligibility changes and preserve the connec
 
     assert.equal(retested.isSuccessful, true);
     assert.equal(configs, 3);
+});
+
+test("a reconnect refreshes the server policy even without an HTTP failure", async (context) => {
+    let configs = 0;
+    const { client } = await createClientFixture(
+        {},
+        {
+            getConfig: async () => {
+                configs++;
+                return undefined;
+            }
+        }
+    );
+    context.after(async () => client.destroy());
+    await client.start();
+
+    client.onWebSocketStatusChanged.trigger(false);
+    client.onWebSocketStatusChanged.trigger(true);
+    await client.waitUntilFinished();
+
+    assert.equal(configs, 2);
 });
 
 test("changing the polling interval replaces the existing timer", async (context) => {

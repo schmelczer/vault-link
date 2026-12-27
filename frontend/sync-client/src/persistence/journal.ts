@@ -54,6 +54,7 @@ export class SyncJournal {
         const doc = this.next.docs[id];
 
         return doc?.path === path &&
+            doc.discardedWriteHash === undefined &&
             doc.localId === localId &&
             doc.fingerprint === fingerprint
             ? doc.observedHash
@@ -189,6 +190,7 @@ export class SyncJournal {
                 doc &&
                 doc.path === undefined &&
                 doc.basePath === undefined &&
+                doc.unconfirmed === undefined &&
                 !snapshot.remoteDocs[id] &&
                 !snapshot.inFlight?.[id]
             ) {

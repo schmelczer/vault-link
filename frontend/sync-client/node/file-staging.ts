@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { LocalChangesDuringReconciliation } from "sync-client";
+import {
+    LocalChangesDuringReconciliation,
+    type RecordPublication
+} from "sync-client";
 import {
     entryAtSync,
     flush,
@@ -25,6 +28,7 @@ export interface NativeFileProbes {
 
 export interface WriteCondition {
     expected: Uint8Array | undefined;
+    recordPublication?: RecordPublication | undefined;
 }
 
 type DestinationRequirement = "absent" | "present" | "either";
@@ -57,6 +61,15 @@ export async function readDirectoryAfterRecovery(
         return names;
     }
 
+    // A process can stop between linking a complete file and unlinking
+    // its staging name. Recover those links before validating move copies.
+    for (const staged of writes) {
+        const entry = entryAtSync(staged);
+        if (entry?.isFile() === true && entry.nlink === 2n) {
+            fs.unlinkSync(staged);
+        }
+    }
+
     // A move can depend on a write marker to prove publication.
     for (const { staged, id } of moves) {
         if (publishedName(directory, id) === undefined) {
@@ -67,7 +80,9 @@ export async function readDirectoryAfterRecovery(
     }
 
     for (const staged of writes) {
-        discardStagedFile(staged);
+        if (entryAtSync(staged)) {
+            discardStagedFile(staged);
+        }
     }
 
     flush(directory, true);
@@ -102,7 +117,13 @@ export async function replaceFile(
                 ? undefined
                 : createHash("sha256").update(condition.expected).digest("hex");
 
-        await publish(file, staged, before, expected);
+        await publish(
+            file,
+            staged,
+            before,
+            expected,
+            condition?.recordPublication
+        );
         probes.checkpoint?.(`native:published:${file.relative}`);
     } finally {
         fs.rmSync(staged, { force: true });
@@ -115,7 +136,8 @@ export async function publishDownload(
     staged: string,
     fd: number,
     hash: string,
-    expected: string | undefined
+    expected: string | undefined,
+    recordPublication?: RecordPublication
 ): Promise<void> {
     const before = checkDestination(file, requiredDestination(expected));
     const original = fs.fstatSync(fd, { bigint: true });
@@ -129,7 +151,44 @@ export async function publishDownload(
     }
 
     syncStagedFile(fd, before);
-    await publish(file, staged, before, expected);
+    const parent = path.dirname(file.absolute);
+    if (original.dev !== fs.statSync(parent, { bigint: true }).dev) {
+        // The CLI stages first downloads at the vault root. A nested
+        // destination may be on a different volume.
+        const sibling = await stageCopy(staged, parent);
+        try {
+            await publish(file, sibling, before, expected, recordPublication);
+        } finally {
+            fs.rmSync(sibling, { force: true });
+        }
+
+        return;
+    }
+
+    await publish(file, staged, before, expected, recordPublication);
+}
+
+// Journaled moves are recovered before the first directory scan.
+export function recoverStagedLink(
+    target: string,
+    entry: fs.BigIntStats
+): boolean {
+    const parent = path.dirname(target);
+
+    for (const name of fs.readdirSync(parent)) {
+        if (stagingName.exec(name)?.[1] !== "write") {
+            continue;
+        }
+
+        const staged = path.join(parent, name);
+        if (sameFile(entry, entryAtSync(staged))) {
+            fs.unlinkSync(staged);
+            flush(parent, true);
+            return true;
+        }
+    }
+
+    return false;
 }
 
 export async function moveFile(
@@ -169,20 +228,27 @@ export async function moveFile(
     const marker = temporary(parent, "write", ticket);
 
     if (!entryAtSync(marker) && !entryAtSync(source.absolute)) {
-        const created = await copyIfVacant(receipt, target.absolute);
+        const created = await copyIfVacant(
+            receipt,
+            target.absolute,
+            (candidate) => {
+                // Persist evidence before publication so an interruption right
+                // after the link cannot create a spurious recovered sibling.
+                fs.writeFileSync(
+                    marker,
+                    identity(candidate) + "\0" + path.basename(target.absolute),
+                    {
+                        flag: "wx",
+                        mode: 0o600,
+                        flush: true
+                    }
+                );
+
+                flush(parent, true);
+            }
+        );
 
         if (created) {
-            flush(parent, true);
-            fs.writeFileSync(
-                marker,
-                identity(created) + "\0" + path.basename(target.absolute),
-                {
-                    flag: "wx",
-                    mode: 0o600,
-                    flush: true
-                }
-            );
-
             flush(parent, true);
             checkpoint("copied");
         }
@@ -204,6 +270,10 @@ export function finishMove(parent: string, ticket: string): void {
     }
 
     flush(parent, true);
+}
+
+export function identity(entry: fs.BigIntStats): string {
+    return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
 }
 
 export function hashFile(absolute: string): string {
@@ -277,9 +347,20 @@ async function publish(
     file: VaultPath,
     staged: string,
     before: fs.BigIntStats | undefined,
-    expected: string | undefined
+    expected: string | undefined,
+    recordPublication?: RecordPublication
 ): Promise<void> {
     const { absolute, relative } = file;
+
+    if (recordPublication) {
+        const candidate = fs.lstatSync(staged, { bigint: true });
+        assert(isIndependentFile(candidate));
+        await recordPublication(identity(candidate));
+
+        if (!sameVersion(candidate, entryAtSync(staged))) {
+            throw new LocalChangesDuringReconciliation(relative);
+        }
+    }
 
     if (before) {
         if (
@@ -290,7 +371,7 @@ async function publish(
         }
 
         fs.renameSync(staged, absolute);
-    } else if (!(await copyIfVacant(staged, absolute))) {
+    } else if (!publishIfVacant(staged, absolute)) {
         throw new LocalChangesDuringReconciliation(relative);
     }
 
@@ -311,58 +392,106 @@ function temporary(parent: string, kind: string, id: string): string {
     return path.join(parent, `.vaultlink-${kind}-${id}.tmp`);
 }
 
-// The descriptor identifies the file we created even if an editor replaces its path.
-async function copyIfVacant(
-    saved: string,
-    target: string
-): Promise<fs.BigIntStats | undefined> {
-    await using input = await fs.promises.open(
-        saved,
-        fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW
-    );
-
-    const source = await input.stat({ bigint: true });
-    assert(isIndependentFile(source), `Unsupported staging entry: ${saved}`);
-
-    await using output = await fs.promises
-        .open(target, "wx", 0o600)
-        .catch((error: unknown) => {
-            if (!hasCode(error, "EEXIST")) {
-                throw error;
-            }
-
-            return undefined;
-        });
-
-    if (!output) {
-        return undefined;
-    }
-
+// Publish only complete files. link() is an atomic no-replace operation.
+// Remove the private staging name before exposing the file to a vault scan.
+function publishIfVacant(staged: string, target: string): boolean {
     try {
-        const buffer = Buffer.allocUnsafe(64 * 1024);
-
-        for (;;) {
-            const { bytesRead } = await input.read(buffer);
-
-            if (!bytesRead) {
-                break;
-            }
-
-            await output.writeFile(buffer.subarray(0, bytesRead));
+        fs.linkSync(staged, target);
+    } catch (error) {
+        if (hasCode(error, "EEXIST")) {
+            return false;
         }
 
-        await output.chmod(Number(source.mode & 0o777n));
-        await output.sync();
+        if (!hasCode(error, "EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS")) {
+            throw error;
+        }
 
-        return await output.stat({ bigint: true });
+        // Some volumes have no hard links. Reserve the name exclusively,
+        // then replace only the still-empty file we just created.
+        const fd = reserveName(target);
+        if (fd === undefined) {
+            return false;
+        }
+
+        try {
+            const reserved = fs.fstatSync(fd, { bigint: true });
+            if (
+                reserved.size !== 0n ||
+                !sameVersion(reserved, entryAtSync(target))
+            ) {
+                return false;
+            }
+
+            try {
+                fs.renameSync(staged, target);
+            } catch (renameError) {
+                if (sameVersion(reserved, entryAtSync(target))) {
+                    fs.unlinkSync(target);
+                }
+
+                throw renameError;
+            }
+
+            return true;
+        } finally {
+            fs.closeSync(fd);
+        }
+    }
+
+    fs.unlinkSync(staged);
+    return true;
+}
+
+function reserveName(target: string): number | undefined {
+    try {
+        return fs.openSync(target, "wx", 0o600);
     } catch (error) {
-        if (
-            sameFile(await output.stat({ bigint: true }), entryAtSync(target))
-        ) {
-            fs.unlinkSync(target);
+        if (hasCode(error, "EEXIST")) {
+            return undefined;
         }
 
         throw error;
+    }
+}
+
+async function stageCopy(saved: string, parent: string): Promise<string> {
+    const staged = temporary(parent, "write", randomUUID());
+    await fs.promises.copyFile(
+        saved,
+        staged,
+        fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE
+    );
+
+    try {
+        flush(staged);
+        return staged;
+    } catch (error) {
+        fs.rmSync(staged, { force: true });
+        throw error;
+    }
+}
+
+async function copyIfVacant(
+    saved: string,
+    target: string,
+    beforePublish?: (candidate: fs.BigIntStats) => void
+): Promise<fs.BigIntStats | undefined> {
+    const staged = await stageCopy(saved, path.dirname(target));
+
+    try {
+        const candidate = fs.lstatSync(staged, { bigint: true });
+        beforePublish?.(candidate);
+
+        if (!publishIfVacant(staged, target)) {
+            return undefined;
+        }
+
+        const published = entryAtSync(target);
+        return published && identity(candidate) === identity(published)
+            ? published
+            : undefined;
+    } finally {
+        fs.rmSync(staged, { force: true });
     }
 }
 
@@ -407,10 +536,6 @@ async function restoreMove(
 
     fs.unlinkSync(receipt);
     flush(parent, true);
-}
-
-function identity(entry: fs.BigIntStats): string {
-    return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
 }
 
 function publishedName(parent: string, ticket: string): string | undefined {

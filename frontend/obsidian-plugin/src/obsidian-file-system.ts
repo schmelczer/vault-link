@@ -9,6 +9,8 @@ import type {
     FileListOptions,
     FileSystemOperations,
     FileSnapshot,
+    FolderChanges,
+    RecordPublication,
     TextWithCursors
 } from "sync-client";
 
@@ -115,7 +117,9 @@ export class ObsidianFileSystemOperations {
     public async writeIfUnchanged(
         path: string,
         expected: Uint8Array | undefined,
-        snapshot: FileSnapshot
+        snapshot: FileSnapshot,
+        folders?: FolderChanges,
+        recordPublication?: RecordPublication
     ): Promise<void> {
         const note = this.findOpenNote(path);
 
@@ -141,7 +145,13 @@ export class ObsidianFileSystemOperations {
             await this.saveGuardedEditor(path, note, expected);
         }
 
-        await this.disk.writeIfUnchanged(path, expected, snapshot);
+        await this.disk.writeIfUnchanged(
+            path,
+            expected,
+            snapshot,
+            folders,
+            recordPublication
+        );
     }
 
     public async deleteFile(path: string): Promise<void> {
@@ -229,7 +239,8 @@ export class ObsidianFileSystemOperations {
 
     public async atomicUpdateText(
         path: string,
-        updater: (current: TextWithCursors) => TextWithCursors
+        updater: (current: TextWithCursors) => TextWithCursors,
+        recordPublication?: RecordPublication
     ): Promise<string> {
         if ((await this.disk.stat(path))?.kind !== FileKind.File) {
             throw new Error(`Missing text file: ${path}`);
@@ -251,7 +262,7 @@ export class ObsidianFileSystemOperations {
             return this.saveEditor(path, note, result.text);
         }
 
-        return this.disk.atomicUpdateText(path, updater);
+        return this.disk.atomicUpdateText(path, updater, recordPublication);
     }
 
     private async saveGuardedEditor(

@@ -13,6 +13,7 @@ import { deleteFile } from "./streams";
 import {
     FileKind,
     type FileStat,
+    type RecordPublication,
     type FileSystemOperations
 } from "./filesystem-operations";
 import {
@@ -53,6 +54,7 @@ interface PendingMove {
 
 type ContentResult =
     | { kind: "unchanged" }
+    | { kind: "ignored" }
     | { kind: "written"; path: RelativePath }
     | { kind: "deferred"; path: RelativePath }
     | { kind: "preserve"; cached: HashedSnapshot | undefined };
@@ -60,6 +62,7 @@ type ContentResult =
 interface FileChanges {
     changes: Map<DocumentId, SyncDetails>;
     deferred: Map<DocumentId, RelativePath>;
+    ignoredConflict?: RelativePath;
 }
 
 // Update existing files before moving them. Create missing files only once
@@ -93,20 +96,14 @@ export async function applyFilePlan(
         paths = reconcileManifest(journal.state, manifest);
     }
 
+    const files: FileChanges = { changes, deferred };
     const blocked = await applyPathChanges(
         context.fs,
         journal,
         paths,
-        manifest.excluded,
-        changes
+        manifest,
+        files
     );
-    const excluded = blocked.size
-        ? new Set([...manifest.excluded, ...blocked.keys()])
-        : manifest.excluded;
-
-    for (const [id, path] of blocked) {
-        deferred.set(id, path);
-    }
 
     for (const [id, path] of Object.entries(paths)) {
         const remote = remoteDocs[id];
@@ -114,7 +111,8 @@ export async function applyFilePlan(
         if (
             journal.state.docs[id]?.observedHash !== undefined ||
             !remote ||
-            excluded.has(id)
+            manifest.excluded.has(id) ||
+            blocked.has(id)
         ) {
             continue;
         }
@@ -126,6 +124,12 @@ export async function applyFilePlan(
             { id, path, remote, stateTag },
             preserved.get(id)
         );
+
+        if (result.kind === "ignored") {
+            files.ignoredConflict ??= remote.path;
+            blocked.set(id, remote.path);
+            continue;
+        }
 
         if (!("path" in result)) {
             continue;
@@ -141,11 +145,18 @@ export async function applyFilePlan(
         }
     }
 
-    // Blocked moves retain their actual local path and previous server name.
+    // Retry blocked paths from their original names, never an ignored alias.
+    for (const [id, path] of blocked) {
+        deferred.set(id, path);
+    }
+
+    const excluded = blocked.size
+        ? new Set([...manifest.excluded, ...blocked.keys()])
+        : manifest.excluded;
     recordManifest(journal, { ...manifest, excluded }, paths, deferred);
     await journal.commit();
 
-    return { changes, deferred };
+    return files;
 }
 
 async function updateExistingFiles(
@@ -214,6 +225,15 @@ async function applyContent(
     const before = journal.state.docs[id] ?? {};
     const current = before.observedHash === undefined ? undefined : before;
 
+    // On retries, avoid fetching the same bytes while the path is blocked.
+    // Check again after the transfer in case a new local file appeared.
+    if (!current && journal.state.remoteDocs[id]) {
+        const destination = await resolveDestination(fs, paths, id, wanted);
+        if (journal.files.isIgnored(destination.path)) {
+            return { kind: "ignored" };
+        }
+    }
+
     // Only content I/O can be deferred. A failed metadata commit must stop the pass.
     const download = await prepareDownload(
         context,
@@ -228,6 +248,10 @@ async function applyContent(
             ? { path: current.path }
             : await resolveDestination(fs, paths, id, wanted);
         const { path } = destination;
+
+        if (!current && journal.files.isIgnored(path)) {
+            return { kind: "ignored" };
+        }
 
         if (!download) {
             return { kind: "deferred", path };
@@ -248,7 +272,8 @@ async function applyContent(
             };
         }
 
-        await journal.beginFile(id, { kind: "write", path, ...content });
+        const operation = { kind: "write" as const, path, ...content };
+        await journal.beginFile(id, operation);
 
         let committed: FileStat | undefined = undefined;
 
@@ -257,8 +282,30 @@ async function applyContent(
                 await createParentDirectory(fs, path);
             }
 
-            committed = await writePlannedContent(fs, destination, write);
+            committed = await writePlannedContent(
+                fs,
+                destination,
+                write,
+                async (publicationId) => {
+                    journal.setOperation(id, { ...operation, publicationId });
+                    // A metadata failure must abort the pass, even if its
+                    // cause was a quota error like a deferrable file write.
+                    await journal.commit().catch((cause: unknown) => {
+                        throw new Error(
+                            `Could not record the write to “${path}”`,
+                            { cause }
+                        );
+                    });
+                }
+            );
         } catch (error) {
+            if (current && error instanceof LocalChangesDuringReconciliation) {
+                // A failed comparison did not publish anything. The next
+                // scan can merge the competing edit against the old base.
+                await journal.finishFile(id, current);
+                throw error;
+            }
+
             rethrowUnlessStorageFull(error);
             await journal.finishFile(id, journal.state.docs[id]);
             return { kind: "deferred", path };
@@ -288,8 +335,8 @@ async function applyPathChanges(
     fs: FileSystemOperations,
     journal: SyncJournal,
     paths: FileManifestEntries,
-    excluded: ReadonlySet<DocumentId>,
-    changes: Map<DocumentId, SyncDetails>
+    { remoteDocs, excluded }: Manifest,
+    files: FileChanges
 ): Promise<Map<DocumentId, RelativePath>> {
     const pendingMoves: PendingMove[] = [];
 
@@ -321,7 +368,10 @@ async function applyPathChanges(
         await deleteFile(fs, doc.path, doc.observedHash);
         await removeEmptyParents(fs, doc.path);
 
-        changes.set(id, { type: SyncType.DELETE, relativePath: doc.path });
+        files.changes.set(id, {
+            type: SyncType.DELETE,
+            relativePath: doc.path
+        });
         await journal.finishFile(id, undefined);
     }
 
@@ -357,6 +407,20 @@ async function applyPathChanges(
             park ? journal.files : undefined
         );
 
+        // A local conflict copy can stay ignored. A remote rename must
+        // remain visible to future scans.
+        const remote = remoteDocs[id];
+        if (
+            !park &&
+            remote &&
+            remote.path !== journal.state.docs[id]?.basePath &&
+            journal.files.isIgnored(destination.path)
+        ) {
+            files.ignoredConflict ??= remote.path;
+            plan.block(move);
+            continue;
+        }
+
         if (!(await moveFile(fs, journal, id, destination))) {
             plan.block(move);
             continue;
@@ -364,7 +428,7 @@ async function applyPathChanges(
 
         if (!park) {
             paths[id] = destination.path;
-            changes.set(id, describeWrite(from, destination.path));
+            files.changes.set(id, describeWrite(from, destination.path));
         }
     }
 
@@ -378,7 +442,8 @@ async function applyPathChanges(
 async function writePlannedContent(
     fs: FileSystemOperations,
     { path, folders }: Destination,
-    write: Exclude<PlannedContentWrite, { kind: "preserve" }>
+    write: Exclude<PlannedContentWrite, { kind: "preserve" }>,
+    recordPublication: RecordPublication
 ): Promise<FileStat | undefined> {
     const { kind, expected, replacement } = write;
 
@@ -386,24 +451,28 @@ async function writePlannedContent(
         const original = decodeText(expected.content);
         const updated = decodeText(replacement.content);
 
-        await fs.atomicUpdateText(path, (live) => {
-            if (live.text !== original) {
-                throw new LocalChangesDuringReconciliation(path);
-            }
+        await fs.atomicUpdateText(
+            path,
+            (live) => {
+                if (live.text !== original) {
+                    throw new LocalChangesDuringReconciliation(path);
+                }
 
-            const cursors =
-                live.cursors.length === 0
-                    ? []
-                    : reconcile(live.text, live, updated).cursors;
+                const cursors =
+                    live.cursors.length === 0
+                        ? []
+                        : reconcile(live.text, live, updated).cursors;
 
-            return { text: updated, cursors };
-        });
+                return { text: updated, cursors };
+            },
+            recordPublication
+        );
 
         return undefined;
     }
 
     if ("publish" in replacement) {
-        await replacement.publish(path, expected?.hash);
+        await replacement.publish(path, expected?.hash, recordPublication);
         return undefined;
     }
 
@@ -411,7 +480,8 @@ async function writePlannedContent(
         path,
         expected?.content,
         { content: replacement.content },
-        folders
+        folders,
+        recordPublication
     );
 
     return committed ?? undefined;

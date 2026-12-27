@@ -39,6 +39,11 @@ operation and any transfers waiting for it to free a path. Independent
 transfers can still finish before the client reports the storage error.
 A failed metadata save stops the pass so the client can recover safely.
 
+If the server rejects an upload as too large (HTTP 413), sync records the
+file in history and continues with independent transfers. A size rejection
+alone waits for the next edit, sync request or poll. Deferred downloads
+still retry after `networkRetryIntervalMs`.
+
 For a single local edit the three saves record the scan, the pending request
 and its acknowledgement. With several uploads, an acknowledgement can share
 the next request’s save. An unchanged pass needs no save.
@@ -77,6 +82,9 @@ so sync can protect them without following them.
 Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
 or `restoreDocumentVersion`. Its `stateTag` identifies the original history
 even if a backup restore reuses the version number.
+Before sending a restore, the client checks the current file on disk against
+the synced version. If an edit has yet to reach the watcher, the client
+queues it for sync and stops the restore.
 
 `start()`, `reset()` and settings changes that request a sync wait for it to
 finish by default. Disabling sync can cancel that work while the caller waits.
@@ -159,9 +167,14 @@ save keeps that requirement in place until the replacement succeeds.
 
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The journal records each completed change before the next operation.
-After a restart, the scanner verifies pending disk writes by hash.
-The client keeps the upload receipt on `Conflict` because a later change can
-supersede a committed upload before its retry arrives.
+After a restart, the scanner verifies pending disk writes by hash or by
+the replacement identity recorded by the filesystem adapter. The identity
+can confirm a write even after an in-place edit changes the bytes.
+
+The client keeps a content upload receipt on `Conflict` because a later
+change can supersede a committed upload before its retry arrives. When a
+local edit supersedes a timed-out request, `unconfirmed` keeps its receipt
+until the server advances past the request's parent.
 [Upload recovery](src/sync-operations/recovery.ts) checks the saved request ID
 with `upload-status` at the new snapshot. If the upload committed, the client
 uses the returned version and the saved upload hash as its merge base without
@@ -173,11 +186,12 @@ restore retains the old branch's content hash until reconciliation.
 The scanner collects file observations before matching identities. It matches
 stable local IDs first, then existing paths. A unique non-empty hash can link
 a missing file to a new path when the adapter has no stable ID. On initial
-sync, remaining files can claim a matching server path. Other new files get
-fresh IDs. The scanner then records the observations and checks interrupted
-writes against the observed bytes. If a different file occupies the name
-reserved for a first download, it gets a separate identity. This keeps
-unrelated notes from merging after a crash.
+sync, remaining files can claim a matching server path. A path skipped by
+an ignore rule or size limit can match later if the same server document
+still owns it. In that case, identical files share one ID and different
+contents stay separate. Other new files get fresh IDs. This also keeps
+unrelated notes separate if a file appears at a reserved download path
+after a crash.
 
 Concurrent binary edits receive separate identities in one batch, then the
 client recalculates paths once before moving any files.

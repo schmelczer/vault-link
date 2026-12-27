@@ -6,13 +6,18 @@ import {
 } from "./persistence/store";
 import {
     isSyncStateEmpty,
+    requireCheckpoint,
     type DocumentId,
     type VaultUpdateId,
     type RelativePath,
     type RemoteDocMeta
 } from "./persistence/state";
 import { settingsEffects, type SyncSettings } from "./persistence/settings";
-import type { FileSystemOperations } from "./file-operations/filesystem-operations";
+import {
+    FileKind,
+    type FileSystemOperations
+} from "./file-operations/filesystem-operations";
+import { inspectFile } from "./file-operations/streams";
 import { Logger } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
 import {
@@ -39,6 +44,7 @@ import {
 import { EventListeners } from "./utils/data-structures/event-listeners";
 import type { CursorSpan } from "./services/types/CursorSpan";
 import { Lock } from "./utils/data-structures/locks";
+import { toHashedSnapshot } from "./utils/content-utils";
 import { createClientId } from "./utils/create-client-id";
 
 export { SyncAttemptStatus } from "./sync-operations/scheduler";
@@ -149,9 +155,12 @@ export class SyncClient {
         );
 
         this.webSocketManager.onWebSocketStatusChanged.add((connected) => {
-            // Reconnecting must detect restored histories even at an equal or lower head.
             if (connected) {
+                // A restored history can have an equal or lower head.
                 this.requestSync();
+            } else {
+                // A restarted server may have changed its API or merge policy.
+                this.service.resetConfig();
             }
         });
 
@@ -416,25 +425,57 @@ export class SyncClient {
         version: DocumentVersionWithoutContent,
         expectedContentVersion: VaultUpdateId
     ): Promise<void> {
-        const { state } = this.store;
         const { documentId } = version;
-        const remote = state.remoteDocs[documentId];
-        const baseStateTag = state.pendingStateTag ?? state.stateTag;
+        const { session } = this.service;
+        const waitForSync =
+            "Wait for the current file to sync before restoring a version.";
 
-        if (
-            remote === undefined ||
-            baseStateTag === undefined ||
-            remote.contentVersion !== expectedContentVersion ||
-            this.getDocumentSyncingStatus(remote.path) !==
-                DocumentSyncStatus.UP_TO_DATE
-        ) {
-            throw new Error(
-                "Wait for the current file to sync before restoring a version."
-            );
-        }
+        // The immutable row changes on a rename, a new version or a history reset.
+        const target = this.store.state.remoteDocs[documentId];
+
+        const requireSyncedTarget = (): RemoteDocMeta => {
+            const current = this.store.state.remoteDocs[documentId];
+
+            if (
+                !current ||
+                current !== target ||
+                current.contentVersion !== expectedContentVersion ||
+                this.store.findDocumentId(current.path) !== documentId ||
+                this.getDocumentSyncingStatus(current.path) !==
+                    DocumentSyncStatus.UP_TO_DATE
+            ) {
+                throw new Error(waitForSync);
+            }
+
+            session.throwIfAborted();
+            return current;
+        };
+
+        requireSyncedTarget();
+        const { stateTag: baseStateTag } = requireCheckpoint(this.store.state);
 
         try {
-            const bytes = await this.service.getDocumentVersionContent(version);
+            const content =
+                await this.service.getDocumentVersionContent(version);
+            const file = await toHashedSnapshot({ content });
+
+            // A watcher may still be queued after a local edit or replacement.
+            const { path, contentSize } = requireSyncedTarget();
+            const doc = this.store.state.docs[documentId];
+            const info = await this.fs.stat(path);
+            const unchanged =
+                doc !== undefined &&
+                info?.kind === FileKind.File &&
+                info.localId === doc.localId &&
+                info.size === contentSize &&
+                (await inspectFile(this.fs, path))?.hash === doc.observedHash;
+
+            const remote = requireSyncedTarget();
+            if (!unchanged) {
+                this.syncLocallyUpdatedFiles([path]);
+                throw new Error(waitForSync);
+            }
+
             const result = await this.service.putDocument(
                 documentId,
                 {
@@ -443,7 +484,7 @@ export class SyncClient {
                     parentVersionId: remote.version,
                     path: remote.path
                 },
-                bytes
+                file
             );
 
             if (result.type !== "Accepted") {

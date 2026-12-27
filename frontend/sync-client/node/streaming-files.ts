@@ -194,9 +194,20 @@ export class StreamingFiles extends NodeFileSystemOperations {
                 hash,
                 size,
                 dispose,
-                publish: async (path, expected): Promise<void> => {
+                publish: async (
+                    path,
+                    expected,
+                    recordPublication
+                ): Promise<void> => {
                     const file = await this.resolve(path);
-                    await publishDownload(file, name, fd, hash, expected);
+                    await publishDownload(
+                        file,
+                        name,
+                        fd,
+                        hash,
+                        expected,
+                        recordPublication
+                    );
                 }
             };
         } catch (error) {

@@ -312,7 +312,7 @@ interface LinkDestination {
     suffix: string;
     definition?: string;
     unused?: boolean;
-    wiki?: boolean;
+    wiki?: { from: number; to: number };
 }
 
 function destinations(
@@ -343,7 +343,7 @@ function destinations(
                     to: from + href.length,
                     href,
                     suffix: "",
-                    wiki: true,
+                    wiki: { from: node.from, to: node.to },
                     target: ""
                 });
 
@@ -436,11 +436,11 @@ function linkTarget(
     note: string,
     wiki?: WikiIndex
 ): string | undefined {
-    return link.wiki === true ? wiki?.resolve(note, link.href) : link.target;
+    return link.wiki ? wiki?.resolve(note, link.href) : link.target;
 }
 
 function targetKey(link: LinkDestination): string {
-    return link.wiki === true ? wikiKey(link.href) : link.target;
+    return link.wiki ? wikiKey(link.href) : link.target;
 }
 
 function linksAfterMove(
@@ -463,7 +463,7 @@ function linksAfterMove(
 
         const target = moves.get(before) ?? before;
 
-        if (link.wiki === true) {
+        if (link.wiki) {
             if (nextWiki.resolve(nextNote, link.href) === target) {
                 continue;
             }
@@ -479,6 +479,18 @@ function linksAfterMove(
 
             if (nextWiki.resolve(nextNote, name) !== target) {
                 name = "/" + target;
+            }
+
+            // Wiki syntax has no escape for delimiters in a filename. Use
+            // a normal Markdown destination and preserve the alias and heading.
+            if (/[[\]#|]/u.test(name) || name.trim() !== name) {
+                const { from, to } = link.wiki;
+                chunks.push(
+                    text.slice(end, from),
+                    markdownForWiki(text.slice(from, to), nextNote, target)
+                );
+                end = to;
+                continue;
             }
 
             chunks.push(text.slice(end, link.from), name);
@@ -501,4 +513,15 @@ function linksAfterMove(
     }
 
     return chunks.length ? chunks.join("") + text.slice(end) : text;
+}
+
+function markdownForWiki(raw: string, note: string, target: string): string {
+    const label = wikiParts(raw).label.replace(/[\\[\]]/gu, "\\$&");
+    const [title = ""] = raw.slice(0, -2).split("|", 1);
+    const hash = title.indexOf("#");
+    const fragment =
+        hash < 0 ? "" : "#" + encodeURIComponent(title.slice(hash + 1));
+    const prefix = raw.startsWith("!") ? "!" : "";
+
+    return `${prefix}[${label}](<${relativeHref(note, target)}${fragment}>)`;
 }

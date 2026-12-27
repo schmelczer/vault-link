@@ -140,8 +140,7 @@ export class MobileFileSystemOperations {
         path: string,
         expected: Uint8Array
     ): Promise<void> {
-        await this.checkExpected(path, expected);
-        await this.adapter.remove(path);
+        await this.retireFile(path, expected);
     }
 
     public async atomicUpdateText(
@@ -164,18 +163,10 @@ export class MobileFileSystemOperations {
         }
 
         await this.createDirectory(to.split("/").slice(0, -1).join("/"));
+        // Only copy has a no-overwrite guarantee for a user-chosen path.
         await this.adapter.copy(from, to);
 
-        const current = await this.read(from);
-
-        if (
-            current?.content.length !== snapshot.content.length ||
-            current.content.some((byte, i) => byte !== snapshot.content[i])
-        ) {
-            throw new Error(`Source changed during move: ${from}`);
-        }
-
-        await this.deleteFile(from);
+        await this.retireFile(from, snapshot.content, to);
     }
 
     public async deleteFile(path: string): Promise<void> {
@@ -212,6 +203,29 @@ export class MobileFileSystemOperations {
 
         await this.adapter.rmdir(path, false);
         return true;
+    }
+
+    private async retireFile(
+        path: string,
+        expected: Uint8Array,
+        destination?: string
+    ): Promise<void> {
+        await this.checkExpected(path, expected);
+
+        // The host cannot compare and remove atomically. Take the source
+        // out of the editor's path before the final comparison. An edit
+        // that wins the rename survives under a visible recovery name.
+        const folder = path.slice(0, path.lastIndexOf("/") + 1);
+        const extension = /\.[^./]{1,32}$/u.exec(path)?.[0] ?? "";
+        const saved = folder + "recovered-" + crypto.randomUUID() + extension;
+        await this.adapter.rename(path, saved);
+
+        if (destination !== undefined) {
+            await this.checkExpected(destination, expected);
+        }
+
+        await this.checkExpected(saved, expected);
+        await this.adapter.remove(saved);
     }
 
     private async checkExpected(

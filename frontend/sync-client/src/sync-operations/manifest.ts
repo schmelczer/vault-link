@@ -11,7 +11,7 @@ import {
     type SyncSnapshot
 } from "../persistence/state";
 import type { VaultDocument } from "../services/types/VaultDocument";
-import { PathIndex } from "../utils/portable-path";
+import { PathIndex, pathsConflict } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
@@ -58,7 +58,9 @@ export function documentExclusions(
         policy.isIgnored(path) ||
         protectedPaths.conflicts(path);
 
-    for (const id of documentIds(state, remoteDocs)) {
+    const ids = documentIds(state, remoteDocs);
+
+    for (const id of ids) {
         const doc = state.docs[id];
         const localPath = doc?.path ?? doc?.basePath;
 
@@ -82,6 +84,10 @@ export function documentExclusions(
         ) {
             excluded.add(id);
         }
+    }
+
+    if (excluded.size) {
+        excludeDependentMoves(state, remoteDocs, ids, excluded);
     }
 
     return { documents: excluded, excludesPath };
@@ -194,6 +200,49 @@ export function recordManifest(
     }
 
     journal.advance(headEventId, stateTag);
+}
+
+// A frozen file occupies both names. Defer any move that needs one of
+// them, including moves waiting on another deferred move.
+function excludeDependentMoves(
+    state: SyncSnapshot,
+    remoteDocs: SyncSnapshot["remoteDocs"],
+    ids: ReadonlySet<DocumentId>,
+    excluded: Set<DocumentId>
+): void {
+    const destinations = new PathIndex<{
+        id: DocumentId;
+        path: RelativePath;
+    }>();
+
+    for (const id of ids) {
+        const path = preferredPath(state.docs[id], remoteDocs[id]);
+        if (path !== undefined && !excluded.has(id)) {
+            destinations.reserve(path, { id, path });
+        }
+    }
+
+    function excludeAt(path: RelativePath): void {
+        for (const target of destinations.candidates(path)) {
+            if (pathsConflict(path, target.path)) {
+                excluded.add(target.id);
+            }
+        }
+    }
+
+    // Set iteration also visits IDs added by excludeAt.
+    for (const id of excluded) {
+        const local = state.docs[id]?.path;
+        const remote = remoteDocs[id]?.path;
+
+        if (local !== undefined) {
+            excludeAt(local);
+        }
+
+        if (remote !== undefined && remote !== local) {
+            excludeAt(remote);
+        }
+    }
 }
 
 function preferredPath(

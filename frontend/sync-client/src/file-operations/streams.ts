@@ -1,5 +1,8 @@
 import { LocalChangesDuringReconciliation } from "../errors/errors";
-import type { FileSystemOperations } from "./filesystem-operations";
+import type {
+    FileSystemOperations,
+    RecordPublication
+} from "./filesystem-operations";
 import { toHashedSnapshot, type HashedSnapshot } from "../utils/content-utils";
 
 // A source hands off one borrowed chunk at a time. The consumer must finish
@@ -17,7 +20,11 @@ export interface UploadSource extends FileDigest {
 }
 
 export interface StagedFile extends FileDigest {
-    publish: (path: string, expectedHash: string | undefined) => Promise<void>;
+    publish: (
+        path: string,
+        expectedHash: string | undefined,
+        recordPublication?: RecordPublication
+    ) => Promise<void>;
     dispose: () => void;
 }
 

@@ -341,6 +341,158 @@ test("a later peer edit supersedes an accepted edit whose reply was lost", async
     assert.equal(v.writes.length, 2);
 });
 
+async function timeOutUpload(v) {
+    let deliver;
+    v.beforePut = (url, options) => {
+        deliver = () => fetch(url, options);
+        throw Error("Injected timeout");
+    };
+
+    await assert.rejects(v.sync(), /Injected timeout/);
+    v.beforePut = undefined;
+    return deliver;
+}
+
+async function retryWithLateCommit(v, deliver) {
+    v.beforePut = async () => {
+        v.beforePut = undefined;
+        const response = await deliver();
+        assert.equal((await response.json()).type, "Accepted");
+    };
+
+    await v.sync();
+
+    if (v.beforePut) {
+        // A revert needs no new PUT. The old request can still arrive
+        // after the scan and its receipt must survive a restart.
+        await v.beforePut();
+        await v.restart();
+    }
+}
+
+for (const draft of ["a.md", "c.md"]) {
+    test("a late rename preserves the latest destination " + draft, async (t) => {
+        const v = await vault(t, { "a.md": "Hello" });
+        await v.client.start();
+        v.move("a.md", "b.md");
+        const deliver = await timeOutUpload(v);
+
+        v.move("b.md", draft);
+        await retryWithLateCommit(v, deliver);
+
+        assert.deepEqual(await v.paths(), [draft]);
+    });
+}
+
+for (const delayed of [false, true]) {
+    test(`a restored note survives a timed-out deletion (late commit: ${delayed})`, async (t) => {
+        const v = await vault(t, { "note.md": "Hello" });
+        await v.client.start();
+        const original = await v.id("note.md");
+        await v.fs.deleteFile("note.md");
+        const deliver = await timeOutUpload(v);
+
+        v.edit("note.md", "Hello");
+        if (delayed) {
+            await v.sync();
+        }
+
+        const response = await deliver();
+        assert.equal((await response.json()).type, "Deleted");
+
+        await v.restart();
+
+        assert.equal(v.read("note.md"), "Hello");
+        assert.deepEqual(await v.paths(), ["note.md"]);
+        assert.notEqual(await v.id("note.md"), original);
+    });
+}
+
+for (const draft of ["Hello world!", "Hello", null]) {
+    test(`a late upload preserves a subsequent edit, revert or delete (${draft})`, async (t) => {
+        const v = await vault(t, { "note.md": "Hello" });
+        await v.client.start();
+        const id = await v.id("note.md");
+        v.edit("note.md", "Hello world");
+        const deliver = await timeOutUpload(v);
+
+        if (draft === null) {
+            await v.fs.deleteFile("note.md");
+        } else {
+            v.edit("note.md", draft);
+        }
+
+        await retryWithLateCommit(v, deliver);
+
+        if (draft === null) {
+            assert.deepEqual(await v.paths(), []);
+        } else {
+            assert.equal(v.read("note.md"), draft);
+            assert.equal((await v.snapshot()).headEventId, 3);
+        }
+
+        const { sync } = await v.persistence.load();
+        assert.equal(sync.docs[id]?.unconfirmed, undefined);
+        assert.equal(sync.inFlight, undefined);
+    });
+}
+
+test("recovery checks every superseded write against the same parent", async (t) => {
+    const v = await vault(t, { "note.md": "Hello" });
+    await v.client.start();
+    v.edit("note.md", "Hello ");
+    await timeOutUpload(v);
+    v.edit("note.md", "Hello world");
+    const deliver = await timeOutUpload(v);
+
+    v.edit("note.md", "Hello world!");
+    await retryWithLateCommit(v, deliver);
+
+    assert.equal(v.statusRequests.length, 2);
+    assert.equal(v.read("note.md"), "Hello world!");
+});
+
+async function interruptedDownload(t) {
+    const v = await vault(t, { "note.md": "Hello" });
+    await v.client.start();
+    await v.put(await v.id("note.md"), "note.md", "Hello world");
+    v.probes.checkpoint = (label) => {
+        if (label === "native:published:note.md") {
+            throw Error("Interrupted after publishing");
+        }
+    };
+
+    await assert.rejects(v.sync(), /Interrupted after publishing/);
+    assert.equal(v.read("note.md"), "Hello world");
+
+    delete v.probes.checkpoint;
+    return v;
+}
+
+for (const edit of ["Hello world!", "Hello"]) {
+    test(`recovery respects a local edit after publication (${edit})`, async (t) => {
+        const v = await interruptedDownload(t);
+
+        v.edit("note.md", edit);
+        await v.restart();
+
+        assert.equal(v.read("note.md"), edit);
+        assert.deepEqual(await v.paths(), ["note.md"]);
+        assert.equal((await v.snapshot()).headEventId, 3);
+    });
+}
+
+test("a revert saved by replacing the file survives an ambiguous interrupted download", async (t) => {
+    const v = await interruptedDownload(t);
+    v.edit("replacement.md", "Hello");
+
+    v.move("replacement.md", "note.md");
+    await v.restart();
+
+    const paths = await v.paths();
+    assert.deepEqual(paths.map(v.read).sort(), ["Hello", "Hello world"]);
+});
+
 test("a conflicted retry recovers an edit that committed after the retry snapshot", async (t) => {
     const v = await vault(t, { "a.md": "Due Monday" });
     await v.client.start();
@@ -554,6 +706,33 @@ for (const fail of [false, true]) {
         }
     );
 }
+
+test("a history reset follows swapped document IDs through an interrupted download", async (t) => {
+    const v = await vault(t, { "a.md": "Alpha", "b.md": "Beta" });
+    await v.client.start();
+    await v.client.destroy();
+
+    const a = await v.id("a.md");
+    const b = await v.id("b.md");
+    await v.put(a, "temp.md");
+    await v.put(b, "a.md");
+    await v.put(a, "b.md");
+
+    const checkpoint = await v.persistence.load();
+    checkpoint.sync.stateTag = "2:" + randomUUID().replaceAll("-", "");
+    await v.persistence.save(checkpoint);
+
+    v.failReadOf = b;
+    await assert.rejects(v.restart(), /Injected read failure/);
+
+    v.failReadOf = undefined;
+    await v.restart();
+
+    assert.equal(v.read("a.md"), "Beta");
+    assert.equal(v.read("b.md"), "Alpha");
+    assert.equal(v.writes.length, 2);
+    assert.equal((await v.snapshot()).headEventId, 5);
+});
 
 test("a create that collides with a deleted UUID keeps identical bytes under a new ID", async (t) => {
     const v = await vault(t);

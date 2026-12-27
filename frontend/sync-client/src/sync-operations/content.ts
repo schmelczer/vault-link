@@ -2,13 +2,14 @@ import type { FileSystemOperations } from "../file-operations/filesystem-operati
 import { reconcile } from "reconcile-text";
 import { MERGE_LIMIT } from "../consts";
 import type { FilePolicy } from "../persistence/settings";
-import type {
-    DocumentBase,
-    DocumentId,
-    DownloadedContent,
-    MaterializedFile,
-    RelativePath,
-    RemoteDocMeta
+import {
+    sharedContentHash,
+    type DocumentBase,
+    type DocumentId,
+    type DownloadedContent,
+    type MaterializedFile,
+    type RelativePath,
+    type RemoteDocMeta
 } from "../persistence/state";
 import {
     inspectFile,
@@ -62,11 +63,12 @@ export async function planContentWrite(
         return undefined;
     }
 
-    // A restore discards a clean version. Preserve any subsequent local edits.
-    const clean =
-        local.hash === discardedBranchHash || local.hash === base?.hash;
+    // A restore invalidates version numbers but either side may still match
+    // the last shared bytes.
+    const sharedHash = base?.hash ?? discardedBranchHash;
+    const clean = local.hash === sharedHash;
 
-    if (!clean && remote.hash === base?.hash) {
+    if (remote.hash === sharedHash) {
         return undefined;
     }
 
@@ -142,7 +144,8 @@ export async function prepareDownload(
     // A deferred first download reserves a name without sharing any bytes.
     // A local file created there while waiting is an independent document.
     const awaitingFirstDownload =
-        current?.basePath !== undefined && current.baseContent === undefined;
+        current?.basePath !== undefined &&
+        sharedContentHash(current) === undefined;
     const mergeable =
         !awaitingFirstDownload &&
         isFileTypeMergeable(path, mergeableFileExtensions);

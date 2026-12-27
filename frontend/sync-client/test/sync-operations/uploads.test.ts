@@ -10,8 +10,85 @@ import type { MetadataPersistenceProvider } from "../../src/persistence/store";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus } from "../../src/sync-client";
 import { SyncType } from "../../src/tracing/sync-history";
+import { PermanentSyncError, UploadSizeError } from "../../src/errors/errors";
 
 describe("Publishing local changes", () => {
+    it("continues independent uploads after a 413 and retries a corrected file", async (context) => {
+        const uploads: string[] = [];
+        let reject = true;
+        const { client, disk, persistence } = await fixture(
+            {
+                "a.bin": { id: "large", text: "too large" },
+                "b.md": { id: "small", text: "hello" }
+            },
+            {
+                observePut: (id) => {
+                    uploads.push(id);
+                    if (reject && id === "large") {
+                        throw new PermanentSyncError("HTTP 413", {
+                            status: 413
+                        });
+                    }
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+
+        await assert.rejects(client.start(), UploadSizeError);
+
+        assert.deepEqual(uploads, ["large", "small"]);
+        assert.equal(persistence.snapshot().sync?.remoteDocs.small?.version, 1);
+        assert.equal(persistence.snapshot().sync?.inFlight, undefined);
+
+        reject = false;
+        await disk.userWrite("a.bin", bytes("ok"));
+        client.syncLocallyUpdatedFiles(["a.bin"]);
+        await client.waitUntilFinished();
+
+        assert.deepEqual(uploads, ["large", "small", "large"]);
+        assert.equal(persistence.snapshot().sync?.remoteDocs.large?.version, 2);
+    });
+
+    it("keeps the document ID when a tracked file moves out of an ignored path", async (context) => {
+        const uploads: (string | null)[] = [];
+        const { client, disk } = await fixture(
+            { "hidden.md": { id: "note", text: "text" } },
+            {
+                observePut: (id, request) => {
+                    assert.equal(id, "note");
+                    uploads.push(request.path);
+                }
+            },
+            (state) => {
+                state.headEventId = 1;
+                state.stateTag = "1:h";
+                setSyncBase(state, vaultDoc("note", "hidden.md", 1, "text"));
+            }
+        );
+        context.after(async () => client.destroy());
+
+        const stat = disk.stat.bind(disk);
+        context.mock.method(disk, "stat", async (path: string) => {
+            const info = await stat(path);
+            return info && { ...info, localId: "stable" };
+        });
+
+        await client.start();
+        await client.setSettings({ ignorePatterns: ["hidden.md"] });
+
+        await disk.userRename("hidden.md", "visible.md");
+        client.syncLocallyUpdatedFiles(["hidden.md", "visible.md"]);
+        await client.waitUntilFinished();
+        await client.setSettings({ ignorePatterns: [] });
+
+        assert.deepEqual(uploads, ["visible.md"]);
+        assert.equal(client.documentCount, 1);
+        assert.equal(
+            client.getSyncedDocument("visible.md", "stable")?.documentId,
+            "note"
+        );
+    });
+
     it("avoids ignored names even for temporary server moves", async (context) => {
         const uploads: (string | null)[] = [];
         const { client, persistence } = await fixture(

@@ -14,7 +14,8 @@ import {
     validatePath,
     type FileSnapshot,
     type StoredClient,
-    type MetadataPersistenceProvider
+    type MetadataPersistenceProvider,
+    type RecordPublication
 } from "sync-client";
 import {
     decodeNote,
@@ -80,6 +81,7 @@ export interface Entry {
     id: string;
     path: string;
     revision: string;
+    publicationId?: string;
     modified: number;
     size: number;
     starred: boolean;
@@ -361,7 +363,8 @@ export class Vault {
         path: string,
         expected: Uint8Array | undefined,
         replacement: FileSnapshot,
-        folders?: FolderChanges
+        folders?: FolderChanges,
+        recordPublication?: RecordPublication
     ): Promise<FileStat> {
         return this.serialize(async () => {
             await this.compareBytes(path, expected);
@@ -370,7 +373,8 @@ export class Vault {
                 path,
                 replacement.content,
                 "engine",
-                folders
+                folders,
+                recordPublication
             );
             return this.fileStat(entry);
         });
@@ -828,6 +832,9 @@ export class Vault {
             kind: FileKind.File,
             size: file.size,
             fingerprint: file.revision,
+            ...(file.publicationId !== undefined && {
+                publicationId: file.publicationId
+            }),
             localId: file.id
         };
     }
@@ -1057,6 +1064,9 @@ export class Vault {
     private nextEntry(path: string, blob: Blob, prior?: Entry): Entry {
         return {
             id: prior?.id ?? crypto.randomUUID(),
+            ...(prior?.publicationId !== undefined && {
+                publicationId: prior.publicationId
+            }),
             starred: prior?.starred ?? false,
             path,
             revision: crypto.randomUUID(),
@@ -1069,7 +1079,8 @@ export class Vault {
         path: string,
         content: Uint8Array | Blob,
         origin: Origin,
-        folders?: FolderChanges
+        folders?: FolderChanges,
+        recordPublication?: RecordPublication
     ): Promise<Entry> {
         const prior = this.entries.get(path);
         if (!prior) {
@@ -1078,6 +1089,11 @@ export class Vault {
 
         const blob = asBlob(content);
         const entry = this.nextEntry(path, blob, prior);
+
+        if (recordPublication) {
+            entry.publicationId = entry.revision;
+            await recordPublication(entry.publicationId);
+        }
 
         await this.commitFiles(origin, { updates: [{ entry, blob }], folders });
 
@@ -1140,18 +1156,31 @@ export class Vault {
             // Restore the exact link spelling for unchanged notes. Recalculate
             // links against the latest text of notes edited since the move.
             if (restoreLinks) {
-                for (const update of updates) {
-                    const original = restoreLinks.get(update.entry.id);
+                const planned = new Map(
+                    updates.map((update) => [update.entry.id, update])
+                );
 
-                    if (
-                        original &&
-                        this.entry(update.entry.id)?.revision ===
-                            original.revision
-                    ) {
-                        update.blob = original.blob;
-                        update.entry.size = original.blob.size;
+                for (const [id, original] of restoreLinks) {
+                    const current = this.entry(id);
+                    if (current?.revision !== original.revision) {
+                        continue;
                     }
+
+                    // A link may no longer resolve or need rewriting in the
+                    // reverse direction. Undo still owns this exact revision.
+                    planned.set(id, {
+                        entry: {
+                            ...current,
+                            path: moves.get(current.path) ?? current.path,
+                            revision: crypto.randomUUID(),
+                            modified: Date.now(),
+                            size: original.blob.size
+                        },
+                        blob: original.blob
+                    });
                 }
+
+                updates = [...planned.values()];
             }
         }
 

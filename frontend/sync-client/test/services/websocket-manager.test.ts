@@ -411,6 +411,45 @@ it("does not reconnect while messages keep arriving before the deadline", (conte
     }
 });
 
+it("coalesces rapid selections and cancels queued updates on disconnect", (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const connection = mockConnection();
+    const { manager } = connection;
+    manager.start();
+    context.mock.timers.tick(0);
+    const { socket } = connection;
+
+    const select = (at: number): void => {
+        manager.updateLocalCursors({
+            documentsWithCursors: [
+                {
+                    documentId: "a",
+                    relativePath: "a.md",
+                    vaultUpdateId: 1,
+                    cursors: [{ start: at, end: at }]
+                }
+            ]
+        });
+    };
+
+    for (let i = 0; i < 90; ++i) {
+        select(i);
+    }
+
+    assert.equal(socket.sentMessages.length, 2);
+
+    context.mock.timers.tick(40);
+
+    assert.equal(socket.sentMessages.length, 3);
+    assert.match(socket.sentMessages[2] ?? "", /"start":89/u);
+
+    select(90);
+    manager.stop();
+    context.mock.timers.tick(40);
+
+    assert.equal(socket.sentMessages.length, 3);
+});
+
 it("sends periodic ping keepalives independent of cursor updates", (context) => {
     context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 

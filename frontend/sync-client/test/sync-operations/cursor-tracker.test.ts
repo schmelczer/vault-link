@@ -33,6 +33,40 @@ async function createStore(digest = "hash-v1"): Promise<ClientStore> {
     });
 }
 
+it("keeps selections within the server limits on send and reconnect", async (context) => {
+    const store = await createStore();
+    const sent: CursorPositionFromClient[] = [];
+    const websocket: CursorTransport = {
+        isWebSocketConnected: true,
+        onWebSocketStatusChanged: new EventListeners(),
+        onRemoteCursorsUpdateReceived: new EventListeners(),
+        updateLocalCursors: (value) => {
+            sent.push(value);
+        }
+    };
+    const tracker = new CursorTracker(store, websocket);
+    context.after(() => {
+        tracker.reset();
+    });
+
+    tracker.sendLocalCursorsToServer({
+        "note.md": [
+            { start: -1, end: 0 },
+            { start: 1, end: NaN },
+            ...Array.from({ length: 1025 }, (_, i) => ({ start: i, end: i }))
+        ]
+    });
+    websocket.onWebSocketStatusChanged.trigger(false);
+    websocket.onWebSocketStatusChanged.trigger(true);
+
+    assert.equal(sent.length, 2);
+    for (const update of sent) {
+        const spans = update.documentsWithCursors[0]?.cursors;
+        assert.equal(spans?.length, 1024);
+        assert.deepEqual(spans[0], { start: 0, end: 0 });
+    }
+});
+
 it("withdraws ignored selections and resumes with the latest selection when eligible", async (context) => {
     context.mock.timers.enable({ apis: ["setInterval"] });
     const { client } = await createClientFixture({ "private/note.md": "text" });

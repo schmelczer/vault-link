@@ -11,7 +11,8 @@ import {
 import type { DocumentUpdateResponse } from "../services/types/DocumentUpdateResponse";
 import {
     LocalChangesDuringReconciliation,
-    PermanentSyncError
+    PermanentSyncError,
+    UploadSizeError
 } from "../errors/errors";
 import {
     describeWrite,
@@ -89,6 +90,19 @@ export async function uploadChanges(
 ): Promise<PassResult> {
     const skipped = new Set([...excluded, ...deferred.keys()]);
     const steps = planUploads(journal, skipped);
+    const blocked = new PathIndex();
+    let rejected: UploadSizeError | undefined = undefined;
+
+    // A rejected move did not vacate its source. Follow the dependency
+    // chain, including directory collisions, in upload order.
+    function defer(id: DocumentId): void {
+        const source = journal.state.remoteDocs[id]?.path;
+        if (source !== undefined) {
+            blocked.reserve(source);
+        }
+
+        skipped.add(id);
+    }
 
     for (const planned of steps) {
         if (signal.aborted) {
@@ -105,6 +119,12 @@ export async function uploadChanges(
                   }
                 : planned;
         const { id, path, kind } = step;
+
+        if (kind !== "delete" && blocked.conflicts(path)) {
+            defer(id);
+            continue;
+        }
+
         let snapshot: LocalFile | undefined = undefined;
 
         if (kind === "write") {
@@ -117,10 +137,12 @@ export async function uploadChanges(
             }
 
             if (journal.files.isOversized(snapshot.size)) {
+                defer(id);
                 continue;
             }
         }
 
+        const previous = journal.state.inFlight?.[id];
         const receipt = uploadReceipt(journal.state, step, snapshot);
         journal.setOperation(id, receipt);
         await journal.commit();
@@ -136,17 +158,28 @@ export async function uploadChanges(
                 },
                 snapshot
             )
-            .catch((error: unknown): never => {
+            .catch((error: unknown) => {
                 if (error instanceof PermanentSyncError) {
                     history.addHistoryEntry({
                         status: SyncStatus.ERROR,
                         message: error.message,
                         details: { type: SyncType.SKIPPED, relativePath: path }
                     });
+
+                    if (snapshot && error.status === 413) {
+                        return new UploadSizeError(path, error);
+                    }
                 }
 
                 throw error;
             });
+
+        if (reply instanceof UploadSizeError) {
+            rejected ??= reply;
+            defer(id);
+            journal.setOperation(id, previous);
+            continue;
+        }
 
         const result = acknowledge(journal, step, reply, history, snapshot);
         if (result !== "complete") {
@@ -162,6 +195,11 @@ export async function uploadChanges(
     }
 
     await journal.commit();
+
+    // Deferred downloads need a retry. The size rejection is already in history.
+    if (rejected && deferred.size === 0) {
+        throw rejected;
+    }
 
     return "complete";
 }
@@ -303,8 +341,10 @@ function acknowledge(
         }
 
         const { document } = reply;
+        // Winning the parent rules out any earlier timed-out attempts.
+        const { unconfirmed: _unconfirmed, ...confirmed } = doc;
         journal.setDoc(id, {
-            ...doc,
+            ...confirmed,
             basePath: document.path,
             baseVersion: version,
             ...(snapshot && {

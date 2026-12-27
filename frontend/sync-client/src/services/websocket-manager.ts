@@ -11,6 +11,9 @@ import {
 } from "../consts";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 
+// The server replenishes one cursor update per 33 ms. Leave room for jitter.
+const CURSOR_SEND_INTERVAL_MS = 40;
+
 type ClientSocket = Pick<
     WebSocket,
     | "readyState"
@@ -44,6 +47,8 @@ export class WebSocketManager {
     private cancelReceiveTimeout: (() => void) | undefined;
     private cancelPing: (() => void) | undefined;
     private cancelReconnect: (() => void) | undefined;
+    private cancelCursorTimer: (() => void) | undefined;
+    private queuedCursors: CursorPositionFromClient | undefined;
     private webSocket: ClientSocket | undefined;
 
     public constructor(
@@ -82,6 +87,27 @@ export class WebSocketManager {
 
             return;
         }
+
+        // Send the first update immediately. During a drag or a burst of
+        // changes only the most recent selection needs to cross the wire.
+        if (this.cancelCursorTimer) {
+            this.queuedCursors = cursorPositions;
+            return;
+        }
+
+        this.cancelCursorTimer = this.clock.after(
+            CURSOR_SEND_INTERVAL_MS,
+            () => {
+                this.cancelCursorTimer = undefined;
+                const latest = this.queuedCursors;
+                this.queuedCursors = undefined;
+
+                if (latest) {
+                    this.updateLocalCursors(latest);
+                }
+            },
+            true
+        );
 
         try {
             this.send(this.webSocket, {
@@ -148,6 +174,10 @@ export class WebSocketManager {
     }
 
     private closeSocket(): void {
+        this.cancelCursorTimer?.();
+        this.cancelCursorTimer = undefined;
+        this.queuedCursors = undefined;
+
         this.cancelReceiveTimeout?.();
         this.cancelPing?.();
         this.cancelReceiveTimeout = undefined;

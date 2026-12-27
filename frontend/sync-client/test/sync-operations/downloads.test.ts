@@ -7,10 +7,232 @@ import {
     vaultDoc
 } from "../test-helpers";
 import { SyncService } from "../../src/services/sync-service";
+import { PermanentSyncError, UploadSizeError } from "../../src/errors/errors";
 import { SyncType } from "../../src/tracing/sync-history";
 import type { VaultDocument } from "../../src/services/types/VaultDocument";
 
 describe("Applying remote changes", () => {
+    for (const rule of ["ignored", "oversized"]) {
+        for (const local of ["peer", "offline"]) {
+            it(`compares a previously ${rule} file on first contact (${local})`, async (context) => {
+                const uploads: string[] = [];
+                const snapshot = {
+                    headEventId: 1,
+                    stateTag: "1:h",
+                    documents: [vaultDoc("a", "note.md", 1, "peer")]
+                };
+                const f = await fixture(
+                    {},
+                    {
+                        getVaultSnapshot: async (tag) =>
+                            tag === null ? snapshot : undefined,
+                        getDocumentVersionContent: async () => bytes("peer"),
+                        observePut: (id) => {
+                            uploads.push(id);
+                        }
+                    },
+                    (state) => {
+                        delete state.headEventId;
+                        delete state.stateTag;
+                    }
+                );
+                context.after(async () => f.client.destroy());
+
+                await f.disk.userWrite("note.md", bytes(local));
+                await f.client.setSettings(
+                    rule === "ignored"
+                        ? { ignorePatterns: ["note.md"] }
+                        : { maxFileSizeMB: 0 }
+                );
+                await f.client.start();
+
+                assert.equal(uploads.length, 0);
+
+                await f.client.destroy();
+                await f.recreateClient();
+                await f.client.setSettings({
+                    ignorePatterns: [],
+                    maxFileSizeMB: 1
+                });
+                await f.client.start();
+
+                const files = f.disk.userFiles();
+                assert.deepEqual(files.get("note.md"), bytes("peer"));
+
+                files.delete("note.md");
+                assert.deepEqual(
+                    [...files.values()],
+                    local === "peer" ? [] : [bytes(local)]
+                );
+                assert.equal(uploads.length, files.size);
+                assert.ok(!uploads.includes("a"));
+            });
+        }
+    }
+
+    it("retries a failed download even when an unrelated upload is too large", async (context) => {
+        context.mock.timers.enable({ apis: ["setTimeout"] });
+        const { client, disk } = await fixture(
+            { "large.bin": { id: "large", text: "too large" } },
+            {
+                getDocumentVersionContent: async () => bytes("peer"),
+                observePut: (id) => {
+                    assert.equal(id, "large");
+                    throw new PermanentSyncError("HTTP 413", { status: 413 });
+                }
+            },
+            (state) => {
+                state.headEventId = 1;
+                state.stateTag = "1:h";
+                state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.setSettings({ networkRetryIntervalMs: 100 });
+
+        disk.boundary = (label): void => {
+            if (label === "before:write:note.md") {
+                throw new DOMException("Full", "QuotaExceededError");
+            }
+        };
+
+        await assert.rejects(client.start(), /Insufficient storage/u);
+
+        disk.boundary = (): void => undefined;
+        context.mock.timers.tick(100);
+
+        await assert.rejects(client.waitUntilFinished(), UploadSizeError);
+        assert.deepEqual(disk.userFiles().get("note.md"), bytes("peer"));
+    });
+
+    it("defers a chain of remote renames blocked by an ignored destination", async (context) => {
+        const { client, disk } = await fixture(
+            {
+                "a.md": { id: "a", text: "A" },
+                "b.md": { id: "b", text: "B" },
+                "c.md": { id: "c", text: "C" }
+            },
+            {
+                getDocumentVersionContent: async ({ documentId }) =>
+                    bytes(documentId),
+                observePut: () =>
+                    assert.fail(
+                        "A local ignore rule must not rename a server file"
+                    )
+            },
+            (state) => {
+                state.headEventId = 7;
+                state.stateTag = "7:h";
+                setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
+                setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
+                setSyncBase(state, vaultDoc("c", "c.md", 3, "C"));
+
+                state.remoteDocs.a = vaultDoc("a", "hidden.md", 4, "A", 1);
+                state.remoteDocs.b = vaultDoc("b", "a.md", 5, "B", 2);
+                state.remoteDocs.c = vaultDoc("c", "b.md", 6, "C", 3);
+                state.remoteDocs.d = vaultDoc("d", "other.md", 7, "d");
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.setSettings({ ignorePatterns: ["hidden.md"] });
+
+        await client.start();
+
+        assert.deepEqual(
+            disk.userFiles(),
+            new Map([
+                ["a.md", bytes("A")],
+                ["b.md", bytes("B")],
+                ["c.md", bytes("C")],
+                ["other.md", bytes("d")]
+            ])
+        );
+
+        await client.setSettings({ ignorePatterns: [] });
+
+        assert.deepEqual(
+            disk.userFiles(),
+            new Map([
+                ["hidden.md", bytes("A")],
+                ["a.md", bytes("B")],
+                ["b.md", bytes("C")],
+                ["other.md", bytes("d")]
+            ])
+        );
+    });
+
+    for (const operation of ["download", "rename"]) {
+        it(`retries a remote ${operation} when the conflict name is ignored`, async (context) => {
+            const rename = operation === "rename";
+            let note = vaultDoc("a", "note.md", 3, "first", rename ? 1 : 3);
+            const other = vaultDoc("b", "other.md", 2, "other");
+            const versions: Record<number, string> = {
+                2: "other",
+                3: "first",
+                4: "latest"
+            };
+            const downloads: number[] = [];
+
+            const { client, disk, persistence } = await fixture(
+                rename ? { "old.md": { id: "a", text: "first" } } : {},
+                {
+                    getVaultSnapshot: async () => ({
+                        headEventId: note.version,
+                        stateTag: note.version + ":h",
+                        documents: [note, other]
+                    }),
+                    getDocumentVersionContent: async ({ vaultUpdateId }) => {
+                        const text = versions[vaultUpdateId];
+                        assert.ok(text !== undefined);
+
+                        downloads.push(vaultUpdateId);
+                        return bytes(text);
+                    },
+                    observePut: () => assert.fail("Unexpected upload")
+                },
+                (state) => {
+                    if (rename) {
+                        state.headEventId = 1;
+                        state.stateTag = "1:h";
+                        setSyncBase(state, vaultDoc("a", "old.md", 1, "first"));
+                    }
+                }
+            );
+            context.after(async () => client.destroy());
+            await disk.createDirectory("note.md");
+            await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
+
+            await assert.rejects(client.start(), /ignore.*note\.md/iu);
+
+            const files = disk.userFiles();
+            assert.deepEqual(files.get("other.md"), bytes("other"));
+            assert.equal(files.size, rename ? 2 : 1);
+            assert.equal(
+                persistence.snapshot().sync?.docs.a?.path,
+                rename ? "old.md" : undefined
+            );
+
+            downloads.length = 0;
+            client.requestSync();
+
+            await assert.rejects(
+                client.waitUntilFinished(),
+                /ignore.*note\.md/iu
+            );
+            assert.deepEqual(downloads, []);
+
+            await disk.removeEmptyDirectory("note.md");
+            note = vaultDoc("a", "note.md", 4, "latest");
+
+            client.requestSync();
+            await client.waitUntilFinished();
+
+            assert.deepEqual(disk.userFiles().get("note.md"), bytes("latest"));
+            assert.equal(disk.userFiles().size, 2);
+            assert.equal(persistence.snapshot().sync?.docs.a?.baseVersion, 4);
+        });
+    }
+
     for (const stop of [
         "before:mkdir:folder",
         "before:rename:a.md",

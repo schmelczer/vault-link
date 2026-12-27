@@ -556,6 +556,26 @@ test("a subtree scan only recovers supported staging files", async (t) => {
     );
 });
 
+test("recovery removes a staging link without uploading a partial file", async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-link-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const staged = path.join(
+        root,
+        `.vaultlink-write-${crypto.randomUUID()}.tmp`
+    );
+    const target = path.join(root, "clip.bin");
+    const content = Buffer.alloc(140000, 65);
+    await fs.writeFile(staged, content);
+    await fs.link(staged, target);
+
+    const disk = new NodeFileSystemOperations(root);
+    const paths = await listedPaths(disk);
+
+    assert.deepEqual(paths, ["clip.bin"]);
+    assert.equal((await fs.stat(target)).nlink, 1);
+    assert.deepEqual(await fs.readFile(target), content);
+});
+
 test("creates, guarded writes, moves and deletes work on a volume without hard links", async (t) => {
     const root = await fs.mkdtemp(
         path.join(os.tmpdir(), "vaultlink-linkless-")
@@ -593,7 +613,8 @@ test("creates, guarded writes, moves and deletes work on a volume without hard l
     await disk.deleteIfUnchanged("moved", changed);
 
     assert.deepEqual(await fs.readdir(root), []);
-    assert.equal(blocked.mock.callCount(), 0);
+    // Both creation and move tested the no-link fallback.
+    assert.equal(blocked.mock.callCount(), 2);
 });
 
 test("a local save at the deletion boundary survives a guarded delete", async (t) => {

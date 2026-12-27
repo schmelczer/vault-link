@@ -6,7 +6,8 @@ import { LogsView } from "./views/logs/logs-view";
 import {
     SyncClient,
     CLIENT_DATA_FILENAME,
-    type MetadataPersistenceProvider
+    type MetadataPersistenceProvider,
+    type StoredClient
 } from "sync-client";
 import { logToConsole } from "./utils/debugging";
 import {
@@ -19,6 +20,45 @@ import { SyncSettingsTab } from "./views/settings/settings-tab";
 import { registerEditorSync } from "./views/editor-sync";
 
 const IS_DEBUG_BUILD = process.env.NODE_ENV === "development";
+
+export function pluginPersistence(
+    persistence: MetadataPersistenceProvider,
+    metadataPath: string,
+    configDir: string
+): MetadataPersistenceProvider {
+    return {
+        vaultRelativePath: metadataPath,
+        load: async (): Promise<StoredClient> => {
+            const stored = (await persistence.load()) ?? {};
+            const saved = stored.settings?.ignorePatterns;
+            const config = `${configDir}/**`;
+            const patterns = saved ?? [
+                config,
+                ".git/**",
+                ".trash/**",
+                "**/.DS_Store"
+            ];
+
+            // Respect explicit removals, including an empty list. If the
+            // configuration directory moved, protect the new name by default.
+            const moved =
+                "configDir" in stored && stored.configDir !== configDir;
+            const ignorePatterns =
+                moved && !patterns.includes(config)
+                    ? [...patterns, config]
+                    : patterns;
+
+            return {
+                ...stored,
+                settings: { ...stored.settings, ignorePatterns }
+            };
+        },
+        save: async (stored): Promise<void> => {
+            const data = { ...stored, configDir };
+            await persistence.save(data);
+        }
+    };
+}
 
 export default class VaultLinkPlugin extends Plugin {
     private syncClient: SyncClient | undefined;
@@ -142,29 +182,11 @@ export default class VaultLinkPlugin extends Plugin {
             fs: ObsidianFileSystemOperations.create(disk, (path) =>
                 this.findOpenNote(path)
             ),
-            persistence: {
-                vaultRelativePath: metadataPath,
-                load: async () => {
-                    const stored = await persistence.load();
-
-                    return {
-                        ...stored,
-                        settings: {
-                            ...stored?.settings,
-                            ignorePatterns: [
-                                ...new Set([
-                                    ...(stored?.settings?.ignorePatterns ?? []),
-                                    `${vault.configDir}/**`,
-                                    ".git/**",
-                                    ".trash/**",
-                                    "**/.DS_Store"
-                                ])
-                            ]
-                        }
-                    };
-                },
-                save: async (stored) => persistence.save(stored)
-            }
+            persistence: pluginPersistence(
+                persistence,
+                metadataPath,
+                vault.configDir
+            )
         });
 
         if (IS_DEBUG_BUILD) {

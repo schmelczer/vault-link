@@ -19,6 +19,61 @@ import {
     vaultDoc
 } from "../../sync-client/test/test-helpers";
 
+test("an edited download retains its merge base across a failed metadata save and reopen", async (t) => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    const { persistence } = vault;
+    const store = await ClientStore.load(persistence);
+    const first = fileFixture(
+        vault,
+        store,
+        { note: vaultDoc("note", "a.md", 1, "Hello") },
+        { 1: bytes("Hello") }
+    );
+    await applyFilePlan(first.context, first.journal, first.manifest);
+
+    const second = fileFixture(
+        vault,
+        store,
+        { note: vaultDoc("note", "a.md", 2, "Hello world") },
+        { 1: bytes("Hello"), 2: bytes("Hello world") }
+    );
+    const { save } = persistence;
+    persistence.save = async (data): Promise<void> => {
+        if (data.sync?.docs.note?.baseContent?.version === 2) {
+            throw Error("interrupted");
+        }
+
+        await save(data);
+    };
+
+    await assert.rejects(
+        applyFilePlan(second.context, second.journal, second.manifest),
+        /interrupted/u
+    );
+
+    const [note] = vault.files;
+    assert.ok(note);
+
+    await vault.edit(note.id, note.revision, "Hello world!");
+    await vault.close();
+
+    const reopened = await Vault.open(name);
+    t.after(async () => reopened.close());
+    const journal = new SyncJournal(
+        await ClientStore.load(reopened.persistence)
+    );
+
+    await scanLocal(reopened, journal);
+
+    assert.equal(journal.state.docs.note?.baseContent?.version, 2);
+    assert.equal(
+        journal.state.docs.note.observedHash,
+        await hash(bytes("Hello world!"))
+    );
+    assert.deepEqual(Object.keys(journal.state.docs), ["note"]);
+});
+
 test("downloaded files, edits and renames clear pending transfers without a rescan", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
     t.after(async () => vault.close());

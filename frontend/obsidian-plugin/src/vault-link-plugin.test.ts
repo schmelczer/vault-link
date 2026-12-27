@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { App, PluginManifest } from "obsidian";
+import type { MetadataPersistenceProvider, StoredClient } from "sync-client";
 import { EditorState } from "@codemirror/state";
 import type { ViewUpdate } from "@codemirror/view";
 import { editorInfoField } from "../test-support/obsidian-host";
@@ -22,6 +23,37 @@ const host = registerHooks({
 
 after(() => {
     host.deregister();
+});
+
+test("ignore defaults respect removals on reload and protect a moved config folder", async () => {
+    const { pluginPersistence } = await import("./vault-link-plugin");
+    let stored: StoredClient | undefined = undefined;
+    const disk: MetadataPersistenceProvider = {
+        load: async () => stored,
+        save: async (value) => {
+            stored = value;
+        }
+    };
+    const open = (dir: string): MetadataPersistenceProvider =>
+        pluginPersistence(disk, dir + "/plugins/vault-link/data.json", dir);
+    const first = open(".obsidian");
+
+    assert.deepEqual((await first.load())?.settings?.ignorePatterns, [
+        ".obsidian/**",
+        ".git/**",
+        ".trash/**",
+        "**/.DS_Store"
+    ]);
+
+    await first.save({ settings: { ignorePatterns: [] } });
+
+    assert.deepEqual(
+        (await open(".obsidian").load())?.settings?.ignorePatterns,
+        []
+    );
+    assert.deepEqual((await open(".custom").load())?.settings?.ignorePatterns, [
+        ".custom/**"
+    ]);
 });
 
 test("unloading cancels queued startup and disposes a client created after unload", async () => {
