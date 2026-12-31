@@ -1,6 +1,5 @@
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const TerserPlugin = require("terser-webpack-plugin");
 const MiniCssExtractPlugin = require("mini-css-extract-plugin");
 
 module.exports = (env, argv) => ({
@@ -20,25 +19,8 @@ module.exports = (env, argv) => ({
         "node:crypto": "commonjs node:crypto",
         "node:timers/promises": "commonjs node:timers/promises",
         obsidian: "commonjs obsidian",
-        electron: "commonjs electron",
-        "@codemirror/autocomplete": "commonjs @codemirror/autocomplete",
-        "@codemirror/collab": "commonjs @codemirror/collab",
-        "@codemirror/commands": "commonjs @codemirror/commands",
-        "@codemirror/language": "commonjs @codemirror/language",
-        "@codemirror/lint": "commonjs @codemirror/lint",
-        "@codemirror/search": "commonjs @codemirror/search",
         "@codemirror/state": "commonjs @codemirror/state",
         "@codemirror/view": "commonjs @codemirror/view"
-    },
-
-    optimization: {
-        minimizer: [
-            new TerserPlugin({
-                terserOptions: {
-                    module: true
-                }
-            })
-        ]
     },
 
     plugins: [
@@ -83,7 +65,7 @@ module.exports = (env, argv) => ({
     module: {
         rules: [
             {
-                test: /\.json$/i,
+                test: /manifest\.json$/i,
                 type: "asset/resource",
                 generator: {
                     filename: "[name][ext]"
@@ -101,14 +83,9 @@ module.exports = (env, argv) => ({
     },
 
     resolve: {
-        extensions: [
-            ".ts",
-            ".js" // required for development
-        ],
-        alias: {
-            root: __dirname,
-            src: path.resolve(__dirname, "src")
-        }
+        conditionNames: ["vault-link-source", "..."],
+        fallback: { path: require.resolve("path-browserify") },
+        extensions: [".ts", ".js"]
     },
 
     output: {

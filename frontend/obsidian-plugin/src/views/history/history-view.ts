@@ -5,6 +5,7 @@ import { ItemView, setIcon } from "obsidian";
 import { intlFormatDistance } from "date-fns";
 import type { HistoryEntry, SyncClient } from "sync-client";
 import { SyncType } from "sync-client";
+import { historyMessage } from "sync-client/presentation";
 
 interface HistoryCard {
     card: HTMLElement;
@@ -142,7 +143,8 @@ export class HistoryView extends ItemView {
         container: HTMLElement,
         entry: HistoryEntry
     ): HistoryCard {
-        const { details, message, author } = entry;
+        const { details, author } = entry;
+        const message = historyMessage(entry);
         const { relativePath } = details;
         const card = container.createDiv({
             cls: ["history-card", entry.status.toLowerCase()]

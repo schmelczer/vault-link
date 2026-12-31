@@ -21,6 +21,8 @@ export class Plugin {
 
 export class MarkdownView {}
 
+export class Modal {}
+
 export class ItemView {}
 
 export class PluginSettingTab {}

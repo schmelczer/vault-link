@@ -4,7 +4,11 @@ import { registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { App, PluginManifest } from "obsidian";
-import type { MetadataPersistenceProvider, StoredClient } from "sync-client";
+import {
+    incrementalPersistence,
+    type MetadataPersistenceProvider,
+    type StoredClient
+} from "sync-client";
 import { EditorState } from "@codemirror/state";
 import type { ViewUpdate } from "@codemirror/view";
 import { editorInfoField } from "../test-support/obsidian-host";
@@ -54,6 +58,58 @@ test("ignore defaults respect removals on reload and protect a moved config fold
     assert.deepEqual((await open(".custom").load())?.settings?.ignorePatterns, [
         ".custom/**"
     ]);
+});
+
+test("the plugin forwards changed IDs and config metadata through a log replay", async () => {
+    const { pluginPersistence } = await import("./vault-link-plugin");
+
+    let snapshot: StoredClient | undefined = undefined;
+    let log = "";
+    let snapshots = 0;
+
+    function open(): MetadataPersistenceProvider {
+        const store = incrementalPersistence(
+            {
+                load: async () => structuredClone(snapshot),
+                save: async (data): Promise<void> => {
+                    snapshots++;
+                    snapshot = structuredClone(data);
+                }
+            },
+            {
+                read: async () => log,
+                start: async (_slot, line): Promise<void> => {
+                    log = line;
+                },
+                append: async (_slot, _size, line): Promise<void> => {
+                    log += line;
+                }
+            }
+        );
+
+        return pluginPersistence(
+            store,
+            ".custom/plugins/vault-link/data.json",
+            ".custom"
+        );
+    }
+
+    const settings = { ignorePatterns: [".custom/**"], token: "keep-private" };
+    const sync = { vaultKey: "v", docs: {}, remoteDocs: {} };
+    const edited = { ...sync, docs: { a: { path: "new.md" } } };
+
+    await open().save({ sync, settings });
+    const reopened = open();
+    await reopened.load();
+    await reopened.save({ sync: edited, settings }, new Set(["a"]));
+
+    assert.equal(snapshots, 1);
+    assert.ok(!log.includes(settings.token));
+    assert.deepEqual(await open().load(), {
+        sync: edited,
+        settings,
+        configDir: ".custom"
+    });
 });
 
 test("unloading cancels queued startup and disposes a client created after unload", async () => {

@@ -14,6 +14,11 @@ import {
     type SyncClient,
     type SyncSettings
 } from "sync-client";
+import {
+    connectionMessage,
+    previewGroups,
+    previewNote
+} from "sync-client/presentation";
 import { HistoryView } from "../history/history-view";
 import { LogsView } from "../logs/logs-view";
 import { StatusDescription } from "../status-description/status-description";
@@ -32,6 +37,7 @@ function formatNumber(value: number | undefined): string {
 export class SyncSettingsTab extends PluginSettingTab {
     private readonly draft: Pick<SyncSettings, ConnectionKey>;
     private readonly status: StatusDescription;
+    private clearPreview?: () => void;
 
     public constructor(
         private readonly plugin: VaultLinkPlugin,
@@ -55,6 +61,7 @@ export class SyncSettingsTab extends PluginSettingTab {
         });
 
         this.status.display(containerEl.createDiv({ cls: "description" }));
+
         const buttons = containerEl.createDiv({ cls: "button-container" });
 
         for (const [text, type] of [
@@ -68,7 +75,9 @@ export class SyncSettingsTab extends PluginSettingTab {
                 };
         }
 
+        this.clearPreview?.();
         this.renderConnectionSettings();
+        this.renderFirstSyncPreview();
         this.renderSyncSettings();
 
         containerEl.createEl("h3", { text: "Advanced" });
@@ -101,6 +110,7 @@ export class SyncSettingsTab extends PluginSettingTab {
             active.blur();
         }
 
+        this.clearPreview?.();
         this.status.display(undefined);
         super.hide();
     }
@@ -134,6 +144,7 @@ export class SyncSettingsTab extends PluginSettingTab {
                     .setPlaceholder(placeholder)
                     .setValue(this.draft[key])
                     .onChange((raw) => {
+                        this.clearPreview?.();
                         this.draft[key] =
                             key === "vaultName"
                                 ? raw.trim().toLowerCase()
@@ -200,13 +211,94 @@ export class SyncSettingsTab extends PluginSettingTab {
                     }
 
                     const result = await this.status.testConnection(changed);
-                    new Notice(result.serverMessage);
+                    new Notice(connectionMessage(result));
                 } catch (error) {
                     new Notice(
                         `Could not apply connection settings. ${String(error)}`
                     );
                 } finally {
                     button.setDisabled(false).setButtonText(label);
+                }
+            });
+        });
+    }
+
+    private renderFirstSyncPreview(): void {
+        const { client, containerEl } = this;
+        if (client.isVaultBound || client.settings.isSyncEnabled) {
+            return;
+        }
+
+        const preview = new Setting(containerEl).setDesc(
+            "Compare local files with the saved vault without starting sync."
+        );
+        const results = containerEl.createDiv();
+        let request: AbortController | undefined = undefined;
+
+        preview.addButton((button) => {
+            const label = "Preview first sync";
+
+            this.clearPreview = (): void => {
+                request?.abort();
+                request = undefined;
+                results.empty();
+                button.setButtonText(label);
+            };
+
+            button.setButtonText(label).onClick(async () => {
+                if (request) {
+                    this.clearPreview?.();
+                    return;
+                }
+
+                const saved = client.settings;
+                if (
+                    saved.remoteUri !== this.draft.remoteUri ||
+                    saved.token !== this.draft.token ||
+                    saved.vaultName !== this.draft.vaultName ||
+                    !saved.remoteUri
+                ) {
+                    new Notice(
+                        "Apply and test the connection before previewing."
+                    );
+                    return;
+                }
+
+                results.empty();
+                button.setButtonText("Cancel preview");
+                const controller = new AbortController();
+                request = controller;
+
+                try {
+                    const groups = await client.previewFirstSync(
+                        {},
+                        controller.signal
+                    );
+                    controller.signal.throwIfAborted();
+
+                    results.createEl("p", { text: previewNote });
+                    for (const [name, files] of previewGroups(groups)) {
+                        const details = results.createEl("details");
+                        details.createEl("summary", {
+                            text: `${name} (${files.length})`
+                        });
+                        const list = details.createEl("ul", {
+                            cls: "vault-link-preview"
+                        });
+
+                        for (const path of files) {
+                            list.createEl("li", { text: path });
+                        }
+                    }
+                } catch (error) {
+                    if (!controller.signal.aborted) {
+                        new Notice(`Could not preview sync. ${String(error)}`);
+                    }
+                } finally {
+                    if (request === controller) {
+                        request = undefined;
+                        button.setButtonText(label);
+                    }
                 }
             });
         });
@@ -297,6 +389,11 @@ export class SyncSettingsTab extends PluginSettingTab {
                         toggle.setValue(client.settings.isSyncEnabled);
                     });
 
+                    if (!client.isVaultBound) {
+                        this.display();
+                        return;
+                    }
+
                     toggle.setDisabled(false);
                     restart.setDisabled(!client.settings.isSyncEnabled);
                 });
@@ -353,6 +450,7 @@ export class SyncSettingsTab extends PluginSettingTab {
         reset: () => void
     ): Promise<void> {
         try {
+            this.clearPreview?.();
             await this.client.setSettings(change, { waitForSync: false });
         } catch (error) {
             reset();

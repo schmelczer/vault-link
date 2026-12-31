@@ -1,11 +1,13 @@
 import { Notice, Plugin, MarkdownView, FileSystemAdapter } from "obsidian";
-import "../manifest.json";
+import "../../../manifest.json";
+import { DiagnosticsModal } from "./views/diagnostics";
 import { HistoryView } from "./views/history/history-view";
 import { StatusBar } from "./views/status-bar/status-bar";
 import { LogsView } from "./views/logs/logs-view";
 import {
     SyncClient,
     CLIENT_DATA_FILENAME,
+    incrementalPersistence,
     type MetadataPersistenceProvider,
     type StoredClient
 } from "sync-client";
@@ -16,6 +18,7 @@ import {
     type OpenNote
 } from "./obsidian-file-system";
 import { MobileFileSystemOperations } from "./mobile-file-system";
+import { mobileCheckpointFiles } from "./checkpoint";
 import { SyncSettingsTab } from "./views/settings/settings-tab";
 import { registerEditorSync } from "./views/editor-sync";
 
@@ -28,6 +31,7 @@ export function pluginPersistence(
 ): MetadataPersistenceProvider {
     return {
         vaultRelativePath: metadataPath,
+        supportsSharedTables: persistence.supportsSharedTables === true,
         load: async (): Promise<StoredClient> => {
             const stored = (await persistence.load()) ?? {};
             const saved = stored.settings?.ignorePatterns;
@@ -53,9 +57,9 @@ export function pluginPersistence(
                 settings: { ...stored.settings, ignorePatterns }
             };
         },
-        save: async (stored): Promise<void> => {
+        save: async (stored, changedIds): Promise<void> => {
             const data = { ...stored, configDir };
-            await persistence.save(data);
+            await persistence.save(data, changedIds);
         }
     };
 }
@@ -179,8 +183,18 @@ export default class VaultLinkPlugin extends Plugin {
         const { disk, persistence } = await this.storageAdapters(metadataPath);
 
         const client = await SyncClient.create({
-            fs: ObsidianFileSystemOperations.create(disk, (path) =>
-                this.findOpenNote(path)
+            fs: ObsidianFileSystemOperations.create(
+                disk,
+                (path) => this.findOpenNote(path),
+                async (from, to) => {
+                    // Keep open notes attached to their files as the folder moves.
+                    const folder = vault.getFolderByPath(from);
+                    if (folder) {
+                        await vault.rename(folder, to);
+                    } else {
+                        await disk.renameDirectory(from, to);
+                    }
+                }
             ),
             persistence: pluginPersistence(
                 persistence,
@@ -204,23 +218,33 @@ export default class VaultLinkPlugin extends Plugin {
 
         if (vault.adapter instanceof FileSystemAdapter) {
             // Keep Node modules unevaluated on mobile.
-            const { NodeFileSystemOperations, ClientPersistence } =
-                await import(/* webpackMode: "eager" */ "sync-client/node");
+            const {
+                NodeFileSystemOperations,
+                JsonSnapshot,
+                nodeCheckpointFiles
+            } = await import(/* webpackMode: "eager" */ "sync-client/node");
 
             const root = vault.adapter.getBasePath();
+            const file = `${root}/${metadataPath}`;
 
             return {
                 disk: new NodeFileSystemOperations(root),
-                persistence: new ClientPersistence(`${root}/${metadataPath}`)
+                persistence: incrementalPersistence(
+                    new JsonSnapshot(file),
+                    nodeCheckpointFiles(file)
+                )
             };
         }
 
         return {
             disk: new MobileFileSystemOperations(vault.adapter),
-            persistence: {
-                load: this.loadData.bind(this),
-                save: this.saveData.bind(this)
-            }
+            persistence: incrementalPersistence(
+                {
+                    load: this.loadData.bind(this),
+                    save: this.saveData.bind(this)
+                },
+                mobileCheckpointFiles(vault.adapter, metadataPath)
+            )
         };
     }
 
@@ -270,6 +294,14 @@ export default class VaultLinkPlugin extends Plugin {
     private registerObsidianExtensions(client: SyncClient): void {
         this.settingsTab = new SyncSettingsTab(this, client);
         this.addSettingTab(this.settingsTab);
+
+        this.addCommand({
+            id: "check-integrity",
+            name: "Check sync and recover local files",
+            callback: () => {
+                new DiagnosticsModal(this.app, client).open();
+            }
+        });
 
         new StatusBar(this, client);
 

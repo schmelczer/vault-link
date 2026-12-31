@@ -1,4 +1,5 @@
 import {
+    fileRecovery,
     FileKind,
     LocalChangesDuringReconciliation,
     tryDecodeText
@@ -34,6 +35,7 @@ export interface OpenNote {
 
 /** Obsidian owns the identity and saves of open notes, including background tabs. */
 export class ObsidianFileSystemOperations {
+    public readonly recovery = fileRecovery(this);
     private readonly serializedNotes = new WeakMap<
         NoteEditor,
         { path: string; text: string; hostText: string | undefined }
@@ -41,14 +43,20 @@ export class ObsidianFileSystemOperations {
 
     private constructor(
         private readonly disk: ObsidianDisk,
-        private readonly findOpenNote: (path: string) => OpenNote | undefined
+        private readonly findOpenNote: (path: string) => OpenNote | undefined,
+        private readonly renameFolder?: ObsidianDisk["renameDirectory"]
     ) {}
 
     public static create(
         disk: ObsidianDisk,
-        findOpenNote: (path: string) => OpenNote | undefined
+        findOpenNote: (path: string) => OpenNote | undefined,
+        renameFolder?: ObsidianDisk["renameDirectory"]
     ): ObsidianDisk {
-        const adapter = new ObsidianFileSystemOperations(disk, findOpenNote);
+        const adapter = new ObsidianFileSystemOperations(
+            disk,
+            findOpenNote,
+            renameFolder
+        );
         if (!disk.recoverableRename) {
             return adapter;
         }
@@ -100,6 +108,21 @@ export class ObsidianFileSystemOperations {
 
     public async removeEmptyDirectory(path: string): Promise<boolean> {
         return this.disk.removeEmptyDirectory(path);
+    }
+
+    public async renameDirectory(from: string, to: string): Promise<void> {
+        if (!this.renameFolder) {
+            return this.disk.renameDirectory(from, to);
+        }
+
+        if (
+            (await this.disk.stat(from))?.kind !== FileKind.Directory ||
+            (await this.disk.stat(to))
+        ) {
+            throw new LocalChangesDuringReconciliation(from);
+        }
+
+        await this.renameFolder(from, to);
     }
 
     public async deleteIfUnchanged(

@@ -1,6 +1,7 @@
 import "./status-bar.scss";
 
 import { SyncAttemptStatus, type SyncClient } from "sync-client";
+import { transferDetails } from "sync-client/presentation";
 import type VaultLinkPlugin from "../../vault-link-plugin";
 
 export class StatusBar {
@@ -17,6 +18,7 @@ export class StatusBar {
         };
 
         syncClient.history.onHistoryUpdated.add(refresh);
+        syncClient.onTransferProgress.add(refresh);
         syncClient.onSyncAttemptStatusChanged.add(refresh);
         syncClient.onSettingsChanged.add(refresh);
 
@@ -36,6 +38,17 @@ export class StatusBar {
                 cls: "initialize-button"
             });
             button.onclick = this.plugin.openSettings.bind(this.plugin);
+
+            return;
+        }
+
+        const transfer = this.syncClient.transferProgress;
+        if (transfer) {
+            const arrow = transfer.direction === "upload" ? "↑" : "↓";
+            container.createSpan({
+                text: `${arrow} ${transferDetails(transfer)}`,
+                attr: { title: transfer.path }
+            });
 
             return;
         }

@@ -1,5 +1,6 @@
 import "./status-description.scss";
 
+import { connectionMessage, transferDetails } from "sync-client/presentation";
 import {
     SyncAttemptStatus,
     type NetworkConnectionStatus,
@@ -12,6 +13,10 @@ export class StatusDescription {
     private container: HTMLElement | undefined;
 
     public constructor(private readonly syncClient: SyncClient) {
+        syncClient.onTransferProgress.add(() => {
+            this.updateDescription();
+        });
+
         syncClient.history.onHistoryUpdated.add(() => {
             this.updateDescription();
         });
@@ -67,7 +72,7 @@ export class StatusDescription {
             !this.lastConnectionState.isSuccessful
         ) {
             container.createSpan({
-                text: this.lastConnectionState.serverMessage,
+                text: connectionMessage(this.lastConnectionState),
                 cls: "error"
             });
 
@@ -77,11 +82,22 @@ export class StatusDescription {
         if (!isSyncEnabled) {
             if (this.lastConnectionState) {
                 container.createSpan({
-                    text: this.lastConnectionState.serverMessage + ". "
+                    text: connectionMessage(this.lastConnectionState) + ". "
                 });
             }
 
             container.createSpan({ text: "Sync is disabled.", cls: "warning" });
+            return;
+        }
+
+        const transfer = this.syncClient.transferProgress;
+        if (transfer) {
+            const action =
+                transfer.direction === "upload" ? "Uploading" : "Downloading";
+            container.createSpan({
+                text: `${action} ${transfer.path} · ${transferDetails(transfer)}`
+            });
+
             return;
         }
 

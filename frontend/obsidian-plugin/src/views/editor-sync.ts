@@ -117,11 +117,20 @@ export function registerEditorSync(
 
                 status = current;
                 badge.hidden =
-                    status === DocumentSyncStatus.SYNCING_IS_DISABLED;
+                    status === DocumentSyncStatus.SYNCING_IS_DISABLED ||
+                    status === DocumentSyncStatus.EXCLUDED;
                 const syncing = status === DocumentSyncStatus.SYNCING;
 
+                const waiting =
+                    status === DocumentSyncStatus.AWAITING_CONFIRMATION;
+                badge.title = waiting
+                    ? "Waiting for the server to confirm an earlier change"
+                    : "";
                 badge.classList.toggle("loading", syncing);
-                setIcon(icon, syncing ? "loader" : "circle-check");
+                setIcon(
+                    icon,
+                    waiting ? "clock" : syncing ? "loader" : "circle-check"
+                );
             }
 
             editors.set(view, updateStatus);

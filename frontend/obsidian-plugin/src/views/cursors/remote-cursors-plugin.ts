@@ -12,57 +12,6 @@ interface RemoteSelections {
     devices: Map<string, DecorationSet>;
 }
 
-function selections(
-    clients: readonly MaybeOutdatedClientCursors[],
-    path: string | undefined,
-    length: number,
-    previous?: Map<string, DecorationSet>
-): RemoteSelections {
-    const devices = new Map<string, DecorationSet>();
-
-    for (const client of clients) {
-        const doc = client.documentsWithCursors.find(
-            (item) => item.relativePath === path
-        );
-
-        if (!doc || doc.cursors.length === 0) {
-            continue;
-        }
-
-        // Keep this split's mapped positions while its version diverges.
-        const mapped = previous?.get(client.deviceId);
-
-        if (client.isOutdated && mapped && mapped.size > 0) {
-            devices.set(client.deviceId, mapped);
-            continue;
-        }
-
-        const color = getRandomColor(client.userName);
-        const widget = new RemoteCursorWidget(color, client.userName);
-        const ranges: Range<Decoration>[] = [];
-
-        for (const span of doc.cursors) {
-            const start = Math.min(span.start, length);
-            const end = Math.min(span.end, length);
-
-            if (start < end) {
-                ranges.push(
-                    Decoration.mark({
-                        inclusiveEnd: true,
-                        attributes: { style: `background-color: ${color};` }
-                    }).range(start, end)
-                );
-            }
-
-            ranges.push(Decoration.widget({ side: 1, widget }).range(end));
-        }
-
-        devices.set(client.deviceId, Decoration.set(ranges, true));
-    }
-
-    return { path, devices };
-}
-
 export function remoteCursors(
     clients: () => readonly MaybeOutdatedClientCursors[]
 ): StateField<RemoteSelections> {
@@ -102,4 +51,59 @@ export function remoteCursors(
                 Array.from(state.field(field).devices.values())
             )
     });
+}
+
+function selections(
+    clients: readonly MaybeOutdatedClientCursors[],
+    path: string | undefined,
+    length: number,
+    previous?: Map<string, DecorationSet>
+): RemoteSelections {
+    const devices = new Map<string, DecorationSet>();
+
+    for (const client of clients) {
+        const doc = client.documentsWithCursors.find(
+            (item) => item.relativePath === path
+        );
+
+        if (!doc || doc.cursors.length === 0) {
+            continue;
+        }
+
+        // Keep this split's mapped positions while its version diverges.
+        const mapped = previous?.get(client.deviceId);
+
+        if (
+            (client.isOutdated || doc.isOutdated === true) &&
+            mapped &&
+            mapped.size > 0
+        ) {
+            devices.set(client.deviceId, mapped);
+            continue;
+        }
+
+        const color = getRandomColor(client.userName);
+        const widget = new RemoteCursorWidget(color, client.userName);
+        const ranges: Range<Decoration>[] = [];
+
+        for (const span of doc.cursors) {
+            const start = Math.min(span.start, length);
+            const end = Math.min(span.end, length);
+
+            if (start < end) {
+                ranges.push(
+                    Decoration.mark({
+                        inclusiveEnd: true,
+                        attributes: { style: `background-color: ${color};` }
+                    }).range(start, end)
+                );
+            }
+
+            ranges.push(Decoration.widget({ side: 1, widget }).range(end));
+        }
+
+        devices.set(client.deviceId, Decoration.set(ranges, true));
+    }
+
+    return { path, devices };
 }

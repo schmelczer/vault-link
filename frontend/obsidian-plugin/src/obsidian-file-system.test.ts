@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/no-unsafe-type-assertion -- The test host implements the Obsidian APIs exercised by these tests. */
 import {
+    contentHash,
     createIgnoreMatcher,
+    fileRecovery,
     FileKind,
     LocalChangesDuringReconciliation
 } from "sync-client";
@@ -12,6 +14,15 @@ import * as path from "node:path";
 import { tmpdir } from "node:os";
 import type { DataAdapter, Editor, EditorSelection } from "obsidian";
 import { NodeFileSystemOperations } from "sync-client/node";
+import { applyFilePlan } from "../../sync-client/src/file-operations/file-apply";
+import { ClientStore } from "../../sync-client/src/persistence/store";
+import { scanLocal } from "../../sync-client/src/sync-operations/local-scan";
+import { pendingUpload } from "../../sync-client/src/sync-operations/upload";
+import {
+    fileFixture,
+    MemoryPersistence,
+    vaultDoc
+} from "../../sync-client/test/test-helpers";
 import {
     ObsidianFileSystemOperations,
     type OpenNote
@@ -505,6 +516,277 @@ for (const platform of ["desktop", "mobile"] as const) {
     });
 }
 
+for (const boundary of ["rename", "copy"] as const) {
+    test(`mobile preserves a binary save during ${boundary}`, async (t) => {
+        const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+        const { adapter, host } = await mobile(root);
+        const original = bytes("before");
+        const target = path.join(root, "image.bin");
+        await fs.writeFile(target, original);
+
+        const operation = host[boundary].bind(host);
+        t.mock.method(host, boundary, async (from: string, to: string) => {
+            await fs.writeFile(target, "latest");
+            await operation(from, to);
+        });
+
+        await assert.rejects(
+            adapter.writeIfUnchanged("image.bin", original, {
+                content: bytes("remote")
+            }),
+            LocalChangesDuringReconciliation
+        );
+
+        assert.equal(await fs.readFile(target, "utf8"), "latest");
+
+        const { files } = await new NodeFileSystemOperations(
+            root
+        ).listFilesRecursively({ readOnly: true });
+        const siblings = files
+            .map((file) => file.path)
+            .filter((name) => name !== "image.bin");
+        assert.equal(siblings.length, boundary === "copy" ? 1 : 0);
+
+        for (const name of siblings) {
+            assert.match(name, /^recovered-.*\.bin$/u);
+            assert.equal(
+                await fs.readFile(path.join(root, name), "utf8"),
+                "before"
+            );
+        }
+    });
+}
+
+for (const phase of ["captured", "published", "concurrent"] as const) {
+    test(`mobile restart resolves a ${phase} binary replacement before inferring moves`, async (t) => {
+        const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
+        const live = path.join(root, "live");
+        const crash = path.join(root, "crash");
+        await fs.mkdir(path.join(live, "files"), { recursive: true });
+        const name = "files/note.bin";
+        await fs.writeFile(path.join(live, name), "before");
+
+        const { adapter, host } = await mobile(live);
+        const copy = host.copy.bind(host);
+        t.mock.method(host, "copy", async (from: string, to: string) => {
+            if (phase === "published") {
+                await copy(from, to);
+            }
+
+            // Freeze the exact storage image at the host call boundary.
+            await fs.cp(live, crash, { recursive: true });
+
+            if (phase !== "published") {
+                await copy(from, to);
+            }
+        });
+
+        await adapter.writeIfUnchanged(name, bytes("before"), {
+            content: bytes("remote")
+        });
+
+        if (phase === "concurrent") {
+            await fs.writeFile(path.join(crash, name), "latest");
+        }
+
+        const { adapter: restarted } = await mobile(crash);
+        const directory = path.join(crash, "files");
+        const interrupted = await fs.readdir(directory);
+
+        await restarted.listFilesRecursively({ readOnly: true });
+
+        assert.deepEqual(await fs.readdir(directory), interrupted);
+
+        const first = await restarted.listFilesRecursively();
+        const second = await restarted.listFilesRecursively();
+
+        assert.deepEqual(first, second);
+        const files = await fs.readdir(directory);
+        assert.equal(files.length, phase === "concurrent" ? 2 : 1);
+        const expected = {
+            captured: "before",
+            published: "remote",
+            concurrent: "latest"
+        };
+        assert.equal(
+            await fs.readFile(path.join(crash, name), "utf8"),
+            expected[phase]
+        );
+
+        if (phase === "concurrent") {
+            const saved = present(
+                files.find((file) => file.startsWith("recovered-"))
+            );
+            assert.equal(
+                await fs.readFile(path.join(directory, saved), "utf8"),
+                "before"
+            );
+        }
+    });
+}
+
+test("mobile recovers an edit when the host moves the file but loses the acknowledgement", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const { adapter, host } = await mobile(root);
+    const target = path.join(root, "note.bin");
+    await fs.writeFile(target, "before");
+
+    const rename = host.rename.bind(host);
+    t.mock.method(host, "rename", async (from: string, to: string) => {
+        await fs.writeFile(target, "latest");
+        await rename(from, to);
+        throw new Error("Lost acknowledgement");
+    });
+
+    await assert.rejects(
+        adapter.writeIfUnchanged("note.bin", bytes("before"), {
+            content: bytes("remote")
+        }),
+        /Lost acknowledgement/u
+    );
+
+    assert.equal(await fs.readFile(target, "utf8"), "latest");
+    assert.deepEqual(await fs.readdir(root), ["note.bin"]);
+});
+
+test("mobile notices a same-size save during cleanup of a binary replacement", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const { adapter, host } = await mobile(root);
+    const target = path.join(root, "image.bin");
+    await fs.writeFile(target, "before");
+
+    const remove = host.remove.bind(host);
+    t.mock.method(host, "remove", async (name: string) => {
+        await remove(name);
+
+        if (name.endsWith(".tmp")) {
+            await fs.writeFile(target, "latest");
+        }
+    });
+
+    await assert.rejects(
+        adapter.writeIfUnchanged("image.bin", bytes("before"), {
+            content: bytes("remote")
+        }),
+        LocalChangesDuringReconciliation
+    );
+
+    assert.equal(await fs.readFile(target, "utf8"), "latest");
+    assert.deepEqual(await fs.readdir(root), ["image.bin"]);
+});
+
+test("a mobile revert during cleanup remains a pending edit against the verified download", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const { adapter, host } = await mobile(root);
+    const disk = ObsidianFileSystemOperations.create(adapter, () => undefined);
+    const persistence = new MemoryPersistence();
+    const store = await ClientStore.load(persistence);
+    const name = "note.bin";
+    const original = fileFixture(
+        disk,
+        store,
+        { a: vaultDoc("a", name, 1, "before") },
+        { 1: bytes("before") }
+    );
+
+    await applyFilePlan(original.context, original.journal, original.manifest);
+    await original.journal.commit();
+
+    const remove = host.remove.bind(host);
+    t.mock.method(host, "remove", async (file: string) => {
+        await remove(file);
+
+        if (file.startsWith("recovered-")) {
+            await fs.writeFile(path.join(root, name), "before");
+        }
+    });
+    const update = fileFixture(
+        disk,
+        store,
+        { a: vaultDoc("a", name, 2, "remote") },
+        { 2: bytes("remote") }
+    );
+
+    await assert.rejects(
+        applyFilePlan(update.context, update.journal, update.manifest),
+        LocalChangesDuringReconciliation
+    );
+
+    const restarted = await ClientStore.load(persistence);
+    const { journal } = fileFixture(disk, restarted);
+    await scanLocal(disk, journal, { verify: true });
+
+    assert.equal(await fs.readFile(path.join(root, name), "utf8"), "before");
+    assert.equal(journal.state.docs.a?.baseContent?.version, 2);
+    assert.equal(journal.state.docs.a.publicationId, undefined);
+    assert.equal(pendingUpload(journal.state, "a")?.kind, "write");
+});
+
+for (const suffix of [".data", ".json"]) {
+    test(`a silently truncated recovery ${suffix} write cannot authorize replacement`, async (t) => {
+        const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
+        const { adapter } = await mobile(root);
+        await adapter.write("image.bin", { content: bytes("latest") });
+        const recovery = fileRecovery(adapter);
+        const write = adapter.writeIfUnchanged.bind(adapter);
+        t.mock.method(
+            adapter,
+            "writeIfUnchanged",
+            async (
+                name: string,
+                expected: Uint8Array | undefined,
+                file: { content: Uint8Array }
+            ) => {
+                await write(name, expected, file);
+
+                if (name.endsWith(suffix)) {
+                    await fs.truncate(path.join(root, name), 1);
+                }
+            }
+        );
+
+        await assert.rejects(
+            recovery.save({
+                id: crypto.randomUUID(),
+                hash: await contentHash(bytes("latest")),
+                path: "image.bin",
+                reason: "replace",
+                timestamp: Date.now()
+            }),
+            /Could not verify/u
+        );
+
+        assert.deepEqual(await recovery.list(), []);
+        assert.equal(
+            await fs.readFile(path.join(root, "image.bin"), "utf8"),
+            "latest"
+        );
+    });
+}
+
+test("mobile rejects short binary reads even when stat is unchanged", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const { adapter, host } = await mobile(root);
+    const target = path.join(root, "note.bin");
+    await fs.writeFile(target, "before");
+    t.mock.method(host, "readBinary", async () => new ArrayBuffer(2));
+
+    const info = await adapter.stat("note.bin");
+
+    await assert.rejects(adapter.read("note.bin"), /changed during read/u);
+
+    assert.equal(info?.fingerprint, undefined);
+    assert.equal(await fs.readFile(target, "utf8"), "before");
+});
+
 test("mobile rechecks the destination after creating parent directories", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
@@ -554,6 +836,30 @@ test("mobile checks existing parents once and tolerates a competing mkdir", asyn
         ["existing", "existing/raced", "existing/raced"]
     );
     await assert.rejects(adapter.createDirectory("missing"), /mkdir failed/u);
+});
+
+test("mobile folder moves preserve children and reject an occupied sibling", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-mobile-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    const { adapter: disk } = await mobile(root);
+    const adapter = ObsidianFileSystemOperations.create(disk, () => undefined);
+    await disk.createDirectory("Notes/Empty");
+    await disk.write("Notes/private", { content: bytes("local") });
+    await disk.createDirectory("Taken");
+
+    await assert.rejects(
+        adapter.renameDirectory("Notes", "Taken"),
+        LocalChangesDuringReconciliation
+    );
+    await adapter.renameDirectory("Notes", "Saved");
+
+    assert.equal(await disk.stat("Notes"), undefined);
+    assert.equal((await disk.stat("Saved/Empty"))?.kind, FileKind.Directory);
+    assert.deepEqual(
+        (await disk.read("Saved/private"))?.content,
+        bytes("local")
+    );
 });
 
 test("mobile updates files directly and moves preserve occupied destinations", async (t) => {
