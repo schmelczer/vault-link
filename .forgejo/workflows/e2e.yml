@@ -32,6 +32,9 @@ jobs:
         with:
           workspaces: sync-client local-client-cli sync-fuzz
 
+      - name: Check Docker
+        run: scripts/utils/prerequisites.sh docker
+
       - name: Build sync client and CLI
         run: |
           npm --prefix frontend run build --workspace sync-client --workspace local-client-cli
@@ -64,6 +67,11 @@ jobs:
           node frontend/sync-fuzz/run.ts --differential --seed 37 --rounds 8 --cases 3 \
             --artifacts "$E2E_ARTIFACTS/differential"
 
+      - name: Compare equivalent histories across restarts and delivery schedules
+        run: |
+          node frontend/sync-fuzz/run.ts --metamorphic --seed 42 \
+            --artifacts "$E2E_ARTIFACTS/metamorphic"
+
       - name: Verify the oracle detects seeded sync defects
         run: node frontend/sync-fuzz/run.ts --mutations --artifacts "$E2E_ARTIFACTS/mutations"
 
@@ -72,6 +80,12 @@ jobs:
         run: |
           node frontend/sync-fuzz/run.ts --sweep --cases 16 --clients 6 \
             --join-files 28 --file-bytes 32768 --artifacts "$E2E_ARTIFACTS/sweep"
+
+      - name: Check a long version chain across checkpoint rotation and path reuse
+        if: github.event_name == 'schedule'
+        run: |
+          node frontend/sync-fuzz/run.ts --lifecycle --seed 42 --rounds 1024 \
+            --artifacts "$E2E_ARTIFACTS/lifecycle"
 
       - name: Exercise a persistent vault across generated batches
         if: github.event_name == 'schedule'

@@ -15,7 +15,34 @@ env:
   RUSTFLAGS: "-Dwarnings"
 
 jobs:
+  quick:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.forgejo/actions/setup-node
+
+      - name: Install shell and packaging tools
+        run: |
+          if ! command -v shellcheck >/dev/null || ! command -v zip >/dev/null || ! command -v unzip >/dev/null; then
+            apt=(apt-get)
+
+            if (( EUID != 0 )); then
+              apt=(sudo apt-get)
+            fi
+
+            "${apt[@]}" update
+            "${apt[@]}" install -y shellcheck zip unzip
+          fi
+
+      - name: Check scripts, workflows, lint, formatting and structure
+        run: scripts/check-fast.sh
+
   server:
+    needs: quick
     runs-on: ubuntu-latest
 
     steps:
@@ -38,6 +65,7 @@ jobs:
           cargo audit
 
   frontend:
+    needs: quick
     runs-on: ubuntu-latest
 
     steps:
@@ -56,9 +84,32 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/package-lock.json') }}
 
-      - name: Install ShellCheck if missing
+      - name: Build and test frontend workspaces
+        run: scripts/utils/test-frontend.sh
+
+      - name: Test Unicode paths, sync recovery and the web app in Chromium and WebKit
+        run: scripts/utils/test-browsers.sh
+
+  windows-server:
+    needs: quick
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.forgejo/actions/setup-rust
+
+      # Keep the shared Windows runner free while compiling the server.
+      - name: Build the Windows server for recovery tests
+        working-directory: sync-server
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
-          if ! command -v shellcheck >/dev/null; then
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
             apt=(apt-get)
 
             if (( EUID != 0 )); then
@@ -66,11 +117,49 @@ jobs:
             fi
 
             "${apt[@]}" update
-            "${apt[@]}" install -y shellcheck
+            "${apt[@]}" install -y --no-install-recommends gcc-mingw-w64-x86-64
           fi
 
-      - name: Build, test and lint frontend workspaces
-        run: scripts/check-frontend.sh
+          rustup target add x86_64-pc-windows-gnu
+          cargo build --locked --target x86_64-pc-windows-gnu
 
-      - name: Test Unicode paths, sync recovery and the web app in Chromium and WebKit
-        run: scripts/utils/test-browsers.sh
+      - uses: https://github.com/actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
+        with:
+          name: windows-test-server
+          path: sync-server/target/x86_64-pc-windows-gnu/debug/sync_server.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: windows-server
+    runs-on: windows-11
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.forgejo/actions/setup-node
+        with:
+          workspaces: sync-client local-client-cli
+
+      - name: Build the Windows sync client and CLI
+        shell: pwsh
+        working-directory: frontend
+        run: npm run build -w sync-client -w local-client-cli
+
+      - name: Test sync, filesystem operations and the CLI on Windows
+        shell: pwsh
+        working-directory: frontend
+        run: npm test --ignore-scripts -w sync-client -w local-client-cli
+
+      - uses: https://github.com/actions/download-artifact@ad191675b41f6a5b46da9a048cb6893812da158b
+        with:
+          name: windows-test-server
+          path: sync-server/target/debug
+
+      - name: Test recovery against the Windows server
+        shell: pwsh
+        working-directory: frontend
+        run: node --test sync-client/test/recovery.integration.mjs
