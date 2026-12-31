@@ -17,7 +17,7 @@ use crate::{
 
 #[derive(Debug, Deserialize, FromRequestParts)]
 #[from_request(via(Query), rejection(SyncServerError))]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SnapshotQuery {
     base_state_tag: Option<String>,
 }

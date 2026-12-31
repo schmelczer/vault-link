@@ -500,6 +500,25 @@ async fn configured_cors_normalizes_case_and_default_ports() {
 }
 
 #[tokio::test]
+async fn snapshot_query_rejects_unknown_fields() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+
+    for query in ["base_state_tag=0:empty", "baseStateTag=0:empty&extra=1"] {
+        let (status, body) = request(
+            router.clone(),
+            &format!("/vaults/test/vault-snapshot?{query}"),
+            "admin",
+            None,
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["errorType"], "ClientError");
+    }
+}
+
+#[tokio::test]
 async fn every_protected_route_authenticates_before_validating_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
