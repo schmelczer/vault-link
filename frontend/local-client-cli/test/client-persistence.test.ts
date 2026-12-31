@@ -10,6 +10,7 @@ import {
     parseDocumentId,
     parseVaultUpdateId,
     parseRelativePath,
+    parseRequestId,
     parseStateTag,
     type SyncSettings,
     type StoredClient
@@ -65,7 +66,7 @@ test("one writer owns durable receipts and releases its lock on close", async (t
             [noteId]: {
                 kind: "upload",
                 baseStateTag: parseStateTag("0:empty"),
-                requestId: "r",
+                requestId: parseRequestId(crypto.randomUUID()),
                 path: parseRelativePath("x"),
                 parentVersion: null
             }
@@ -227,6 +228,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
     );
     db.close();
 
+    const requestId = parseRequestId(crypto.randomUUID());
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
         docs: { [noteId]: { path: parseRelativePath("note") } },
@@ -235,7 +237,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
             [noteId]: {
                 kind: "upload",
                 baseStateTag: parseStateTag("0:empty"),
-                requestId: "same-request",
+                requestId,
                 parentVersion: null,
                 path: parseRelativePath("note")
             }
@@ -269,7 +271,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
         const receipt = (await final.load()).sync?.inFlight?.[noteId];
 
         assert.equal(receipt?.kind, "upload");
-        assert.equal(receipt.requestId, "same-request");
+        assert.equal(receipt.requestId, requestId);
     } finally {
         final.close();
     }
@@ -358,8 +360,13 @@ test("preview only accepts an idle, initialized, empty database", async (t) => {
     assert.equal(VaultState.isEmpty(checkpoint), false);
 });
 
-for (const damage of ["missing remote", "legacy", "missing local"]) {
-    test("checkpoint recovery with " + damage + " rows", async (t) => {
+for (const damage of [
+    "missing remote",
+    "legacy",
+    "missing local",
+    "missing counts"
+]) {
+    test("checkpoint recovery with " + damage, async (t) => {
         const { checkpoint, open } = await fixture(t);
         const version = parseVaultUpdateId(1);
         const stateTag = parseStateTag("1:h");
@@ -402,6 +409,10 @@ for (const damage of ["missing remote", "legacy", "missing local"]) {
             db.exec(
                 "UPDATE state SET value=json_remove(value, '$.contentHash', '$.counts')"
             );
+        } else if (damage === "missing counts") {
+            db.exec(
+                "UPDATE state SET value=json_remove(value, '$.counts') WHERE region='checkpoint'"
+            );
         } else {
             db.prepare("DELETE FROM state WHERE region=?").run(
                 damage === "missing remote" ? "remoteDocs" : "docs"
@@ -414,6 +425,14 @@ for (const damage of ["missing remote", "legacy", "missing local"]) {
         try {
             if (damage === "missing local") {
                 await assert.rejects(repair.load(), /Incomplete local/u);
+                return;
+            }
+
+            if (damage === "missing counts") {
+                await assert.rejects(
+                    repair.load(),
+                    /missing checkpoint row counts/u
+                );
                 return;
             }
 

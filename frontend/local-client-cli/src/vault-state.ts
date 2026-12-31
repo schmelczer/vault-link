@@ -191,16 +191,9 @@ export class VaultState implements MetadataPersistenceProvider {
             throw Error("Missing vault checkpoint header");
         }
 
-        // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The checkpoint header is written by checkpointHeader() in save().
-        const header = JSON.parse(checkpoint.value) as ReturnType<
-            typeof checkpointHeader
-        > & { counts?: Counts };
-        validateCheckpointHeader(header);
-
-        const { counts, ...fields } = header;
+        const header: unknown = JSON.parse(checkpoint.value);
         const actual: Counts = { docs: 0, remoteDocs: 0, inFlight: 0 };
-        const sync: State = {
-            ...fields,
+        const tables: Pick<State, Region> = {
             docs: emptyTable(),
             remoteDocs: emptyTable()
         };
@@ -219,33 +212,50 @@ export class VaultState implements MetadataPersistenceProvider {
             actual[region]++;
 
             if (region === "inFlight") {
-                restoreRow((sync.inFlight ??= emptyTable()), id, value);
+                restoreRow((tables.inFlight ??= emptyTable()), id, value);
             } else if (region === "docs") {
-                restoreRow(sync.docs, id, value);
+                restoreRow(tables.docs, id, value);
             } else {
-                restoreRow(sync.remoteDocs, id, value);
+                restoreRow(tables.remoteDocs, id, value);
             }
         }
 
+        // Only the old SQLite format predates both content hashes and row
+        // counts. A current checkpoint must supply its own counts.
+        const remoteRows = Object.values(tables.remoteDocs);
+        const legacy = remoteRows.some(
+            (row) => typeof row.contentHash !== "string"
+        );
+
         if (
-            counts &&
-            (counts.docs !== actual.docs || counts.inFlight !== actual.inFlight)
+            legacy &&
+            remoteRows.every((row) => !("contentHash" in row)) &&
+            typeof header === "object" &&
+            header !== null &&
+            !("counts" in header)
+        ) {
+            Object.assign(header, { counts: actual });
+        }
+
+        validateCheckpointHeader(header);
+        const { counts, ...fields } = header;
+
+        if (
+            counts.docs !== actual.docs ||
+            counts.inFlight !== actual.inFlight
         ) {
             throw Error("Incomplete local document or operation checkpoint");
         }
 
+        const sync: State = { ...fields, ...tables };
         this.counts = actual;
         this.previous = sync;
+        this.rewriteRemote = legacy;
 
-        // Old checkpoints lack counts and may predate server content hashes.
         // Retain local bases and receipts, but never use a 304 for an
         // unverified remote table. Persist the pending tag even if a local
         // recovery commits before the fresh snapshot has been applied.
-        const legacy = Object.values(sync.remoteDocs).some(
-            (row) => typeof row.contentHash !== "string"
-        );
-        this.rewriteRemote = legacy;
-        if (legacy || counts?.remoteDocs !== actual.remoteDocs) {
+        if (legacy || counts.remoteDocs !== actual.remoteDocs) {
             return {
                 settings: this.settings,
                 sync: {
