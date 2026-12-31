@@ -6,8 +6,8 @@
         "prebuild": "node --test docker-config.test.mts",
         "build": "vitepress build",
         "preview": "vitepress preview",
-        "format": "prettier --write \"**/*.{md,mts,ts,json}\"",
-        "format:check": "prettier --check \"**/*.{md,mts,ts,json}\"",
+        "format": "prettier --write \"**/*.{md,mts,ts,json,css}\"",
+        "format:check": "prettier --check \"**/*.{md,mts,ts,json,css}\"",
         "spell": "cspell \"**/*.md\" .vitepress/config.mts"
     },
     "license": "ISC",

@@ -54,7 +54,7 @@ Run one server per database directory. The server takes an exclusive lock on `va
 
 ## Recycle bin
 
-The server records each file’s path and latest content version when a device deletes it. Anyone with access to that vault can restore the file under its original name or a different free name. A restored file starts a new document history. Files deleted before the server upgrade have no recorded deletion path and won’t appear in the recycle bin.
+The server records each file’s path and latest content version when a device deletes it. Anyone with access to that vault can restore the file under its original name or a different free name. A restored file starts a new document history.
 
 The retention window applies to listing and restoring files. The server removes expired recycle bin entries on the next deletion in that vault. It keeps the underlying version history, including the file bytes. The total shown in the recycle bin counts the latest versions of recoverable files. The SQLite database can use more space.
 

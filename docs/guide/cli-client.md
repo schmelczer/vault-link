@@ -1,6 +1,6 @@
 # Sync a folder with the CLI
 
-Run the CLI on a machine where you want a local copy of the vault. It watches the folder while you work in any editor. Use a separate folder if the Obsidian plugin is already syncing on this machine.
+Run the CLI on a machine where you want a local copy of the vault. It watches the folder while you work in any editor.
 
 ## Install with npm
 
@@ -81,9 +81,23 @@ vaultlink healthcheck --config client.yaml
 
 You can also select the YAML file with `VAULTLINK_CONFIG`. Command-line options override environment variables, and environment variables override YAML. You can omit `token` from the file and supply `VAULTLINK_TOKEN` instead. A relative `local_path` in YAML resolves beside the config file. Paths supplied on the command line or in the environment resolve from the working directory.
 
+## Check saved files
+
+Run a read-only check to compare the files on disk with the last checkpoint and the live server.
+
+```sh
+vaultlink --config client.yaml --check
+```
+
+The JSON report includes each file’s path, status and reason code (`files[].reason.code`). Some reasons include details such as the file size and configured limit. Check `warnings[].code` for problems affecting the report. If the server request failed, `warnings[].failure.action` tells you what to try next. The server details in that case come from the last checkpoint.
+
+The command exits with code 2 if it finds warnings, blocked files or unverified files. It exits with code 1 if it cannot finish the check. Otherwise it exits with code 0, which can include changes waiting to sync.
+
 ## Choose what to sync
 
-The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. The CLI excludes Git, Obsidian and VaultLink metadata directories throughout the vault and protects symlinks and special files. Quote each glob so the shell passes it through unchanged.
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. The CLI excludes Git and VaultLink metadata directories throughout the vault and protects symlinks and special files.
+
+Other hidden folders can sync. Before syncing an existing folder, check for private settings and access tokens. Use `--ignore-pattern` to exclude them, for example `--ignore-pattern '**/.config/**'`. Quote each glob so the shell passes it through unchanged.
 
 To skip large files, set a limit in MiB with `--max-file-size-mb`, `VAULTLINK_MAX_FILE_SIZE_MB` or `max_file_size_mb` in YAML. Omit all three for unlimited file sizes on the client. Use `--help` to see all options.
 

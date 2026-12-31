@@ -1,6 +1,6 @@
 # Use the web app
 
-Edit Markdown notes, search your vault and preview images and PDFs in your browser. The [VaultLink server](./server-setup) includes the web app, so you can use it without installing Obsidian.
+Edit Markdown notes, search your vault and preview images and PDFs in your browser. The [VaultLink server](./server-setup) includes the web app.
 
 Open `http://127.0.0.1:3000/` on the server computer. On another device, open the server's HTTPS address, such as `https://sync.example.com/`.
 
@@ -14,6 +14,8 @@ The workspace starts in **Local only** mode. Connecting syncs files in both dire
 4. Select **Connect vault** and wait for **Up to date**. Select the sync status in the top bar to see pending transfers, review errors or choose **Sync now**.
 
 During a transfer, **Sync activity** shows the current file, bytes transferred, speed and number of other files queued in that direction. Wait for **Up to date** before closing the tab.
+
+To investigate a file, open **Sync activity** from the top bar and select **Check sync**. Search by path, status or part of the explanation. Expand a file to compare the saved copy with the last checkpoint and the server. The check leaves files unchanged and excludes unsaved editor changes. If the server is unavailable, the report uses the last checkpoint and shows a warning.
 
 ![Workspace settings with the notes vault, a masked access token and the Preview first sync button](./screenshots/settings.png){width=450}
 
@@ -44,7 +46,7 @@ Deleting a file or folder also removes it from the server and your other devices
 
 ![Recently deleted with Journal/Monday.md selected for recovery as Journal/Monday recovered.md](./screenshots/restore.png){width=400}
 
-The server offers deleted files for 30 days by default. The operator can [change the retention period or disable the recycle bin](../config/server#recycle-bin). Files deleted before the server upgrade or while the bin was disabled won't appear here. The size shown counts only the latest recoverable version of each file. Earlier versions remain in server storage after the recovery window closes.
+The server offers deleted files for 30 days by default. The operator can [change the retention period or disable the recycle bin](../config/server#recycle-bin). Files deleted while the bin was disabled won't appear here. The size shown counts only the latest recoverable version of each file. Earlier versions remain in server storage after the recovery window closes.
 
 ## Work offline
 

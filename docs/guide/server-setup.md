@@ -75,7 +75,7 @@ The server defaults to one transfer at a time with no file size limit. To cap up
 
 Open `http://127.0.0.1:3000/` on the server computer to use the bundled web app. Choose a vault name and use it on every device that should share those files. The examples use `notes`.
 
-To check the server from a terminal, run the following command. Look for `"supportedApiVersion":8` in the response. An unauthenticated request returns `"isAuthenticated":false`.
+To check the server from a terminal, run the following command. Look for `"supportedApiVersion":9` in the response. An unauthenticated request returns `"isAuthenticated":false`.
 
 ```sh
 curl -fsS http://127.0.0.1:3000/vaults/notes/config
@@ -93,4 +93,4 @@ sync.example.com {
 
 If an upload fails with HTTP 413, check the proxy’s request size limit and any [upload limit configured on the server](../config/server). Allow a little extra room for the multipart form. The Caddy example above needs no extra settings.
 
-[Use the web app](./web-app), [connect Obsidian](./obsidian-plugin) or [sync a folder with the CLI](./cli-client).
+[Use the web app](./web-app) or [sync a folder with the CLI](./cli-client).

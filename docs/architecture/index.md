@@ -1,6 +1,6 @@
 # Architecture
 
-Every device edits its own files. The Obsidian plugin, the CLI and the web app share a sync client that compares those files with a vault on the server. The server commits each accepted change to SQLite, then tells connected devices which vault version is available.
+Every device edits its own files. The CLI and the web app share a sync client that compares those files with a vault on the server. The server commits each accepted change to SQLite, then tells connected devices which vault version is available.
 
 ## Client and server {#what-travels-over-the-network}
 
@@ -8,7 +8,7 @@ Every device edits its own files. The Obsidian plugin, the CLI and the web app s
     <div class="arch-layer">
         <div class="arch-label">On each device</div>
         <div class="arch-pair">
-            <div class="arch-node"><strong>Obsidian plugin or CLI</strong><span>Vault files on disk</span></div>
+            <div class="arch-node"><strong>CLI</strong><span>Vault files on disk</span></div>
             <div class="arch-node"><strong>Web app</strong><span>Workspace files in the browser</span></div>
         </div>
         <div class="arch-fork" aria-hidden="true"></div>
@@ -29,9 +29,9 @@ Every device edits its own files. The Obsidian plugin, the CLI and the web app s
 
 A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. For new and edited files, clients send a multipart form with metadata, a SHA-256 digest and the file bytes. The CLI streams the file, and the server stores it in 64 KiB chunks. Renames and deletions send only metadata. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
 
-The server saves the SHA-256 digest of new uploads with each content version. A download must match the advertised length and, when present, the digest. Older versions remain readable after the schema upgrade. When the client downloads a shared version to merge edits, it also checks the digest recorded at the last sync.
+Every content version has a SHA-256 digest. Restores reference the original chunks and digest. Clients verify downloads against the advertised length and digest. When a client downloads a shared version to merge edits, it checks the digest recorded at the last sync.
 
-The client considers its WebSocket connected after the server responds to the handshake. If the socket is unavailable and no periodic interval is configured, the client checks for changes every minute while sync is active.
+Sync starts only after the server accepts the WebSocket handshake. If the connection fails or the server doesn't reply within 45 seconds, startup fails before the client scans or transfers files. If an established connection drops, the client reconnects and checks for changes when the connection returns. A disconnect doesn't change the configured polling interval.
 
 The client retries temporary failures after the configured retry interval. Permanent failures, such as invalid credentials or an incompatible API version, stop automatic retries. If the server rejects an oversized upload (HTTP 413), the client continues with independent transfers and retries the file on the normal sync schedule.
 
@@ -70,7 +70,7 @@ The vault's latest event, **41**, saved `draft.md`. Both devices have that copy.
 
 The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket. If the acknowledgement gets lost, the request ID and a fingerprint of the write let the server recognise a retry.
 
-If a file disappears after a lost reply, the client can ask the server to verify the rename or deletion at a specific checkpoint with <code>GET /documents/{id}/upload-status</code>. The server checks the request ID, document, parent version and destination. Upgrade the server first so clients can resolve these interrupted operations. If you undo an edit after a timeout, the file may already match the server while the earlier request could still arrive. The client shows “Awaiting server confirmation” until it can resolve that request against a later version.
+If a file disappears after a lost reply, the client can ask the server to verify the rename or deletion at a specific checkpoint with <code>GET /documents/{id}/upload-status</code>. The server checks the request ID, document, parent version and destination. If you undo an edit after a timeout, the file may already match the server while the earlier request could still arrive. The client shows “Awaiting server confirmation” until it can resolve that request against a later version.
 
 The native JSON store saves changed rows in a checkpoint log between full snapshots. When moving or backing up client state, keep the JSON file and its <code>.log.0</code> and <code>.log.1</code> siblings together. The CLI stores its checkpoint in SQLite and the web app uses IndexedDB.
 
@@ -135,7 +135,9 @@ After the rename, both devices have `plan.md` at version **42**. Its text, `Due 
 
 The server returns `Conflict` without writing an event because the phone's parent version, 42, is out of date. If the phone sees version 43 in its first snapshot, it can merge the edits before uploading.
 
-The extra `upload-status` request keeps the client simple. A retry can also return `Conflict` if the server saved the original upload, the reply was lost and another device edited the file before the retry. The client checks the request ID in both cases to choose the right merge base. Here, the server confirms that the phone's upload never committed, so the phone still uses version **41**.
+A retry can return `Conflict` even when the original upload succeeded. The reply may have been lost and another device may have edited the file before the retry. The phone checks the original request ID with `upload-status` to find out whether the upload committed. If it did, the phone uses the returned content version as the merge base.
+
+In the diagram, the phone could skip this check because it's making its first attempt. The extra request keeps the client simple by letting it use the same recovery logic for first attempts and retries. Here, the upload didn't commit, so the merge base remains version **41**.
 
 | Concurrent change                                           | Outcome                                                                                                                                                  |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -160,7 +162,7 @@ You select `Friday` in `plan.md` on the phone. The `cursorPositions` message rea
         <li class="arch-hop arch-back"><span class="visually-hidden">Server to laptop.</span><strong>Relay the selection</strong><span>WebSocket · user name and device ID</span></li>
         <li class="arch-hop arch-back"><span class="visually-hidden">Server to laptop.</span><strong>Finish the download</strong><span>HTTP · content 44</span></li>
     </ol>
-    <figcaption>The laptop holds the selection until it applies version 44. Obsidian then highlights <code>Friday</code> without waiting for the phone to send another update.</figcaption>
+    <figcaption>The laptop holds the selection until it applies version 44. The web app then highlights <code>Friday</code> without waiting for the phone to send another update.</figcaption>
 </figure>
 
 The client matches cursors by document ID, so they follow a rename. A cursor with no selection has equal start and end offsets. The sender puts the content version in `vaultUpdateId`, or `null` if it has unsynced edits. The receiver treats the position as approximate if either copy has unsynced edits or its own copy is newer.
