@@ -1,3 +1,5 @@
+import {parseStateTag, parseVaultUpdateId, parseRelativePath, documentKeys} from "../../src/domain";
+import {testId, testHash} from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -10,7 +12,7 @@ import type { MetadataPersistenceProvider } from "../../src/persistence/store";
 import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus } from "../../src/sync-client";
 import { SyncType } from "../../src/tracing/sync-history";
-import { PermanentSyncError, UploadSizeError } from "../../src/errors/errors";
+import { SyncError } from "../../src/errors/errors";
 
 describe("Publishing local changes", () => {
     it("continues independent uploads after a 413 and retries a corrected file", async (context) => {
@@ -24,9 +26,13 @@ describe("Publishing local changes", () => {
             {
                 observePut: (id) => {
                     uploads.push(id);
-                    if (reject && id === "large") {
-                        throw new PermanentSyncError("HTTP 413", {
-                            status: 413
+                    if (reject && id === testId("large")) {
+                        throw new SyncError("HTTP 413", {
+                            kind: "storage",
+                            action: "reduceFileSize",
+                            retry: "nextSync",
+                            status: 413,
+                            path: "a.bin"
                         });
                     }
                 }
@@ -34,10 +40,24 @@ describe("Publishing local changes", () => {
         );
         context.after(async () => client.destroy());
 
-        await assert.rejects(client.start(), UploadSizeError);
+        await assert.rejects(client.start(), SyncError);
 
-        assert.deepEqual(uploads, ["large", "small"]);
-        assert.equal(persistence.snapshot().sync?.remoteDocs.small?.version, 1);
+        assert.deepEqual(client.lastFailure, {
+            kind: "storage",
+            action: "reduceFileSize",
+            retry: "nextSync",
+            status: 413,
+            path: "a.bin"
+        });
+
+        const skipped = client.history.entries.find(
+            (entry) => entry.details.type === SyncType.SKIPPED
+        );
+
+        assert.ok(skipped && "error" in skipped);
+        assert.deepEqual(skipped.error, client.lastFailure);
+        assert.deepEqual(uploads, ["large", "small"].map(testId));
+        assert.equal(persistence.snapshot().sync?.remoteDocs[testId("small")]?.version, 1);
         assert.equal(persistence.snapshot().sync?.inFlight, undefined);
 
         reject = false;
@@ -45,8 +65,8 @@ describe("Publishing local changes", () => {
         client.syncLocallyUpdatedFiles(["a.bin"]);
         await client.waitUntilFinished();
 
-        assert.deepEqual(uploads, ["large", "small", "large"]);
-        assert.equal(persistence.snapshot().sync?.remoteDocs.large?.version, 2);
+        assert.deepEqual(uploads, ["large", "small", "large"].map(testId));
+        assert.equal(persistence.snapshot().sync?.remoteDocs[testId("large")]?.version, 2);
     });
 
     it("keeps the document ID when a tracked file moves out of an ignored path", async (context) => {
@@ -55,13 +75,13 @@ describe("Publishing local changes", () => {
             { "hidden.md": { id: "note", text: "text" } },
             {
                 observePut: (id, request) => {
-                    assert.equal(id, "note");
+                    assert.equal(id, testId("note"));
                     uploads.push(request.path);
                 }
             },
             (state) => {
-                state.headEventId = 1;
-                state.stateTag = "1:h";
+                state.headEventId = parseVaultUpdateId(1);
+                state.stateTag = parseStateTag("1:h");
                 setSyncBase(state, vaultDoc("note", "hidden.md", 1, "text"));
             }
         );
@@ -85,7 +105,7 @@ describe("Publishing local changes", () => {
         assert.equal(client.documentCount, 1);
         assert.equal(
             client.getSyncedDocument("visible.md", "stable")?.documentId,
-            "note"
+            testId("note")
         );
     });
 
@@ -99,8 +119,8 @@ describe("Publishing local changes", () => {
                 }
             },
             (state) => {
-                state.headEventId = 2;
-                state.stateTag = "2:h";
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:h");
                 setSyncBase(state, vaultDoc("a", "b.md", 1, "A"));
                 setSyncBase(state, vaultDoc("b", "a.md", 2, "B"));
             }
@@ -116,8 +136,8 @@ describe("Publishing local changes", () => {
         );
 
         const remote = persistence.snapshot().sync?.remoteDocs;
-        assert.equal(remote?.a?.path, "a.md");
-        assert.equal(remote.b?.path, "b.md");
+        assert.equal(remote?.[testId("a")]?.path, "a.md");
+        assert.equal(remote[testId("b")]?.path, "b.md");
     });
 
     it("applies ignore patterns to generated conflict names before upload", async (context) => {
@@ -132,9 +152,9 @@ describe("Publishing local changes", () => {
                 }
             },
             (state) => {
-                state.headEventId = 1;
-                state.stateTag = "1:h";
-                state.remoteDocs.peer = vaultDoc("peer", "doc.md", 1, "peer");
+                state.headEventId = parseVaultUpdateId(1);
+                state.stateTag = parseStateTag("1:h");
+                state.remoteDocs[testId("peer")] = vaultDoc("peer", "doc.md", 1, "peer");
             }
         );
         context.after(async () => client.destroy());
@@ -144,7 +164,7 @@ describe("Publishing local changes", () => {
         client.requestSync();
         await client.waitUntilFinished();
 
-        const conflict = "doc (conflict local).md";
+        const conflict = `doc (conflict ${testId("local")}).md`;
         assert.deepEqual(uploads, ["other.md"]);
         assert.deepEqual(disk.userFiles().get(conflict), bytes("local"));
         assert.deepEqual(disk.userFiles().get("doc.md"), bytes("peer"));
@@ -212,9 +232,9 @@ describe("Publishing local changes", () => {
         const saved = f.persistence.snapshot().sync;
 
         assert.equal(saved?.headEventId, 3);
-        assert.equal(saved.docs.a?.baseVersion, 3);
-        assert.equal(saved.docs.a.baseContent?.version, 3);
-        assert.equal(saved.docs.a.baseContent.hash, await hash(bytes("v2")));
+        assert.equal(saved.docs[testId("a")]?.baseVersion, 3);
+        assert.equal(saved.docs[testId("a")]?.baseContent?.version, 3);
+        assert.equal(saved.docs[testId("a")]?.baseContent?.hash, await hash(bytes("v2")));
         assert.equal(
             f.client.getDocumentSyncingStatus("a.md"),
             DocumentSyncStatus.UP_TO_DATE
@@ -239,8 +259,8 @@ describe("Publishing local changes", () => {
         await client.waitUntilFinished();
 
         const commits = save.mock.calls.map(({ arguments: [data, ids] }) => {
-            assert.deepEqual(ids, new Set(["a"]));
-            assert.equal(data.sync?.docs.a?.observedHash, digest);
+            assert.deepEqual(ids, new Set([testId("a")]));
+            assert.equal(data.sync?.docs[testId("a")]?.observedHash, digest);
 
             return data.sync;
         });
@@ -248,10 +268,11 @@ describe("Publishing local changes", () => {
 
         assert.equal(commits.length, 3);
         assert.equal(scan?.inFlight, undefined);
-        assert.equal(sending?.inFlight?.a?.kind, "upload");
-        assert.equal(sending.inFlight.a.hash, digest);
+        const operation = sending?.inFlight?.[testId("a")];
+        assert.equal(operation?.kind, "upload");
+        assert.equal(operation.hash, digest);
         assert.equal(acknowledged?.inFlight, undefined);
-        assert.equal(acknowledged?.docs.a?.baseContent?.hash, digest);
+        assert.equal(acknowledged?.docs[testId("a")]?.baseContent?.hash, digest);
 
         client.requestSync();
         await client.waitUntilFinished();
@@ -270,7 +291,7 @@ describe("Publishing local changes", () => {
         await f.client.waitUntilFinished();
 
         const savedAfterCreate = f.persistence.snapshot().sync;
-        const [id] = Object.keys(savedAfterCreate?.remoteDocs ?? {});
+        const [id] = documentKeys(savedAfterCreate?.remoteDocs ?? {});
 
         assert.ok(id !== undefined);
         assert.equal(savedAfterCreate?.headEventId, 1);
@@ -309,6 +330,28 @@ describe("Publishing local changes", () => {
 
         assert.equal(f.persistence.snapshot().sync?.headEventId, 4);
         assert.equal(f.persistence.snapshot().sync?.remoteDocs[id], undefined);
+    });
+
+    it("syncs a large batch of local deletions in one pass", async (context) => {
+        const paths = Array.from({ length: 20 }, (_, i) => `notes/${i}.md`);
+        const { client, disk, persistence } = await fixture(
+            Object.fromEntries(paths.map((path) => [path, path]))
+        );
+        context.after(async () => client.destroy());
+        await client.start();
+
+        for (const path of paths) {
+            await disk.userDelete(path);
+        }
+
+        client.syncLocallyUpdatedFiles(paths);
+        await client.waitUntilFinished();
+
+        const state = persistence.snapshot().sync;
+
+        assert.equal(state?.headEventId, paths.length * 2);
+        assert.deepEqual(state.remoteDocs, {});
+        assert.equal(client.documentCount, 0);
     });
 
     it("refreshes a gap after a delete before sending the next write", async (context) => {
@@ -355,18 +398,18 @@ describe("Publishing local changes", () => {
                 }
             },
             (state) => {
-                state.headEventId = 1;
-                state.stateTag = "1:old";
+                state.headEventId = parseVaultUpdateId(1);
+                state.stateTag = parseStateTag("1:old");
                 setSyncBase(state, vaultDoc("old", "old.md", 1, "old"));
             }
         );
         context.after(async () => f.client.destroy());
         await f.disk.userDelete("old.md");
-        await f.disk.userWrite("new.md", bytes("new"));
+        await f.disk.userWrite("old.md/new.md", bytes("new"));
 
         await f.client.start();
 
-        assert.deepEqual(requests, ["delete", "snapshot", "new.md"]);
+        assert.deepEqual(requests, ["delete", "snapshot", "old.md/new.md"]);
         assert.deepEqual(f.disk.userFiles().get("peer.md"), bytes("peer"));
 
         const state = f.persistence.snapshot().sync;
@@ -377,7 +420,7 @@ describe("Publishing local changes", () => {
 
     it("parks a swap at a path freed by an earlier delete in the same pass", async (context) => {
         const sentPaths: { id: string; path: string | null }[] = [];
-        const parking = "a (conflict b).md";
+        const parking = parseRelativePath(`a (conflict ${testId("b")}).md`);
 
         const swapped = await fixture(
             {
@@ -390,35 +433,36 @@ describe("Publishing local changes", () => {
                 }
             },
             (initial) => {
-                initial.headEventId = 3;
-                initial.stateTag = "3:h";
+                initial.headEventId = parseVaultUpdateId(3);
+                initial.stateTag = parseStateTag("3:h");
                 initial.remoteDocs = {
-                    a: vaultDoc("a", "a.md", 1, "alpha"),
-                    b: vaultDoc("b", "b.md", 2, "beta"),
-                    c: vaultDoc("c", parking, 3, "gone")
+                    [testId("a")]: vaultDoc("a", "a.md", 1, "alpha"),
+                    [testId("b")]: vaultDoc("b", "b.md", 2, "beta"),
+                    [testId("c")]: vaultDoc("c", parking, 3, "gone")
                 };
 
-                const { a, b } = initial.docs;
+                const a = initial.docs[testId("a")];
+                const b = initial.docs[testId("b")];
                 assert.ok(a?.observedHash !== undefined);
                 assert.ok(b?.observedHash !== undefined);
 
                 initial.docs = {
-                    a: {
+                    [testId("a")]: {
                         ...b,
-                        basePath: "a.md",
-                        baseVersion: 1,
-                        baseContent: { version: 1, hash: b.observedHash }
+                        basePath: parseRelativePath("a.md"),
+                        baseVersion: parseVaultUpdateId(1),
+                        baseContent: { version: parseVaultUpdateId(1), hash: b.observedHash }
                     },
-                    b: {
+                    [testId("b")]: {
                         ...a,
-                        basePath: "b.md",
-                        baseVersion: 2,
-                        baseContent: { version: 2, hash: a.observedHash }
+                        basePath: parseRelativePath("b.md"),
+                        baseVersion: parseVaultUpdateId(2),
+                        baseContent: { version: parseVaultUpdateId(2), hash: a.observedHash }
                     },
-                    c: {
+                    [testId("c")]: {
                         basePath: parking,
-                        baseVersion: 3,
-                        baseContent: { version: 3, hash: "gone" }
+                        baseVersion: parseVaultUpdateId(3),
+                        baseContent: { version: parseVaultUpdateId(3), hash: testHash("gone") }
                     }
                 };
             }
@@ -428,16 +472,16 @@ describe("Publishing local changes", () => {
         await swapped.client.start();
 
         assert.deepEqual(sentPaths, [
-            { id: "c", path: null },
-            { id: "b", path: parking },
-            { id: "a", path: "b.md" },
-            { id: "b", path: "a.md" }
+            { id: testId("c"), path: null },
+            { id: testId("b"), path: parking },
+            { id: testId("a"), path: "b.md" },
+            { id: testId("b"), path: "a.md" }
         ]);
 
         const remote = swapped.persistence.snapshot().sync?.remoteDocs;
-        assert.equal(remote?.c, undefined);
-        assert.equal(remote?.a?.path, "b.md");
-        assert.equal(remote.b?.path, "a.md");
+        assert.equal(remote?.[testId("c")], undefined);
+        assert.equal(remote?.[testId("a")]?.path, "b.md");
+        assert.equal(remote[testId("b")]?.path, "a.md");
 
         const moves = swapped.client.history.entries
             .map((entry) => entry.details)

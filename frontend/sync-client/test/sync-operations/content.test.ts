@@ -1,3 +1,4 @@
+import { testHash } from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MERGE_LIMIT } from "../../src/consts";
@@ -10,13 +11,13 @@ import {
 import { planContentWrite } from "../../src/sync-operations/content";
 import { reconcile } from "reconcile-text";
 import { ContentLimitExceeded } from "../../src/services/sync-service";
-import { PermanentSyncError } from "../../src/errors/errors";
+import { SyncError } from "../../src/errors/errors";
 
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
     toHashedSnapshot({ content: new TextEncoder().encode(text) });
 
 function ancestor(snapshot: HashedSnapshot): {
-    hash: string;
+    hash: HashedSnapshot["hash"];
     read: () => Promise<Uint8Array>;
 } {
     return { hash: snapshot.hash, read: async () => snapshot.content };
@@ -45,6 +46,113 @@ describe("content reconciliation without file timestamps", () => {
             await hash(bytes.subarray(1, 3)),
             await hash(new Uint8Array([2, 3]))
         );
+    });
+
+    it("merges insertions at opposite ends of a word without repeating it", async () => {
+        const base = ancestor(await createSnapshot("abc"));
+        const prefix = await createSnapshot("Aabc");
+        const suffix = await createSnapshot("abcB");
+
+        for (const [local, remote] of [
+            [prefix, suffix],
+            [suffix, prefix]
+        ] as const) {
+            const write = await planContentWrite(local, remote, true, base);
+
+            assert.equal(write?.kind, "text");
+            assert.equal(
+                new TextDecoder().decode(write.replacement.content),
+                "AabcB"
+            );
+        }
+    });
+
+    it("combines independent edits within words, links and YAML values", async () => {
+        for (const [base, left, right, expected] of [
+            [
+                "title: abc XXX",
+                "title: Aabc XXX",
+                "title: abcB XXX",
+                "title: AabcB XXX"
+            ],
+            ["[[123456]]", "[[12A3456]]", "[[1234B56]]", "[[12A34B56]]"],
+            ["abc", "aBc", "abD", "aBD"]
+        ] as const) {
+            const shared = ancestor(await createSnapshot(base));
+
+            const result = await planContentWrite(
+                await createSnapshot(left),
+                await createSnapshot(right),
+                true,
+                shared
+            );
+
+            assert.equal(result?.kind, "text");
+            assert.equal(
+                new TextDecoder().decode(result.replacement.content),
+                expected
+            );
+        }
+    });
+
+    it("merges edits surrounding a peer's changes in either writer order", async () => {
+        for (const [original, first, second, expected] of [
+            [
+                "[[12345678]]",
+                "[[a12345678b]]",
+                "[[1234ZZ78]]",
+                "[[a1234ZZ78b]]"
+            ],
+            ["a🌍bcd", "A🌍bcD", "a🌍🐈cd", "A🌍🐈cD"],
+            ["abcdef", "AbcdeF", "AbcdEf", "AbcdEF"]
+        ] as const) {
+            const base = ancestor(await createSnapshot(original));
+            const left = await createSnapshot(first);
+            const right = await createSnapshot(second);
+
+            for (const [local, remote] of [
+                [left, right],
+                [right, left]
+            ] as const) {
+                const write = await planContentWrite(local, remote, true, base);
+
+                assert.equal(write?.kind, "text");
+                assert.equal(
+                    new TextDecoder().decode(write.replacement.content),
+                    expected
+                );
+            }
+        }
+    });
+
+    it("preserves both copies when multiple edits conflict or exceed the diff budget", async () => {
+        for (const [original, first, second] of [
+            ["abcdef", "AbcdeF", "AbcdXY"],
+            ["abcdef", "aXbcdefZ", "aYbcdef"],
+            ["a".repeat(1000), "b".repeat(1000), "c".repeat(1000)]
+        ] as const) {
+            const base = ancestor(await createSnapshot(original));
+            const local = await createSnapshot(first);
+            const remote = await createSnapshot(second);
+
+            const write = await planContentWrite(local, remote, true, base);
+
+            assert.equal(write?.kind, "preserve");
+            assert.equal(write.expected, local);
+            assert.equal(write.replacement, remote);
+        }
+    });
+
+    it("keeps both edits when a repeated word admits two merge orders", async () => {
+        const base = ancestor(await createSnapshot("abc"));
+        const local = await createSnapshot("abcXabc");
+        const remote = await createSnapshot("abcYabc");
+
+        const write = await planContentWrite(local, remote, true, base);
+
+        assert.equal(write?.kind, "preserve");
+        assert.equal(write.expected, local);
+        assert.equal(write.replacement, remote);
     });
 
     it("keeps local binary edits when the server content is unchanged", async () => {
@@ -139,7 +247,7 @@ describe("content reconciliation without file timestamps", () => {
         let loads = 0;
 
         const base = {
-            hash: "binary",
+            hash: await hash(new TextEncoder().encode("\0binary")),
             read: async (): Promise<Uint8Array> => {
                 loads++;
                 return new TextEncoder().encode("\0binary");
@@ -172,9 +280,14 @@ describe("content reconciliation without file timestamps", () => {
         const remote = await createSnapshot("Due Friday");
 
         const missing = await planContentWrite(local, remote, true, {
-            hash: "missing",
+            hash: testHash("missing"),
             read: async () => {
-                throw new PermanentSyncError("gone", { status: 404 });
+                throw new SyncError("gone", {
+                    kind: "protocol",
+                    action: "checkServer",
+                    retry: "manual",
+                    status: 404
+                });
             }
         });
 
@@ -230,6 +343,59 @@ describe("content reconciliation without file timestamps", () => {
         }
     });
 
+    it("preserves independent Markdown field edits and every untouched byte in either order", async () => {
+        const values = ["ready", "資料", "🧭", "cafe\u0301"];
+
+        for (const newline of ["\n", "\r\n"]) {
+            const render = (status: string, target: string): string =>
+                [
+                    "---",
+                    "status: " + status,
+                    "---",
+                    "",
+                    "Repeated paragraph",
+                    "",
+                    "[open](" + target + ".md)",
+                    "",
+                    "Repeated paragraph",
+                    "",
+                    "```ts",
+                    "const draft = 'home'",
+                    "```",
+                    ""
+                ].join(newline);
+            const base = await createSnapshot(render("draft", "home"));
+
+            for (const status of values) {
+                for (const target of values) {
+                    const left = await createSnapshot(render(status, "home"));
+                    const right = await createSnapshot(render("draft", target));
+                    const expected = render(status, target);
+
+                    for (const [local, remote] of [
+                        [left, right],
+                        [right, left]
+                    ] as const) {
+                        const result = await planContentWrite(
+                            local,
+                            remote,
+                            true,
+                            ancestor(base)
+                        );
+
+                        assert.equal(result?.kind, "text");
+                        assert.equal(
+                            new TextDecoder().decode(
+                                result.replacement.content
+                            ),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    });
+
     it("automatically reconciles every pair of replacement ranges on a three-scalar Unicode base", async () => {
         const scalars = Array.from("a🌍b");
         const base = await createSnapshot(scalars.join(""));
@@ -278,11 +444,28 @@ describe("content reconciliation without file timestamps", () => {
                 const actual = result?.replacement.content ?? local.content;
                 const label = JSON.stringify({ left, right });
 
-                assert.equal(
-                    text(actual),
-                    reconcile(scalars.join(""), left.text, right.text).text,
-                    label
-                );
+                const [first, last] =
+                    left.end <= right.start ? [left, right] : [right, left];
+                const disjoint =
+                    first.end <= last.start &&
+                    (first.start !== last.start || first.end !== last.end);
+                const expected = [...scalars];
+
+                if (disjoint) {
+                    for (const edit of [last, first]) {
+                        expected.splice(
+                            edit.start,
+                            edit.end - edit.start,
+                            edit.insert
+                        );
+                    }
+                }
+
+                const combined = disjoint
+                    ? expected.join("")
+                    : reconcile(scalars.join(""), left.text, right.text).text;
+
+                assert.equal(text(actual), combined, label);
                 assert.notEqual(result?.kind, "preserve", label);
             }
         }
@@ -295,7 +478,7 @@ it("preserves concurrent edits if any text merge input exceeds the budget", asyn
     const other = await createSnapshot("b");
 
     const noFetch = {
-        hash: "original",
+        hash: testHash("original"),
         read: async (): Promise<never> => {
             throw Error("oversized inputs must not fetch history");
         }

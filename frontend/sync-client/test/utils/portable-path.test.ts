@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import collisions from "../../../../sync-server/src/utils/portable_path/collisions.json" with { type: "json" };
-import { ConflictingPathError } from "../../src/errors/errors";
+import { SyncError } from "../../src/errors/errors";
 import {
     PathIndex,
     PortablePathIndex,
@@ -43,15 +43,20 @@ test("validation and allocation agree with server PUTs in both orders", () => {
             validatePortablePaths([first, allocated]);
 
             if (conflict) {
-                assert.throws(() => {
-                    validatePortablePaths([first, second]);
-                }, ConflictingPathError);
+                assert.throws(
+                    () => {
+                        validatePortablePaths([first, second]);
+                    },
+                    (error: unknown) =>
+                        error instanceof SyncError &&
+                        error.failure.action === "reviewConflict"
+                );
             }
         }
     }
 });
 
-test("path normalization uses the server's combining classes even on older runtimes", () => {
+test("path normalization uses the protocol’s canonical combining classes", () => {
     const path = "a\u05C8\u0301.md";
 
     const normalized = normalizePath(path);
@@ -79,7 +84,7 @@ test("a small deeply nested manifest fits within a bounded validation heap", () 
         [
             "--max-old-space-size=64",
             "--import",
-            require.resolve("tsx"),
+            pathToFileURL(require.resolve("tsx")).href,
             "--input-type=module",
             "--eval",
             `
@@ -164,9 +169,14 @@ test("shared directories remain distinct from aliases and file ancestors", () =>
         ["Notes/one.md", "Notes"],
         ["Notes/one.md", "Notes/one.md"]
     ]) {
-        assert.throws(() => {
-            validatePortablePaths(paths);
-        }, ConflictingPathError);
+        assert.throws(
+            () => {
+                validatePortablePaths(paths);
+            },
+            (error: unknown) =>
+                error instanceof SyncError &&
+                error.failure.action === "reviewConflict"
+        );
     }
 });
 
@@ -253,14 +263,18 @@ test("allocation resolves both ancestor and leaf collisions without changing sib
     );
 });
 
-test("manifest conflicts throw ConflictingPathError", () => {
+test("manifest conflicts report the occupied path", () => {
     assert.throws(
         () => {
             validatePortablePaths(["a.md", "A.md"]);
         },
         {
-            name: "ConflictingPathError",
-            message: "Conflicting path: A.md"
+            failure: {
+                kind: "conflict",
+                action: "reviewConflict",
+                retry: "automatic",
+                path: "A.md"
+            }
         }
     );
 });

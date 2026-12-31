@@ -1,3 +1,5 @@
+import {testId} from "../values";
+import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -28,14 +30,14 @@ describe("Server history resets", () => {
                         ]
                     }),
                     getDocumentVersionContent: async ({ documentId }) =>
-                        bytes(documentId === "a" ? "AAAA" : "BBBB"),
+                        bytes(documentId === testId("a") ? "AAAA" : "BBBB"),
                     observePut: (id) => {
                         uploads.push(id);
                     }
                 },
                 (state) => {
-                    state.headEventId = 5;
-                    state.stateTag = "5:old";
+                    state.headEventId = parseVaultUpdateId(5);
+                    state.stateTag = parseStateTag("5:old");
                     setSyncBase(state, vaultDoc("a", "a.md", 4, "AAAA", 1));
                     setSyncBase(state, vaultDoc("b", "b.md", 5, "BBBB", 2));
                 }
@@ -53,7 +55,7 @@ describe("Server history resets", () => {
                 disk.userFiles().get("b.md"),
                 bytes(edited ? "AAAAedit" : "AAAA")
             );
-            assert.deepEqual(uploads, edited ? ["a"] : []);
+            assert.deepEqual(uploads, edited ? [testId("a")] : []);
         });
     }
 
@@ -71,13 +73,13 @@ describe("Server history resets", () => {
                 }),
                 getDocumentVersionContent: async () => bytes("text"),
                 observePut: (id, request) => {
-                    assert.equal(id, "a");
+                    assert.equal(id, testId("a"));
                     uploads.push(request.path);
                 }
             },
             (state) => {
-                state.headEventId = 2;
-                state.stateTag = "2:old";
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:old");
                 setSyncBase(state, note);
             }
         );
@@ -111,8 +113,8 @@ describe("Server history resets", () => {
                         assert.fail("Unexpected upload of an ignored note")
                 },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:old";
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:old");
                     setSyncBase(state, vaultDoc("a", "note.md", 1, "old"));
                 }
             );
@@ -132,7 +134,7 @@ describe("Server history resets", () => {
                 f.disk.userFiles(),
                 new Map([["note.md", bytes(restored)]])
             );
-            assert.equal(f.persistence.snapshot().sync?.docs.a?.baseVersion, 1);
+            assert.equal(f.persistence.snapshot().sync?.docs[testId("a")]?.baseVersion, 1);
         });
     }
 
@@ -161,8 +163,8 @@ describe("Server history resets", () => {
                     }
                 },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:old";
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:old");
                     setSyncBase(state, note);
                 }
             );
@@ -181,7 +183,7 @@ describe("Server history resets", () => {
                 edited ? bytes("offline") : undefined
             );
             assert.equal(uploads.length, edited ? 1 : 0);
-            assert.ok(!uploads.includes("a"));
+            assert.ok(!uploads.includes(testId("a")));
         });
     }
 
@@ -223,8 +225,8 @@ describe("Server history resets", () => {
                     }
                 },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:original";
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:original");
                     setSyncBase(state, vaultDoc("a", "note.md", 1, original));
                 }
             );
@@ -277,7 +279,7 @@ describe("Server history resets", () => {
             } else {
                 assert.match(text, /LOCAL/u);
                 assert.match(text, /RESTORED/u);
-                assert.deepEqual(uploads, ["a"]);
+                assert.deepEqual(uploads, ["a"].map(testId));
             }
         });
     }
@@ -318,16 +320,16 @@ describe("Server history resets", () => {
                     }
                 },
                 (state) => {
-                    state.pendingStateTag = "2:discarded";
-                    state.docs.peer = { path: "note.md" };
+                    state.pendingStateTag = parseStateTag("2:discarded");
+                    state.docs[testId("peer")] = { path: parseRelativePath("note.md") };
                     state.inFlight = {
-                        peer: {
+                        [testId("peer")]: {
                             kind: "write",
-                            path: "note.md",
+                            path: parseRelativePath("note.md"),
                             resultHash: digest,
-                            basePath: "note.md",
-                            baseVersion: 2,
-                            base: { version: 2, hash: digest }
+                            basePath: parseRelativePath("note.md"),
+                            baseVersion: parseVaultUpdateId(2),
+                            base: { version: parseVaultUpdateId(2), hash: digest }
                         }
                     };
                 }
@@ -348,7 +350,7 @@ describe("Server history resets", () => {
             assert.deepEqual(files.get("note.md"), bytes("restored"));
             assert.equal(files.size, published ? 1 : 2);
             assert.equal(uploads.length, published ? 0 : 1);
-            assert.ok(!uploads.includes(id));
+            assert.ok(!uploads.includes(testId(id)));
 
             if (!published) {
                 files.delete("note.md");
@@ -395,7 +397,7 @@ describe("Server history resets", () => {
 
         await assert.rejects(
             f.client.start(),
-            /Missing vault snapshot checkpoint/u
+            /Invalid vault snapshot/u
         );
 
         assert.deepEqual(f.persistence.snapshot(), before);
@@ -406,14 +408,14 @@ describe("Server history resets", () => {
             {},
             { getVaultSnapshot: async () => undefined },
             (state) => {
-                state.pendingStateTag = "1:pending";
+                state.pendingStateTag = parseStateTag("1:pending");
             }
         );
         context.after(async () => f.client.destroy());
 
         await assert.rejects(
             f.client.start(),
-            /Missing vault snapshot checkpoint/u
+            /HTTP 304/u
         );
 
         assert.equal(
@@ -444,25 +446,26 @@ describe("Server history resets", () => {
                 getDocumentVersionContent: async () => bytes("hello")
             },
             (initial) => {
-                initial.headEventId = 10;
-                initial.stateTag = "10:old";
+                initial.headEventId = parseVaultUpdateId(10);
+                initial.stateTag = parseStateTag("10:old");
 
-                initial.remoteDocs.a = {
-                    path: "a.md",
-                    version: 10,
-                    contentVersion: 10,
+                const local = initial.docs[testId("a")];
+                assert.ok(local?.observedHash !== undefined);
+                initial.remoteDocs[testId("a")] = {
+                    path: parseRelativePath("a.md"),
+                    version: parseVaultUpdateId(10),
+                    contentVersion: parseVaultUpdateId(10),
                     userId: "u",
+                    contentHash: local.observedHash,
                     contentSize: 5
                 };
 
-                assert.ok(initial.docs.a?.observedHash !== undefined);
+                local.basePath = parseRelativePath("a.md");
+                local.baseVersion = parseVaultUpdateId(10);
 
-                initial.docs.a.basePath = "a.md";
-                initial.docs.a.baseVersion = 10;
-
-                initial.docs.a.baseContent = {
-                    version: 10,
-                    hash: initial.docs.a.observedHash
+                local.baseContent = {
+                    version: parseVaultUpdateId(10),
+                    hash: local.observedHash
                 };
             }
         );
@@ -508,34 +511,34 @@ describe("Server history resets", () => {
                         assert.fail("Stale bytes must never be uploaded")
                 },
                 (state) => {
-                    state.headEventId = saved === "complete snapshot" ? 2 : 1;
+                    state.headEventId = saved === "complete snapshot" ? parseVaultUpdateId(2) : parseVaultUpdateId(1);
                     state.stateTag =
                         saved === "complete snapshot"
-                            ? "2:discarded"
-                            : "1:common";
+                            ? parseStateTag("2:discarded")
+                            : parseStateTag("1:common");
 
                     if (saved === "pending acknowledgement") {
-                        state.pendingStateTag = "2:discarded";
+                        state.pendingStateTag = parseStateTag("2:discarded");
                     }
 
-                    state.remoteDocs.a = {
-                        path: "a.bin",
-                        version: 2,
-                        contentVersion: 2,
-                        contentSize: 9,
-                        userId: "test"
-                    };
-
-                    const doc = state.docs.a;
+                    const doc = state.docs[testId("a")];
 
                     assert.ok(
                         doc?.observedHash !== undefined &&
                             doc.observedHash.length > 0
                     );
+                    state.remoteDocs[testId("a")] = {
+                        path: parseRelativePath("a.bin"),
+                        version: parseVaultUpdateId(2),
+                        contentVersion: parseVaultUpdateId(2),
+                        contentHash: doc.observedHash,
+                        contentSize: 9,
+                        userId: "test"
+                    };
 
-                    doc.baseVersion = 2;
-                    doc.baseContent = { version: 2, hash: doc.observedHash };
-                    doc.basePath = "a.bin";
+                    doc.baseVersion = parseVaultUpdateId(2);
+                    doc.baseContent = { version: parseVaultUpdateId(2), hash: doc.observedHash };
+                    doc.basePath = parseRelativePath("a.bin");
                 }
             );
             context.after(async () => f.client.destroy());

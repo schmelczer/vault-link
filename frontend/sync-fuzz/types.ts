@@ -56,8 +56,11 @@ export type Step =
     | ClientAction
     | ["powerloss" | "flush" | "freeze", target: string]
     | ["schedule", mode: "record" | "replay", points: SchedulePoint[]]
-    | ["watch", actor: string, discovery: "automatic" | "manual"]
+    | ["watch", actor: string, discovery: "automatic" | "manual" | "native"]
+    | ["watched", actor: string, path: string]
+    | ["compat", actor: string]
     | ["drain"]
+    | ["monitor"]
     | ["write" | "atomic", actor: string, path: string, data: FileBytes]
     | ["edit", actor: string, path: string, from: string, to: string]
     | ["move", actor: string, from: string, to: string, replace?: "replace"]
@@ -108,6 +111,11 @@ export interface Scenario {
     version: 1;
     cli?: string[];
     chunkBytes?: number;
+    audit?: boolean;
+    dispute?: import("./contested.ts").Dispute;
+    first?: "A" | "B";
+    reference?: string;
+    referenceOrder?: string;
     powerProfile?: PowerProfile;
     latency?: "wan";
     idSeed?: number;
@@ -123,8 +131,13 @@ export type WorkerCommand =
           token: string,
           latency?: "wan" | undefined,
           cli?: Settings | undefined,
-          chunkBytes?: number | undefined
+          chunkBytes?: number | undefined,
+          audit?: boolean | undefined
       ]
+    | ["verified", ticket: number]
+    | ["watch", native: boolean]
+    | ["watched", path: string]
+    | ["compat"]
     | ["arm", tag: string, pattern: string, effect: Fault, nth: number]
     | ["freeze"]
     | ["tick", number]
@@ -182,8 +195,18 @@ export interface RejectedWrite {
 
 type Delay = { channel: Channel; ordinal: number; ms: number };
 
+export interface SnapshotRead {
+    seenHead: number;
+    reset: boolean;
+    tag: string;
+    manifest?: string;
+    base?: string;
+    cached?: string;
+    floor: number;
+}
+
 export type Delivery =
-    | { seenHead: number; reset: boolean }
+    | SnapshotRead
     | {
           download: {
               id: string;
@@ -194,6 +217,7 @@ export type Delivery =
       };
 
 export type WorkerEvent =
+    | { audit: number; boundary: string }
     | Delivery
     | { sessionDevice: string }
     | { delay: Delay }
@@ -217,6 +241,7 @@ export type WorkerReply =
     | { id: number; result?: Diagnostics | void; error?: string };
 
 export interface Ledger {
+    reads?: (Delivery & {actor: string})[];
     names?: import("./namespace.ts").NameWindow[];
     acks: Map<string, AcceptedWrite>;
     attempts?: Map<string, Attempt[]>;

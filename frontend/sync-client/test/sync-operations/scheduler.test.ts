@@ -1,7 +1,15 @@
+import { testId } from "../values";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath
+} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
+import { setImmediate } from "node:timers/promises";
+import { SyncError } from "../../src/errors/errors";
 import {
+    type ClientFixture,
     createClientFixture as fixture,
     bytes,
     setSyncBase,
@@ -11,7 +19,141 @@ import { CursorTracker } from "../../src/sync-operations/cursor-tracker";
 import { WebSocketManager } from "../../src/services/websocket-manager";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
+async function pauseAt(
+    { client, disk }: ClientFixture,
+    matches: (label: string) => boolean
+): Promise<void> {
+    const entered = Promise.withResolvers<undefined>();
+    const resume = Promise.withResolvers<undefined>();
+
+    disk.boundary = async (label): Promise<void> => {
+        if (matches(label)) {
+            entered.resolve(undefined);
+            await resume.promise;
+        }
+    };
+
+    await entered.promise;
+    const paused = client.setSettings({ isSyncEnabled: false });
+
+    // Let the lifecycle lock issue cancellation before releasing this operation.
+    await setImmediate();
+    resume.resolve(undefined);
+    await paused;
+}
+
 describe("Scheduling and status", () => {
+    it("pauses between reads and rescans dirty paths with unchanged fingerprints on resume", async (context) => {
+        const vault = await fixture({ "a.md": "a", "b.md": "b" });
+        const { disk, client } = vault;
+        context.after(async () => client.destroy());
+        await client.start();
+
+        const reads = context.mock.method(disk, "read");
+        const paused = pauseAt(
+            vault,
+            (label) => label === "read:snapshot:a.md"
+        );
+
+        client.syncLocallyUpdatedFiles(["a.md", "b.md"]);
+        await paused;
+
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+        assert.equal(reads.mock.callCount(), 1);
+
+        reads.mock.resetCalls();
+        await client.setSettings({ isSyncEnabled: true });
+
+        assert.deepEqual(
+            reads.mock.calls.map((call) => call.arguments[0]),
+            ["a.md", "b.md"]
+        );
+        assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+    });
+
+    it("commits the previous upload when paused while hashing the next file", async (context) => {
+        const uploads: string[] = [];
+        const vault = await fixture(
+            { "a.md": "one", "b.md": "two" },
+            {
+                observePut: (id) => {
+                    uploads.push(id);
+                }
+            }
+        );
+        const { client, persistence } = vault;
+        context.after(async () => client.destroy());
+        const paused = pauseAt(
+            vault,
+            (label) =>
+                uploads.length === 1 && label.startsWith("read:snapshot:")
+        );
+
+        await Promise.all([client.start(), paused]);
+
+        const state = persistence.snapshot().sync;
+
+        assert.deepEqual(Object.keys(state?.remoteDocs ?? {}), uploads);
+        assert.equal(uploads.length, 1);
+        assert.equal(state?.inFlight, undefined);
+
+        await client.setSettings({ isSyncEnabled: true });
+
+        assert.equal(new Set(uploads).size, 2);
+        assert.equal(uploads.length, 2);
+    });
+
+    it("finishes a journaled deletion on pause and resumes the rest after a restart", async (context) => {
+        const vault = await fixture(
+            {
+                "a.md": { id: "a", text: "one" },
+                "b.md": { id: "b", text: "two" }
+            },
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: 4,
+                    stateTag: "4:h",
+                    documents: []
+                })
+            },
+            (state) => {
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:h");
+                setSyncBase(state, vaultDoc("a", "a.md", 1, "one"));
+                setSyncBase(state, vaultDoc("b", "b.md", 2, "two"));
+            }
+        );
+        context.after(async () => vault.client.destroy());
+
+        const { client, disk, persistence } = vault;
+        const paused = pauseAt(
+            vault,
+            (label) => label === "before:unlink:a.md"
+        );
+
+        await Promise.all([client.start(), paused]);
+
+        const state = persistence.snapshot().sync;
+
+        assert.deepEqual([...disk.userFiles().keys()], ["b.md"]);
+        assert.equal(client.history.entries[0]?.details.relativePath, "a.md");
+        assert.ok(state);
+        assert.equal(state.inFlight, undefined);
+        assert.equal(state.docs[testId("a")], undefined);
+        assert.equal(state.pendingStateTag, "4:h");
+        assert.equal(state.headEventId, 2);
+
+        await client.destroy();
+        const reopened = await vault.recreateClient();
+        await reopened.start();
+        await reopened.setSettings({ isSyncEnabled: true });
+
+        assert.equal(disk.userFiles().size, 0);
+        assert.equal(persistence.snapshot().sync?.stateTag, "4:h");
+        assert.equal(persistence.snapshot().sync?.pendingStateTag, undefined);
+        assert.equal(reopened.history.stats.success, 1);
+    });
+
     for (const read of ["stat", "snapshot"]) {
         it(`rescans a file that disappears before ${read} within the same attempt`, async (context) => {
             const { client, disk } = await fixture({ "gone.md": "old" });
@@ -57,10 +199,11 @@ describe("Scheduling and status", () => {
         );
 
         await disk.userWrite("note.md", bytes("new"));
-        client.syncLocallyUpdatedFiles(["note.md"]);
+        // Include a new path so this exercises the listing race.
+        client.syncLocallyUpdatedFiles(["note.md", "missing.md"]);
         await assert.rejects(
             client.waitUntilFinished(),
-            new LocalChangesDuringReconciliation("missing.md")
+            SyncError.localChange("missing.md")
         );
         context.mock.timers.tick(99);
 
@@ -180,13 +323,24 @@ describe("Scheduling and status", () => {
     it("reports a read failure without retrying it as a disappearing file", async (context) => {
         const { client, disk } = await fixture({ "locked.md": "text" });
         context.after(async () => client.destroy());
-        const denied = new Error("Permission denied");
+        const denied = Object.assign(new Error("Permission denied"), {
+            code: "EACCES"
+        });
         const read = context.mock.method(disk, "read", async () => {
             throw denied;
         });
 
-        await assert.rejects(client.start(), denied);
+        await assert.rejects(
+            client.start(),
+            (error: unknown) =>
+                error instanceof SyncError && error.cause === denied
+        );
 
+        assert.deepEqual(client.lastFailure, {
+            kind: "storage",
+            action: "checkPermissions",
+            retry: "automatic"
+        });
         assert.equal(read.mock.callCount(), 1);
         assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
     });
@@ -244,6 +398,7 @@ describe("Scheduling and status", () => {
         await client.start();
 
         const scan = context.mock.method(disk, "listFilesRecursively");
+        const read = context.mock.method(disk, "read");
         const files = new Set(["a.md", "b.md"]);
 
         client.syncLocallyUpdatedFiles(files);
@@ -257,13 +412,199 @@ describe("Scheduling and status", () => {
 
         await client.waitUntilFinished();
 
-        assert.equal(scan.mock.callCount(), 1);
+        assert.equal(scan.mock.callCount(), 0);
+        assert.deepEqual(
+            read.mock.calls.map((call) => call.arguments[0]),
+            [...files]
+        );
+
         for (const path of files) {
             assert.equal(
                 client.getDocumentSyncingStatus(path),
                 DocumentSyncStatus.UP_TO_DATE
             );
         }
+    });
+
+    it("keeps polling for missed edits during continuous targeted syncs", async (context) => {
+        context.mock.timers.enable({ apis: ["setTimeout"] });
+        const writes: string[] = [];
+        const { client, disk } = await fixture(
+            { "a.md": "old", "b.md": "other" },
+            {
+                observePut: (_, request) => {
+                    if (request.path !== null) {
+                        writes.push(request.path);
+                    }
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.setSettings({ syncIntervalMs: 1000 });
+        await client.start();
+        writes.length = 0;
+        const scan = context.mock.method(disk, "listFilesRecursively");
+
+        for (let pass = 1; pass <= 2; pass++) {
+            await disk.userWrite("b.md", bytes("missed " + pass));
+            context.mock.timers.tick(500);
+            await disk.userWrite("a.md", bytes("notified " + pass));
+            client.syncLocallyUpdatedFiles(["a.md"]);
+            await client.waitUntilFinished();
+
+            assert.equal(scan.mock.callCount(), pass - 1);
+
+            // Coalesce another targeted notification with the poll deadline.
+            client.syncLocallyUpdatedFiles(["a.md"]);
+            context.mock.timers.tick(500);
+            await client.waitUntilFinished();
+
+            assert.equal(scan.mock.callCount(), pass);
+        }
+
+        assert.deepEqual(writes, ["a.md", "b.md", "a.md", "b.md"]);
+
+        await client.setSettings({ isSyncEnabled: false });
+        context.mock.timers.tick(1000);
+
+        assert.equal(scan.mock.callCount(), 2);
+    });
+
+    for (const status of [403, 503]) {
+        it(`respects HTTP ${status} retry policy when the poll expires during a remote sync`, async (context) => {
+            context.mock.timers.enable({ apis: ["setTimeout"] });
+            const entered = Promise.withResolvers<undefined>();
+            const reply = Promise.withResolvers<Response>();
+            let snapshots = 0;
+            const { client, disk, emitServerMessage } = await fixture(
+                { "note.md": "note" },
+                {
+                    getVaultSnapshot: async () => {
+                        if (++snapshots === 2) {
+                            entered.resolve(undefined);
+                            return reply.promise;
+                        }
+
+                        return undefined;
+                    }
+                }
+            );
+            context.after(async () => client.destroy());
+            await client.setSettings({
+                syncIntervalMs: 100,
+                networkRetryIntervalMs: 500
+            });
+            await client.start();
+            const scan = context.mock.method(disk, "listFilesRecursively");
+
+            emitServerMessage({ type: "vaultChanged", headEventId: 2 });
+            await entered.promise;
+            emitServerMessage({ type: "vaultChanged", headEventId: 3 });
+            client.syncLocallyUpdatedFiles(["note.md"]);
+            context.mock.timers.tick(100);
+            reply.resolve(new Response(null, { status }));
+
+            await assert.rejects(client.waitUntilFinished(), SyncError);
+            context.mock.timers.tick(499);
+
+            assert.equal(snapshots, 2);
+            assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+
+            context.mock.timers.tick(1);
+            if (status === 503) {
+                await client.waitUntilFinished();
+
+                assert.equal(snapshots, 3);
+                assert.equal(scan.mock.callCount(), 1);
+                assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+            } else {
+                assert.equal(snapshots, 2);
+                assert.equal(scan.mock.callCount(), 0);
+                assert.equal(
+                    client.syncAttemptStatus,
+                    SyncAttemptStatus.FAILED
+                );
+            }
+        });
+    }
+
+    it("falls back to a full listing for watcher events without a valid file path", async (context) => {
+        const { client, disk } = await fixture({ "a.md": "old" });
+        context.after(async () => client.destroy());
+        await client.start();
+        const scan = context.mock.method(disk, "listFilesRecursively");
+
+        await disk.userWrite("new.md", bytes("discovered"));
+        client.syncLocallyUpdatedFiles(["a.md", "", "invalid\\name"]);
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 1);
+        assert.equal(
+            client.getDocumentSyncingStatus("new.md"),
+            DocumentSyncStatus.UP_TO_DATE
+        );
+    });
+
+    it("only examines the notified note and catches missed edits on hourly verification", async (context) => {
+        context.mock.timers.enable({ apis: ["setInterval"] });
+        const writes: string[] = [];
+        const { client, disk } = await fixture(
+            { "a.md": "old", "b.md": "other" },
+            {
+                observePut: (_, request) => {
+                    if (request.path !== null) {
+                        writes.push(request.path);
+                    }
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+        await client.start();
+        writes.length = 0;
+        const scan = context.mock.method(disk, "listFilesRecursively");
+        const stat = context.mock.method(disk, "stat");
+
+        await disk.userWrite("a.md", bytes("new"));
+        await disk.userWrite("b.md", bytes("missed"));
+        client.syncLocallyUpdatedFiles(["a.md"]);
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 0);
+        assert.deepEqual(
+            stat.mock.calls.map((call) => call.arguments[0]),
+            ["a.md"]
+        );
+        assert.deepEqual(writes, ["a.md"]);
+
+        context.mock.timers.tick(60 * 60_000);
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 1);
+        assert.deepEqual(writes, ["a.md", "b.md"]);
+
+        await client.setSettings({ isSyncEnabled: false });
+        context.mock.timers.tick(60 * 60_000);
+
+        assert.equal(scan.mock.callCount(), 1);
+    });
+
+    it("falls back to identity matching for a missing path and keeps the rename", async (context) => {
+        const { client, disk, persistence } = await fixture({
+            "old.md": { id: "same", text: "note" }
+        });
+        context.after(async () => client.destroy());
+        await client.start();
+        const scan = context.mock.method(disk, "listFilesRecursively");
+
+        await disk.userRename("old.md", "new.md");
+        client.syncLocallyUpdatedFiles(["old.md"]);
+        await client.waitUntilFinished();
+
+        assert.equal(scan.mock.callCount(), 1);
+        assert.equal(
+            persistence.snapshot().sync?.remoteDocs[testId("same")]?.path,
+            "new.md"
+        );
     });
 
     it("syncs the visible side of a rename across the internal directory boundary", async (context) => {
@@ -399,16 +740,16 @@ describe("Scheduling and status", () => {
             { "a.md": { id: "a", text: "hello" } },
             {},
             (state) => {
-                state.headEventId = 2;
-                state.stateTag = "2:h";
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:h");
                 setSyncBase(state, vaultDoc("a", "a.md", 2, "hello"));
                 state.inFlight = {
-                    a: {
+                    [testId("a")]: {
                         kind: "upload",
-                        baseStateTag: "2:h",
+                        baseStateTag: parseStateTag("2:h"),
                         requestId: "r1",
-                        parentVersion: 2,
-                        path: "a.md"
+                        parentVersion: parseVaultUpdateId(2),
+                        path: parseRelativePath("a.md")
                     }
                 };
             }

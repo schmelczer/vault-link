@@ -140,7 +140,7 @@ export function snapshotRuntime(
         const adaptersBundle = esbuild.buildSync({
             stdin: {
                 contents:
-                    'export { VaultState } from "./vault-state"; export { nodeTransport } from "./http";',
+                    'export { VaultState } from "./vault-state"; export { nodeTransport } from "./http"; export { watchVault } from "./file-watcher";',
                 resolveDir: join(source, cli, "src")
             },
             external: ["sync-client", "sync-client/node"],

@@ -265,7 +265,12 @@ export function concurrentEdits(
         // The first two accepted authors need not be the first two in the trace.
         for (let mask = 1; mask < all; mask++) {
             if (mask & (mask - 1)) {
-                steps.push(["allow", path, merged(mask), writers.filter((_, i) => mask & (1 << i))]);
+                steps.push([
+                    "allow",
+                    path,
+                    merged(mask),
+                    writers.filter((_, i) => mask & (1 << i))
+                ]);
             }
         }
 

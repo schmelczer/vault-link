@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { endurance } from "./campaigns.ts";
 import type { Scenario, Step } from "./types.ts";
 
 export interface Mutation {
@@ -61,6 +62,68 @@ const cursor: Scenario = {
 const publish = "async putDocument(id, metadata, file, onProgress) {";
 
 export const mutations: Mutation[] = [
+    {
+        label: "unseen-merge",
+        original: "body: { metadata: JSON.stringify(upload), file }",
+        replacement:
+            'body: { metadata: JSON.stringify(upload), file: file?.content && new TextDecoder().decode(file.content) === "hello world" ? await toHashedSnapshot({content: new TextEncoder().encode("say hello world")}) : file }',
+        expected: /unseen upload by B/,
+        trace: {
+            version: 1,
+            steps: [
+                ...start,
+                ["arm", "A", "private", "before http PUT documents/*", "defer"],
+                ["edit", "A", path, "hello", "say hello"],
+                ["notify", "A", path],
+                ["hit", "private"],
+                ["edit", "B", path, "hello", "hello world"],
+                ["expect", path, "say hello world"],
+                ["notify", "B", path],
+                ["idle", "B"],
+                ["release", "private"],
+                ["delta", 2],
+                ["quiet"]
+            ]
+        }
+    },
+    {
+        label: "wrong-parent",
+        original: "parentVersionId: receipt.parentVersion,",
+        replacement: "parentVersionId: null,",
+        expected: /durable receipt differs from pending upload/,
+        trace: pending
+    },
+    {
+        label: "wrong-identity",
+        original: publish,
+        replacement:
+            publish +
+            " if (metadata.parentVersionId !== null) id = crypto.randomUUID();",
+        expected: /request was not durable before delivery/,
+        trace: pending
+    },
+    {
+        label: "forget-before-send",
+        original: "journal.setOperation(id, receipt);",
+        replacement: "journal.setOperation(id, undefined);",
+        expected: /request was not durable before delivery/,
+        trace: pending
+    },
+    {
+        label: "stale-base",
+        original: "const text = mergeChanges(original, localText, remoteText);",
+        replacement: 'const text = mergeChanges("", localText, remoteText);',
+        expected: /unauthored or excluded upload/,
+        trace: merge
+    },
+    {
+        label: "delete-as-rename",
+        original: "const upload = { ...metadata, deviceId: this.deviceId };",
+        replacement:
+            'const upload = { ...metadata, path: metadata.path ?? "resurrected.md", deviceId: this.deviceId };',
+        expected: /unauthored or excluded rename to resurrected.md/,
+        trace: endurance(42, 1)
+    },
     {
         label: "cursor-owner",
         original: "visible.push({ userName, deviceId, documentsWithCursors });",

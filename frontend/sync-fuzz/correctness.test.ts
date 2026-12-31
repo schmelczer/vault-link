@@ -88,6 +88,7 @@ test("only completed transfers count as observed inputs, including split streams
         .delivered(
             Response.json({
                 headEventId: 1,
+                stateTag:"1:first",
                 documents: [
                     { documentId: "d", contentVersion: 1, path: "a.md" }
                 ]
@@ -103,7 +104,8 @@ test("only completed transfers count as observed inputs, including split streams
     stream.consume!(data);
 
     assert.deepEqual(chunks, [2, 2, 1]);
-    assert.deepEqual(events, [{ seenHead: 1, reset: false }]);
+    assert.equal(events.length,1);
+    assert(events[0] && "seenHead" in events[0] && events[0].tag === "1:first" && !events[0].reset);
     stream.delivered(new Response());
     assert.deepEqual(events.at(-1), { download });
 
@@ -121,6 +123,7 @@ test("only completed transfers count as observed inputs, including split streams
         .delivered(
             Response.json({
                 headEventId: 1,
+                stateTag:"1:second",
                 historyReset: true,
                 documents: []
             })
@@ -128,7 +131,8 @@ test("only completed transfers count as observed inputs, including split streams
         .json();
     await buffered.delivered(new Response("hello")).arrayBuffer();
 
-    assert.deepEqual(events.at(-2), { seenHead: 1, reset: true });
+    const reset=events.at(-2);
+    assert(reset && "seenHead" in reset && reset.reset && reset.tag === "1:second");
     assert.deepEqual(events.at(-1), {
         download: { id: "d", version: 1, hash: digest(data) }
     });

@@ -1,9 +1,13 @@
+import { endurance, interruptedUpgrade, watchedVault } from "./campaigns.ts";
+import { contested,disputes } from "./contested.ts";
+import { choices, commitOrders, referenceScenario } from "./reference.ts";
 import { lifecycle } from "./properties.ts";
 import { metamorphic, variants, comparable } from "./metamorphic.ts";
 import { adapterCuts } from "./cuts.ts";
 import { Coverage, pickSeed } from "./coverage.ts";
 import { differentialProgram, type lineage } from "./differential.ts";
-import { mutate, mutations } from "./mutations.ts";
+import { mutations } from "./mutations.ts";
+import { mutationMatrix, selectMutations } from "./mutation-matrix.ts";
 import { createExecutor } from "./execute.ts";
 import type { Step, Scenario } from "./types.ts";
 import assert from "node:assert/strict";
@@ -28,7 +32,7 @@ import {
 } from "./corpus/recorded-race.ts";
 import { snapshotRuntime } from "./runtime.ts";
 import { exploreSchedules } from "./races.ts";
-import { generate } from "./generate.ts";
+import { generate, profiles } from "./generate.ts";
 import firstWriters from "./corpus/first-writers.ts";
 import { recoveryCuts } from "./corpus/repeated-recovery.ts";
 import { competingRenames } from "./corpus/competing-renames.ts";
@@ -44,6 +48,7 @@ const { values, positionals } = parseArgs({
         "join-files": { type: "string" },
         seed: { type: "string" },
         cases: { type: "string" },
+        profile: {type:"string"},
         "duration-seconds": { type: "string" },
         rounds: { type: "string" },
         batches: { type: "string" },
@@ -53,8 +58,13 @@ const { values, positionals } = parseArgs({
         sweep: { type: "boolean" },
         differential: { type: "boolean" },
         metamorphic: { type: "boolean" },
+        explore: { type: "boolean" },
+        "all-orders": { type: "boolean" },
+        adapters: { type: "boolean" },
+        endurance: { type: "boolean" },
         lifecycle: { type: "boolean" },
         mutations: { type: "boolean" },
+        "mutation-matrix": { type: "string" },
         guided: { type: "boolean" },
         artifacts: { type: "string" },
         runtime: { type: "string" },
@@ -80,6 +90,8 @@ const seed = integer(
     0xffffffff
 );
 
+const profile=profiles.find(mode=>mode===(values.profile ?? "mixed"));
+assert(profile,"unknown generated profile");
 const budget = integer(values.budget ?? 32_000_000, 1, Number.MAX_SAFE_INTEGER);
 const rounds = integer(values.rounds ?? 4, 1, 10000);
 const batches = integer(values.batches ?? 1, 1, Math.floor(10000 / rounds));
@@ -130,12 +142,23 @@ assert(
     "choose one generated workload"
 );
 
+assert(
+    !values["all-orders"] || values.explore,
+    "--all-orders requires --explore"
+);
+
 const cases = integer(
     values.cases ??
         (!values.differential &&
         !values.metamorphic &&
         !values.lifecycle &&
-        (files.length || values.sweep || values.races || values.mutations)
+        (files.length ||
+            values.sweep ||
+            values.races ||
+            values.mutations ||
+            values.explore ||
+            values.adapters ||
+            values.endurance)
             ? 0
             : 1),
     0,
@@ -144,6 +167,9 @@ const cases = integer(
 
 assert(
     files.length + cases > 0 ||
+        values.explore ||
+        values.adapters ||
+        values.endurance ||
         values.sweep ||
         values.races ||
         values.mutations,
@@ -161,7 +187,7 @@ const image = serverImage();
 const runtime = snapshotRuntime(root, values.runtime);
 const coverage = new Coverage();
 
-const execute = createExecutor({
+const control = createExecutor({
     root,
     image,
     runtime,
@@ -170,39 +196,87 @@ const execute = createExecutor({
     shrink: values.shrink ?? false
 });
 
+const matrix = mutationMatrix(root, image, budget);
+const selected =
+    values["mutation-matrix"] === undefined
+        ? []
+        : selectMutations(values["mutation-matrix"]);
+
+async function execute(...args: Parameters<typeof control>) {
+    const ok = await control(...args);
+
+    if (ok) {
+        for (const defect of selected) {
+            await matrix(args[0], args[1], defect);
+        }
+    }
+
+    return ok;
+}
+
+if (values.adapters) {
+    await execute(watchedVault(seed, rounds), "watcher");
+    await execute(interruptedUpgrade(seed, false), "upgrade-node");
+    await execute(interruptedUpgrade(seed, true), "upgrade-cli");
+}
+
+if (values.endurance) {
+    await execute(endurance(seed, rounds), "endurance");
+}
+
+if (values.explore) {
+    for (const kind of disputes) {
+        for (const first of ["A","B"] as const) {
+            for (const crash of [false,true]) {
+                assert(await execute(contested(kind,first,seed,crash),kind+"-"+first+"-"+crash),"incorrect contested history");
+            }
+        }
+    }
+
+    for (const [i, choice] of choices.entries()) {
+        for (const cuts of [0, 1 + ((seed + i) % 3)]) {
+            const scenario = referenceScenario(choice, seed, cuts);
+
+            assert(
+                await execute(scenario, "reference-" + choice + "-" + cuts),
+                "unreachable reference history"
+            );
+        }
+
+        if (values["all-orders"]) {
+            for (const order of commitOrders) {
+                const scenario = referenceScenario(choice, seed, 0, order);
+
+                assert(
+                    await execute(
+                        scenario,
+                        "reference-" + choice + "-" + order
+                    ),
+                    "incorrect reference order"
+                );
+            }
+        }
+    }
+}
+
 if (values.mutations) {
-    const controls = new Set<Scenario>();
+    const controls = new Map<Scenario, string>();
     const results: Record<string, string> = {};
 
     for (const defect of mutations) {
         if (!controls.has(defect.trace)) {
             assert(
-                await execute(defect.trace, "control-" + defect.label),
+                await control(defect.trace, "control-" + defect.label),
                 "mutation control failed"
             );
-            controls.add(defect.trace);
+            controls.set(defect.trace, "control-" + defect.label);
         }
 
-        const variant = snapshotRuntime(root, undefined, (bundle) =>
-            mutate(bundle, defect)
-        );
-        const experiment = createExecutor({
-            root,
-            image,
-            budget,
-            runtime: variant,
-            shrink: false
-        });
-        const result = await experiment.run(
+        results[defect.label] = await matrix(
             defect.trace,
-            "mutant-" + defect.label
+            controls.get(defect.trace)!,
+            defect
         );
-        const message = result.failure?.message;
-        results[defect.label] = !message
-            ? "survived"
-            : defect.expected.test(message)
-              ? "detected"
-              : "unexpected failure";
         writeFileSync(
             join(root, "mutations.json"),
             JSON.stringify(results, null, 2) + "\n"
@@ -465,7 +539,7 @@ function program(s: number) {
 
     return values.differential
         ? differentialProgram(s, rounds)
-        : generate(s, rounds, clients, joinFiles, fileBytes, batches);
+        : generate(s, rounds, clients, joinFiles, fileBytes, batches,profile);
 }
 
 async function generated(s: number) {
@@ -534,6 +608,7 @@ function saveCampaign(status: "running" | "failed" | "passed") {
         batches,
         rounds,
         firstSeed: seed,
+        profile,
         guided: !!values.guided,
         attempted,
         consecutive,

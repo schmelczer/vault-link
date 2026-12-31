@@ -65,7 +65,9 @@ export function createNetwork(
         const transfer = downloads.track(
             path,
             options.consume,
-            state.chunkBytes
+            state.chunkBytes,
+            searchParams.get("baseStateTag") ?? undefined,
+            options.headers["If-None-Match"]?.replace(/^"|"$/gu,"")
         );
         const label = "http " + (body ? "PUT" : "GET") + " " + path;
         let put: CapturedWrite | undefined;

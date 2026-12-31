@@ -1,3 +1,5 @@
+import {parseVaultUpdateId, parseRelativePath} from "../../src/domain";
+import {testId, testHash} from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -10,7 +12,7 @@ import {
 import { ClientStore } from "../../src/persistence/store";
 import { createEmptySyncState } from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
-import { LocalChangesDuringReconciliation } from "../../src/errors/errors";
+import { SyncError } from "../../src/errors/errors";
 import { SyncType } from "../../src/tracing/sync-history";
 import { applyFilePlan } from "../../src/file-operations/file-apply";
 import type { FileStreams } from "../../src/file-operations/streams";
@@ -37,14 +39,14 @@ describe("applyFilePlan", () => {
         await disk.userWrite("note.md", local.content);
 
         const initial = createEmptySyncState(defaultKey);
-        initial.headEventId = 1;
+        initial.headEventId = parseVaultUpdateId(1);
 
-        initial.docs.a = {
-            path: "note.md",
-            basePath: "note.md",
-            baseVersion: 1,
+        initial.docs[testId("a")] = {
+            path: parseRelativePath("note.md"),
+            basePath: parseRelativePath("note.md"),
+            baseVersion: parseVaultUpdateId(1),
             observedHash: local.hash,
-            baseContent: { version: 1, hash: base.hash }
+            baseContent: { version: parseVaultUpdateId(1), hash: base.hash }
         };
 
         const persistence = new MemoryPersistence({ sync: initial });
@@ -55,13 +57,13 @@ describe("applyFilePlan", () => {
         persistence.boundary = (label): void => {
             if (label === "durable:save") {
                 savedPendingMerges.push(
-                    persistence.snapshot().sync?.inFlight?.a?.kind === "write"
+                    persistence.snapshot().sync?.inFlight?.[testId("a")]?.kind === "write"
                 );
             }
         };
 
         const target = {
-            a: vaultDoc("a", "note.md", 2, "line1\nmiddle\nREMOTE\n")
+            [testId("a")]: vaultDoc("a", "note.md", 2, "line1\nmiddle\nREMOTE\n")
         };
 
         // The selection has moved since the local snapshot was planned.
@@ -98,27 +100,27 @@ describe("applyFilePlan", () => {
         );
     });
 
-    it("records a late path collision without modifying the remote snapshot", async () => {
+    it("rescans a late path collision without modifying the remote snapshot", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const { context, journal, manifest } = fileFixture(
             disk,
             store,
-            { a: vaultDoc("a", "note.md", 1, "remote") },
+            { [testId("a")]: vaultDoc("a", "note.md", 1, "remote") },
             { 1: bytes("remote") }
         );
-        Object.freeze(manifest.remoteDocs.a);
+        Object.freeze(manifest.remoteDocs[testId("a")]);
         await disk.userWrite("note.md", bytes("local"));
 
-        const { changes } = await applyFilePlan(context, journal, manifest);
+        await assert.rejects(
+            applyFilePlan(context, journal, manifest),
+            SyncError.isLocalChange
+        );
 
-        const destination = "note (conflict a).md";
-        assert.equal(manifest.remoteDocs.a?.path, "note.md");
-        assert.equal(store.state.docs.a?.path, destination);
-        assert.equal(store.state.docs.a.basePath, "note.md");
-        assert.equal(changes.get("a")?.relativePath, destination);
+        assert.equal(manifest.remoteDocs[testId("a")]?.path, "note.md");
+        assert.equal(store.state.docs[testId("a")], undefined);
         assert.deepEqual(disk.userFiles().get("note.md"), bytes("local"));
-        assert.deepEqual(disk.userFiles().get(destination), bytes("remote"));
+        assert.equal(disk.userFiles().size, 1);
     });
 
     for (const outcome of [
@@ -138,15 +140,15 @@ describe("applyFilePlan", () => {
             await disk.userWrite("file.bin", local.content);
 
             const initial = createEmptySyncState(defaultKey);
-            initial.docs.a = {
-                path: "file.bin",
-                basePath: "file.bin",
-                baseVersion: 1,
+            initial.docs[testId("a")] = {
+                path: parseRelativePath("file.bin"),
+                basePath: parseRelativePath("file.bin"),
+                baseVersion: parseVaultUpdateId(1),
                 observedHash: local.hash,
                 baseContent: {
-                    version: 1,
+                    version: parseVaultUpdateId(1),
                     hash:
-                        outcome === "preserved" ? "different base" : local.hash
+                        outcome === "preserved" ? testHash("different base") : local.hash
                 }
             };
             const store = await ClientStore.load(
@@ -194,7 +196,14 @@ describe("applyFilePlan", () => {
             const { context, journal, manifest } = fileFixture(
                 Object.assign(disk, { streams }),
                 store,
-                { a: vaultDoc("a", "file.bin", 2, "new") }
+                {
+                    [testId("a")]: vaultDoc(
+                        "a",
+                        "file.bin",
+                        2,
+                        outcome === "unchanged" ? "old" : "new"
+                    )
+                }
             );
 
             const applied = applyFilePlan(context, journal, manifest);
@@ -202,7 +211,7 @@ describe("applyFilePlan", () => {
                 await assert.rejects(applied, /Publication failed/u);
             } else {
                 const { deferred } = await applied;
-                assert.equal(deferred.has("a"), outcome === "deferred");
+                assert.equal(deferred.has(testId("a")), outcome === "deferred");
             }
 
             // A conflicting stream is staged again after moving the local edit.
@@ -219,7 +228,7 @@ describe("applyFilePlan", () => {
 
             const version =
                 outcome === "deferred" || outcome === "failed" ? 1 : 2;
-            assert.equal(store.state.docs.a?.baseVersion, version);
+            assert.equal(store.state.docs[testId("a")]?.baseVersion, version);
 
             if (outcome === "preserved") {
                 assert.deepEqual(
@@ -234,8 +243,8 @@ describe("applyFilePlan", () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const target = {
-            a: vaultDoc("a", "folder/large.md", 1, "large"),
-            b: vaultDoc("b", "small.md", 2, "small")
+            [testId("a")]: vaultDoc("a", "folder/large.md", 1, "large"),
+            [testId("b")]: vaultDoc("b", "small.md", 2, "small")
         };
 
         disk.boundary = (label): void => {
@@ -264,11 +273,11 @@ describe("applyFilePlan", () => {
             [...changes.values()],
             [{ type: SyncType.CREATE, relativePath: "small.md" }]
         );
-        assert.deepEqual([...deferred], [["a", "folder/large.md"]]);
+        assert.deepEqual([...deferred], [[testId("a"), "folder/large.md"]]);
         assert.equal(store.state.inFlight, undefined);
-        assert.equal(store.state.docs.a?.observedHash, undefined);
-        assert.equal(store.state.docs.a?.baseVersion, undefined);
-        assert.equal(store.state.docs.b?.baseVersion, 2);
+        assert.equal(store.state.docs[testId("a")]?.observedHash, undefined);
+        assert.equal(store.state.docs[testId("a")]?.baseVersion, undefined);
+        assert.equal(store.state.docs[testId("b")]?.baseVersion, 2);
         assert.deepEqual(disk.userFiles().get("small.md"), bytes("small"));
     });
 
@@ -280,8 +289,8 @@ describe("applyFilePlan", () => {
             disk,
             store,
             {
-                a: vaultDoc("a", "one.md", 1, "one"),
-                b: vaultDoc("b", "two.md", 2, "two")
+                [testId("a")]: vaultDoc("a", "one.md", 1, "one"),
+                [testId("b")]: vaultDoc("b", "two.md", 2, "two")
             },
             { 1: bytes("one"), 2: bytes("two") }
         );
@@ -314,10 +323,10 @@ describe("applyFilePlan", () => {
 
         const initial = createEmptySyncState(defaultKey);
 
-        initial.docs.a = {
-            path: "note.md",
+        initial.docs[testId("a")] = {
+            path: parseRelativePath("note.md"),
             observedHash: base.hash,
-            baseContent: { version: 1, hash: base.hash }
+            baseContent: { version: parseVaultUpdateId(1), hash: base.hash }
         };
 
         const persistence = new MemoryPersistence({ sync: initial });
@@ -329,12 +338,13 @@ describe("applyFilePlan", () => {
             listFilesRecursively: disk.listFilesRecursively.bind(disk),
             createDirectory: disk.createDirectory.bind(disk),
             writeIfUnchanged: disk.writeIfUnchanged.bind(disk),
-            rename: disk.rename.bind(disk),
+            renameIfUnchanged: disk.renameIfUnchanged.bind(disk),
+            renameDirectory: disk.renameDirectory.bind(disk),
             deleteIfUnchanged: disk.deleteIfUnchanged.bind(disk),
             removeEmptyDirectory: disk.removeEmptyDirectory.bind(disk)
         };
 
-        const target = { a: vaultDoc("a", "note.md", 2, "hello\nremote\n") };
+        const target = { [testId("a")]: vaultDoc("a", "note.md", 2, "hello\nremote\n") };
 
         const apply = async (): ReturnType<typeof applyFilePlan> => {
             const { context, journal, manifest } = fileFixture(
@@ -356,7 +366,7 @@ describe("applyFilePlan", () => {
             }
         };
 
-        await assert.rejects(apply(), LocalChangesDuringReconciliation);
+        await assert.rejects(apply(), SyncError.isLocalChange);
         assert.deepEqual(
             disk.userFiles().get("note.md"),
             bytes("new local edit")
@@ -374,13 +384,13 @@ describe("applyFilePlan", () => {
     it("rescans before preserving bytes that changed since the scan", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
-        const path = "file.bin";
+        const path = parseRelativePath("file.bin");
         const { context, journal, manifest } = fileFixture(disk, store, {
-            note: vaultDoc("note", path, 2, "theirs")
+            [testId("note")]: vaultDoc("note", path, 2, "theirs")
         });
-        journal.setDoc("note", {
+        journal.setDoc(testId("note"), {
             path,
-            observedHash: "old hash",
+            observedHash: testHash("old hash"),
             localId: "local",
             fingerprint: "old revision"
         });
@@ -388,7 +398,7 @@ describe("applyFilePlan", () => {
 
         await assert.rejects(
             applyFilePlan(context, journal, manifest),
-            new LocalChangesDuringReconciliation(path)
+            SyncError.localChange(path)
         );
 
         assert.deepEqual(disk.userFiles().get(path), bytes("mine"));
@@ -407,20 +417,20 @@ describe("applyFilePlan", () => {
         await disk.userWrite("note.md", oldNote.content);
 
         const initial = createEmptySyncState(defaultKey);
-        initial.headEventId = 1;
+        initial.headEventId = parseVaultUpdateId(1);
 
         initial.docs = {
-            del: {
-                path: "delete-me.md",
-                basePath: "delete-me.md",
+            [testId("del")]: {
+                path: parseRelativePath("delete-me.md"),
+                basePath: parseRelativePath("delete-me.md"),
                 observedHash: gone.hash
             },
-            note: {
-                path: "note.md",
-                basePath: "note.md",
-                baseVersion: 1,
+            [testId("note")]: {
+                path: parseRelativePath("note.md"),
+                basePath: parseRelativePath("note.md"),
+                baseVersion: parseVaultUpdateId(1),
                 observedHash: oldNote.hash,
-                baseContent: { version: 1, hash: oldNote.hash }
+                baseContent: { version: parseVaultUpdateId(1), hash: oldNote.hash }
             }
         };
 
@@ -433,7 +443,7 @@ describe("applyFilePlan", () => {
             }
         };
 
-        const target = { note: vaultDoc("note", "note.md", 2, "remote") };
+        const target = { [testId("note")]: vaultDoc("note", "note.md", 2, "remote") };
 
         const { context, journal, manifest } = fileFixture(
             disk,
@@ -444,12 +454,12 @@ describe("applyFilePlan", () => {
 
         await assert.rejects(
             applyFilePlan(context, journal, manifest),
-            LocalChangesDuringReconciliation
+            SyncError.isLocalChange
         );
 
         // The interrupted write must not advance the checkpoint or execute deletes.
         assert.equal(store.state.headEventId, 1);
-        assert.equal(store.state.docs.del?.path, "delete-me.md");
+        assert.equal(store.state.docs[testId("del")]?.path, "delete-me.md");
         assert.equal(disk.userFiles().has("delete-me.md"), true);
         assert.deepEqual(
             disk.userFiles().get("note.md"),

@@ -98,3 +98,89 @@ test("offline saves and peer edits survive repeated reloads (seed 42)", async (t
         }
     }
 });
+
+test("another tab recovers an accepted save after a lost reply and aborted checkpoint", async (t) => {
+    const server = await syncServer(t);
+    const id = crypto.randomUUID();
+    const path = "Handoff.md";
+    const local = "draft 🌿 base";
+    const peer = local + " peer";
+    const { page, context } = await workspace(t, undefined, { serviceWorkers: "block" });
+    const url = server.url + "/vaults/default/documents/" + id;
+
+    await server.publish(id, path, "base");
+    await server.connect(page);
+    await page.getByRole("treeitem", { name: "Handoff" }).click();
+    await page.getByText(syncedLabel, { exact: true }).waitFor();
+
+    const accepted = Promise.withResolvers();
+    const release = Promise.withResolvers();
+
+    await page.route(url, async (route) => {
+        if (route.request().method() !== "PUT") return route.continue();
+
+        try {
+            const response = await route.fetch();
+            accepted.resolve(await response.json());
+            await release.promise;
+        } catch (error) {
+            accepted.reject(error);
+        }
+    });
+
+    const next = await context.newPage();
+    const address = page.url();
+
+    try {
+        await page.getByLabel("Note body").press("Home");
+        await page.keyboard.insertText("draft 🌿 ");
+
+        assert.equal((await accepted.promise).type, "Accepted");
+        assert.equal(await page.getByLabel("Note body").innerText(), local);
+        assert.equal(await page.getByText(syncedLabel, {exact:true}).count(), 0);
+
+        await server.publish(id, path, peer);
+        await page.close();
+    } finally {
+        release.resolve();
+    }
+
+    // The next owner loses the entire first metadata transaction. Reopening
+    // must recover from the previous checkpoint and avoid a duplicate save.
+    await next.addInitScript(() => {
+        if (sessionStorage.interrupted) return;
+
+        const put=IDBObjectStore.prototype.put;
+
+        IDBObjectStore.prototype.put=function(...args) {
+            const request=put.apply(this,args);
+            if (this.name==="client") {
+                IDBObjectStore.prototype.put=put;
+                request.addEventListener("success",()=>{
+                    this.transaction.abort();
+                    sessionStorage.interrupted="yes";
+                });
+            }
+
+            return request;
+        };
+    });
+
+    await next.goto(address);
+    await next.waitForFunction(()=>sessionStorage.interrupted==="yes");
+    await next.reload();
+    await next.getByText(syncedLabel,{exact:true}).waitFor();
+
+    assert.equal(await next.getByLabel("Note body").innerText(),peer);
+
+    const snapshot=await server.snapshot();
+
+    assert.equal(snapshot.headEventId,3);
+    assert.equal(snapshot.documents[0].documentId,id);
+
+    for (const [version,expected] of [[2,local],[3,peer]]) {
+        const response=await fetch(url+"/versions/"+version+"/content?baseStateTag="+encodeURIComponent(snapshot.stateTag),{headers:server.headers});
+
+        assert.equal(await response.text(),expected);
+    }
+});

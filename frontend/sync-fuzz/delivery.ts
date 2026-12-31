@@ -1,16 +1,26 @@
 import { createHash } from "node:crypto";
 import type { HttpTransport } from "sync-client";
+import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
 import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 import type { Delivery } from "./types.ts";
 import { digest } from "./oracle.ts";
 
 type Reply = Awaited<ReturnType<HttpTransport>>;
 
+export function manifestDigest(documents: Iterable<VaultDocument>) {
+    const rows = Array.from(documents, doc => JSON.stringify([
+        doc.documentId,doc.path,doc.version,doc.contentVersion,doc.contentSize,
+        doc.contentHash,doc.userId,doc.deviceId,doc.updatedDate
+    ]));
+
+    return digest(Buffer.from(JSON.stringify(rows.sort())));
+}
+
 // Keep snapshot indexes inside the worker. Sending an entire manifest over
 // IPC at a synchronous gate can block the driver that is about to release it.
 export class Downloads {
     private readonly versions = new Map<string, string>();
-    private head: number | undefined;
+    private head = 0;
 
     private readonly report: (event: Delivery) => void;
 
@@ -21,8 +31,11 @@ export class Downloads {
     track(
         path: string,
         consume: Parameters<HttpTransport>[1]["consume"],
-        chunkBytes?: number
+        chunkBytes?: number,
+        base?: string,
+        cached?: string
     ) {
+        const floor = this.head;
         const match = /^documents\/([^/]+)\/versions\/(\d+)\/content$/.exec(
             path
         );
@@ -58,6 +71,12 @@ export class Downloads {
         // Record only bodies handed to the client after all reply gates,
         // including the final byte of a streamed download.
         const delivered = (reply: Reply): Reply => {
+            if (path === "vault-snapshot" && reply.status === 304) {
+                const tag = cached ?? "";
+                this.report({ seenHead: Number(tag.split(":")[0]), reset: false, tag, floor,
+                    ...(base && {base}), ...(cached && {cached}) });
+            }
+
             if (!reply.ok || (!match && path !== "vault-snapshot")) {
                 return reply;
             }
@@ -79,6 +98,11 @@ export class Downloads {
                         Array.isArray(value?.documents)
                     ) {
                         this.observed(value);
+                        this.report({
+                            seenHead:value.headEventId, tag:value.stateTag, reset:!!value.historyReset,
+                            manifest:manifestDigest(value.documents), floor,
+                            ...(base && {base}), ...(cached && {cached})
+                        });
                     }
 
                     return value;
@@ -107,12 +131,6 @@ export class Downloads {
             );
         }
 
-        if (this.head !== snapshot.headEventId || snapshot.historyReset) {
-            this.head = snapshot.headEventId;
-            this.report({
-                seenHead: this.head,
-                reset: !!snapshot.historyReset
-            });
-        }
+        this.head = snapshot.historyReset ? snapshot.headEventId : Math.max(this.head,snapshot.headEventId);
     }
 }

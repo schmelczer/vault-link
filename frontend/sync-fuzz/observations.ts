@@ -202,9 +202,11 @@ export async function locateEdit(
     ledger: Ledger,
     server: Pick<Sandbox, "get">,
     since = 0,
-    destinations: ReadonlySet<string> = new Set()
+    destinations: ReadonlySet<string> = new Set(),
+    preserves: (result: string) => boolean = (result) => result === hash,
+    sequence = 0
 ) {
-    const local = await locateLocal(root, path, hash, destinations);
+    const local = await locateLocal(root, path, preserves, destinations);
 
     if (local) {
         return local;
@@ -217,8 +219,10 @@ export async function locateEdit(
     for (const [id, attempts] of ledger.attempts ?? []) {
         const { documentId, request } = attempts[0]!;
         if (
+            (attempts[0]!.authoredThrough ?? 0) < sequence ||
             !request.path ||
-            request.hash !== hash ||
+            !request.hash ||
+            !preserves(request.hash) ||
             (request.path !== path &&
                 conflictSource(request.path) !== path &&
                 !destinations.has(request.path))
@@ -260,7 +264,7 @@ export async function locateEdit(
 
         assert.equal(
             digest(Buffer.from(await response.arrayBuffer())),
-            hash,
+            request.hash,
             "incorrect protected server revision"
         );
         return "server";
@@ -278,8 +282,8 @@ export async function locateEdit(
         const receipt = join(root, posix.dirname(dest), ticket);
 
         if (
-            (await matches(join(root, dest), hash)) ||
-            (await matches(receipt, hash))
+            (await matches(join(root, dest), preserves)) ||
+            (await matches(receipt, preserves))
         ) {
             return "pending move";
         }
@@ -288,9 +292,9 @@ export async function locateEdit(
     throw Error("no recoverable copy of protected edit at " + path);
 }
 
-async function matches(file: string, hash: string) {
+async function matches(file: string, preserves: (hash: string) => boolean) {
     try {
-        return digest(await readFile(file)) === hash;
+        return preserves(digest(await readFile(file)));
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             throw error;
@@ -303,16 +307,16 @@ async function matches(file: string, hash: string) {
 async function locateLocal(
     root: string,
     path: string,
-    hash: string,
+    preserves: (hash: string) => boolean,
     destinations: ReadonlySet<string>
 ) {
     for (const dest of destinations) {
-        if (await matches(join(root, dest), hash)) {
+        if (await matches(join(root, dest), preserves)) {
             return "moved";
         }
     }
 
-    if (await matches(join(root, path), hash)) {
+    if (await matches(join(root, path), preserves)) {
         return "file";
     }
 
@@ -330,7 +334,7 @@ async function locateLocal(
         // The recovery marker binds these bytes to this particular filename.
         const held = /^\.vaultlink-hold-([a-f0-9-]{36})\.tmp$/u.exec(name);
 
-        if (held && (await matches(join(root, folder, name), hash))) {
+        if (held && (await matches(join(root, folder, name), preserves))) {
             const marker = join(
                 root,
                 folder,
@@ -347,7 +351,7 @@ async function locateLocal(
 
         if (
             conflictSource(candidate) === path &&
-            (await matches(join(root, candidate), hash))
+            (await matches(join(root, candidate), preserves))
         ) {
             return "sibling";
         }

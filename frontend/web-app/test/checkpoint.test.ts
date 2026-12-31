@@ -1,16 +1,17 @@
+import {testId} from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
-import type { StoredClient } from "sync-client";
+import {type StoredClient, parseRelativePath, parseStateTag} from "sync-client";
 import { Vault, type Schema } from "../src/storage";
 
 const base: NonNullable<StoredClient["sync"]> = {
     vaultKey: "workspace",
-    docs: { a: { path: "A.md" }, b: { path: "B.md" } },
+    docs: { [testId("a")]: { path: parseRelativePath("A.md") }, [testId("b")]: { path: parseRelativePath("B.md") } },
     remoteDocs: {},
-    inFlight: { b: { kind: "delete" } },
-    pendingStateTag: "1:first"
+    inFlight: { [testId("b")]: { kind: "delete" } },
+    pendingStateTag: parseStateTag("1:first")
 };
 
 test("the first save commits the header and all rows atomically", async (t) => {
@@ -18,13 +19,13 @@ test("the first save commits the header and all rows atomically", async (t) => {
     const vault = await Vault.open(name);
     const { persistence } = vault;
     const sync = structuredClone(base);
-    const ids = new Set(["a"]);
-    sync.docs.a = { path: "new.md" };
+    const ids = new Set([testId("a")]);
+    sync.docs[testId("a")] = { path: parseRelativePath("new.md") };
 
     assert.equal((await persistence.load())?.sync, undefined);
 
     const invalid = structuredClone(sync);
-    Object.assign(invalid.docs.b ?? {}, { uncloneable: () => undefined });
+    Object.assign(invalid.docs[testId("b")] ?? {}, { uncloneable: () => undefined });
 
     await assert.rejects(persistence.save({ sync: invalid }, ids), /clone/iu);
     assert.equal((await persistence.load())?.sync, undefined);
@@ -56,7 +57,7 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     const sync = structuredClone(base);
 
     for (let i = 0; i < 1000; i++) {
-        sync.docs[String(i)] = { path: i + ".md" };
+        sync.docs[testId(String(i))] = { path: parseRelativePath(i + ".md") };
     }
 
     await persistence.save({ sync });
@@ -64,12 +65,12 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     const puts = t.mock.method(IDBObjectStore.prototype, "put");
     const clears = t.mock.method(IDBObjectStore.prototype, "clear");
     const deletes = t.mock.method(IDBObjectStore.prototype, "delete");
-    delete sync.docs.a;
+    delete sync.docs[testId("a")];
     delete sync.pendingStateTag;
     delete sync.inFlight;
-    sync.docs.b = { path: "moved.md" };
+    sync.docs[testId("b")] = { path: parseRelativePath("moved.md") };
 
-    await persistence.save({ sync }, new Set(["a", "b"]));
+    await persistence.save({ sync }, new Set([testId("a"), testId("b")]));
 
     assert.equal(puts.mock.callCount(), 2);
     assert.equal(clears.mock.callCount(), 0);

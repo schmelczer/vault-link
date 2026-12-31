@@ -346,14 +346,26 @@ function checkRevisions(ledger: Ledger, committed: Map<number, Attempt[]>) {
             // A move can carry another worker's pending edit to this name.
             // With just one sequence the content order is unambiguous.
             // Multiple authors can interleave, even across a device reset.
-            const source = writers.size === 1 && (moved || !actor)
-                ? writers.keys().next().value : actor;
+            const source =
+                writers.size === 1 && (moved || !actor)
+                    ? writers.keys().next().value
+                    : actor;
             const contributions = merges?.get(hash);
 
-            for (const [owner, input] of contributions ?? [[source, hash] as const]) {
+            for (const [owner, input] of contributions ?? [
+                [source, hash] as const
+            ]) {
+                // The empty key denotes the already committed base seen on first contact.
+                if (owner === "") {
+                    continue;
+                }
+
                 assert(owner, "unknown writer for " + path);
                 const hashes = writers.get(owner);
-                assert(hashes, `unexpected writer ${owner} at ${path} version ${version}`);
+                assert(
+                    hashes,
+                    `unexpected writer ${owner} at ${path} version ${version}`
+                );
 
                 const start = next.get(owner) ?? 0;
 
@@ -364,7 +376,10 @@ function checkRevisions(ledger: Ledger, committed: Map<number, Attempt[]>) {
                 }
 
                 const index = hashes.indexOf(input, start);
-                assert(index >= 0, `out-of-order save at ${path} version ${version} by ${owner} after ${since}`);
+                assert(
+                    index >= 0,
+                    `out-of-order save at ${path} version ${version} by ${owner} after ${since}`
+                );
                 next.set(owner, index + 1);
             }
         }

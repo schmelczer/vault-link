@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readSync } from "node:fs";
 import type { Attempt, Fault, WorkerReply } from "./types.ts";
 
-export function createFaults(send: (message: WorkerReply) => void) {
+export function createFaults(
+    send: (message: WorkerReply) => void,
+    audit?: (label: string) => Promise<void>
+) {
     const rules: {
         tag: string;
         matcher: RegExp;
@@ -108,7 +111,25 @@ export function createFaults(send: (message: WorkerReply) => void) {
 
                     await point("before " + label);
 
-                    const result = await method.apply(target, args);
+                    let result: unknown;
+                    try {
+                        result = await method.apply(target, args);
+                    } finally {
+                    if (
+                        audit &&
+                        (key === "save" ||
+                            (kind.startsWith("fs") &&
+                                ![
+                                    "read",
+                                    "stat",
+                                    "listFilesRecursively",
+                                    "listPortablePaths"
+                                ].includes(String(key))))
+                    ) {
+                        await audit(label);
+                    }
+                    }
+
                     await point("after " + label);
 
                     return result;

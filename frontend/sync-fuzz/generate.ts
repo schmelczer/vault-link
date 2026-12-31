@@ -15,9 +15,13 @@ import {
     cursorReuse,
     interruptedTree
 } from "./stateful.ts";
+import { recoveryChain } from "./campaigns.ts";
 import { documentEdits } from "./properties.ts";
 import { overlapPuts } from "./races.ts";
 import type { Scenario, Step, ClientAction } from "./types.ts";
+
+export const profiles=["mixed","standard","strict","native","recovery","combined"] as const;
+export type Profile = typeof profiles[number];
 
 // Generate the concrete JSON program up front. The replay engine never calls
 // this PRNG. Distinct slots let the oracle compose edits made from stale copies.
@@ -27,8 +31,12 @@ export function generate(
     clients?: number,
     joinFiles?: number,
     fileBytes = 1024,
-    batches = 1
+    batches = 1,
+    profile:Profile="mixed"
 ): Scenario {
+    const mode=profile==="mixed"? (["combined","native","strict"] as const)[seed%12] ?? "standard" : profile;
+    const native=mode==="native" || mode==="combined";
+    const audit= mode==="strict" || mode==="combined" || mode==="recovery";
     let state = seed >>> 0;
 
     function pick(n: number) {
@@ -120,6 +128,8 @@ export function generate(
     );
 
     const cli = seed % 4 === 0 ? [...names, "Fresh"] : [choose(names)];
+    const watcher=cli[0]!;
+    const other=names.find(name=>name!==watcher)!;
     let powerProfile: Scenario["powerProfile"];
     let pending = 0;
 
@@ -535,6 +545,10 @@ export function generate(
                 steps.push(...cursorReuse(a, b, root));
                 return "settled";
 
+            case 39:
+                steps.push(...recoveryChain(pick, a, b, root, pick(2)===1));
+                return "settled";
+
             case 38: {
                 const authors = others.length ? [a, b, choose(others)] : [a, b];
 
@@ -596,7 +610,7 @@ export function generate(
             continue;
         }
 
-        const kind = pick(39);
+        const kind = pick(40);
 
         // Untargeted creates can overlap earlier recovery work. Drain
         // before arming a wildcard or relying on a shared starting snapshot.
@@ -619,6 +633,10 @@ export function generate(
 
     drainWrites();
 
+    if (native || mode==="recovery") {
+        steps.push(...recoveryChain(pick,other,watcher,"final-"+seed,true,native));
+    }
+
     steps.push(
         ["parallel", names.map((a): ClientAction => ["reload", a])],
         ["start", "Fresh"],
@@ -629,6 +647,7 @@ export function generate(
         version: 1,
         cli,
         idSeed: seed,
+        ...(audit && {audit}),
         latency: "wan",
         ...(powerProfile && { powerProfile }),
         steps

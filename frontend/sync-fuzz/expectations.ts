@@ -19,12 +19,15 @@ const { reconcile } =
 
 interface Change {
     sequence: number;
+    documentId?: string;
+    carried?: boolean;
     since: number;
     owner: string | undefined;
     path: string;
     value: Buffer | undefined;
     size: number;
     mergeBase?: Buffer;
+    initialInput?: string;
     from?: string;
     replace?: boolean;
     confirmed: boolean;
@@ -44,6 +47,7 @@ interface Candidate {
 
 export class ReplicaModel {
     local = new Tree();
+    readonly identities = new Map<string, string>();
     readonly downloads = new Map<string, Set<string>>();
     hasSynced = false;
     online = true;
@@ -141,7 +145,11 @@ export class Expectations {
     private readonly retained: Retention[] = [];
     private readonly displaced = new Map<string, number>();
     private readonly allowed = new Map<string, Map<string, Candidate>>();
-    private readonly merges = new Map<string, Map<string, Map<string, string>>>();
+    private readonly latestSaves = new Map<string, Map<string, string>>();
+    private readonly merges = new Map<
+        string,
+        Map<string, Map<string, string>>
+    >();
     private head = 0;
     private sequence = 0;
 
@@ -162,14 +170,27 @@ export class Expectations {
         // A generated rendering is an allowed result, not evidence that
         // every worker has received its contributors. Track the last save
         // from each participating writer, including explicit partial merges.
-        if ((authors || !change?.owner || !change.value?.equals(value)) && this.permitsMerge(path)) {
-            const inputs = new Map<string, string>();
+        if (
+            (authors || !change?.owner || !change.value?.equals(value)) &&
+            this.permitsMerge(path)
+        ) {
+            const inputs = new Map(this.latestSaves.get(path));
 
-            for (const save of this.changes) {
-                if (save.path === path && save.owner && save.value &&
-                    (!authors || authors.includes(save.owner))) {
-                    inputs.set(save.owner, digest(save.value));
+            if (authors) {
+                assert(
+                    authors.every((actor) => inputs.has(actor)),
+                    "unknown merge contributor"
+                );
+
+                for (const actor of inputs.keys()) {
+                    if (!authors.includes(actor)) {
+                        inputs.delete(actor);
+                    }
                 }
+            }
+
+            if (change?.initialInput) {
+                inputs.set("", change.initialInput);
             }
 
             if (inputs.size > 1 && ![...inputs.values()].includes(hash)) {
@@ -217,7 +238,7 @@ export class Expectations {
                     return true;
                 }
 
-                if (!change.offered) {
+                if (!change.offered || change.carried) {
                     return false;
                 }
 
@@ -258,7 +279,8 @@ export class Expectations {
         }
 
         for (const result of known) {
-            for (const input of this.merges.get(path)?.get(result)?.values() ?? []) {
+            for (const input of this.merges.get(path)?.get(result)?.values() ??
+                []) {
                 known.add(input);
             }
         }
@@ -269,7 +291,10 @@ export class Expectations {
     preserves(path: string, input: string, result: string) {
         const contributions = this.merges.get(path)?.get(result);
 
-        return input === result || !!contributions && [...contributions.values()].includes(input);
+        return (
+            input === result ||
+            (!!contributions && [...contributions.values()].includes(input))
+        );
     }
 
     checkRename(path: string, actor: string) {
@@ -358,6 +383,7 @@ export class Expectations {
 
         const change: Change = {
             sequence: ++this.sequence,
+            ...(options.local && !options.local.equals(value!) && { carried: true }),
             since: this.head,
             owner,
             path,
@@ -384,6 +410,10 @@ export class Expectations {
 
             if (base && value && mergeable(path, base, value, current)) {
                 change.mergeBase = base;
+
+                if (previous.owner === undefined) {
+                    change.initialInput = digest(current);
+                }
             } else {
                 this.retained.push({
                     path,
@@ -391,6 +421,12 @@ export class Expectations {
                     competing: [previous, change]
                 });
             }
+        }
+
+        const id = r?.identities.get(path);
+
+        if (id) {
+            change.documentId = id;
         }
 
         this.changes.push(change);
@@ -408,6 +444,13 @@ export class Expectations {
         const { value, path } = change;
 
         if (value) {
+            if (change.owner && !change.carried) {
+                const saves =
+                    this.latestSaves.get(path) ?? new Map<string, string>();
+                saves.set(change.owner, digest(value));
+                this.latestSaves.set(path, saves);
+            }
+
             const result = expectedContent(value, current, change.mergeBase);
             this.allow(path, value, change);
             if (result !== value) {
@@ -439,6 +482,8 @@ export class Expectations {
                 : [
                       {
                           sequence: change.sequence,
+                          owner: change.owner,
+                          ...(change.documentId && {documentId: change.documentId}),
                           since: change.since,
                           path: change.path,
                           deleted: change.value === undefined,
@@ -460,6 +505,14 @@ export class Expectations {
         if (target) {
             target.from = from;
             target.replace = replace;
+            const replica = target.owner && this.replica(target.owner);
+            const id = replica && replica.identities.get(from);
+
+            if (replica && id) {
+                target.documentId = id;
+                replica.identities.delete(from);
+                replica.identities.set(to, id);
+            }
         }
 
         // Another replica can still own an unpublished edit under the old
@@ -668,6 +721,7 @@ export class Expectations {
                 this.retained.length = 0;
                 this.displaced.clear();
                 this.latest.clear();
+                this.latestSaves.clear();
                 this.authored.files.clear();
 
                 for (const [path, value] of tree.files) {
@@ -704,7 +758,12 @@ export function conflictSource(path: string, index?: number) {
 // An authored sequence may coalesce. A return to older bytes requires a
 // separate user save. Keep partial settlements in the same window until
 // every writer has joined, including a writer with an outstanding receipt.
-function recordSaveOrder(changes: Change[], ledger: Ledger, through: number, merges: Map<string, Map<string, Map<string, string>>>) {
+function recordSaveOrder(
+    changes: Change[],
+    ledger: Ledger,
+    through: number,
+    merges: Map<string, Map<string, Map<string, string>>>
+) {
     const paths = new Map<string, Change[]>();
 
     for (const change of changes) {
@@ -721,8 +780,8 @@ function recordSaveOrder(changes: Change[], ledger: Ledger, through: number, mer
         const results = merges.get(path);
         const writers = new Map<string, string[]>();
 
-        for (const { owner, value, offered } of saves) {
-            if (owner !== undefined && value && offered) {
+        for (const { owner, value, offered, carried } of saves) {
+            if (owner !== undefined && value && offered && !carried) {
                 const hashes = writers.get(owner) ?? [];
                 hashes.push(digest(value));
                 writers.set(owner, hashes);

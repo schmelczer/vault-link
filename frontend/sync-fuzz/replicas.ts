@@ -8,6 +8,7 @@ import { type Actor, stallTimeoutMs } from "./actor.ts";
 export interface ProtectedEdit {
     hash: string;
     explicit: boolean;
+    sequence: number;
     since: number;
     destinations: Set<string>;
 }
@@ -19,6 +20,7 @@ interface Client {
     incarnation: number;
     started?: boolean;
     autoWatch?: boolean;
+    nativeWatch?: boolean;
     frozen?: boolean;
     mediaIds?: Map<string, string>;
     checkpointSettings?: Settings;

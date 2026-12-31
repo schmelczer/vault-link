@@ -1,3 +1,5 @@
+import {parseStateTag, parseVaultUpdateId} from "../src/domain";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import type { SyncSnapshot } from "../src/persistence/state";
 import type { HttpTransport } from "../src/services/sync-service";
@@ -32,6 +34,8 @@ export interface FakeServerHandlers {
 
     observePut?: (id: string, request: PutDocument) => void;
 
+    afterPut?: (reply: DocumentUpdateResponse, content?: Uint8Array) => void;
+
     putDocument?: (
         id: string,
         request: PutDocument & { content?: Uint8Array }
@@ -44,8 +48,8 @@ export function memoryServer(
     initial: SyncSnapshot,
     handlers: FakeServerHandlers = {}
 ): HttpTransport {
-    let lastEventId = initial.headEventId ?? 0;
-    let currentStateTag = initial.stateTag ?? "0:empty";
+    let lastEventId: number = initial.headEventId ?? parseVaultUpdateId(0);
+    let currentStateTag: string = initial.stateTag ?? parseStateTag("0:empty");
     const serverDocs = new Map<string, VaultDocument>();
     const firstVersion = new Map<string, number>();
     const receipts = new Map<string, number>();
@@ -61,6 +65,7 @@ export function memoryServer(
             version: meta.version,
             contentVersion: meta.contentVersion,
             contentSize: meta.contentSize,
+            contentHash: meta.contentHash,
             updatedDate: "2026-09-19T00:00:00Z",
             userId: meta.userId,
             deviceId: "d"
@@ -107,7 +112,17 @@ export function memoryServer(
             }
         }
 
-        assert(existing ?? content);
+        const data = content
+            ? {
+                  contentVersion: version,
+                  contentSize: content.length,
+                  contentHash: createHash("sha256")
+                      .update(content)
+                      .digest("hex")
+              }
+            : existing;
+        assert(data, "New documents require content");
+
         return {
             type: "Accepted",
             stateTag,
@@ -115,14 +130,73 @@ export function memoryServer(
                 documentId: id,
                 path,
                 version,
-                contentVersion:
-                    content || !existing ? version : existing.contentVersion,
-                contentSize: content?.length ?? existing?.contentSize ?? 0,
+                contentVersion: data.contentVersion,
+                contentSize: data.contentSize,
+                contentHash: data.contentHash,
                 updatedDate: "2026-09-19T00:00:00Z",
                 userId: "u",
                 deviceId: request.deviceId
             }
         };
+    }
+
+    async function snapshotResponse(
+        tag: string | null,
+        baseStateTag: string | null,
+        signal: AbortSignal
+    ): Promise<Response> {
+        if (handlers.getVaultSnapshot) {
+            const result = await handlers.getVaultSnapshot(
+                tag,
+                baseStateTag,
+                signal
+            );
+
+            if (result instanceof Response) {
+                return result;
+            }
+
+            if (!result) {
+                return new Response(null, { status: 304 });
+            }
+
+            if (
+                result.historyReset === true ||
+                result.headEventId < lastEventId ||
+                (result.headEventId === lastEventId &&
+                    result.stateTag !== currentStateTag)
+            ) {
+                firstVersion.clear();
+                receipts.clear();
+                checkpoints.clear();
+                checkpoints.set("0:empty", 0);
+            }
+
+            lastEventId = result.headEventId;
+            currentStateTag = result.stateTag;
+            checkpoints.set(currentStateTag, lastEventId);
+            serverDocs.clear();
+
+            for (const doc of result.documents) {
+                rememberDocument(doc);
+            }
+
+            return Response.json({
+                ...(baseStateTag !== null && { historyReset: false }),
+                ...result
+            });
+        }
+
+        return tag === '"' + currentStateTag + '"'
+            ? new Response(null, { status: 304 })
+            : Response.json({
+                  ...(baseStateTag !== null && {
+                      historyReset: !checkpoints.has(baseStateTag)
+                  }),
+                  headEventId: lastEventId,
+                  stateTag: currentStateTag,
+                  documents: [...serverDocs.values()]
+              } satisfies VaultSnapshot);
     }
 
     return async (input, { signal, body, headers, consume }) => {
@@ -134,6 +208,7 @@ export function memoryServer(
             return (
                 (await handlers.getConfig?.(signal)) ??
                 Response.json({
+                    cursorHeartbeatMs: 15_000,
                     supportedApiVersion: SUPPORTED_API_VERSION,
                     serverVersion: "test",
                     isAuthenticated: true,
@@ -143,54 +218,11 @@ export function memoryServer(
         }
 
         if (route === "vault-snapshot") {
-            const tag = headers["If-None-Match"] ?? null;
-
-            if (handlers.getVaultSnapshot) {
-                const result = await handlers.getVaultSnapshot(
-                    tag,
-                    baseStateTag,
-                    signal
-                );
-
-                if (result instanceof Response) {
-                    return result;
-                }
-
-                if (!result) {
-                    return new Response(null, { status: 304 });
-                }
-
-                if (
-                    result.historyReset === true ||
-                    result.headEventId < lastEventId ||
-                    (result.headEventId === lastEventId &&
-                        result.stateTag !== currentStateTag)
-                ) {
-                    firstVersion.clear();
-                    receipts.clear();
-                    checkpoints.clear();
-                    checkpoints.set("0:empty", 0);
-                }
-
-                lastEventId = result.headEventId;
-                currentStateTag = result.stateTag;
-                checkpoints.set(currentStateTag, lastEventId);
-                serverDocs.clear();
-
-                for (const doc of result.documents) {
-                    rememberDocument(doc);
-                }
-
-                return Response.json(result);
-            }
-
-            return tag === '"' + currentStateTag + '"'
-                ? new Response(null, { status: 304 })
-                : Response.json({
-                      headEventId: lastEventId,
-                      stateTag: currentStateTag,
-                      documents: [...serverDocs.values()]
-                  } satisfies VaultSnapshot);
+            return snapshotResponse(
+                headers["If-None-Match"] ?? null,
+                baseStateTag,
+                signal
+            );
         }
 
         assert(route === "documents" && id !== undefined, input);
@@ -286,6 +318,8 @@ export function memoryServer(
             currentStateTag = result.stateTag;
             checkpoints.set(currentStateTag, lastEventId);
         }
+
+        handlers.afterPut?.(result, request.content);
 
         return Response.json(result);
     };

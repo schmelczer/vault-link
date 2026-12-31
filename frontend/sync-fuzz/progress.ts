@@ -22,15 +22,46 @@ export class Progress {
             this.repeats.clear();
         } else if (op === "server" || op === "storage") {
             this.repeats.clear();
-        } else if (["network", "settings", "start", "kill", "reload", "powerloss", "reset", "pause", "resume"].includes(op)) {
+        } else if (
+            [
+                "network",
+                "settings",
+                "start",
+                "kill",
+                "reload",
+                "powerloss",
+                "reset",
+                "pause",
+                "resume"
+            ].includes(op)
+        ) {
             this.restart(String(actor));
-        } else if (["write", "atomic", "edit", "move", "competing-move", "discard-sibling", "remove", "rmdir", "mkdir"].includes(op)) {
-            const paths = op === "move" || op === "competing-move" ? [step[2], step[3]] : [step[2]];
+        } else if (
+            [
+                "write",
+                "atomic",
+                "edit",
+                "move",
+                "competing-move",
+                "discard-sibling",
+                "remove",
+                "rmdir",
+                "mkdir"
+            ].includes(op)
+        ) {
+            const paths =
+                op === "move" || op === "competing-move"
+                    ? [step[2], step[3]]
+                    : [step[2]];
 
             for (const [key, counter] of this.repeats) {
                 const path = counter.path;
 
-                if (counter.actor === actor && path && paths.some((p) => path === p || path.startsWith(p + "/"))) {
+                if (
+                    counter.actor === actor &&
+                    path &&
+                    paths.some((p) => path === p || path.startsWith(p + "/"))
+                ) {
                     this.repeats.delete(key);
                 }
             }
@@ -64,16 +95,34 @@ export class Progress {
     }
 
     conflict(actor: string, id: string, request: CapturedWrite) {
-        this.count(actor, id, "conflict", [
-            request.parentVersionId, request.path, request.hash
-        ], request.path ?? undefined);
+        this.count(
+            actor,
+            id,
+            "conflict",
+            [request.parentVersionId, request.path, request.hash],
+            request.path ?? undefined
+        );
     }
 
-    private count(actor: string, id: string, kind: string, operation: unknown[], path?: string) {
+    private count(
+        actor: string,
+        id: string,
+        kind: string,
+        operation: unknown[],
+        path?: string
+    ) {
         const key = JSON.stringify([actor, id, kind, ...operation]);
-        const counter = this.repeats.get(key) ?? { actor, id, count: 0, ...(path && { path }) };
+        const counter = this.repeats.get(key) ?? {
+            actor,
+            id,
+            count: 0,
+            ...(path && { path })
+        };
 
         this.repeats.set(key, counter);
-        assert(++counter.count <= 6, "repeated " + kind + " without progress " + key);
+        assert(
+            ++counter.count <= 6,
+            "repeated " + kind + " without progress " + key
+        );
     }
 }

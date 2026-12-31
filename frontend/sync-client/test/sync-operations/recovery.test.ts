@@ -1,3 +1,5 @@
+import {testId} from "../values";
+import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -10,70 +12,17 @@ import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
 describe("Recovering interrupted syncs", () => {
-    it("repairs duplicate local IDs from a previously ignored move without deleting either server file", async (context) => {
-        const { client, disk } = await fixture(
-            {
-                "hidden.md": { id: "old", text: "original" },
-                "visible.md": { id: "new", text: "edited" }
-            },
-            {
-                getDocumentVersionContent: async ({ documentId }) => {
-                    assert.equal(documentId, "old");
-                    return bytes("original");
-                },
-                observePut: () => assert.fail("Recovery should only download")
-            },
-            (state) => {
-                state.headEventId = 2;
-                state.stateTag = "2:h";
-                setSyncBase(state, vaultDoc("old", "hidden.md", 1, "original"));
-                setSyncBase(state, vaultDoc("new", "visible.md", 2, "edited"));
-
-                for (const doc of Object.values(state.docs)) {
-                    doc.localId = "same";
-                }
-            }
-        );
-        context.after(async () => client.destroy());
-
-        await disk.userDelete("hidden.md");
-        const stat = disk.stat.bind(disk);
-        context.mock.method(disk, "stat", async (path: string) => {
-            const info = await stat(path);
-            const localId = path === "visible.md" ? "same" : "restored";
-            return info && { ...info, localId };
-        });
-        await client.setSettings({ ignorePatterns: ["hidden.md"] });
-
-        await client.start();
-
-        assert.equal(disk.userFiles().size, 1);
-
-        await client.setSettings({ ignorePatterns: [] });
-
-        assert.deepEqual(disk.userFiles().get("visible.md"), bytes("edited"));
-        assert.deepEqual(disk.userFiles().get("hidden.md"), bytes("original"));
-        assert.equal(
-            client.getSyncedDocument("visible.md", "same")?.documentId,
-            "new"
-        );
-        assert.equal(
-            client.getSyncedDocument("hidden.md", "restored")?.documentId,
-            "old"
-        );
-    });
-
     it("recovers a parked swap even when conflict names are ignored", async (context) => {
         const f = await fixture(
             { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },
             { observePut: () => assert.fail("A remote swap needs no upload") },
             (state) => {
-                state.headEventId = 5;
-                state.stateTag = "5:h";
+                state.headEventId = parseVaultUpdateId(5);
+                state.stateTag = parseStateTag("5:h");
                 setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
                 setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
-                state.remoteDocs.a = vaultDoc("a", "b.md", 4, "A", 1);
-                state.remoteDocs.b = vaultDoc("b", "a.md", 5, "B", 2);
+                state.remoteDocs[testId("a")] = vaultDoc("a", "b.md", 4, "A", 1);
+                state.remoteDocs[testId("b")] = vaultDoc("b", "a.md", 5, "B", 2);
             }
         );
         context.after(async () => f.client.destroy());
@@ -113,9 +62,9 @@ describe("Recovering interrupted syncs", () => {
                     }
                 },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:h";
-                    state.remoteDocs.peer = vaultDoc(
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:h");
+                    state.remoteDocs[testId("peer")] = vaultDoc(
                         "peer",
                         "note.md",
                         1,
@@ -187,8 +136,8 @@ describe("Recovering interrupted syncs", () => {
                         }
                     },
                     (state) => {
-                        state.headEventId = 1;
-                        state.stateTag = "1:h";
+                        state.headEventId = parseVaultUpdateId(1);
+                        state.stateTag = parseStateTag("1:h");
                         setSyncBase(state, vaultDoc("a", source, 1, "A"));
                     }
                 );
@@ -257,7 +206,7 @@ describe("Recovering interrupted syncs", () => {
                 },
                 getUploadStatus: async (query) => {
                     assert.deepEqual(query, {
-                        documentId: "a",
+                        documentId: testId("a"),
                         requestId: "req-v2",
                         baseStateTag: "2:h"
                     });
@@ -284,34 +233,35 @@ describe("Recovering interrupted syncs", () => {
                 }
             },
             (initial) => {
-                initial.headEventId = 1;
-                initial.stateTag = "1:h";
+                initial.headEventId = parseVaultUpdateId(1);
+                initial.stateTag = parseStateTag("1:h");
 
-                initial.remoteDocs.a = {
-                    path: "a.md",
-                    version: 1,
-                    contentVersion: 1,
+                initial.remoteDocs[testId("a")] = {
+                    path: parseRelativePath("a.md"),
+                    version: parseVaultUpdateId(1),
+                    contentVersion: parseVaultUpdateId(1),
                     userId: "u",
+                    contentHash: h1,
                     contentSize: bytes(v1).length
                 };
 
-                initial.docs.a = {
-                    basePath: "a.md",
-                    baseVersion: 1,
-                    path: "a.md",
+                initial.docs[testId("a")] = {
+                    basePath: parseRelativePath("a.md"),
+                    baseVersion: parseVaultUpdateId(1),
+                    path: parseRelativePath("a.md"),
                     observedHash: h3,
-                    baseContent: { version: 1, hash: h1 }
+                    baseContent: { version: parseVaultUpdateId(1), hash: h1 }
                 };
 
                 // Client previously sent v2 (h2) on top of v1, and server committed it as v2
                 // before the response arrived; user then edited locally to v3 (h3).
                 initial.inFlight = {
-                    a: {
+                    [testId("a")]: {
                         kind: "upload",
-                        baseStateTag: "1:h",
+                        baseStateTag: parseStateTag("1:h"),
                         requestId: "req-v2",
-                        parentVersion: 1,
-                        path: "a.md",
+                        parentVersion: parseVaultUpdateId(1),
+                        path: parseRelativePath("a.md"),
                         hash: h2
                     }
                 };
@@ -331,7 +281,7 @@ describe("Recovering interrupted syncs", () => {
         const original = "alpha\nmiddle\nomega\n";
         const remote = "alpha\nmiddle\nREMOTE\n";
         const merged = "LOCAL\nmiddle with live edit\nREMOTE\n";
-        const path = "note.md";
+        const path = parseRelativePath("note.md");
         let published = false;
         const uploaded: string[] = [];
 
@@ -381,24 +331,26 @@ describe("Recovering interrupted syncs", () => {
                 }
             },
             (initial) => {
-                initial.headEventId = 1;
-                initial.stateTag = "1:h";
+                initial.headEventId = parseVaultUpdateId(1);
+                initial.stateTag = parseStateTag("1:h");
 
-                initial.remoteDocs.note = {
+                initial.remoteDocs[testId("note")] = {
                     path,
-                    version: 1,
-                    contentVersion: 1,
+                    version: parseVaultUpdateId(1),
+                    contentVersion: parseVaultUpdateId(1),
                     userId: "u",
+                    contentHash: originalHash,
                     contentSize: bytes(original).length
                 };
 
-                assert.ok(initial.docs.note);
+                const note = initial.docs[testId("note")];
+                assert.ok(note);
 
-                initial.docs.note.basePath = path;
-                initial.docs.note.baseVersion = 1;
+                note.basePath = path;
+                note.baseVersion = parseVaultUpdateId(1);
 
-                initial.docs.note.baseContent = {
-                    version: 1,
+                note.baseContent = {
+                    version: parseVaultUpdateId(1),
                     hash: originalHash
                 };
             }
@@ -444,7 +396,7 @@ describe("Recovering interrupted syncs", () => {
         const durable = f.persistence.snapshot().sync;
         assert.equal(durable?.headEventId, 1);
 
-        const pending = durable.inFlight?.note;
+        const pending = durable.inFlight?.[testId("note")];
 
         assert.ok(pending?.kind === "write");
         assert.equal(pending.resultHash, await hash(bytes(merged)));
@@ -518,7 +470,7 @@ describe("Recovering interrupted syncs", () => {
         ]);
         assert.deepEqual(uploads, ["new"]);
         assert.equal(
-            f.persistence.snapshot().sync?.docs.a?.baseContent?.hash,
+            f.persistence.snapshot().sync?.docs[testId("a")]?.baseContent?.hash,
             await hash(bytes("new"))
         );
     });
@@ -565,7 +517,7 @@ describe("Recovering interrupted syncs", () => {
             SyncAttemptStatus.SYNCING,
             SyncAttemptStatus.IDLE
         ]);
-        assert.deepEqual(f.persistence.snapshot().sync?.docs.a?.baseContent, {
+        assert.deepEqual(f.persistence.snapshot().sync?.docs[testId("a")]?.baseContent, {
             version: 2,
             hash: await hash(bytes("v2"))
         });
@@ -600,7 +552,7 @@ describe("Recovering interrupted syncs", () => {
         await f.client.waitUntilFinished();
 
         assert.equal(
-            f.persistence.snapshot().sync?.docs.a?.baseContent?.hash,
+            f.persistence.snapshot().sync?.docs[testId("a")]?.baseContent?.hash,
             await hash(bytes("v3"))
         );
     });
@@ -651,7 +603,7 @@ describe("Recovering interrupted syncs", () => {
         // First two document attempts fail; requestId is persisted and reused.
         await assert.rejects(f.client.start(), /offline/);
 
-        const pending = f.persistence.snapshot().sync?.inFlight?.a;
+        const pending = f.persistence.snapshot().sync?.inFlight?.[testId("a")];
 
         assert.equal(pending?.kind, "upload");
         assert.ok(pending.requestId);

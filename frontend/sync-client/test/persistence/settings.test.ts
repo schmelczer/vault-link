@@ -9,6 +9,24 @@ import {
 import { SyncClient } from "../../src/sync-client";
 import { MemoryDisk, MemoryPersistence } from "../test-helpers";
 
+it("rejects invalid server settings before writing metadata", async (context) => {
+    const persistence = new MemoryPersistence({
+        settings: { remoteUri: "https://example.com" }
+    });
+    const store = await ClientStore.load(persistence);
+    const save = context.mock.method(persistence, "save");
+
+    for (const remoteUri of ["", "https://user:password@example.com"]) {
+        await assert.rejects(
+            store.saveSettings({ ...store.settings, remoteUri }),
+            /server URL/u
+        );
+    }
+
+    assert.equal(save.mock.callCount(), 0);
+    assert.equal(store.settings.remoteUri, "https://example.com");
+});
+
 it("redacts tokens while loading and updating settings", async () => {
     const logger = new Logger();
 
@@ -81,7 +99,7 @@ it("applies saved file eligibility rules, including hidden files", async () => {
 
 it("publishes saved settings and allows listeners to update them again", async () => {
     const persistence = new MemoryPersistence({
-        settings: { maxFileSizeMB: 7 }
+        settings: { remoteUri: "https://example.com", maxFileSizeMB: 7 }
     });
 
     const client = await SyncClient.create({
@@ -136,9 +154,9 @@ it("publishes saved settings and allows listeners to update them again", async (
     await client.destroy();
 });
 
-it("permanently excludes both clients' metadata across ignore edits and reloads", async () => {
+it("protects local state and the active config across ignore edits and reloads", async () => {
     const persistence = Object.assign(new MemoryPersistence(), {
-        vaultRelativePath: ".custom/plugins/development-build/data.json"
+        vaultRelativePath: ".config/client.yaml"
     });
     const store = await ClientStore.load(persistence);
 
@@ -148,18 +166,17 @@ it("permanently excludes both clients' metadata across ignore edits and reloads"
         for (const path of [
             ".vaultlink",
             ".VAULTLINK/state.sqlite",
-            ".obsidian/plugins/vault-link/data.json",
-            ".custom/plugins/vault-link/data.json.backup",
-            ".custom/plugins/development-build/data.json",
-            ".custom/plugins/development-build/data.json.123.tmp"
+            ".config/client.yaml",
+            ".config/CLIENT.yaml.backup",
+            ".config/client.yaml.123.tmp"
         ]) {
             assert.equal(current.files.isIgnored(path), true, path);
         }
 
         for (const path of [
-            "notes/data.json",
-            ".custom/plugins/other/data.json",
-            ".custom/plugins/vault-link/styles.css"
+            "notes/client.yaml",
+            ".config/other.yaml",
+            ".config/client.yaml-old"
         ]) {
             assert.equal(current.files.isIgnored(path), false, path);
         }

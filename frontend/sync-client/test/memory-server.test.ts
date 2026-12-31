@@ -1,9 +1,11 @@
+import {parseDocumentId, parseStateTag, type VaultUpdateId, parseRelativePath} from "../src/domain";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resolveSettings } from "../src/persistence/settings";
 import { createEmptySyncState } from "../src/persistence/state";
 import { SyncService } from "../src/services/sync-service";
 import { memoryServer } from "./memory-server";
+import { toHashedSnapshot } from "../src/utils/content-utils";
 import { bytes } from "./test-helpers";
 
 test("upload status only reports content writes through the requested checkpoint", async () => {
@@ -20,14 +22,14 @@ test("upload status only reports content writes through the requested checkpoint
         })
     );
     service.session = new AbortController().signal;
-    const id = crypto.randomUUID();
+    const id = parseDocumentId(crypto.randomUUID());
     const create = crypto.randomUUID();
     const edit = crypto.randomUUID();
     const rename = crypto.randomUUID();
     const remove = crypto.randomUUID();
 
-    let parentVersionId: number | null = null;
-    let baseStateTag = "0:empty";
+    let parentVersionId: VaultUpdateId | null = null;
+    let baseStateTag = parseStateTag("0:empty");
 
     for (const [requestId, path, content] of [
         [create, "a", bytes("a")],
@@ -39,11 +41,11 @@ test("upload status only reports content writes through the requested checkpoint
             id,
             {
                 requestId,
-                path,
+                path: path === null ? null : parseRelativePath(path),
                 parentVersionId,
                 baseStateTag
             },
-            content
+            content && (await toHashedSnapshot({ content }))
         );
 
         assert.ok(reply.type !== "Conflict");
@@ -53,11 +55,11 @@ test("upload status only reports content writes through the requested checkpoint
             reply.type === "Deleted" ? null : reply.document.version;
     }
 
-    assert.deepEqual(await service.getUploadStatus(id, create, "0:empty"), {
+    assert.deepEqual(await service.getUploadStatus(id, create, parseStateTag("0:empty")), {
         version: null,
         hasHistory: false
     });
-    assert.deepEqual(await service.getUploadStatus(id, edit, "1:h"), {
+    assert.deepEqual(await service.getUploadStatus(id, edit, parseStateTag("1:h")), {
         version: null,
         hasHistory: true
     });
@@ -77,7 +79,7 @@ test("upload status only reports content writes through the requested checkpoint
     }
 
     await assert.rejects(
-        service.getUploadStatus(id, edit, "2:wrong"),
+        service.getUploadStatus(id, edit, parseStateTag("2:wrong")),
         /HTTP 409/u
     );
 
@@ -87,7 +89,7 @@ test("upload status only reports content writes through the requested checkpoint
         service.getUploadStatus(id, edit, baseStateTag),
         /HTTP 409/u
     );
-    assert.deepEqual(await service.getUploadStatus(id, edit, "4:restored"), {
+    assert.deepEqual(await service.getUploadStatus(id, edit, parseStateTag("4:restored")), {
         version: null,
         hasHistory: false
     });

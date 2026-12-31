@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { buffer } from "node:stream/consumers";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { spawn, spawnSync } from "node:child_process";
@@ -15,9 +15,18 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { HEALTH_HOST, HEALTH_PATH } from "../src/consts";
+import { serveHealth } from "../src/health";
 import { createTestMount } from "./test-mount";
 
 const executable = path.resolve(__dirname, "../dist/cli.js");
+
+const serverConfig = {
+    cursorHeartbeatMs: 15_000,
+    supportedApiVersion: 9,
+    serverVersion: "test",
+    isAuthenticated: true,
+    mergeableFileExtensions: ["md"]
+};
 
 function portOf(server: Server): number {
     const address = server.address();
@@ -46,7 +55,20 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     const { root, replace, restore } = await createTestMount(base);
 
     const configPath = path.join(root, "private[config].yaml");
-    await fs.writeFile(configPath, "token: test\n");
+    await fs.writeFile(
+        configPath,
+        "token: test\nignore_patterns: ['#private/**']\n"
+    );
+
+    for (const file of [
+        "child/.vaultlink/state.sqlite",
+        "child/.VaUlT-LiNk-SyNc/recovery/copy.data",
+        "#private/draft.md"
+    ]) {
+        const name = path.join(root, file);
+        await fs.mkdir(path.dirname(name), { recursive: true });
+        await fs.writeFile(name, "excluded");
+    }
 
     const healthReservation = createServer();
     healthReservation.listen(0, HEALTH_HOST);
@@ -102,15 +124,12 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 return;
             }
 
-            send({
-                serverVersion: "test",
-                cursorHeartbeatMs: 15_000,
-                supportedApiVersion: 9,
-                isAuthenticated: true,
-                mergeableFileExtensions: ["md"]
-            });
+            send(serverConfig);
         } else if (url.pathname.endsWith("/vault-snapshot")) {
             send({
+                ...(url.searchParams.has("baseStateTag") && {
+                    historyReset: false
+                }),
                 headEventId: head,
                 stateTag: head + ":test",
                 documents: [...docs.values()]
@@ -313,6 +332,9 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     online = true;
     await until(async () => (await status()) === 200, diagnostic);
 
+    assert.equal(docs.size, 0);
+    assert.match(output, /Nested vault metadata in child/u);
+
     const probe = spawnSync(process.execPath, [executable, "healthcheck"], {
         env,
         encoding: "utf8"
@@ -433,15 +455,7 @@ for (const retryConfig of [false, true]) {
                     return;
                 }
 
-                res.end(
-                    JSON.stringify({
-                        cursorHeartbeatMs: 15_000,
-                        supportedApiVersion: 9,
-                        serverVersion: "test",
-                        isAuthenticated: true,
-                        mergeableFileExtensions: ["md"]
-                    })
-                );
+                res.end(JSON.stringify(serverConfig));
                 return;
             }
 
@@ -489,7 +503,15 @@ test("CLI preview exits after read-only requests and leaves staging files alone"
 
     await fs.writeFile(path.join(root, "local.md"), "local");
     await fs.writeFile(path.join(root, staged), "unfinished");
-    await fs.writeFile(config, "token: preview-test-token\n");
+    await fs.writeFile(
+        config,
+        "token: preview-test-token\nignore_patterns: ['#private/**']\n"
+    );
+    await fs.mkdir(path.join(root, "#private"));
+    await fs.writeFile(path.join(root, "#private", "draft.md"), "excluded");
+    const recovery = path.join(root, "child", ".vault-link-sync", "recovery");
+    await fs.mkdir(recovery, { recursive: true });
+    await fs.writeFile(path.join(recovery, "copy.data"), "excluded");
 
     const requests: string[] = [];
     const server = createServer((req, res) => {
@@ -497,13 +519,7 @@ test("CLI preview exits after read-only requests and leaves staging files alone"
 
         const data =
             req.url?.endsWith("/config") === true
-                ? {
-                      cursorHeartbeatMs: 15_000,
-                      supportedApiVersion: 9,
-                      serverVersion: "test",
-                      isAuthenticated: true,
-                      mergeableFileExtensions: ["md"]
-                  }
+                ? serverConfig
                 : {
                       headEventId: 0,
                       stateTag: "0:empty",
@@ -546,13 +562,36 @@ test("CLI preview exits after read-only requests and leaves staging files alone"
 
     const initial = await fs.readdir(root);
 
+    const invalid = spawnSync(
+        process.execPath,
+        [
+            executable,
+            "--config",
+            config,
+            "-r",
+            "http://127.0.0.1:" + portOf(server),
+            "-v",
+            "notes",
+            "-l",
+            root,
+            "--ignore-pattern",
+            "--preview"
+        ],
+        { encoding: "utf8", timeout: 3000 }
+    );
+
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /Missing option value before --preview/u);
+    assert.deepEqual(await fs.readdir(root), initial);
+    assert.deepEqual(requests, []);
+
     const result = await preview(root);
     const missing = await preview(path.join(root, "not-created"));
 
     assert.match(result, /Uploads \(1\)\s+local\.md/u);
     assert.doesNotMatch(
         result,
-        /preview-test-token|config\.yaml|vaultlink-write/u
+        /preview-test-token|config\.yaml|vaultlink-write|draft\.md|copy\.data/u
     );
     assert.match(missing, /Uploads \(0\)/u);
     assert.deepEqual(await fs.readdir(root), initial);
@@ -567,3 +606,177 @@ test("CLI preview exits after read-only requests and leaves staging files alone"
         "GET /vaults/notes/vault-snapshot"
     ]);
 });
+
+test("healthcheck supports loopback ports restricted by fetch", async (t) => {
+    const port = 6000;
+    const close = await serveHealth(port, () => "healthy").catch(
+        (error: unknown) => {
+            if (
+                error instanceof Error &&
+                "code" in error &&
+                error.code === "EADDRINUSE"
+            ) {
+                t.skip("Port 6000 already in use");
+                return undefined;
+            }
+
+            throw error;
+        }
+    );
+    if (!close) {
+        return;
+    }
+
+    t.after(close);
+
+    const probe = spawn(process.execPath, [executable, "healthcheck"], {
+        env: {
+            ...process.env,
+            VAULTLINK_CONFIG: undefined,
+            VAULTLINK_HEALTH_PORT: String(port)
+        },
+        timeout: 5000
+    });
+    const [stdout, stderr] = await Promise.all([
+        buffer(probe.stdout),
+        buffer(probe.stderr),
+        once(probe, "close")
+    ]);
+
+    assert.equal(probe.exitCode, 0, stderr.toString());
+    assert.equal(stdout.toString().trim(), "healthy");
+});
+
+test("a transient config error cannot hide a permanent failure after the handshake", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-startup-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    let requests = 0;
+    const server = createServer((req, res) => {
+        if (++requests === 1) {
+            res.writeHead(503).end();
+        } else if (req.url?.endsWith("/config") === true) {
+            res.end(JSON.stringify(serverConfig));
+        } else {
+            res.writeHead(403).end();
+        }
+    });
+    const url = await connectServer(server);
+    t.after(async () => server[Symbol.asyncDispose]());
+
+    const child = spawn(
+        process.execPath,
+        [executable, "-l", root, "-r", url, "-v", "notes", "-t", "test"],
+        { timeout: 5000 }
+    );
+    const [stderr] = await Promise.all([
+        buffer(child.stderr),
+        once(child, "close")
+    ]);
+
+    assert.equal(child.exitCode, 1, stderr.toString());
+    assert.match(stderr.toString(), /HTTP 403/u);
+    assert.equal(requests, 3);
+});
+
+test("large snapshots fit the configured heap in preview, initial sync and restart", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-heap-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    const count = 10_000;
+    const snapshot = JSON.stringify({
+        headEventId: count,
+        stateTag: count + ":test",
+        documents: Array.from({ length: count }, (_, index) => ({
+            documentId: randomUUID(),
+            path: "ignored/" + index + ".md",
+            version: index + 1,
+            contentVersion: index + 1,
+            contentSize: 10,
+            contentHash: "0".repeat(64),
+            updatedDate: "2026-01-01T12:00:00Z",
+            userId: "user",
+            deviceId: "test"
+        }))
+    });
+    const server = createServer((req, res) => {
+        if (req.url?.endsWith("/config") === true) {
+            res.end(JSON.stringify(serverConfig));
+        } else if (req.headers["if-none-match"] !== undefined) {
+            res.writeHead(304).end();
+        } else {
+            res.end(snapshot);
+        }
+    });
+    const url = await connectServer(server);
+    t.after(async () => server[Symbol.asyncDispose]());
+
+    for (const preview of [true, false, false]) {
+        const child = spawn(
+            process.execPath,
+            [
+                executable,
+                "-l",
+                root,
+                "-r",
+                url,
+                "-v",
+                "notes",
+                "-t",
+                "test",
+                "--ignore-pattern",
+                "ignored/**",
+                "--log-level",
+                "DEBUG",
+                ...(preview ? ["--preview"] : [])
+            ],
+            {
+                env: {
+                    ...process.env,
+                    NODE_OPTIONS: "--max-old-space-size=256"
+                },
+                timeout: 15_000
+            }
+        );
+        let output = "";
+        child.stdout.on("data", (chunk) => {
+            output += chunk;
+
+            if (!preview && output.includes("Sync status: idle")) {
+                child.kill("SIGTERM");
+            }
+        });
+        const [stderr] = await Promise.all([
+            buffer(child.stderr),
+            once(child, "close")
+        ]);
+
+        assert.match(
+            output,
+            preview ? /Downloads \(0\)/u : /Sync status: idle/u,
+            stderr.toString()
+        );
+
+        if (preview || process.platform !== "win32") {
+            assert.equal(child.exitCode, 0, stderr.toString());
+        }
+    }
+});
+
+async function connectServer(
+    server: ReturnType<typeof createServer>
+): Promise<string> {
+    const sockets = new WebSocketServer({ server });
+    sockets.on("connection", (socket) => {
+        socket.once("message", () => {
+            socket.send(
+                JSON.stringify({ type: "vaultChanged", headEventId: 0 })
+            );
+        });
+    });
+    server.listen(0, "127.0.0.1");
+
+    await once(server, "listening");
+
+    return "http://127.0.0.1:" + portOf(server);
+}

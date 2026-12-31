@@ -1,17 +1,17 @@
+import {parseStateTag, parseVaultUpdateId, parseRelativePath, parseContentHash} from "../../src/domain";
+import {testId} from "../values";
+import { createHash } from "node:crypto";
 import { SUPPORTED_API_VERSION } from "../../src/consts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { toHashedSnapshot } from "../../src/utils/content-utils";
 import { systemClock } from "../../src/services/clock";
 import {
     DEFAULT_SETTINGS,
     type SyncSettings
 } from "../../src/persistence/settings";
-import {
-    AuthenticationError,
-    PermanentSyncError,
-    SyncResetError
-} from "../../src/errors/errors";
+import { SyncError, SyncResetError } from "../../src/errors/errors";
 import {
     ContentLimitExceeded,
     fetchTransport,
@@ -26,6 +26,7 @@ const getSettings = (): SyncSettings => ({
 });
 
 const validConfig = {
+    cursorHeartbeatMs: 15_000,
     supportedApiVersion: SUPPORTED_API_VERSION,
     isAuthenticated: true,
     mergeableFileExtensions: ["md"],
@@ -37,6 +38,103 @@ const emptySnapshot = {
     stateTag: "0:empty",
     documents: []
 };
+
+test("history requires a digest and downloaded bytes must match it", async () => {
+    const version = {
+        documentId: testId("note"),
+        vaultUpdateId: parseVaultUpdateId(1),
+        stateTag: parseStateTag("1:head"),
+        contentSize: 3
+    };
+    const service = new SyncService("device", getSettings, async (url) =>
+        url.includes("/history")
+            ? Response.json([version])
+            : new Response("abc")
+    );
+    service.session = new AbortController().signal;
+
+    await assert.rejects(
+        service.getDocumentHistory(testId("note"), 1),
+        /content hash/u
+    );
+    await assert.rejects(
+        service.getDocumentVersionContent({
+            ...version,
+            contentHash: parseContentHash("0".repeat(64))
+        }),
+        /saved digest/u
+    );
+});
+
+test("bounded history reads use the normal deadline even on a streaming transport", async () => {
+    const deadlines: number[] = [];
+    const service = new SyncService(
+        "device",
+        getSettings,
+        fetchTransport(async () => new Response("abc")),
+        {
+            ...systemClock,
+            timeoutSignal: (ms): AbortSignal => {
+                deadlines.push(ms);
+                return new AbortController().signal;
+            }
+        }
+    );
+    service.session = new AbortController().signal;
+
+    const bytes = await service.getDocumentVersionContent(
+        {
+            documentId: testId("note"),
+            vaultUpdateId: parseVaultUpdateId(1),
+            stateTag: parseStateTag("1:head"),
+            contentHash: parseContentHash(createHash("sha256").update("abc").digest("hex"))
+        },
+        { limit: 1024 }
+    );
+
+    assert.equal(new TextDecoder().decode(bytes), "abc");
+    assert.deepEqual(deadlines, [getSettings().requestTimeoutMs]);
+});
+
+test("only file uploads can defer a 413 until the next sync", async () => {
+    const service = new SyncService(
+        "device",
+        getSettings,
+        async () => new Response("too large", { status: 413 })
+    );
+    service.session = new AbortController().signal;
+    const request = {
+        requestId: "id",
+        baseStateTag: parseStateTag("1:checkpoint"),
+        parentVersionId: parseVaultUpdateId(1),
+        path: parseRelativePath("note.md")
+    };
+
+    await assert.rejects(
+        service.putDocument(
+            testId("doc"),
+            request,
+            await toHashedSnapshot({ content: new Uint8Array() })
+        ),
+        {
+            failure: {
+                kind: "storage",
+                action: "reduceFileSize",
+                retry: "nextSync",
+                status: 413,
+                path: "note.md"
+            }
+        }
+    );
+    await assert.rejects(service.putDocument(testId("doc"), request), {
+        failure: {
+            kind: "protocol",
+            action: "checkServer",
+            retry: "manual",
+            status: 413
+        }
+    });
+});
 
 test("uploads distinguish empty bytes from a rename without content", async () => {
     const bodies: unknown[] = [];
@@ -67,15 +165,23 @@ test("uploads distinguish empty bytes from a rename without content", async () =
 
     const request = {
         requestId: "id",
-        baseStateTag: "1:checkpoint",
-        parentVersionId: 1,
-        path: "new.bin"
+        baseStateTag: parseStateTag("1:checkpoint"),
+        parentVersionId: parseVaultUpdateId(1),
+        path: parseRelativePath("new.bin")
     };
 
     service.session = new AbortController().signal;
-    await service.putDocument("doc", request, new Uint8Array());
-    await service.putDocument("doc", request, new Uint8Array([0, 255, 13, 10]));
-    await service.putDocument("doc", request);
+    await service.putDocument(
+        testId("doc"),
+        request,
+        await toHashedSnapshot({ content: new Uint8Array() })
+    );
+    await service.putDocument(
+        testId("doc"),
+        request,
+        await toHashedSnapshot({ content: new Uint8Array([0, 255, 13, 10]) })
+    );
+    await service.putDocument(testId("doc"), request);
 
     assert.deepEqual(bodies, [
         [true, new Uint8Array()],
@@ -146,7 +252,7 @@ test("a fresh connection test leaves the failed session result available until r
 
     assert.equal(probe.isSuccessful, true);
     assert.equal(failed.isSuccessful, false);
-    assert.match(failed.message, /offline/u);
+    assert.equal(failed.error.action, "checkConnection");
     assert.equal(requests, 2);
 
     await service.getConfig();
@@ -154,6 +260,34 @@ test("a fresh connection test leaves the failed session result available until r
 
     assert.equal(retried.isSuccessful, true);
     assert.equal(requests, 3);
+});
+
+test("malformed config fields report a protocol failure", async () => {
+    for (const config of [
+        null,
+        {},
+        { ...validConfig, cursorHeartbeatMs: undefined },
+        { ...validConfig, cursorHeartbeatMs: 0 },
+        { ...validConfig, serverVersion: undefined },
+        { ...validConfig, serverVersion: "   " },
+        { ...validConfig, mergeableFileExtensions: undefined },
+        { ...validConfig, mergeableFileExtensions: "md" },
+        { ...validConfig, mergeableFileExtensions: ["md", 1] },
+        { ...validConfig, isAuthenticated: "true" }
+    ]) {
+        const service = new SyncService("device", getSettings, async () =>
+            Response.json(config)
+        );
+
+        const result = await service.checkConnection();
+
+        assert.equal(result.isSuccessful, false);
+        assert.deepEqual(result.error, {
+            kind: "protocol",
+            action: "checkServer",
+            retry: "automatic"
+        });
+    }
 });
 
 test("connection checks are independent and validate authentication and version", async () => {
@@ -165,14 +299,33 @@ test("connection checks are independent and validate authentication and version"
 
     const cached = await service.getConfig();
     response = { ...validConfig, isAuthenticated: false };
-    assert.equal((await service.checkConnection()).isSuccessful, false);
+
+    const denied = await service.checkConnection();
+
+    assert.equal(denied.isSuccessful, false);
+    assert.deepEqual(denied.error, {
+        kind: "authentication",
+        action: "checkCredentials",
+        retry: "manual"
+    });
 
     response = {
         ...validConfig,
         supportedApiVersion: SUPPORTED_API_VERSION + 1
     };
 
-    assert.equal((await service.checkConnection()).isSuccessful, false);
+    const mismatch = await service.checkConnection();
+
+    assert.equal(mismatch.isSuccessful, false);
+    assert.deepEqual(mismatch.error, {
+        kind: "protocol",
+        action: "matchVersions",
+        retry: "manual",
+        versions: {
+            client: SUPPORTED_API_VERSION,
+            server: SUPPORTED_API_VERSION + 1
+        }
+    });
     assert.equal(await service.getConfig(), cached);
 
     service.resetConfig();
@@ -310,7 +463,7 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
     const full = await service.getVaultSnapshot();
     assert.equal(full?.stateTag, "2:tag");
 
-    const unchanged = await service.getVaultSnapshot("2:tag");
+    const unchanged = await service.getVaultSnapshot(parseStateTag("2:tag"));
 
     assert.equal(unchanged, undefined);
     assert.deepEqual(seenHeaders, [null, '"2:tag"']);
@@ -318,9 +471,10 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
 
 test("content reads use the original checkpoint and retry after history reset", async () => {
     const version = {
-        documentId: "doc",
-        vaultUpdateId: 2,
-        stateTag: "4:original"
+        documentId: testId("doc"),
+        vaultUpdateId: parseVaultUpdateId(2),
+        stateTag: parseStateTag("4:original"),
+        contentHash: parseContentHash(createHash("sha256").update("unavailable").digest("hex"))
     };
 
     const service = new SyncService("device", getSettings, async (input) => {
@@ -328,7 +482,7 @@ test("content reads use the original checkpoint and retry after history reset", 
 
         assert.equal(
             url.pathname,
-            "/vaults/test/documents/doc/versions/2/content"
+            `/vaults/test/documents/${testId("doc")}/versions/2/content`
         );
         assert.equal(url.searchParams.get("baseStateTag"), version.stateTag);
 
@@ -337,51 +491,38 @@ test("content reads use the original checkpoint and retry after history reset", 
 
     service.session = new AbortController().signal;
 
-    await assert.rejects(
-        service.getDocumentVersionContent(version),
-        (err: unknown) =>
-            err instanceof Error &&
-            !(err instanceof PermanentSyncError) &&
-            err.message.includes("409")
-    );
-});
-
-test("permanent errors retain their cause without an HTTP response", () => {
-    const cause = new Error("disk");
-    const error = new PermanentSyncError("save failed", { cause });
-
-    assert.equal(error.cause, cause);
-    assert.equal(error.status, undefined);
-});
-
-test("HTTP error statuses map to AuthenticationError, PermanentSyncError, or retryable Error", async () => {
-    let status = 401;
-    const service = new SyncService(
-        "device",
-        getSettings,
-        async () => new Response("nope", { status })
-    );
-
-    service.session = new AbortController().signal;
-
-    status = 401;
-    await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
-
-    status = 403;
-    await assert.rejects(service.getVaultSnapshot(), AuthenticationError);
-
-    status = 400;
-    await assert.rejects(service.getVaultSnapshot(), PermanentSyncError);
-
-    status = 503;
-
-    await assert.rejects(service.getVaultSnapshot(), (err: unknown) => {
-        assert.ok(err instanceof Error);
-        assert.equal(err instanceof PermanentSyncError, false);
-        assert.equal(err instanceof AuthenticationError, false);
-
-        return true;
+    await assert.rejects(service.getDocumentVersionContent(version), {
+        failure: {
+            kind: "conflict",
+            action: "rescan",
+            retry: "automatic",
+            status: 409
+        }
     });
+});
+
+test("HTTP failures identify the recovery action and retry policy", async () => {
+    const cases = [
+        [401, "authentication", "checkCredentials", "manual"],
+        [403, "authentication", "checkCredentials", "manual"],
+        [400, "protocol", "checkServer", "manual"],
+        [507, "storage", "freeServerSpace", "automatic"],
+        [503, "connectivity", "checkConnection", "automatic"]
+    ] as const;
+
+    for (const [status, kind, action, retry] of cases) {
+        const service = new SyncService(
+            "device",
+            getSettings,
+            async () => new Response("nope", { status })
+        );
+        service.session = new AbortController().signal;
+
+        await assert.rejects(service.getVaultSnapshot(), {
+            name: "SyncError",
+            failure: { kind, action, retry, status }
+        });
+    }
 });
 
 test("connection checks use GET /config even when paused", async () => {
@@ -420,14 +561,14 @@ test("browser fetch uses its global receiver", async (t) => {
 test("headers, body, deadline and session pause resolve in every legal order", async () => {
     const outcomes = [
         [200, JSON.stringify(emptySnapshot), undefined],
-        [200, "{", SyntaxError],
-        [401, "unauthorized", AuthenticationError],
-        [403, "forbidden", AuthenticationError],
-        [400, "invalid", PermanentSyncError],
-        [404, "missing", PermanentSyncError],
-        [408, "timeout", Error],
-        [429, "rate limited", Error],
-        [503, "unavailable", Error]
+        [200, "{", "checkServer"],
+        [401, "unauthorized", "checkCredentials"],
+        [403, "forbidden", "checkCredentials"],
+        [400, "invalid", "checkServer"],
+        [404, "missing", "checkServer"],
+        [408, "timeout", "checkConnection"],
+        [429, "rate limited", "checkConnection"],
+        [503, "unavailable", "checkConnection"]
     ] as const;
 
     // Insert both independent cancellation events into the three positions
@@ -450,7 +591,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
 
     assert.equal(new Set(orders.map((order) => order.join(" "))).size, 12);
 
-    for (const [status, raw, errorClass] of outcomes) {
+    for (const [status, raw, action] of outcomes) {
         for (const order of orders) {
             const label = JSON.stringify({ status, raw, order });
             const timeout = new AbortController();
@@ -514,15 +655,13 @@ test("headers, body, deadline and session pause resolve in every legal order", a
                 assert.ok(completed instanceof SyncResetError, label);
             } else if (firstTerminal === "timeout") {
                 assert.equal(completed, timeout.signal.reason, label);
-            } else if (errorClass) {
-                assert.ok(completed instanceof Error, label);
-                assert.equal(completed.constructor, errorClass, label);
-
-                if (completed instanceof PermanentSyncError) {
-                    assert.equal(completed.status, status, label);
-                }
+            } else if (action) {
+                assert.ok(completed instanceof SyncError, label);
+                assert.equal(completed.failure.action, action, label);
 
                 if (status !== 200) {
+                    assert.ok("status" in completed.failure, label);
+                    assert.equal(completed.failure.status, status, label);
                     assert.equal(
                         completed.message,
                         `HTTP ${status}: ${raw}`,
@@ -539,9 +678,9 @@ test("headers, body, deadline and session pause resolve in every legal order", a
 test("a multipart upload preserves UTF-8 metadata, binary content and the digest", async () => {
     const bytes = new Uint8Array(65537).fill(255);
     const request = {
-        path: "été.md",
+        path: parseRelativePath("été.md"),
         requestId: "xyz",
-        baseStateTag: "0:empty",
+        baseStateTag: parseStateTag("0:empty"),
         parentVersionId: null
     };
 
@@ -574,7 +713,11 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
     );
 
     client.session = new AbortController().signal;
-    await client.putDocument("doc", request, bytes);
+    await client.putDocument(
+        testId("doc"),
+        request,
+        await toHashedSnapshot({ content: bytes })
+    );
 });
 
 test("stops a historical merge download at the byte limit without requiring Content-Length", async () => {
@@ -602,10 +745,63 @@ test("stops a historical merge download at the byte limit without requiring Cont
 
     await assert.rejects(
         service.getDocumentVersionContent(
-            { documentId: "id", vaultUpdateId: 1, stateTag: "1:test" },
+            {
+                documentId: testId("id"),
+                vaultUpdateId: parseVaultUpdateId(1),
+                stateTag: parseStateTag("1:test"),
+                contentHash: parseContentHash(createHash("sha256")
+                    .update("oversized")
+                    .digest("hex"))
+            },
             { limit: 65536 }
         ),
         ContentLimitExceeded
     );
     assert.equal(cancelled, true);
+});
+
+test("fetch reports cumulative download bytes for both buffered and streaming reads", async () => {
+    const snapshots: number[] = [];
+    const service = new SyncService(
+        "test",
+        getSettings,
+        fetchTransport(
+            async () =>
+                new Response(
+                    new ReadableStream<Uint8Array>({
+                        start(controller): void {
+                            controller.enqueue(Uint8Array.of(1, 2));
+                            controller.enqueue(Uint8Array.of(3));
+                            controller.close();
+                        }
+                    })
+                )
+        )
+    );
+    service.session = new AbortController().signal;
+    const version = {
+        documentId: testId("d"),
+        vaultUpdateId: parseVaultUpdateId(3),
+        stateTag: parseStateTag("3:head"),
+        contentHash: parseContentHash(createHash("sha256")
+            .update(Uint8Array.of(1, 2, 3))
+            .digest("hex"))
+    };
+
+    const received = await service.getDocumentVersionContent(version, {
+        onProgress: (count) => {
+            snapshots.push(count);
+        }
+    });
+    await service.streamDocument(
+        version,
+        () => undefined,
+        undefined,
+        (count) => {
+            snapshots.push(count);
+        }
+    );
+
+    assert.deepEqual(snapshots, [2, 3, 2, 3]);
+    assert.deepEqual(received, Uint8Array.of(1, 2, 3));
 });

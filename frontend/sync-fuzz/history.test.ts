@@ -110,6 +110,42 @@ test("one writer's history may coalesce saves but cannot reorder them or invent 
     }
 });
 
+test("merged revisions can repeat a contribution but cannot revive a superseded save", async () => {
+    const { ledger, server } = history(3);
+    const first = digest(bytes("1"));
+    const second = digest(bytes("2"));
+    const combined = digest(bytes("3"));
+    const peer = digest(bytes("peer"));
+    const inputs = new Map([
+        ["A", second],
+        ["B", peer]
+    ]);
+
+    ledger.orderedSaves = [
+        {
+            path: "x.bin",
+            since: 0,
+            through: 3,
+            moved: false,
+            writers: new Map([
+                ["A", [first, second]],
+                ["B", [peer]]
+            ]),
+            merges: new Map([[combined, inputs]])
+        }
+    ];
+
+    for (const attempts of ledger.attempts!.values()) {
+        attempts[0]!.actor = "A";
+    }
+
+    await checkHistory(server, ledger);
+
+    inputs.set("A", first);
+
+    await assert.rejects(checkHistory(server, ledger), /out-of-order save/);
+});
+
 test("a correct final merge cannot conceal a lost contribution in the middle", async () => {
     const { ledger, server } = history(4);
     const revision = (value: string) => digest(bytes(value));

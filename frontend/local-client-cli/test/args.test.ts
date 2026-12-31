@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import * as assert from "node:assert/strict";
 import { parseArgs } from "../src/args";
 import { MAX_PORT, MAX_TIMER_DELAY_MS } from "../src/consts";
-import { LogLevel } from "sync-client";
+import { createIgnoreMatcher, LogLevel } from "sync-client";
 
 const original = { ...process.env };
 
@@ -50,6 +50,39 @@ test("sync is the default mode and preview is opt-in", () => {
 
     assert.equal(sync.mode, "sync");
     assert.equal(preview.mode, "preview");
+});
+
+test("a missing value cannot consume a standalone preview request", () => {
+    for (const flag of ["--ignore-pattern", "--config", "-l", "-v", "-t"]) {
+        assert.throws(
+            () => parseArgs([...required, flag, "--preview"]),
+            /Missing option value before --preview/u
+        );
+    }
+});
+
+test("validate raw vault names and printable tokens before starting", () => {
+    for (const name of ["\tNotes", "Notes\n", "\uFEFFNotes", "Notes\uFEFF"]) {
+        assert.throws(
+            () => parseArgs([...required, "-v", name]),
+            /vault-name/u
+        );
+    }
+
+    for (const value of [
+        " test",
+        "test ",
+        "test\n",
+        "a\tb",
+        "café",
+        "a\u007fb"
+    ]) {
+        assert.throws(() => parseArgs([...required, "-t", value]), /--token/u);
+    }
+
+    const options = parseArgs([...required, "--token", "a b!~"]);
+
+    assert.equal(options.token, "a b!~");
 });
 
 test("required flags, canonical identity and defaults", () => {
@@ -175,6 +208,60 @@ max_file_size_mb: 0.5
 websocket_retry_interval_ms: 1200
 log_level: warning
 quiet: true`;
+
+test("a YAML block scalar with a trailing newline cannot enter the network retry loop", (t) => {
+    const config = configFile(
+        t,
+        yamlSettings.replace("file-token", "|\n  secret")
+    );
+
+    assert.throws(
+        () => parseArgs(["node", "cli.js", "--config", config]),
+        /--token requires printable ASCII/u
+    );
+});
+
+test("CLI, YAML and environment exclusions share the same glob policy", (t) => {
+    const config = configFile(t, "");
+    const fromSources = (pattern: string): (() => string[])[] => {
+        const patterns = JSON.stringify([pattern]);
+        writeFileSync(config, "ignore_patterns: " + patterns);
+        Reflect.deleteProperty(process.env, "VAULTLINK_IGNORE_PATTERNS");
+
+        return [
+            (): string[] =>
+                parseArgs([...required, "--ignore-pattern", pattern])
+                    .ignorePattern,
+            (): string[] =>
+                parseArgs([...required, "--config", config]).ignorePattern,
+            (): string[] => {
+                process.env.VAULTLINK_IGNORE_PATTERNS = patterns;
+
+                return parseArgs(required).ignorePattern;
+            }
+        ];
+    };
+
+    for (const read of fromSources("#private/**")) {
+        const ignore = createIgnoreMatcher(read());
+
+        assert.equal(ignore("#private/draft.md"), true);
+        assert.equal(ignore("draft.md"), false);
+    }
+
+    for (const read of fromSources("\\!private/**")) {
+        const ignore = createIgnoreMatcher(read());
+
+        assert.equal(ignore("!private/draft.md"), true);
+        assert.equal(ignore("draft.md"), false);
+    }
+
+    for (const invalid of ["", "  ", "!notes/**", "a".repeat(65537)]) {
+        for (const read of fromSources(invalid)) {
+            assert.throws(read, /ignore/iu);
+        }
+    }
+});
 
 test("YAML config accepts all client settings and resolves paths beside the file", (t) => {
     const file = configFile(t, yamlSettings);

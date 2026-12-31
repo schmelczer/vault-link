@@ -5,7 +5,8 @@ import type {
 } from "../../node/index";
 import type { MemoryDisk } from "../test-helpers";
 
-type WithHooks<Keys extends keyof FileSystemOperations> = MemoryDisk &
+type PlainDisk = Omit<MemoryDisk, "renameIfUnchanged">;
+type WithHooks<Keys extends keyof FileSystemOperations> = PlainDisk &
     Required<Pick<FileSystemOperations, Keys>>;
 type Adapter<T extends FileSystemOperations> = T;
 
@@ -17,6 +18,8 @@ export type FileSystemContracts = [
     Adapter<WithHooks<"listPortablePaths" | "renameIfUnchanged">>,
     Adapter<WithHooks<"streams" | "renameIfUnchanged">>,
 
+    // @ts-expect-error A plain rename provides no publication guarantee.
+    Adapter<PlainDisk>,
     // @ts-expect-error Plain renames cannot commit folder changes.
     Adapter<WithHooks<"listPortablePaths">>,
     // @ts-expect-error Streamed downloads skip the guarded write.

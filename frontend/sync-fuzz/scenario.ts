@@ -1,3 +1,5 @@
+import { checkDispute } from "./contested.ts";
+import { checkReference } from "./reference.ts";
 import { validate } from "./validate.ts";
 import { checkHistory } from "./history.ts";
 import { lineage } from "./differential.ts";
@@ -68,6 +70,7 @@ export async function replay(
         server,
         record,
         workerEntry,
+        audit: checkProtection,
         currentLedger: () => ledger
     });
 
@@ -75,15 +78,9 @@ export async function replay(
         for (const [actor, edits] of protectedEdits) {
             for (const [
                 path,
-                { hash, explicit, since, destinations }
+                { hash, explicit, since, destinations, sequence }
             ] of edits) {
-                // A merged document can preserve an edit without containing
-                // its exact bytes. Check those through the merge oracle unless
-                // the trace explicitly requires a byte-for-byte recovery.
-                if (
-                    !explicit &&
-                    (actor !== target || model.permitsMerge(path))
-                ) {
+                if (!explicit && actor !== target) {
                     continue;
                 }
 
@@ -95,7 +92,11 @@ export async function replay(
                     ledger,
                     server,
                     since,
-                    destinations
+                    destinations,
+                    explicit
+                        ? undefined
+                        : (result) => model.preserves(path, hash, result),
+                    sequence
                 );
 
                 record({ actor, protected: path, location });
@@ -114,6 +115,47 @@ export async function replay(
         );
 
         record({ settled: lastHead });
+    }
+
+    async function monitor() {
+        assert.equal(
+            model.authored.files.size,
+            0,
+            "monitor requires an emptied vault"
+        );
+
+        for (const [actor, replica] of clients) {
+            if (!replica.started) {
+                continue;
+            }
+
+            const { sync } = await checkpoint(actor);
+            assert(
+                sync &&
+                    !Object.keys(sync.docs).length &&
+                    !Object.keys(sync.remoteDocs).length &&
+                    !Object.keys(sync.inFlight ?? {}).length,
+                "retired generation still present on " + actor
+            );
+        }
+
+        await checkHistory(server, ledger);
+        record({ transition: "verified-empty-generation", actor: "driver" });
+    }
+
+    async function watch(
+        actor: string,
+        mode: "automatic" | "manual" | "native"
+    ) {
+        const target = client(actor);
+        const native = mode === "native";
+
+        if (target.started && (native || target.nativeWatch)) {
+            await running(actor).call("watch", native);
+        }
+
+        target.nativeWatch = native;
+        target.autoWatch = mode === "automatic";
     }
 
     async function step(command: Step): Promise<void> {
@@ -312,7 +354,16 @@ export async function replay(
                 break;
 
             case "watch":
-                client(a).autoWatch = b === "automatic";
+                return watch(a, b);
+
+            case "watched":
+                await running(a).call("watched", b);
+                record({ transition: "native-discovery", actor: a });
+                break;
+
+            case "compat":
+                await running(a).call("compat");
+                record({ transition: "checked-upgrade", actor: a });
                 break;
 
             case "notify":
@@ -423,6 +474,9 @@ export async function replay(
                 }
                 break;
 
+            case "monitor":
+                return monitor();
+
             case "events":
                 assert.equal(
                     (await (await server.get("/vault-snapshot")).json())
@@ -525,6 +579,16 @@ export async function replay(
         checkFinished();
 
         const events = await checkHistory(server, ledger);
+        if (trace.dispute) {
+            checkDispute(trace.dispute,events,trace.first);
+            record({transition:"verified-"+trace.dispute,actor:"driver"});
+        }
+
+        if (trace.reference) {
+            checkReference(trace.reference, events, trace.referenceOrder);
+            record({ transition: "verified-reference", actor: "driver" });
+        }
+
         record({ lineage: lineage(events) });
         assert.deepEqual(
             await (await server.get("/vault-snapshot")).json(),

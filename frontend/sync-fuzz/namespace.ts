@@ -4,6 +4,8 @@ import type { Attempt, Ledger } from "./types.ts";
 
 export interface NameChange {
     sequence: number;
+    owner?: string;
+    documentId?: string;
     path: string;
     since: number;
     deleted: boolean;
@@ -53,6 +55,8 @@ export function checkNames(
             ledger.names[index]?.changes ?? []
         ).filter((change) => {
             if (
+                (change.owner && attempt.actor && change.owner !== attempt.actor) ||
+                (change.documentId && change.documentId !== documentId && !change.replace) ||
                 change.since >= version ||
                 (authoredThrough !== undefined &&
                     change.sequence > authoredThrough)

@@ -4,6 +4,7 @@ import {
     type AcceptedWrite,
     type RejectedWrite
 } from "./types.ts";
+import { checkpointEntry } from "./checkpoint.ts";
 import { createHash } from "node:crypto";
 import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
 import type { StoredClient } from "sync-client";
@@ -366,7 +367,7 @@ export function checkRecoveryMetadata(
             continue;
         }
 
-        const doc = sync.docs[id];
+        const doc = checkpointEntry(sync.docs,id);
         assert(doc, where + ": missing recovery document " + id);
 
         const hash = digest(server.files.get(remote.path)!);

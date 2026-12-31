@@ -1,7 +1,8 @@
+import {testId} from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FileKind } from "sync-client";
+import {FileKind, parseRelativePath} from "sync-client";
 import { Vault } from "../src/storage";
 import { encoder } from "../src/files";
 import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
@@ -40,14 +41,14 @@ test("empty folders persist alongside folders inferred from files", async () => 
     for (const [wanted, expected] of [
         ["Trips/Plans/new.pdf", "Trips/Plans/new.pdf"],
         ["Trips/PLANS/new.pdf", "Trips/PLANS/new.pdf"],
-        ["trips/other", "trips (conflict remote)/other"],
-        ["Trips/PLANS/Ideas", "Trips/PLANS/Ideas (conflict remote)"]
+        ["trips/other", `trips (conflict ${testId("remote")})/other`],
+        ["Trips/PLANS/Ideas", `Trips/PLANS/Ideas (conflict ${testId("remote")})`]
     ] as const) {
         const { path } = await resolveDestination(
             reopened,
             {},
-            "remote",
-            wanted
+            testId("remote"),
+            parseRelativePath(wanted)
         );
 
         assert.equal(path, expected);

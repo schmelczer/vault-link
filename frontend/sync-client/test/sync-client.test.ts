@@ -1,13 +1,26 @@
+import {testId, testHash} from "./values";
+import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../src/domain";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import { SUPPORTED_API_VERSION } from "../src/consts";
-import { DocumentSyncStatus, SyncClient } from "../src/sync-client";
+import {
+    SUPPORTED_API_VERSION,
+    WEBSOCKET_RECEIVE_TIMEOUT_MS
+} from "../src/consts";
+import { SyncError } from "../src/errors/errors";
+import { createEmptySyncState } from "../src/persistence/state";
+import {
+    DocumentSyncStatus,
+    SyncAttemptStatus,
+    SyncClient
+} from "../src/sync-client";
+import { memoryServer } from "./memory-server";
 import {
     bytes,
     createClientFixture,
     MemoryDisk,
     MemoryPersistence,
+    MemoryWebSocket,
     setSyncBase,
     vaultDoc
 } from "./test-helpers";
@@ -32,8 +45,8 @@ for (const notified of [true, false]) {
                 }
             },
             (state) => {
-                state.headEventId = 2;
-                state.stateTag = "2:h";
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:h");
                 setSyncBase(state, vaultDoc("a", "note.md", 2, "saved"));
             }
         );
@@ -58,21 +71,24 @@ for (const notified of [true, false]) {
 
         const version = {
             ...vaultDoc("a", "note.md", 1, "original"),
-            vaultUpdateId: 1,
-            stateTag: "1:h"
+            vaultUpdateId: parseVaultUpdateId(1),
+            stateTag: parseStateTag("1:h")
         };
 
-        await assert.rejects(
-            client.restoreDocumentVersion(version, 2),
-            /Wait for the current file to sync/u
-        );
+        await assert.rejects(client.restoreDocumentVersion(version, 2), {
+            failure: {
+                kind: "conflict",
+                action: "syncBeforeRestore",
+                retry: "manual"
+            }
+        });
 
         assert.deepEqual(uploads, []);
 
         resumeScan.resolve(undefined);
         await client.waitUntilFinished();
 
-        assert.deepEqual(uploads, ["a"]);
+        assert.deepEqual(uploads, ["a"].map(testId));
         assert.deepEqual(disk.userFiles().get("note.md"), bytes("local"));
     });
 }
@@ -152,27 +168,50 @@ test("an invalid server URL does not interrupt a live connection", async (contex
     assert.equal(changed.mock.callCount(), 0);
 });
 
-test("invalid saved URLs block sync and standalone connection tests before any request", async (context) => {
-    const persistence = new MemoryPersistence({
-        settings: {
-            remoteUri: "https://host?token=secret",
-            isSyncEnabled: true
-        }
-    });
-    const transport = context.mock.fn(async () => new Response());
+test("invalid saved URLs prevent client creation even while paused", async (context) => {
+    for (const settings of [
+        { remoteUri: "https://host?token=secret", isSyncEnabled: true },
+        { remoteUri: "file:///bad", isSyncEnabled: false },
+        { remoteUri: "" },
+        { isSyncEnabled: true }
+    ]) {
+        const persistence = new MemoryPersistence({ settings });
+        const save = context.mock.method(persistence, "save");
+
+        await assert.rejects(
+            SyncClient.create({ fs: new MemoryDisk(), persistence }),
+            /server URL/u
+        );
+
+        assert.equal(save.mock.callCount(), 0);
+    }
+});
+
+test("local preferences survive a reload before a server is configured", async (context) => {
+    const persistence = new MemoryPersistence();
     const client = await SyncClient.create({
+        fs: new MemoryDisk(),
+        persistence
+    });
+
+    await client.setSettings({ syncIntervalMs: 1000 });
+    await client.destroy();
+
+    assert.equal(persistence.snapshot().settings?.remoteUri, undefined);
+
+    const transport = context.mock.fn(async () => new Response());
+    const reopened = await SyncClient.create({
         fs: new MemoryDisk(),
         persistence,
         transport
     });
-    context.after(async () => client.destroy());
+    context.after(async () => reopened.destroy());
 
-    await assert.rejects(client.start(), /server URL/u);
-    await client.setSettings({ isSyncEnabled: false });
-    const result = await client.checkConnection();
+    const result = await reopened.checkConnection();
 
+    assert.equal(reopened.settings.syncIntervalMs, 1000);
     assert.equal(result.isSuccessful, false);
-    assert.match(result.serverMessage, /server URL/u);
+    assert.equal(result.error.action, "checkSettings");
     assert.equal(transport.mock.callCount(), 0);
 });
 
@@ -220,6 +259,7 @@ test("destroy cancels startup's stalled configuration request", async () => {
     } finally {
         response.resolve(
             Response.json({
+                cursorHeartbeatMs: 15_000,
                 supportedApiVersion: SUPPORTED_API_VERSION,
                 isAuthenticated: true,
                 mergeableFileExtensions: []
@@ -461,7 +501,7 @@ test("applying credentials reports an immediate network failure only once", asyn
     const result = await client.checkConnection({ useSession: true });
 
     assert.equal(result.isSuccessful, false);
-    assert.match(result.serverMessage, /offline/u);
+    assert.equal(result.error.action, "checkConnection");
     assert.equal(requests, 2);
 });
 
@@ -536,8 +576,9 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
         { [path]: { id: "note", text: "text" } },
         {},
         (state) => {
-            assert.ok(state.docs.note);
-            state.docs.note.localId = "local";
+            const note = state.docs[testId("note")];
+                assert.ok(note);
+            note.localId = "local";
         }
     );
     context.after(async () => client.destroy());
@@ -565,7 +606,7 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
 
     assert.equal(
         client.getDocumentSyncingStatus(path),
-        DocumentSyncStatus.SYNCING
+        DocumentSyncStatus.EXCLUDED
     );
     assert.deepEqual(client.getPendingTransfers(files, path), {
         uploads: [],
@@ -664,16 +705,16 @@ test("pending transfers compare local revisions and server versions without relo
         {},
         {},
         (state) => {
-            state.docs.a = {
+            state.docs[testId("a")] = {
                 localId: "local",
-                path: "a.md",
-                basePath: "a.md",
+                path: parseRelativePath("a.md"),
+                basePath: parseRelativePath("a.md"),
                 fingerprint: "1",
-                observedHash: "hash",
-                baseVersion: 1
+                observedHash: testHash("hash"),
+                baseVersion: parseVaultUpdateId(1)
             };
-            state.remoteDocs.a = vaultDoc("a", "a.md", 2, "remote");
-            state.remoteDocs.b = vaultDoc("b", "b.md", 3, "new");
+            state.remoteDocs[testId("a")] = vaultDoc("a", "a.md", 2, "remote");
+            state.remoteDocs[testId("b")] = vaultDoc("b", "b.md", 3, "new");
         }
     );
     context.after(async () => client.destroy());
@@ -694,13 +735,16 @@ test("pending transfers compare local revisions and server versions without relo
     assert.equal(load.mock.callCount(), 0);
 });
 
-test("failed socket retries do not poll an idle vault", async (context) => {
-    context.mock.timers.enable({ apis: ["setTimeout"] });
+test("a broken WebSocket stops startup even with periodic sync configured", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     const disk = new MemoryDisk();
     const list = context.mock.method(disk, "listFilesRecursively");
+    const transport = context.mock.fn(
+        memoryServer(createEmptySyncState("test"))
+    );
     let attempts = 0;
 
-    const UnavailableSocket = new Proxy(WebSocket, {
+    const UnavailableSocket = new Proxy(MemoryWebSocket, {
         construct(): never {
             attempts++;
             throw new Error("Offline");
@@ -713,27 +757,112 @@ test("failed socket retries do not poll an idle vault", async (context) => {
             settings: {
                 remoteUri: "http://test",
                 isSyncEnabled: true,
-                webSocketRetryIntervalMs: 100
+                syncIntervalMs: 500
             }
         }),
         webSocket: UnavailableSocket,
-        transport: async (url) =>
-            Response.json(
-                url.endsWith("/config")
-                    ? {
-                          supportedApiVersion: SUPPORTED_API_VERSION,
-                          isAuthenticated: true,
-                          mergeableFileExtensions: []
-                      }
-                    : { headEventId: 0, stateTag: "0:empty", documents: [] }
-            )
+        transport
     });
     context.after(async () => client.destroy());
+
+    await assert.rejects(client.start(), SyncError);
+    context.mock.timers.tick(60 * 60_000);
+
+    await assert.rejects(client.waitUntilFinished(), /WebSocket.*Offline/u);
+    assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+    assert.deepEqual(client.lastFailure, {
+        kind: "connectivity",
+        action: "checkWebSocket",
+        retry: "manual"
+    });
+    assert.equal(attempts, 1);
+    assert.equal(transport.mock.callCount(), 1);
+    assert.equal(list.mock.callCount(), 0);
+});
+
+test("sync waits for a server reply and fails if the socket stays silent", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const snapshots = context.mock.fn(async () => undefined);
+    const { client, disk } = await createClientFixture(
+        {},
+        {
+            getVaultSnapshot: snapshots
+        }
+    );
+    context.after(async () => client.destroy());
+    const list = context.mock.method(disk, "listFilesRecursively");
+    const send = context.mock.method(
+        MemoryWebSocket.prototype,
+        "send",
+        () => undefined
+    );
+
+    const starting = client.start();
+    await setImmediate();
+
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(client.syncAttemptStatus, SyncAttemptStatus.SYNCING);
+    assert.equal(snapshots.mock.callCount(), 0);
+    assert.equal(list.mock.callCount(), 0);
+
+    context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS);
+    await assert.rejects(starting, /WebSocket receive deadline expired/u);
+    context.mock.timers.tick(60_000);
+
+    assert.equal(client.syncAttemptStatus, SyncAttemptStatus.FAILED);
+    assert.equal(snapshots.mock.callCount(), 0);
+    assert.equal(list.mock.callCount(), 0);
+
+    send.mock.restore();
+    await client.reset();
+
+    assert.equal(client.isWebSocketConnected, true);
+    assert.equal(snapshots.mock.callCount(), 1);
+});
+
+test("disabling sync cancels a pending handshake without starting a scan", async (context) => {
+    const { client, disk } = await createClientFixture({});
+    context.after(async () => client.destroy());
+    const list = context.mock.method(disk, "listFilesRecursively");
+    const sent = Promise.withResolvers<undefined>();
+    context.mock.method(MemoryWebSocket.prototype, "send", () => {
+        sent.resolve(undefined);
+    });
+
+    const starting = client.start();
+    await sent.promise;
+    await client.setSettings({ isSyncEnabled: false });
+    await starting;
+
+    assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
+    assert.equal(client.isWebSocketConnected, false);
+    assert.equal(list.mock.callCount(), 0);
+});
+
+test("losing an established socket does not turn on minute polling", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const snapshots = context.mock.fn(async () => undefined);
+    const { client } = await createClientFixture(
+        {},
+        {
+            getVaultSnapshot: snapshots
+        }
+    );
+    context.after(async () => client.destroy());
+    await client.setSettings({ webSocketRetryIntervalMs: 90_000 });
     await client.start();
 
-    context.mock.timers.tick(300);
+    context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS);
+    context.mock.timers.tick(60_000);
     await client.waitUntilFinished();
 
-    assert.ok(attempts > 1);
-    assert.equal(list.mock.callCount(), 1);
+    assert.equal(client.isWebSocketConnected, false);
+    assert.equal(snapshots.mock.callCount(), 1);
+
+    context.mock.timers.tick(30_000);
+    await setImmediate();
+    await client.waitUntilFinished();
+
+    assert.equal(client.isWebSocketConnected, true);
+    assert.equal(snapshots.mock.callCount(), 2);
 });

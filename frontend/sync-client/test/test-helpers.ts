@@ -1,6 +1,8 @@
+import {parseRelativePath, parseStateTag, parseVaultUpdateId, parseDocumentId} from "../src/domain";
+import {testId, testHash} from "./values";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
-import { LocalChangesDuringReconciliation } from "../src/errors/errors";
+import { SyncError } from "../src/errors/errors";
 import type { TextWithCursors } from "reconcile-text";
 import {
     FileKind,
@@ -23,18 +25,20 @@ import type { Manifest } from "../src/sync-operations/manifest";
 import { SyncClient } from "../src/sync-client";
 import { memoryServer, type FakeServerHandlers } from "./memory-server";
 import { isInternalPath } from "../src/utils/portable-path";
-import type { VaultDocument } from "../src/services/types/VaultDocument";
+import type { VaultDocument } from "../src/services/http-response";
 import type { WebSocketServerMessage } from "../src/services/types/WebSocketServerMessage";
 
 export type Boundary = (label: string) => void | Promise<void>;
 
-type Entry = FileSnapshot | null;
+interface MemoryFile extends FileSnapshot {
+    cursors?: TextWithCursors["cursors"];
+}
 
 export const bytes = (text: string): Uint8Array =>
     new TextEncoder().encode(text);
 
 export class MemoryDisk {
-    private readonly entries = new Map<string, Entry>([["", null]]);
+    private readonly entries = new Map<string, MemoryFile | null>([["", null]]);
     private readonly revs = new Map<string, number>();
     private nextRev = 1;
 
@@ -59,7 +63,7 @@ export class MemoryDisk {
         };
     }
 
-    public async read(path: string): Promise<FileSnapshot | undefined> {
+    public async read(path: string): Promise<MemoryFile | undefined> {
         await this.boundary(`read:snapshot:${path}`);
 
         const entry = this.entries.get(path);
@@ -108,7 +112,7 @@ export class MemoryDisk {
         await this.boundary(`durable:mkdir:${path}`);
     }
 
-    public async write(path: string, snapshot: FileSnapshot): Promise<void> {
+    public async write(path: string, snapshot: MemoryFile): Promise<void> {
         await this.boundary(`before:write:${path}`);
 
         assert(
@@ -129,7 +133,7 @@ export class MemoryDisk {
         snapshot: FileSnapshot
     ): Promise<void> {
         if (!isDeepStrictEqual((await this.read(path))?.content, expected)) {
-            throw new LocalChangesDuringReconciliation(path);
+            throw SyncError.localChange(path);
         }
 
         await this.write(path, snapshot);
@@ -140,7 +144,7 @@ export class MemoryDisk {
         expected: Uint8Array
     ): Promise<void> {
         if (!isDeepStrictEqual((await this.read(path))?.content, expected)) {
-            throw new LocalChangesDuringReconciliation(path);
+            throw SyncError.localChange(path);
         }
 
         await this.deleteFile(path);
@@ -179,15 +183,43 @@ export class MemoryDisk {
         return updated.text;
     }
 
-    public async rename(from: string, to: string): Promise<void> {
+    public async renameDirectory(from: string, to: string): Promise<void> {
+        await this.boundary(`before:renameDirectory:${from}->${to}`);
+
+        if (this.entries.get(from) !== null || this.entries.has(to)) {
+            throw SyncError.localChange(from);
+        }
+
+        for (const [path, entry] of [...this.entries]) {
+            if (path === from || path.startsWith(from + "/")) {
+                const target = to + path.slice(from.length);
+                this.entries.delete(path);
+                this.entries.set(target, entry);
+                this.revs.delete(path);
+                this.revs.set(target, this.nextRev++);
+            }
+        }
+
+        await this.boundary(`durable:renameDirectory:${from}->${to}`);
+    }
+
+    public async renameIfUnchanged(
+        from: string,
+        to: string,
+        expected: Pick<FileStat, "fingerprint">
+    ): Promise<void> {
+        await this.rename(from, to, expected);
+    }
+
+    public async rename(from: string, to: string, expected?: Pick<FileStat, "fingerprint">): Promise<void> {
         await this.boundary(`before:rename:${from}->${to}`);
 
         const source = this.entries.get(from);
 
-        assert(
-            source !== undefined && source !== null,
-            `Missing source: ${from}`
-        );
+        if (!source || (expected?.fingerprint !== undefined && expected.fingerprint !== `${source.content.length}:${this.revs.get(from) ?? 0}`)) {
+            throw SyncError.localChange(from);
+        }
+
         assert(!this.entries.has(to), `Destination exists: ${to}`);
 
         this.entries.set(to, source);
@@ -323,9 +355,59 @@ export class MemoryPersistence implements MetadataPersistenceProvider {
 
     public async save(data: StoredClient): Promise<void> {
         await this.boundary("before:save");
-        this.data = structuredClone(data);
+        const { sync } = data;
+        this.data = structuredClone(
+            sync
+                ? {
+                      ...data,
+                      sync: {
+                          ...sync,
+                          docs: { ...sync.docs },
+                          remoteDocs: { ...sync.remoteDocs }
+                      }
+                  }
+                : data
+        );
 
         await this.boundary("durable:save");
+    }
+}
+
+export class MemoryWebSocket {
+    public static OPEN = 1;
+    public readyState: WebSocket["readyState"] = 1;
+    public onopen: ((e: Event) => void) | null = null;
+    public onclose: ((e: CloseEvent) => void) | null = null;
+    public onmessage: ((e: MessageEvent<string>) => void) | null = null;
+    public onerror: ((e: Event) => void) | null = null;
+
+    public constructor() {
+        queueMicrotask(() => {
+            this.onopen?.(new Event("open"));
+        });
+    }
+
+    public send(data: string): void {
+        const message: unknown = JSON.parse(data);
+        assert(
+            message !== null && typeof message === "object" && "type" in message
+        );
+
+        if (message.type === "handshake") {
+            queueMicrotask(() => {
+                this.emit({ type: "vaultChanged", headEventId: 0 });
+            });
+        }
+    }
+
+    public emit(message: WebSocketServerMessage): void {
+        this.onmessage?.(
+            new MessageEvent("message", { data: JSON.stringify(message) })
+        );
+    }
+
+    public close(): void {
+        this.readyState = 3;
     }
 }
 
@@ -343,15 +425,15 @@ export function fileFixture(
     remoteDocs: Manifest["remoteDocs"] = {},
     versions: Record<number, Uint8Array> = {}
 ): { context: DownloadContext; journal: SyncJournal; manifest: Manifest } {
-    const headEventId = Math.max(
+    const headEventId = parseVaultUpdateId(Math.max(
         0,
         ...Object.values(remoteDocs).map((doc) => doc.version)
-    );
+    ));
 
     const manifest: Manifest = {
         remoteDocs,
         headEventId,
-        stateTag: headEventId + ":remote",
+        stateTag: parseStateTag(headEventId + ":remote"),
         ignoredFiles: new Set(),
         excluded: new Set()
     };
@@ -388,11 +470,12 @@ export function vaultDoc(
     contentVersion = version
 ): VaultDocument {
     return {
-        documentId,
-        path,
-        version,
-        contentVersion,
+        documentId: testId(documentId),
+        path: parseRelativePath(path),
+        version: parseVaultUpdateId(version),
+        contentVersion: parseVaultUpdateId(contentVersion),
         contentSize: bytes(text).length,
+        contentHash: testHash(text),
         updatedDate: "2026-09-19T00:00:00Z",
         userId: "u",
         deviceId: "peer"
@@ -424,14 +507,12 @@ export async function createClientFixture(
     };
     const initial = createEmptySyncState(getVaultKey(initialSettings));
 
-    initial.headEventId = 0;
-    initial.stateTag = "0:empty";
+    initial.headEventId = parseVaultUpdateId(0);
+    initial.stateTag = parseStateTag("0:empty");
 
     for (const [path, file] of Object.entries(initialFiles)) {
-        const { id, text } =
-            typeof file === "string"
-                ? { id: crypto.randomUUID(), text: file }
-                : file;
+        const text = typeof file === "string" ? file : file.text;
+        const id = typeof file === "string" ? parseDocumentId(crypto.randomUUID()) : testId(file.id);
 
         assert(
             !Object.hasOwn(initial.docs, id),
@@ -442,7 +523,7 @@ export async function createClientFixture(
         await disk.userWrite(path, raw);
 
         initial.docs[id] = {
-            path,
+            path: parseRelativePath(path),
             observedHash: await hash(raw)
         };
     }
@@ -455,26 +536,12 @@ export async function createClientFixture(
     });
 
     const transport = memoryServer(initial, handlers);
-    const sockets: { active?: SilentWebSocket } = {};
+    const sockets: { active?: MemoryWebSocket } = {};
 
-    class SilentWebSocket {
-        public static OPEN = 1;
-        public readyState: WebSocket["readyState"] = 1;
-        public onopen: ((e: Event) => void) | null = null;
-        public onclose: ((e: CloseEvent) => void) | null = null;
-        public onmessage: ((e: MessageEvent<string>) => void) | null = null;
-        public onerror: ((e: Event) => void) | null = null;
-
+    class CapturedSocket extends MemoryWebSocket {
         public constructor() {
+            super();
             sockets.active = this;
-        }
-
-        public send(): void {
-            /* The fixture receives server notifications only. */
-        }
-
-        public close(): void {
-            this.readyState = 3;
         }
     }
 
@@ -483,7 +550,7 @@ export async function createClientFixture(
             fs: disk,
             persistence,
             transport,
-            webSocket: SilentWebSocket
+            webSocket: CapturedSocket
         });
 
     const fixture: ClientFixture = {
@@ -491,9 +558,7 @@ export async function createClientFixture(
         persistence,
         client: await create(),
         emitServerMessage: (message): void => {
-            sockets.active?.onmessage?.(
-                new MessageEvent("message", { data: JSON.stringify(message) })
-            );
+            sockets.active?.emit(message);
         },
         recreateClient: async (): Promise<SyncClient> => {
             fixture.client = await create();

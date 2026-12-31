@@ -1,3 +1,4 @@
+import {testId} from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -27,7 +28,7 @@ test("an edited download retains its merge base across a failed metadata save an
     const first = fileFixture(
         vault,
         store,
-        { note: vaultDoc("note", "a.md", 1, "Hello") },
+        { [testId("note")]: vaultDoc("note", "a.md", 1, "Hello") },
         { 1: bytes("Hello") }
     );
     await applyFilePlan(first.context, first.journal, first.manifest);
@@ -35,12 +36,12 @@ test("an edited download retains its merge base across a failed metadata save an
     const second = fileFixture(
         vault,
         store,
-        { note: vaultDoc("note", "a.md", 2, "Hello world") },
+        { [testId("note")]: vaultDoc("note", "a.md", 2, "Hello world") },
         { 1: bytes("Hello"), 2: bytes("Hello world") }
     );
     const { save } = persistence;
     persistence.save = async (data): Promise<void> => {
-        if (data.sync?.docs.note?.baseContent?.version === 2) {
+        if (data.sync?.docs[testId("note")]?.baseContent?.version === 2) {
             throw Error("interrupted");
         }
 
@@ -66,12 +67,12 @@ test("an edited download retains its merge base across a failed metadata save an
 
     await scanLocal(reopened, journal);
 
-    assert.equal(journal.state.docs.note?.baseContent?.version, 2);
+    assert.equal(journal.state.docs[testId("note")]?.baseContent?.version, 2);
     assert.equal(
-        journal.state.docs.note.observedHash,
+        journal.state.docs[testId("note")]?.observedHash,
         await hash(bytes("Hello world!"))
     );
-    assert.deepEqual(Object.keys(journal.state.docs), ["note"]);
+    assert.deepEqual(Object.keys(journal.state.docs), [testId("note")]);
 });
 
 test("downloaded files, edits and renames clear pending transfers without a rescan", async (t) => {
@@ -92,7 +93,7 @@ test("downloaded files, edits and renames clear pending transfers without a resc
         const { context, journal, manifest } = fileFixture(
             vault,
             store,
-            { a: remote },
+            { [remote.documentId]: remote },
             {
                 1: bytes("first"),
                 2: bytes("second")
@@ -105,7 +106,7 @@ test("downloaded files, edits and renames clear pending transfers without a resc
             uploads: [],
             downloads: []
         });
-        assert.equal(store.state.docs.a?.fingerprint, vault.files[0]?.revision);
+        assert.equal(store.state.docs[testId("a")]?.fingerprint, vault.files[0]?.revision);
     }
 
     assert.deepEqual(uploads, []);
@@ -128,7 +129,7 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
     const initial = fileFixture(
         vault,
         store,
-        { a: vaultDoc("a", "Notes/Trip/A.md", 1, "one") },
+        { [testId("a")]: vaultDoc("a", "Notes/Trip/A.md", 1, "one") },
         { 1: bytes("one") }
     );
 
@@ -138,7 +139,7 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
     assert.ok(note);
 
     const move = fileFixture(vault, store, {
-        a: vaultDoc("a", "notes/trip/A.md", 2, "one", 1)
+        [testId("a")]: vaultDoc("a", "notes/trip/A.md", 2, "one", 1)
     });
 
     await applyFilePlan(move.context, move.journal, move.manifest);
@@ -158,7 +159,7 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
     const download = fileFixture(
         vault,
         store,
-        { b: vaultDoc("b", "NOTES/Other/B.md", 3, "two") },
+        { [testId("b")]: vaultDoc("b", "NOTES/Other/B.md", 3, "two") },
         { 3: bytes("two") }
     );
 
@@ -187,7 +188,7 @@ test("an incoming file displaces an entire explicit folder and keeps its parent 
     const { context, journal, manifest } = fileFixture(
         vault,
         store,
-        { a: vaultDoc("a", "notes/trip", 1, "peer") },
+        { [testId("a")]: vaultDoc("a", "notes/trip", 1, "peer") },
         { 1: bytes("peer") }
     );
 
@@ -199,8 +200,8 @@ test("an incoming file displaces an entire explicit folder and keeps its parent 
 
     assert.deepEqual(reopened.folders, [
         "notes",
-        "notes/trip (conflict a)",
-        "notes/trip (conflict a)/Empty"
+        `notes/trip (conflict ${testId("a")})`,
+        `notes/trip (conflict ${testId("a")})/Empty`
     ]);
     assert.deepEqual(
         (await reopened.read("notes/trip"))?.content,
@@ -217,7 +218,7 @@ test("a download cannot recreate a folder deleted after destination selection", 
     const { context, journal, manifest } = fileFixture(
         vault,
         store,
-        { a: vaultDoc("a", "notes/A.md", 1, "one") },
+        { [testId("a")]: vaultDoc("a", "notes/A.md", 1, "one") },
         { 1: bytes("one") }
     );
 
@@ -294,7 +295,7 @@ for (const change of ["delete", "edit"]) {
 
         const synced = client.getSyncedDocument(local.path, local.id);
         assert.ok(synced);
-        assert.notEqual(synced.documentId, "original");
+        assert.notEqual(synced.documentId, testId("original"));
         assert.deepEqual(uploads, [synced.documentId]);
         assert.deepEqual(client.getPendingTransfers(vault.files), {
             uploads: [],
@@ -311,7 +312,7 @@ test("a save immediately after publication is still pending and gets scanned", a
         vault,
         store,
         {
-            a: vaultDoc("a", "note.md", 1, "remote")
+            [testId("a")]: vaultDoc("a", "note.md", 1, "remote")
         },
         { 1: bytes("remote") }
     );
@@ -332,10 +333,10 @@ test("a save immediately after publication is still pending and gets scanned", a
     await applyFilePlan(context, journal, manifest);
 
     assert.deepEqual(pendingTransfers(store, vault.files).uploads, ["note.md"]);
-    assert.notEqual(store.state.docs.a?.fingerprint, vault.files[0]?.revision);
+    assert.notEqual(store.state.docs[testId("a")]?.fingerprint, vault.files[0]?.revision);
 
     const next = new SyncJournal(store);
     await scanLocal(vault, next);
 
-    assert.equal(next.state.docs.a?.observedHash, await hash(bytes("local")));
+    assert.equal(next.state.docs[testId("a")]?.observedHash, await hash(bytes("local")));
 });

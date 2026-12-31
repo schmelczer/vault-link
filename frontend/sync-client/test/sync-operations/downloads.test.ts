@@ -1,3 +1,5 @@
+import {testId} from "../values";
+import {parseStateTag, parseVaultUpdateId, documentEntries} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -7,9 +9,9 @@ import {
     vaultDoc
 } from "../test-helpers";
 import { SyncService } from "../../src/services/sync-service";
-import { PermanentSyncError, UploadSizeError } from "../../src/errors/errors";
+import { SyncError } from "../../src/errors/errors";
 import { SyncType } from "../../src/tracing/sync-history";
-import type { VaultDocument } from "../../src/services/types/VaultDocument";
+import type { VaultDocument } from "../../src/services/http-response";
 
 describe("Applying remote changes", () => {
     for (const rule of ["ignored", "oversized"]) {
@@ -65,7 +67,7 @@ describe("Applying remote changes", () => {
                     local === "peer" ? [] : [bytes(local)]
                 );
                 assert.equal(uploads.length, files.size);
-                assert.ok(!uploads.includes("a"));
+                assert.ok(!uploads.includes(testId("a")));
             });
         }
     }
@@ -77,14 +79,20 @@ describe("Applying remote changes", () => {
             {
                 getDocumentVersionContent: async () => bytes("peer"),
                 observePut: (id) => {
-                    assert.equal(id, "large");
-                    throw new PermanentSyncError("HTTP 413", { status: 413 });
+                    assert.equal(id, testId("large"));
+                    throw new SyncError("HTTP 413", {
+                        kind: "storage",
+                        action: "reduceFileSize",
+                        retry: "nextSync",
+                        status: 413,
+                        path: "large.bin"
+                    });
                 }
             },
             (state) => {
-                state.headEventId = 1;
-                state.stateTag = "1:h";
-                state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+                state.headEventId = parseVaultUpdateId(1);
+                state.stateTag = parseStateTag("1:h");
+                state.remoteDocs[testId("a")] = vaultDoc("a", "note.md", 1, "peer");
             }
         );
         context.after(async () => client.destroy());
@@ -101,7 +109,16 @@ describe("Applying remote changes", () => {
         disk.boundary = (): void => undefined;
         context.mock.timers.tick(100);
 
-        await assert.rejects(client.waitUntilFinished(), UploadSizeError);
+        await assert.rejects(client.waitUntilFinished(), {
+            failure: {
+                kind: "storage",
+                action: "reduceFileSize",
+                retry: "nextSync",
+                status: 413,
+                path: "large.bin"
+            }
+        });
+
         assert.deepEqual(disk.userFiles().get("note.md"), bytes("peer"));
     });
 
@@ -113,24 +130,23 @@ describe("Applying remote changes", () => {
                 "c.md": { id: "c", text: "C" }
             },
             {
-                getDocumentVersionContent: async ({ documentId }) =>
-                    bytes(documentId),
+                getDocumentVersionContent: async () => bytes("d"),
                 observePut: () =>
                     assert.fail(
                         "A local ignore rule must not rename a server file"
                     )
             },
             (state) => {
-                state.headEventId = 7;
-                state.stateTag = "7:h";
+                state.headEventId = parseVaultUpdateId(7);
+                state.stateTag = parseStateTag("7:h");
                 setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
                 setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
                 setSyncBase(state, vaultDoc("c", "c.md", 3, "C"));
 
-                state.remoteDocs.a = vaultDoc("a", "hidden.md", 4, "A", 1);
-                state.remoteDocs.b = vaultDoc("b", "a.md", 5, "B", 2);
-                state.remoteDocs.c = vaultDoc("c", "b.md", 6, "C", 3);
-                state.remoteDocs.d = vaultDoc("d", "other.md", 7, "d");
+                state.remoteDocs[testId("a")] = vaultDoc("a", "hidden.md", 4, "A", 1);
+                state.remoteDocs[testId("b")] = vaultDoc("b", "a.md", 5, "B", 2);
+                state.remoteDocs[testId("c")] = vaultDoc("c", "b.md", 6, "C", 3);
+                state.remoteDocs[testId("d")] = vaultDoc("d", "other.md", 7, "d");
             }
         );
         context.after(async () => client.destroy());
@@ -162,76 +178,205 @@ describe("Applying remote changes", () => {
     });
 
     for (const operation of ["download", "rename"]) {
-        it(`retries a remote ${operation} when the conflict name is ignored`, async (context) => {
+        it(`keeps the remote ${operation} at its path even when the conflict folder is ignored`, async (context) => {
             const rename = operation === "rename";
-            let note = vaultDoc("a", "note.md", 3, "first", rename ? 1 : 3);
+            const note = vaultDoc("a", "note.md", 3, "first", rename ? 1 : 3);
             const other = vaultDoc("b", "other.md", 2, "other");
-            const versions: Record<number, string> = {
-                2: "other",
-                3: "first",
-                4: "latest"
-            };
             const downloads: number[] = [];
 
             const { client, disk, persistence } = await fixture(
                 rename ? { "old.md": { id: "a", text: "first" } } : {},
                 {
                     getVaultSnapshot: async () => ({
-                        headEventId: note.version,
-                        stateTag: note.version + ":h",
+                        headEventId: 3,
+                        stateTag: "3:h",
                         documents: [note, other]
                     }),
                     getDocumentVersionContent: async ({ vaultUpdateId }) => {
-                        const text = versions[vaultUpdateId];
-                        assert.ok(text !== undefined);
-
                         downloads.push(vaultUpdateId);
-                        return bytes(text);
+                        return bytes(vaultUpdateId === 2 ? "other" : "first");
                     },
                     observePut: () => assert.fail("Unexpected upload")
                 },
                 (state) => {
                     if (rename) {
-                        state.headEventId = 1;
-                        state.stateTag = "1:h";
+                        state.headEventId = parseVaultUpdateId(1);
+                        state.stateTag = parseStateTag("1:h");
                         setSyncBase(state, vaultDoc("a", "old.md", 1, "first"));
                     }
                 }
             );
             context.after(async () => client.destroy());
-            await disk.createDirectory("note.md");
+
+            await disk.createDirectory("note.md/nested");
+            await disk.createDirectory(`note.md (conflict ${testId("a")})/existing`);
             await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
 
-            await assert.rejects(client.start(), /ignore.*note\.md/iu);
+            await client.start();
 
             const files = disk.userFiles();
             assert.deepEqual(files.get("other.md"), bytes("other"));
-            assert.equal(files.size, rename ? 2 : 1);
-            assert.equal(
-                persistence.snapshot().sync?.docs.a?.path,
-                rename ? "old.md" : undefined
+            assert.deepEqual(files.get("note.md"), bytes("first"));
+            assert.equal(files.size, 2);
+            assert.ok(await disk.stat(`note.md (conflict ${testId("a")})/existing`));
+            assert.ok(await disk.stat(`note.md (conflict ${testId("a")}) (1)/nested`));
+            assert.equal(persistence.snapshot().sync?.docs[testId("a")]?.path, "note.md");
+            assert.deepEqual(
+                downloads.sort((a, b) => a - b),
+                rename ? [2] : [2, 3]
             );
-
-            downloads.length = 0;
-            client.requestSync();
-
-            await assert.rejects(
-                client.waitUntilFinished(),
-                /ignore.*note\.md/iu
-            );
-            assert.deepEqual(downloads, []);
-
-            await disk.removeEmptyDirectory("note.md");
-            note = vaultDoc("a", "note.md", 4, "latest");
 
             client.requestSync();
             await client.waitUntilFinished();
 
-            assert.deepEqual(disk.userFiles().get("note.md"), bytes("latest"));
-            assert.equal(disk.userFiles().size, 2);
-            assert.equal(persistence.snapshot().sync?.docs.a?.baseVersion, 4);
+            assert.equal(
+                await disk.stat(`note.md (conflict ${testId("a")}) (2)`),
+                undefined
+            );
+            assert.deepEqual(
+                downloads.sort((a, b) => a - b),
+                rename ? [2] : [2, 3]
+            );
         });
     }
+
+    it("rescans a displaced folder and keeps ignored children private", async (context) => {
+        const uploads: string[] = [];
+        const { client, disk } = await fixture(
+            {},
+            {
+                getVaultSnapshot: async (tag) =>
+                    tag === '"0:empty"'
+                        ? {
+                              headEventId: 1,
+                              stateTag: "1:h",
+                              documents: [vaultDoc("a", "Notes", 1, "peer")]
+                          }
+                        : undefined,
+                getDocumentVersionContent: async () => bytes("peer"),
+                observePut: (_, request) => {
+                    assert.ok(request.path !== null);
+                    uploads.push(request.path);
+                }
+            }
+        );
+        context.after(async () => client.destroy());
+
+        await disk.userWrite("Notes/private.txt", bytes("private"));
+        await disk.userWrite("Notes/Sub/one.md", bytes("first"));
+        await disk.userWrite("Notes/two.md", bytes("second"));
+        await client.setSettings({ ignorePatterns: ["Notes/private.txt"] });
+        disk.boundary = async (label): Promise<void> => {
+            if (label.startsWith("before:renameDirectory:Notes->")) {
+                await disk.userWrite("Notes/late.txt", bytes("late"));
+            }
+        };
+
+        await client.start();
+
+        const files = disk.userFiles();
+        assert.deepEqual(files.get("Notes"), bytes("peer"));
+        assert.deepEqual(
+            files.get(`Notes (conflict ${testId("a")})/private.txt`),
+            bytes("private")
+        );
+        assert.deepEqual(
+            files.get(`Notes (conflict ${testId("a")})/late.txt`),
+            bytes("late")
+        );
+        assert.deepEqual(
+            files.get(`Notes (conflict ${testId("a")})/Sub/one.md`),
+            bytes("first")
+        );
+        assert.deepEqual(
+            files.get(`Notes (conflict ${testId("a")})/two.md`),
+            bytes("second")
+        );
+        assert.deepEqual(uploads.sort(), [
+            `Notes (conflict ${testId("a")})/Sub/one.md`,
+            `Notes (conflict ${testId("a")})/late.txt`,
+            `Notes (conflict ${testId("a")})/two.md`
+        ]);
+    });
+
+    it("reserves planned downloads and retries a directory move after storage fills", async (context) => {
+        const f = await fixture(
+            {},
+            {
+                getDocumentVersionContent: async ({ documentId }) =>
+                    bytes(documentId === testId("a") ? "a" : "b"),
+                observePut: () => assert.fail("Unexpected upload")
+            },
+            (state) => {
+                state.headEventId = parseVaultUpdateId(2);
+                state.stateTag = parseStateTag("2:h");
+                state.remoteDocs[testId("a")] = vaultDoc("a", "Notes", 1, "a");
+                state.remoteDocs[testId("b")] = vaultDoc(
+                    "b",
+                    `Notes (conflict ${testId("a")})/peer`,
+                    2,
+                    "b"
+                );
+            }
+        );
+        context.after(async () => f.client.destroy());
+        await f.disk.createDirectory("Notes/Empty");
+        f.disk.boundary = (label): void => {
+            if (
+                label === `before:renameDirectory:Notes->Notes (conflict ${testId("a")}) (1)`
+            ) {
+                throw Object.assign(new Error("Out of space"), {
+                    code: "ENOSPC"
+                });
+            }
+        };
+
+        await assert.rejects(f.client.start(), /Insufficient storage/u);
+
+        assert.ok(await f.disk.stat("Notes/Empty"));
+        assert.deepEqual(
+            f.disk.userFiles().get(`Notes (conflict ${testId("a")})/peer`),
+            bytes("b")
+        );
+
+        f.disk.boundary = (): void => undefined;
+        f.client.requestSync();
+        await f.client.waitUntilFinished();
+
+        assert.deepEqual(f.disk.userFiles().get("Notes"), bytes("a"));
+        assert.ok(await f.disk.stat(`Notes (conflict ${testId("a")}) (1)/Empty`));
+    });
+
+    it("resumes a download after an interruption immediately after moving the folder", async (context) => {
+        const f = await fixture(
+            {},
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: 1,
+                    stateTag: "1:h",
+                    documents: [vaultDoc("a", "Notes", 1, "peer")]
+                }),
+                getDocumentVersionContent: async () => bytes("peer"),
+                observePut: () => assert.fail("Unexpected upload")
+            }
+        );
+        context.after(async () => f.client.destroy());
+        await f.disk.createDirectory("Notes/Empty");
+        f.disk.boundary = (label): void => {
+            if (label.startsWith("durable:renameDirectory:")) {
+                throw new Error("interrupted");
+            }
+        };
+
+        await assert.rejects(f.client.start(), /interrupted/u);
+        await f.client.destroy();
+        await f.recreateClient();
+        await f.client.start();
+
+        assert.deepEqual(f.disk.userFiles().get("Notes"), bytes("peer"));
+        assert.ok(await f.disk.stat(`Notes (conflict ${testId("a")})/Empty`));
+        assert.equal(await f.disk.stat(`Notes (conflict ${testId("a")}) (1)`), undefined);
+    });
 
     for (const stop of [
         "before:mkdir:folder",
@@ -250,7 +395,7 @@ describe("Applying remote changes", () => {
                 {
                     getDocumentVersionContent: async ({ documentId }) => {
                         downloads.push(documentId);
-                        return bytes(documentId);
+                        return bytes(documentId === testId("c") ? "c" : "d");
                     },
                     observePut: (_, request) => {
                         assert.ok(request.path !== null);
@@ -258,21 +403,21 @@ describe("Applying remote changes", () => {
                     }
                 },
                 (state) => {
-                    state.headEventId = 6;
-                    state.stateTag = "6:h";
+                    state.headEventId = parseVaultUpdateId(6);
+                    state.stateTag = parseStateTag("6:h");
                     setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
                     setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
 
-                    state.remoteDocs.a = vaultDoc(
+                    state.remoteDocs[testId("a")] = vaultDoc(
                         "a",
                         "folder/a.md",
                         3,
                         "A",
                         1
                     );
-                    state.remoteDocs.b = vaultDoc("b", "a.md", 4, "B", 2);
-                    state.remoteDocs.c = vaultDoc("c", "b.md", 5, "c");
-                    state.remoteDocs.d = vaultDoc("d", "d.md", 6, "d");
+                    state.remoteDocs[testId("b")] = vaultDoc("b", "a.md", 4, "B", 2);
+                    state.remoteDocs[testId("c")] = vaultDoc("c", "b.md", 5, "c");
+                    state.remoteDocs[testId("d")] = vaultDoc("d", "d.md", 6, "d");
                 }
             );
             context.after(async () => f.client.destroy());
@@ -288,10 +433,10 @@ describe("Applying remote changes", () => {
             await assert.rejects(f.client.start(), /Insufficient storage/u);
 
             assert.deepEqual(uploads, ["local.md"]);
-            assert.deepEqual(downloads, ["d"]);
+            assert.deepEqual(downloads, ["d"].map(testId));
             assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("B"));
             assert.equal(
-                f.persistence.snapshot().sync?.docs.b?.basePath,
+                f.persistence.snapshot().sync?.docs[testId("b")]?.basePath,
                 "b.md"
             );
 
@@ -301,7 +446,7 @@ describe("Applying remote changes", () => {
             await f.client.start();
 
             assert.deepEqual(uploads, ["local.md"]);
-            assert.deepEqual(downloads, ["d", "c"]);
+            assert.deepEqual(downloads, ["d", "c"].map(testId));
             assert.equal(f.persistence.snapshot().sync?.inFlight, undefined);
             assert.deepEqual(f.disk.userFiles().get("folder/a.md"), bytes("A"));
             assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("B"));
@@ -327,13 +472,13 @@ describe("Applying remote changes", () => {
                 }
             },
             (state) => {
-                state.headEventId = 4;
-                state.stateTag = "4:h";
+                state.headEventId = parseVaultUpdateId(4);
+                state.stateTag = parseStateTag("4:h");
 
                 setSyncBase(state, vaultDoc("a", "a.bin", 1, "a"));
                 setSyncBase(state, vaultDoc("b", "b.bin", 2, "b"));
                 setSyncBase(state, vaultDoc("c", "c.bin", 3, "c"));
-                state.remoteDocs.a = vaultDoc("a", "a.bin", 4, "peer edit");
+                state.remoteDocs[testId("a")] = vaultDoc("a", "a.bin", 4, "peer edit");
             }
         );
         context.after(async () => client.destroy());
@@ -346,24 +491,23 @@ describe("Applying remote changes", () => {
 
         await assert.rejects(client.start(), /Insufficient storage/u);
 
-        assert.deepEqual(uploads, ["other"]);
+        assert.deepEqual(uploads, ["other"].map(testId));
         assert.equal(persistence.snapshot().sync?.inFlight, undefined);
 
         disk.boundary = (): void => undefined;
         client.requestSync();
         await client.waitUntilFinished();
 
-        assert.deepEqual(uploads, ["other", "a", "b", "c", "new"]);
+        assert.deepEqual(uploads, ["other", "a", "b", "c", "new"].map(testId));
         assert.deepEqual(disk.userFiles().get("moved.bin"), bytes("peer edit"));
         assert.equal(
-            persistence.snapshot().sync?.remoteDocs.c?.path,
+            persistence.snapshot().sync?.remoteDocs[testId("c")]?.path,
             "B.bin/note"
         );
     });
 
     for (const failure of ["download", "write"]) {
         it(`keeps a concurrent local note separate when storage fills during ${failure}`, async (context) => {
-            const conflict = "note (conflict a).md";
             let first = true;
             const f = await fixture(
                 {},
@@ -385,31 +529,46 @@ describe("Applying remote changes", () => {
                     }
                 },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:h";
-                    state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:h");
+                    state.remoteDocs[testId("a")] = vaultDoc("a", "note.md", 1, "peer");
                 }
             );
             context.after(async () => f.client.destroy());
 
             f.disk.boundary = (label): void => {
-                if (label === "before:write:" + conflict) {
+                if (label === "before:write:note.md") {
                     throw new DOMException("Full", "QuotaExceededError");
                 }
             };
 
             await assert.rejects(f.client.start(), /Insufficient storage/u);
+
+            assert.deepEqual(f.client.lastFailure, {
+                kind: "storage",
+                action: "freeSpace",
+                retry: "automatic",
+                path: "note.md",
+                deferred: 1
+            });
+
             await f.client.destroy();
 
             f.disk.boundary = (): void => undefined;
             await f.recreateClient();
             await f.client.start();
 
-            assert.deepEqual(f.disk.userFiles().get("note.md"), bytes("local"));
-            assert.deepEqual(f.disk.userFiles().get(conflict), bytes("peer"));
+            const files = f.disk.userFiles();
+            const conflict = [...files.keys()].find((path) =>
+                path.startsWith("note (conflict ")
+            );
+            assert.ok(conflict !== undefined);
+            assert.equal(files.size, 2);
+            assert.deepEqual(files.get("note.md"), bytes("peer"));
+            assert.deepEqual(files.get(conflict), bytes("local"));
             assert.equal(
-                f.persistence.snapshot().sync?.remoteDocs.a?.path,
-                conflict
+                f.persistence.snapshot().sync?.remoteDocs[testId("a")]?.path,
+                "note.md"
             );
         });
     }
@@ -420,9 +579,9 @@ describe("Applying remote changes", () => {
                 {},
                 { getDocumentVersionContent: async () => bytes("peer") },
                 (state) => {
-                    state.headEventId = 1;
-                    state.stateTag = "1:h";
-                    state.remoteDocs.a = vaultDoc("a", "note.md", 1, "peer");
+                    state.headEventId = parseVaultUpdateId(1);
+                    state.stateTag = parseStateTag("1:h");
+                    state.remoteDocs[testId("a")] = vaultDoc("a", "note.md", 1, "peer");
                 }
             );
             context.after(async () => client.destroy());
@@ -552,11 +711,11 @@ describe("Applying remote changes", () => {
             const id = `note-${i}`;
             const path = `${id}.md`;
             files[path] = { id, text: "original" };
-            serverDocs.set(id, vaultDoc(id, path, 1, "original"));
+            serverDocs.set(testId(id), vaultDoc(id, path, 1, "original"));
         }
 
         // note-9 has an oversized remote version 2.
-        serverDocs.set("note-9", {
+        serverDocs.set(testId("note-9"), {
             ...vaultDoc("note-9", "note-9.md", 2, ""),
             contentSize: 20 * 1024 * 1024
         });
@@ -585,15 +744,15 @@ describe("Applying remote changes", () => {
                 }
             },
             (initial) => {
-                initial.headEventId = 2;
-                initial.stateTag = "2:h";
+                initial.headEventId = parseVaultUpdateId(2);
+                initial.stateTag = parseStateTag("2:h");
 
-                for (const [id, doc] of Object.entries(initial.docs)) {
+                for (const [id, doc] of documentEntries(initial.docs)) {
                     assert.ok(doc.observedHash !== undefined);
 
                     doc.basePath = doc.path;
-                    doc.baseVersion = 1;
-                    doc.baseContent = { version: 1, hash: doc.observedHash };
+                    doc.baseVersion = parseVaultUpdateId(1);
+                    doc.baseContent = { version: parseVaultUpdateId(1), hash: doc.observedHash };
 
                     const srv = serverDocs.get(id);
                     assert.ok(srv);
@@ -603,6 +762,7 @@ describe("Applying remote changes", () => {
                         version: srv.version,
                         contentVersion: srv.contentVersion,
                         userId: srv.userId,
+                        contentHash: srv.contentHash,
                         contentSize: srv.contentSize
                     };
                 }
@@ -617,7 +777,7 @@ describe("Applying remote changes", () => {
 
         // Peer edits note-7 -> only version 3 is fetched.
         headEventId = 3;
-        serverDocs.set("note-7", vaultDoc("note-7", "note-7.md", 3, "updated"));
+        serverDocs.set(testId("note-7"), vaultDoc("note-7", "note-7.md", 3, "updated"));
         f.client.requestSync();
 
         await f.client.waitUntilFinished();
@@ -628,8 +788,7 @@ describe("Applying remote changes", () => {
 
         // Peer renames note-5 without editing content -> ZERO content downloads!
         headEventId = 4;
-        serverDocs.set(
-            "note-5",
+        serverDocs.set(testId("note-5"),
             vaultDoc("note-5", "renamed-5.md", 4, "original", 1)
         );
 
@@ -643,13 +802,13 @@ describe("Applying remote changes", () => {
         );
         assert.equal(f.disk.userFiles().has("note-5.md"), false);
         assert.equal(
-            f.persistence.snapshot().sync?.docs["note-5"]?.baseVersion,
+            f.persistence.snapshot().sync?.docs[testId("note-5")]?.baseVersion,
             4
         );
 
         // Peer shrinks note-9 to a small version 5 -> now fetched.
         headEventId = 5;
-        serverDocs.set("note-9", vaultDoc("note-9", "note-9.md", 5, "updated"));
+        serverDocs.set(testId("note-9"), vaultDoc("note-9", "note-9.md", 5, "updated"));
         f.client.requestSync();
 
         await f.client.waitUntilFinished();
@@ -688,11 +847,19 @@ describe("Applying remote changes", () => {
         context.after(async () => f.client.destroy());
 
         await assert.rejects(f.client.start(), /HTTP 409/u);
+
+        assert.deepEqual(f.client.lastFailure, {
+            kind: "conflict",
+            action: "rescan",
+            retry: "automatic",
+            status: 409
+        });
         assert.equal(f.disk.userFiles().size, 0);
 
         f.client.requestSync();
         await f.client.waitUntilFinished();
 
+        assert.equal(f.client.lastFailure, undefined);
         assert.deepEqual(reads, ["2:old", "2:restored"]);
         assert.deepEqual(f.disk.userFiles().get("a.md"), bytes("new"));
         assert.equal(f.persistence.snapshot().sync?.stateTag, "2:restored");
@@ -719,7 +886,7 @@ describe("Applying remote changes", () => {
                 getDocumentVersionContent: async ({ documentId }) => {
                     downloads.push(documentId);
 
-                    if (documentId === "a") {
+                    if (documentId === testId("a")) {
                         return bytes("alpha");
                     }
 
@@ -746,8 +913,8 @@ describe("Applying remote changes", () => {
         await assert.rejects(f.client.start(), /second download failed/u);
 
         assert.equal(config.mock.callCount(), 1);
-        assert.deepEqual(downloads, ["a", "b"]);
-        assert.equal(f.persistence.snapshot().sync?.docs.a?.path, "a.md");
+        assert.deepEqual(downloads, ["a", "b"].map(testId));
+        assert.equal(f.persistence.snapshot().sync?.docs[testId("a")]?.path, "a.md");
 
         failSecondDownload = false;
         f.client.requestSync();
@@ -755,11 +922,11 @@ describe("Applying remote changes", () => {
         await f.client.waitUntilFinished();
 
         assert.equal(config.mock.callCount(), 2);
-        assert.deepEqual(downloads, ["a", "b", "b"]);
+        assert.deepEqual(downloads, ["a", "b", "b"].map(testId));
         assert.deepEqual(f.disk.userFiles().get("b.md"), bytes("beta"));
         assert.deepEqual(
             Object.keys(f.persistence.snapshot().sync?.docs ?? {}).sort(),
-            ["a", "b"]
+            ["a", "b"].map(testId)
         );
     });
 });

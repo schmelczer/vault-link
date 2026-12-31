@@ -101,6 +101,40 @@ test("fixed seeds cover tree mutations, restorations, device failures and three-
     );
 });
 
+test("generated recovery chains interrupt the same actor while a peer keeps saving", () => {
+    const boundaries = new Set<string>();
+    const depths = new Set<number>();
+
+    for (let seed = 0; seed < 256; seed++) {
+        const { steps } = generate(seed, 8, 3, 1);
+        const counts = new Map<string, number>();
+
+        for (const [i, step] of steps.entries()) {
+            if (step[0] !== "arm" || !step[2].includes("-recovery-")) {
+                continue;
+            }
+
+            const root = step[2].split("-recovery-")[0]!;
+            counts.set(root, (counts.get(root) ?? 0) + 1);
+            boundaries.add(step[3]);
+            const actor = step[1];
+
+            assert.deepEqual(steps[i + 1], ["start", actor]);
+            assert.deepEqual(steps[i + 2], ["hit", step[2]]);
+            assert.equal(steps[i + 3]?.[0], "atomic");
+            assert.notEqual(steps[i + 3]?.[1], actor);
+            assert.deepEqual(steps[i + 6], ["kill", actor]);
+        }
+
+        for (const count of counts.values()) {
+            depths.add(count);
+        }
+    }
+
+    assert.equal(boundaries.size, 3);
+    assert.deepEqual(depths, new Set([2, 3, 4]));
+});
+
 test("persistent batches repeatedly edit the same document before a single fresh join", () => {
     const trace = generate(37, 2, 3, 1, 1024, 10);
 

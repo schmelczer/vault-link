@@ -1,3 +1,5 @@
+import {parseRelativePath, parseVaultUpdateId} from "../../src/domain";
+import {testId, testHash} from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -30,9 +32,9 @@ describe("scanLocal", () => {
         const lookups = context.mock.method(disk, "stat");
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
-        journal.setDoc("hidden", {
-            path: "Private/note.md",
-            observedHash: "old"
+        journal.setDoc(testId("hidden"), {
+            path: parseRelativePath("Private/note.md"),
+            observedHash: testHash("old")
         });
 
         const ignored = await scanLocal(disk, journal);
@@ -43,8 +45,42 @@ describe("scanLocal", () => {
             ["open.md"]
         );
         assert.deepEqual(ignored, new Set(["private", "PRIVATE/hidden.md"]));
-        assert.equal(store.state.docs.hidden?.observedHash, "old");
+        assert.equal(store.state.docs[testId("hidden")]?.observedHash, testHash("old"));
         assert.equal(store.documentCount, 3);
+    });
+
+    it("rejects conflicting claims to one local file identity", async (context) => {
+        const disk = new MemoryDisk();
+        const content = bytes("same");
+        await disk.userWrite("visible.md", content);
+        const stat = await disk.stat("visible.md");
+        assert.ok(stat);
+
+        context.mock.method(disk, "listFilesRecursively", async () => ({
+            files: [
+                { path: "visible.md", stat: { ...stat, localId: "shared" } }
+            ],
+            blocked: []
+        }));
+
+        const store = await ClientStore.load(new MemoryPersistence());
+        const journal = new SyncJournal(store);
+        const observedHash = await hash(content);
+
+        for (const id of ["hidden", "visible"]) {
+            journal.setDoc(testId(id), {
+                path: parseRelativePath(id + ".md"),
+                localId: "shared",
+                observedHash
+            });
+        }
+
+        await assert.rejects(
+            scanLocal(disk, journal),
+            /Duplicate local file identity/u
+        );
+        assert.equal(journal.state.docs[testId("hidden")]?.path, "hidden.md");
+        assert.equal(journal.state.docs[testId("visible")]?.path, "visible.md");
     });
 
     it("records each new file once even when two paths match the same initial server name", async (context) => {
@@ -57,23 +93,47 @@ describe("scanLocal", () => {
         const journal = new SyncJournal(store);
         const writes = context.mock.method(journal, "setDoc");
 
-        await scanLocal(disk, journal, undefined, {
-            remote: vaultDoc("remote", "NOTE.md", 1, "one")
+        await scanLocal(disk, journal, {
+            remoteDocs: {
+                [testId("remote")]: vaultDoc("remote", "NOTE.md", 1, "one")
+            }
         });
         await journal.commit();
 
         assert.equal(writes.mock.callCount(), 3);
         assert.equal(store.documentCount, 3);
-        assert.match(store.state.docs.remote?.path ?? "", /^note\.md$/iu);
+        assert.equal(store.state.docs[testId("remote")]?.path, "Note.md");
 
         for (const [path, content] of disk.userFiles()) {
-            const id = store.findDocumentId(path);
+            const id = store.findDocumentId(parseRelativePath(path));
             assert.ok(id !== undefined);
             assert.equal(
                 store.state.docs[id]?.observedHash,
                 await hash(content)
             );
         }
+    });
+
+    it("leaves an ambiguous server name unclaimed when neither digest matches", async () => {
+        const disk = new MemoryDisk();
+        await disk.userWrite("Note.md", bytes("one"));
+        await disk.userWrite("note.md", bytes("two"));
+        const store = await ClientStore.load(new MemoryPersistence());
+        const journal = new SyncJournal(store);
+
+        await scanLocal(disk, journal, {
+            remoteDocs: {
+                [testId("remote")]: vaultDoc("remote", "NOTE.md", 1, "different")
+            }
+        });
+        await journal.commit();
+
+        assert.equal(store.state.docs[testId("remote")], undefined);
+        assert.equal(store.documentCount, 2);
+        assert.notEqual(
+            store.findDocumentId(parseRelativePath("note.md")),
+            store.findDocumentId(parseRelativePath("Note.md"))
+        );
     });
 
     it("skips reading unchanged files using stat.fingerprint across scans and restarts", async () => {
@@ -106,7 +166,7 @@ describe("scanLocal", () => {
         assert.deepEqual(readPaths, []);
 
         // Explicitly dirty paths bypass fingerprint cache even if stat didn't change.
-        await scanLocal(disk, second, new Set(["a.md"]));
+        await scanLocal(disk, second, { dirtyPaths: new Set([parseRelativePath("a.md")]) });
 
         assert.deepEqual(readPaths, ["a.md"]);
 
@@ -120,21 +180,42 @@ describe("scanLocal", () => {
         assert.deepEqual(readPaths, ["b.md"]);
     });
 
+    it("does not reuse a digest after replacement with the same change token", async () => {
+        const journal = new SyncJournal(
+            await ClientStore.load(new MemoryPersistence())
+        );
+        const info = { fingerprint: "same", publicationId: "original" };
+        journal.setDoc(testId("one"), {
+            ...info,
+            path: parseRelativePath("a.bin"),
+            observedHash: testHash("before")
+        });
+        await journal.commit();
+
+        const replacement = journal.cachedHash(parseRelativePath("a.bin"), {
+            ...info,
+            publicationId: "replacement"
+        });
+
+        assert.equal(replacement, undefined);
+        assert.equal(journal.cachedHash(parseRelativePath("a.bin"), info), testHash("before"));
+    });
+
     it("follows stable IDs through a swap even when the files have identical revision tokens", async (context) => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
-        journal.setDoc("one", {
-            path: "a.md",
+        journal.setDoc(testId("one"), {
+            path: parseRelativePath("a.md"),
             localId: "1",
             fingerprint: "revision",
-            observedHash: "old-a"
+            observedHash: testHash("old-a")
         });
-        journal.setDoc("two", {
-            path: "b.md",
+        journal.setDoc(testId("two"), {
+            path: parseRelativePath("b.md"),
             localId: "2",
             fingerprint: "revision",
-            observedHash: "old-b"
+            observedHash: testHash("old-b")
         });
         await journal.commit();
 
@@ -157,14 +238,14 @@ describe("scanLocal", () => {
         await journal.commit();
 
         assert.equal(writes.mock.callCount(), 2);
-        assert.equal(store.findDocumentId("a.md"), "two");
-        assert.equal(store.findDocumentId("b.md"), "one");
+        assert.equal(store.findDocumentId(parseRelativePath("a.md")), testId("two"));
+        assert.equal(store.findDocumentId(parseRelativePath("b.md")), testId("one"));
         assert.equal(
-            store.state.docs.one?.observedHash,
+            store.state.docs[testId("one")]?.observedHash,
             await hash(bytes("edited one"))
         );
         assert.equal(
-            store.state.docs.two?.observedHash,
+            store.state.docs[testId("two")]?.observedHash,
             await hash(bytes("edited two"))
         );
     });
@@ -174,9 +255,9 @@ describe("scanLocal", () => {
             const disk = new MemoryDisk();
             const store = await ClientStore.load(new MemoryPersistence());
             const journal = new SyncJournal(store);
-            journal.setDoc("one", {
-                path: "small.md",
-                observedHash: "old",
+            journal.setDoc(testId("one"), {
+                path: parseRelativePath("small.md"),
+                observedHash: testHash("old"),
                 localId: "1"
             });
             await journal.commit();
@@ -198,10 +279,10 @@ describe("scanLocal", () => {
             const ignored = await scanLocal(disk, journal);
             await journal.commit();
 
-            assert.ok(ignored.has("large.md"));
-            assert.equal(store.findDocumentId("large.md"), "one");
-            assert.equal(store.state.docs.one?.observedHash, "old");
-            assert.equal(store.findDocumentId("small.md"), undefined);
+            assert.ok(ignored.has(parseRelativePath("large.md")));
+            assert.equal(store.findDocumentId(parseRelativePath("large.md")), testId("one"));
+            assert.equal(store.state.docs[testId("one")]?.observedHash, testHash("old"));
+            assert.equal(store.findDocumentId(parseRelativePath("small.md")), undefined);
         });
     }
 
@@ -209,27 +290,30 @@ describe("scanLocal", () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
-        journal.setDoc("old", {
-            path: "old.md",
+        journal.setDoc(testId("old"), {
+            path: parseRelativePath("old.md"),
             observedHash: await hash(bytes("note"))
         });
-        journal.setDoc("empty", {
-            path: "empty.md",
+        journal.setDoc(testId("empty"), {
+            path: parseRelativePath("empty.md"),
             observedHash: await hash(bytes(""))
         });
         await disk.userWrite("moved.md", bytes("note"));
         await disk.userWrite("blank.md", bytes(""));
         await disk.userWrite("new.md", bytes("new"));
 
-        await scanLocal(disk, journal, new Set(), {
-            peer: vaultDoc("peer", "moved.md", 1, "other"),
-            blank: vaultDoc("blank", "Blank.md", 2, "")
+        await scanLocal(disk, journal, {
+            dirtyPaths: new Set(),
+            remoteDocs: {
+                [testId("peer")]: vaultDoc("peer", "moved.md", 1, "other"),
+                [testId("blank")]: vaultDoc("blank", "Blank.md", 2, "")
+            }
         });
         await journal.commit();
 
-        assert.equal(store.findDocumentId("moved.md"), "old");
-        assert.equal(store.findDocumentId("blank.md"), "blank");
-        assert.notEqual(store.findDocumentId("new.md"), undefined);
+        assert.equal(store.findDocumentId(parseRelativePath("moved.md")), testId("old"));
+        assert.equal(store.findDocumentId(parseRelativePath("blank.md")), testId("blank"));
+        assert.notEqual(store.findDocumentId(parseRelativePath("new.md")), undefined);
         assert.equal(store.documentCount, 3);
     });
 
@@ -238,32 +322,32 @@ describe("scanLocal", () => {
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
         const content = bytes("downloaded");
-        const base = { version: 2, hash: await hash(content) };
+        const base = { version: parseVaultUpdateId(2), hash: await hash(content) };
 
-        journal.setDoc("a", { path: "a.md", observedHash: "old" });
-        await journal.beginFile("a", {
+        journal.setDoc(testId("a"), { path: parseRelativePath("a.md"), observedHash: testHash("old") });
+        await journal.beginFile(testId("a"), {
             kind: "write",
-            path: "a.md",
+            path: parseRelativePath("a.md"),
             resultHash: base.hash,
             base,
-            baseVersion: 2
+            baseVersion: parseVaultUpdateId(2)
         });
         await disk.userWrite("a.md", content);
         await store.saveSettings({ ...store.settings, maxFileSizeMB: 0 });
 
         const ignored = await scanLocal(disk, journal);
 
-        assert.ok(ignored.has("a.md"));
-        assert.equal(journal.state.inFlight?.a?.kind, "write");
-        assert.equal(journal.state.docs.a?.observedHash, "old");
+        assert.ok(ignored.has(parseRelativePath("a.md")));
+        assert.equal(journal.state.inFlight?.[testId("a")]?.kind, "write");
+        assert.equal(journal.state.docs[testId("a")]?.observedHash, testHash("old"));
 
         await store.saveSettings({ ...store.settings, maxFileSizeMB: 1 });
         await scanLocal(disk, journal);
         await journal.commit();
 
         assert.equal(store.state.inFlight, undefined);
-        assert.deepEqual(store.state.docs.a?.baseContent, base);
-        assert.equal(store.state.docs.a.observedHash, base.hash);
+        assert.deepEqual(store.state.docs[testId("a")]?.baseContent, base);
+        assert.equal(store.state.docs[testId("a")]?.observedHash, base.hash);
     });
 
     it("does not infer a move when two unclaimed files match the missing content", async () => {
@@ -275,7 +359,7 @@ describe("scanLocal", () => {
         await scanLocal(disk, journal);
         await journal.commit();
 
-        const id = store.findDocumentId("old.md");
+        const id = store.findDocumentId(parseRelativePath("old.md"));
         assert.ok(id !== undefined);
 
         await disk.userRename("old.md", "one.md");
@@ -298,7 +382,7 @@ describe("scanLocal", () => {
         await scanLocal(disk, journal);
         await journal.commit();
 
-        const id = store.findDocumentId("folder/a.md");
+        const id = store.findDocumentId(parseRelativePath("folder/a.md"));
         assert.ok(id !== undefined);
 
         await disk.userRename("folder/a.md", "moved/a.md");

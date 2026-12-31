@@ -1,3 +1,4 @@
+import { checkpointEntry } from "./checkpoint.ts";
 import type { Step } from "./types.ts";
 import { conflictSource } from "./expectations.ts";
 import assert from "node:assert/strict";
@@ -70,7 +71,8 @@ export async function applyDiskStep(
 
         edits.set(path, {
             hash: digest(data),
-            since: model.settledHead,
+            sequence: explicit ? (edits.get(path)?.sequence ?? 0) : model.authoredThrough,
+            since: explicit ? (edits.get(path)?.since ?? model.settledHead) : model.settledHead,
             destinations: new Set<string>(),
             explicit: explicit || edits.get(path)?.explicit === true
         });
@@ -120,7 +122,7 @@ export async function applyDiskStep(
             const stored = await checkpoint(a);
 
             assert(
-                value && id && stored.sync?.docs[id]?.path === b,
+                value && id && checkpointEntry(stored.sync?.docs,id)?.path === b,
                 "competing rename must share a settled source identity"
             );
             assert(
@@ -232,6 +234,7 @@ export async function applyDiskStep(
             await unlink(path);
             protectedEdits.get(a)?.delete(b);
             model.change(a, b, undefined, { overwrite: true, seen });
+            model.replica(a).identities.delete(b);
             identities.delete(b);
             break;
         }

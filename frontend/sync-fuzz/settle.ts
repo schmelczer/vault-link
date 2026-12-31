@@ -2,6 +2,7 @@ import { errorOf, type Ledger } from "./types.ts";
 import type { Sandbox } from "./server.ts";
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
+import { checkSettledCheckpoint } from "./checkpoint.ts";
 import { inspect } from "./inspection.ts";
 import {
     Tree,
@@ -117,6 +118,9 @@ export async function settle(
                     name
                 );
 
+                await checkSettledCheckpoint(sync, ledger, name, client(name).root,
+                    path => replica.protects(path, shared.tree));
+
                 const publications = new Map<string, string>();
 
                 for (const [id, doc] of Object.entries(sync.docs)) {
@@ -129,12 +133,27 @@ export async function settle(
             }
 
             if (view.head === previous && acks.size === ledger.acks.size) {
+                // A peer may have deleted the source before an offline
+                // rename was published. The surviving move is then a birth.
+                const prior = new Map(identities);
+                const deleted = new Set(view.writes.filter(w=>w.ack.type==="Deleted").map(w=>w.documentId));
+
+                for (const [path,id] of prior) {
+                    if (deleted.has(id)) {
+                        prior.delete(path);
+                        retired.add(id);
+                    }
+                }
+
                 checkIdentities(
-                    identities,
+                    prior,
                     view.snapshot.documents,
                     shared.recoveryPaths,
                     retired
                 );
+                identities.clear();
+                for (const [path,id] of prior) identities.set(path,id);
+
                 shared.confirm(view.head, ledger);
 
                 for (const check of ledger.revisions ?? []) {
@@ -145,6 +164,13 @@ export async function settle(
                     const replica = model.replica(name);
 
                     replica.local = tree;
+                    replica.identities.clear();
+
+                    for (const doc of view.snapshot.documents) {
+                        if (!replica.protects(doc.path, shared.tree)) {
+                            replica.identities.set(doc.path, doc.documentId);
+                        }
+                    }
                     replica.downloads.clear();
                     protectedEdits.delete(name);
                 }

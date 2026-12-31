@@ -78,7 +78,12 @@ export function documentEdits(
 
     for (let mask = 1; mask < complete; mask++) {
         if (mask & (mask - 1)) {
-            steps.push(["allow", path, render(mask), writers.filter((_, i) => mask & (1 << i))]);
+            steps.push([
+                "allow",
+                path,
+                render(mask),
+                writers.filter((_, i) => mask & (1 << i))
+            ]);
         }
     }
 

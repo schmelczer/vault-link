@@ -1,7 +1,9 @@
-import { it } from "node:test";
+import {testId} from "../values";
+import { it, type TestContext } from "node:test";
 import assert from "node:assert";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { SyncResetError } from "../../src/errors/errors";
 import { WebSocketManager } from "../../src/services/websocket-manager";
 import {
     WEBSOCKET_PING_INTERVAL_MS,
@@ -22,12 +24,17 @@ class MockWebSocket {
     public onerror: ((event: Event) => void) | null = null;
 
     public sentMessages: string[] = [];
+    public acknowledge = true;
 
     public constructor(public url: string | URL) {
         setTimeout(() => {
             if (this.readyState === WebSocket.CONNECTING) {
                 this.readyState = WebSocket.OPEN;
                 this.onopen?.(new Event("open"));
+
+                if (this.acknowledge) {
+                    this.simulateMessage({ type: "pong" });
+                }
             }
         }, 0);
     }
@@ -104,16 +111,26 @@ function mockConnection(
     };
 }
 
-it("preserves the configured URL prefix and encodes the vault", (context) => {
+async function startConnected(
+    manager: WebSocketManager,
+    context: TestContext
+): Promise<void> {
+    const starting = manager.start();
+    context.mock.timers.tick(0);
+    await starting;
+}
+
+it("preserves the configured URL prefix and encodes the vault", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
 
     const connection = mockConnection({
         remoteUri: "https://example.com/sync/",
         vaultName: "team/a ?"
     });
-    connection.manager.start();
 
     try {
+        await startConnected(connection.manager, context);
+
         assert.equal(
             String(connection.socket.url),
             "wss://example.com/sync/vaults/team%2Fa%20%3F/ws"
@@ -124,7 +141,7 @@ it("preserves the configured URL prefix and encodes the vault", (context) => {
 });
 
 it(
-    "refused WebSocket connections and replacing a connecting socket do not emit unhandled errors",
+    "a refused connection rejects all callers waiting for the same handshake",
     { timeout: 5_000 },
     async () => {
         const server = createServer();
@@ -144,73 +161,96 @@ it(
             webSocketRetryIntervalMs: 10
         };
         const manager = new WebSocketManager("test", logger, () => settings);
-        let closes = 0;
-        const disconnected = Promise.withResolvers<undefined>();
+        const statuses: boolean[] = [];
+        manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
 
-        manager.onWebSocketStatusChanged.add((connected) => {
-            if (!connected && ++closes >= 2) {
-                disconnected.resolve(undefined);
+        const expected = {
+            failure: {
+                kind: "connectivity",
+                action: "checkWebSocket",
+                retry: "manual"
             }
-        });
+        };
 
         try {
-            manager.start();
-            manager.start();
+            await Promise.all([
+                assert.rejects(manager.start(), expected),
+                assert.rejects(manager.start(), expected)
+            ]);
 
-            await disconnected.promise;
             assert.equal(manager.isWebSocketConnected, false);
+            assert.deepEqual(statuses, [false]);
         } finally {
             manager.stop();
         }
     }
 );
 
-for (const failedAttempt of [1, 2]) {
-    it(`recovers from a WebSocket constructor failure on attempt ${failedAttempt}`, (context) => {
-        context.mock.timers.enable({ apis: ["setTimeout"] });
+it("retries a constructor failure during reconnection", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    let attempts = 0;
 
-        let attempts = 0;
-
-        class FailingSocket extends MockWebSocket {
-            public constructor(url: string) {
-                if (++attempts === failedAttempt) {
-                    throw new Error("socket allocation failed");
-                }
-
-                super(url);
-            }
-        }
-
-        const connection = mockConnection({}, FailingSocket);
-        const { manager } = connection;
-
-        try {
-            assert.doesNotThrow(() => {
-                manager.start();
-            });
-
-            context.mock.timers.tick(0);
-
-            if (failedAttempt === 2) {
-                connection.socket.close();
+    class FailingSocket extends MockWebSocket {
+        public constructor(url: string) {
+            if (++attempts === 2) {
+                throw new Error("socket allocation failed");
             }
 
-            assert.doesNotThrow(() => {
-                context.mock.timers.tick(1000);
-            });
-
-            context.mock.timers.tick(1000);
-
-            assert.equal(attempts, failedAttempt + 1);
-            assert.equal(manager.isWebSocketConnected, true);
-        } finally {
-            manager.stop();
+            super(url);
         }
+    }
+
+    const connection = mockConnection({}, FailingSocket);
+    const { manager } = connection;
+    context.after(() => {
+        manager.stop();
     });
-}
+
+    await startConnected(manager, context);
+
+    connection.socket.close();
+    context.mock.timers.tick(1000);
+
+    assert.equal(manager.isWebSocketConnected, false);
+
+    context.mock.timers.tick(1000);
+
+    assert.equal(attempts, 3);
+    assert.equal(manager.isWebSocketConnected, true);
+});
+
+it("stopping during the handshake cancels startup and retires the socket", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const connection = mockConnection();
+    const { manager } = connection;
+
+    const starting = manager.start();
+    manager.stop();
+    context.mock.timers.tick(WEBSOCKET_RECEIVE_TIMEOUT_MS);
+
+    await assert.rejects(starting, SyncResetError);
+    assert.equal(connection.sockets.length, 1);
+    assert.equal(connection.socket.readyState, WebSocket.CLOSED);
+});
+
+it("a close before the first reply rejects startup without a reconnect", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
+    const connection = mockConnection();
+    const { manager } = connection;
+
+    const starting = manager.start();
+    connection.socket.acknowledge = false;
+    context.mock.timers.tick(0);
+    connection.socket.close(1008, "Rejected");
+    context.mock.timers.tick(1000);
+
+    await assert.rejects(starting, /WebSocket closed.*1008.*Rejected/u);
+    assert.equal(connection.sockets.length, 1);
+    assert.equal(manager.isWebSocketConnected, false);
+});
 
 for (const closeBehavior of ["throws", "stays open"]) {
-    it(`stop retires a socket even when close ${closeBehavior}`, (context) => {
+    it(`stop retires a socket even when close ${closeBehavior}`, async (context) => {
         context.mock.timers.enable({ apis: ["setTimeout"] });
 
         class BrokenCloseSocket extends MockWebSocket {
@@ -234,8 +274,7 @@ for (const closeBehavior of ["throws", "stays open"]) {
             delivered++;
         });
 
-        manager.start();
-        context.mock.timers.tick(0);
+        await startConnected(manager, context);
 
         const { socket } = connection;
         const delayedMessage = socket.onmessage;
@@ -262,7 +301,7 @@ for (const closeBehavior of ["throws", "stays open"]) {
     });
 }
 
-it("sends handshake and dispatches vault and cursor messages", (context) => {
+it("sends handshake and dispatches vault and cursor messages", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
 
     const connection = mockConnection({ token: "test-token" });
@@ -271,8 +310,7 @@ it("sends handshake and dispatches vault and cursor messages", (context) => {
         manager.stop();
     });
 
-    manager.start();
-    context.mock.timers.tick(0);
+    await startConnected(manager, context);
 
     const { socket } = connection;
 
@@ -305,7 +343,87 @@ it("sends handshake and dispatches vault and cursor messages", (context) => {
     assert.equal(socket.onmessage, null);
 });
 
-it("a handshake send failure retires the connection without escaping the open callback", (context) => {
+it("waits for an accepted handshake before announcing connectivity", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const connection = mockConnection();
+    const { manager } = connection;
+    const statuses: boolean[] = [];
+    manager.onWebSocketStatusChanged.add((connected) => {
+        statuses.push(connected);
+    });
+
+    context.after(() => {
+        manager.stop();
+    });
+
+    const starting = manager.start();
+    connection.socket.acknowledge = false;
+    context.mock.timers.tick(0);
+    connection.socket.simulateMessage({ type: "vaultChanged" });
+
+    assert.equal(manager.isWebSocketConnected, false);
+    assert.deepEqual(statuses, []);
+
+    connection.socket.simulateMessage({ type: "vaultChanged", headEventId: 0 });
+    connection.socket.simulateMessage({ type: "pong" });
+    await starting;
+
+    assert.equal(manager.isWebSocketConnected, true);
+    assert.deepEqual(statuses, [true]);
+});
+
+it("requires an explicit version or null for each cursor document", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const connection = mockConnection();
+    const { manager } = connection;
+    context.after(() => {
+        manager.stop();
+    });
+
+    const document = {
+        documentId: testId("note"),
+        relativePath: "note.md",
+        cursors: [{ start: 0, end: 1 }]
+    };
+
+    const send = (selection: object): void => {
+        connection.socket.simulateMessage({
+            type: "cursorPositions",
+            clients: [
+                {
+                    userName: "writer",
+                    deviceId: "phone",
+                    documentsWithCursors: [selection]
+                }
+            ]
+        });
+    };
+
+    const received: (number | null | undefined)[] = [];
+
+    manager.onRemoteCursorsUpdateReceived.add((clients) => {
+        received.push(clients[0]?.documentsWithCursors[0]?.vaultUpdateId);
+    });
+
+    const starting = manager.start();
+    connection.socket.acknowledge = false;
+    context.mock.timers.tick(0);
+    send(document);
+    send({ ...document, vaultUpdateId: "1" });
+    send({ ...document, vaultUpdateId: 1, cursors: [{ start: -1, end: 1 }] });
+
+    assert.equal(manager.isWebSocketConnected, false);
+    assert.deepEqual(received, []);
+
+    send({ ...document, vaultUpdateId: null });
+    await starting;
+    send({ ...document, vaultUpdateId: 1 });
+    send(document);
+
+    assert.deepEqual(received, [null, 1]);
+});
+
+it("a handshake send failure retires the connection without escaping the open callback", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
 
     class BrokenSendSocket extends MockWebSocket {
@@ -319,11 +437,10 @@ it("a handshake send failure retires the connection without escaping the open ca
     manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
 
     try {
-        manager.start();
+        const starting = manager.start();
+        context.mock.timers.tick(0);
 
-        assert.doesNotThrow(() => {
-            context.mock.timers.tick(0);
-        });
+        await assert.rejects(starting, /WebSocket handshake failed/u);
         assert.equal(manager.isWebSocketConnected, false);
         assert.equal(statuses.at(-1), false);
         assert(
@@ -342,7 +459,7 @@ it("a handshake send failure retires the connection without escaping the open ca
     }
 });
 
-it("reconnects a connection that stops delivering messages", (context) => {
+it("reconnects a connection that stops delivering messages", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
 
     const connection = mockConnection();
@@ -352,8 +469,7 @@ it("reconnects a connection that stops delivering messages", (context) => {
     manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
 
     try {
-        manager.start();
-        context.mock.timers.tick(0);
+        await startConnected(manager, context);
 
         assert.equal(manager.isWebSocketConnected, true);
         assert.equal(sockets.length, 1);
@@ -377,7 +493,7 @@ it("reconnects a connection that stops delivering messages", (context) => {
     }
 });
 
-it("does not reconnect while messages keep arriving before the deadline", (context) => {
+it("does not reconnect while messages keep arriving before the deadline", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
 
     const connection = mockConnection();
@@ -391,8 +507,7 @@ it("does not reconnect while messages keep arriving before the deadline", (conte
     });
 
     try {
-        manager.start();
-        context.mock.timers.tick(0);
+        await startConnected(manager, context);
 
         const { socket } = connection;
         assert.equal(sockets.length, 1);
@@ -411,19 +526,20 @@ it("does not reconnect while messages keep arriving before the deadline", (conte
     }
 });
 
-it("coalesces rapid selections and cancels queued updates on disconnect", (context) => {
+it("coalesces rapid selections and cancels queued updates on disconnect", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout"] });
     const connection = mockConnection();
     const { manager } = connection;
-    manager.start();
-    context.mock.timers.tick(0);
+
+    await startConnected(manager, context);
+
     const { socket } = connection;
 
     const select = (at: number): void => {
         manager.updateLocalCursors({
             documentsWithCursors: [
                 {
-                    documentId: "a",
+                    documentId: testId("a"),
                     relativePath: "a.md",
                     vaultUpdateId: 1,
                     cursors: [{ start: at, end: at }]
@@ -450,15 +566,14 @@ it("coalesces rapid selections and cancels queued updates on disconnect", (conte
     assert.equal(socket.sentMessages.length, 3);
 });
 
-it("sends periodic ping keepalives independent of cursor updates", (context) => {
+it("sends periodic ping keepalives independent of cursor updates", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 
     const connection = mockConnection();
     const { manager } = connection;
 
     try {
-        manager.start();
-        context.mock.timers.tick(0);
+        await startConnected(manager, context);
 
         const { socket } = connection;
         assert.equal(socket.sentMessages.length, 1);

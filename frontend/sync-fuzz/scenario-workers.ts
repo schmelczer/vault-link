@@ -37,6 +37,7 @@ interface WorkerOptions {
     record: (event: Observation) => void;
     workerEntry: URL | undefined;
     currentLedger: () => Ledger;
+    audit: (name: string) => Promise<void>;
 }
 
 export function createWorkers({
@@ -45,6 +46,7 @@ export function createWorkers({
     server,
     record,
     workerEntry,
+    audit,
     currentLedger
 }: WorkerOptions) {
     const { client, model, storePath, running, syncTimeout, checkpoint, cli } =
@@ -139,6 +141,33 @@ export function createWorkers({
                 try {
                     const ledger = currentLedger();
 
+                    if ("audit" in msg) {
+                        const origin = c.actor!;
+                        void audit(name)
+                            .then(() => {
+                                record({
+                                    transition:
+                                        "audited/" +
+                                        msg.boundary
+                                            .split(" ")
+                                            .slice(0, 2)
+                                            .join(" "),
+                                    actor: name
+                                });
+                            })
+                            .catch((error) => {
+                                backgroundError ??= error;
+                            })
+                            .finally(async () => {
+                                if (origin === c.actor) {
+                                    await origin
+                                        .call("verified", msg.audit)
+                                        .catch(() => undefined);
+                                }
+                            });
+                        return;
+                    }
+
                     if ("violation" in msg) {
                         throw Error(name + ": " + msg.violation);
                     }
@@ -146,6 +175,10 @@ export function createWorkers({
                     if ("sessionDevice" in msg) {
                         devices.set(name, msg.sessionDevice);
                         return;
+                    }
+
+                    if ("seenHead" in msg || "download" in msg) {
+                        (ledger.reads ??= []).push({ ...msg, actor:name });
                     }
 
                     if ("seenHead" in msg) {
@@ -273,10 +306,15 @@ export function createWorkers({
             server.token,
             trace.latency,
             cli.has(name) ? replica.settings : undefined,
-            trace.chunkBytes
+            trace.chunkBytes,
+            trace.audit
         );
 
         c.started = true;
+
+        if (c.nativeWatch) {
+            await c.actor!.call("watch", true);
+        }
     }
 
     async function kill(name: string, graceful: boolean) {

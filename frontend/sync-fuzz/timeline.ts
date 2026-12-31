@@ -3,6 +3,7 @@ import type { DeletedDocument } from "../sync-client/src/services/types/DeletedD
 import type { HistoryVersion } from "../sync-client/src/services/types/HistoryVersion.ts";
 import type { TrashPage } from "../sync-client/src/services/types/TrashPage.ts";
 import type { Sandbox } from "./server.ts";
+import { checkReads } from "./reads.ts";
 import { checkNames } from "./namespace.ts";
 import { Namespace } from "./oracle.ts";
 import { eventId, type Attempt, type Ledger } from "./types.ts";
@@ -170,6 +171,7 @@ export async function checkTimeline(
     }
 
     checkNames(events, ledger);
+    checkReads(events, ledger, content, deleted);
     return events;
 }
 

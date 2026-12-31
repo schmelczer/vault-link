@@ -1,3 +1,5 @@
+import {parseRelativePath, parseVaultUpdateId} from "../../src/domain";
+import {testId} from "../values";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -25,15 +27,15 @@ test("a path swap uses a conflict path only as a temporary destination", async (
     const hashB = await hash(bytes("B"));
 
     initial.docs = {
-        a: {
-            path: "a.md",
+        [testId("a")]: {
+            path: parseRelativePath("a.md"),
             observedHash: hashA,
-            baseContent: { version: 1, hash: hashA }
+            baseContent: { version: parseVaultUpdateId(1), hash: hashA }
         },
-        b: {
-            path: "b.md",
+        [testId("b")]: {
+            path: parseRelativePath("b.md"),
             observedHash: hashB,
-            baseContent: { version: 2, hash: hashB }
+            baseContent: { version: parseVaultUpdateId(2), hash: hashB }
         }
     };
 
@@ -48,25 +50,25 @@ test("a path swap uses a conflict path only as a temporary destination", async (
     };
 
     const { context, journal, manifest } = fileFixture(disk, store, {
-        a: vaultDoc("a", "b.md", 3, "A", 1),
-        b: vaultDoc("b", "a.md", 4, "B", 2)
+        [testId("a")]: vaultDoc("a", "b.md", 3, "A", 1),
+        [testId("b")]: vaultDoc("b", "a.md", 4, "B", 2)
     });
 
     const { changes } = await applyFilePlan(context, journal, manifest);
 
     assert.equal(changes.size, 2);
-    assert.deepEqual(changes.get("b"), {
+    assert.deepEqual(changes.get(testId("b")), {
         type: SyncType.MOVE,
         movedFrom: "b.md",
         relativePath: "a.md"
     });
     assert.deepEqual(renames, [
-        "b.md->b (conflict b).md",
+        `b.md->b (conflict ${testId("b")}).md`,
         "a.md->b.md",
-        "b (conflict b).md->a.md"
+        `b (conflict ${testId("b")}).md->a.md`
     ]);
-    assert.equal(store.state.docs.a?.path, "b.md");
-    assert.equal(store.state.docs.b?.path, "a.md");
+    assert.equal(store.state.docs[testId("a")]?.path, "b.md");
+    assert.equal(store.state.docs[testId("b")]?.path, "a.md");
     assert.deepEqual(
         disk.userFiles(),
         new Map([
@@ -92,9 +94,9 @@ test("a case-only remote move retains its spelling when the source occupies the 
 
     const initial = createEmptySyncState(getVaultKey(undefined));
 
-    initial.docs.one = {
-        path: "note.md",
-        baseContent: { version: 1, hash: await hash(bytes("original")) },
+    initial.docs[testId("one")] = {
+        path: parseRelativePath("note.md"),
+        baseContent: { version: parseVaultUpdateId(1), hash: await hash(bytes("original")) },
         observedHash: await hash(bytes("edited"))
     };
 
@@ -102,18 +104,18 @@ test("a case-only remote move retains its spelling when the source occupies the 
         new MemoryPersistence({ sync: initial })
     );
     const { context, journal, manifest } = fileFixture(disk, store, {
-        one: vaultDoc("one", "Note.md", 2, "original", 1)
+        [testId("one")]: vaultDoc("one", "Note.md", 2, "original", 1)
     });
 
     await applyFilePlan(context, journal, manifest);
 
     assert.deepEqual(disk.userFiles(), new Map([["Note.md", bytes("edited")]]));
-    assert.equal(store.state.docs.one?.path, "Note.md");
+    assert.equal(store.state.docs[testId("one")]?.path, "Note.md");
 });
 
 test("a destination collision is checked only once before trying alternatives", async () => {
     const disk = new MemoryDisk();
-    const target = { a: "a.md", b: "a (conflict a).md" };
+    const target = { [testId("a")]: parseRelativePath("a.md"), [testId("b")]: parseRelativePath(`a (conflict ${testId("a")}).md`) };
     await disk.userWrite("a.md", bytes("occupied"));
     const probes: string[] = [];
 
@@ -121,9 +123,9 @@ test("a destination collision is checked only once before trying alternatives", 
         probes.push(label);
     };
 
-    const { path } = await resolveDestination(disk, target, "a", "a.md");
+    const { path } = await resolveDestination(disk, target, testId("a"), parseRelativePath("a.md"));
 
-    assert.equal(path, "a (conflict a) (1).md");
+    assert.equal(path, `a (conflict ${testId("a")}) (1).md`);
     assert.deepEqual(probes, ["read:stat:a.md", "read:stat:" + path]);
 });
 
@@ -135,19 +137,19 @@ test("only the selected destination can change the casing of empty folders", asy
         renameIfUnchanged: async () => assert.fail("Unexpected rename")
     });
 
-    const incoming = await resolveDestination(disk, {}, "a", "notes/A.md");
-    const blocked = await resolveDestination(disk, {}, "b", "notes/Empty");
+    const incoming = await resolveDestination(disk, {}, testId("a"), parseRelativePath("notes/A.md"));
+    const blocked = await resolveDestination(disk, {}, testId("b"), parseRelativePath("notes/Empty"));
 
     const changes = { add: ["notes", "notes/Empty"], remove: folders };
     assert.deepEqual(incoming, { path: "notes/A.md", folders: changes });
     assert.deepEqual(blocked, {
-        path: "notes/Empty (conflict b)",
+        path: `notes/Empty (conflict ${testId("b")})`,
         folders: changes
     });
 
     files.push("Notes/Other.md");
 
-    const occupied = await resolveDestination(disk, {}, "c", "notes/C.md");
+    const occupied = await resolveDestination(disk, {}, testId("c"), parseRelativePath("notes/C.md"));
 
-    assert.deepEqual(occupied, { path: "notes (conflict c)/C.md" });
+    assert.deepEqual(occupied, { path: `notes (conflict ${testId("c")})/C.md` });
 });

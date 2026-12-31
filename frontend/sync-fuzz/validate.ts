@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { bytes, safePath } from "./oracle.ts";
+import { disputes } from "./contested.ts";
+import { choices, commitOrders } from "./reference.ts";
 import { isAsyncBoundary } from "./schedule.ts";
 import type { Scenario, Step } from "./types.ts";
 
@@ -10,6 +12,7 @@ export const commands = {
     tick: "actor count",
     schedule: "mode points",
     drain: "",
+    monitor: "",
     write: "actor path bytes",
     atomic: "actor path bytes",
     edit: "actor path text text",
@@ -20,6 +23,8 @@ export const commands = {
     rmdir: "actor path",
     notify: "actor path path?",
     watch: "actor discovery",
+    watched: "actor path",
+    compat: "actor",
     start: "actor",
     kill: "actor",
     reload: "actor",
@@ -93,6 +98,24 @@ const localSettings = new Set([
 export function validate(trace: unknown): asserts trace is Scenario {
     assert(object(trace));
     assert.equal(trace.version, 1);
+    assert(trace.dispute===undefined ? trace.first===undefined : disputes.some(d=>d===trace.dispute) && ["A","B"].includes(String(trace.first)), "invalid contested history");
+    assert(
+        trace.referenceOrder === undefined ||
+            (trace.reference &&
+                typeof trace.referenceOrder === "string" &&
+                commitOrders.includes(trace.referenceOrder)),
+        "invalid reference commit order"
+    );
+    assert(
+        trace.reference === undefined ||
+            (typeof trace.reference === "string" &&
+                choices.includes(trace.reference)),
+        "invalid reference workload"
+    );
+    assert(
+        trace.audit === undefined || typeof trace.audit === "boolean",
+        "invalid audit flag"
+    );
     assert(
         trace.cli === undefined ||
             (Array.isArray(trace.cli) &&
@@ -241,7 +264,7 @@ function validArgument(
             return true;
 
         case "discovery":
-            return v === "automatic" || v === "manual";
+            return v === "automatic" || v === "manual" || v === "native";
 
         case "online":
             return v === "online" || v === "offline";

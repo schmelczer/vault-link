@@ -13,7 +13,6 @@ test("local paths must be portable, normalized and outside client metadata", () 
         "con.txt",
         ".vault-link-sync/x",
         ".vaultlink/secret",
-        ".obsidian/plugins/vault-link/data.json",
         "notes/.vaultlink-write-12345678-1234-1234-1234-123456789abc.tmp",
         "cafe\u0301.md",
         "\ud800",

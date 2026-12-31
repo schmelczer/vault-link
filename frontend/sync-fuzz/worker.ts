@@ -16,6 +16,9 @@ import {
 } from "./types.ts";
 import { Latency } from "./latency.ts";
 import { LogicalClock } from "./clock.ts";
+import { verifySavedCheckpoint } from "./checkpoint.ts";
+import { checkCompatibility } from "./compatibility.ts";
+import { Discovery } from "./discovery.ts";
 import { createNetwork } from "./worker-network.ts";
 
 // Each actor runs the production bundle and CLI adapters in a killable Node process.
@@ -70,7 +73,8 @@ const {
 let closeState: (() => void) | undefined;
 
 function cliAdapters(): typeof import("../local-client-cli/src/vault-state.ts") &
-    typeof import("../local-client-cli/src/http.ts") {
+    typeof import("../local-client-cli/src/http.ts") &
+    typeof import("../local-client-cli/src/file-watcher.ts") {
     if (
         existsSync(
             new URL(
@@ -85,10 +89,17 @@ function cliAdapters(): typeof import("../local-client-cli/src/vault-state.ts") 
     // Unarchived workers run directly from the TypeScript checkout.
     req("tsx/cjs");
 
-    return { ...req("./src/vault-state.ts"), ...req("./src/http.ts") };
+    return {
+        ...req("./src/vault-state.ts"),
+        ...req("./src/http.ts"),
+        ...req("./src/file-watcher.ts")
+    };
 }
 
 let client: Client | undefined, startup: Promise<void> | undefined;
+const discovery = new Discovery();
+let vaultRoot: string, storePath: string;
+let cliWorker = false;
 
 function activeClient(): Client {
     assert(client, "client has not started");
@@ -111,7 +122,25 @@ const send = (message: WorkerReply) => {
     process.send(message);
 };
 
-const { arm, counts, instrument, matches, point, release } = createFaults(send);
+let auditing = false;
+let ticket = 0;
+const audits = new Map<number, () => void>();
+
+const { arm, counts, instrument, matches, point, release } = createFaults(
+    send,
+    async (boundary) => {
+        if (!auditing) {
+            return;
+        }
+
+        const audit = ++ticket;
+        const done = Promise.withResolvers<void>();
+        audits.set(audit, done.resolve);
+        send({ audit, boundary });
+
+        await done.promise;
+    }
+);
 
 // Native checkpoints cannot await deferred deliveries. A synchronous gate
 // still blocks inside point() until the scheduler releases it.
@@ -131,6 +160,14 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
     }
 
     switch (op) {
+        case "verified": {
+            const done = audits.get(a);
+            assert(done, "unknown audit");
+            audits.delete(a);
+            done();
+            break;
+        }
+
         case "arm": {
             const [, tag, pattern, effect, nth] = cmd;
             arm(tag, pattern, effect, nth);
@@ -165,6 +202,9 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             assert(!startup);
 
             validToken = token;
+            vaultRoot = root;
+            storePath = metadata;
+            cliWorker = !!cmd[6];
 
             if (cmd[5] === "wan") {
                 network.state.latency = new Latency(
@@ -175,6 +215,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             let writing: string | undefined;
             const cli = cmd[6];
             network.state.chunkBytes = cmd[7];
+            auditing = !!cmd[8];
             const Disk = cli ? StreamingFiles : NodeFileSystemOperations;
             const disk = new Disk(root, {
                 checkpoint(label) {
@@ -254,6 +295,19 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 persistence = store;
             }
 
+            if (auditing) {
+                const save = persistence.save.bind(persistence);
+                persistence.save = async (data, changed) => {
+                    await save(data,changed);
+
+                    try {
+                        await verifySavedCheckpoint(metadata,cliWorker,data);
+                    } catch (error) {
+                        send({violation:"checkpoint replay disagrees with save: " + errorOf(error).message});
+                    }
+                };
+            }
+
             startup = (async () => {
                 client = await SyncClient.create({
                     fs: instrument(disk, "fs"),
@@ -319,7 +373,35 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             network.connect(a);
             break;
 
+        case "compat":
+            await startup;
+            await checkCompatibility(
+                storePath,
+                activeClient().settings,
+                cliWorker ? cliAdapters().VaultState : undefined
+            );
+            break;
+
+        case "watch":
+            await startup;
+
+            if (a) {
+                await discovery.start(
+                    vaultRoot,
+                    activeClient(),
+                    cliAdapters().watchVault
+                );
+            } else {
+                discovery.close();
+            }
+            break;
+
+        case "watched":
+            await discovery.observed(a);
+            break;
+
         case "close":
+            discovery.close();
             await network.watcher.drained;
             await client?.destroy();
             closeState?.();

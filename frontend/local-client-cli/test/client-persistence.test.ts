@@ -6,6 +6,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
     DEFAULT_SETTINGS,
+    parseContentHash,
+    parseDocumentId,
+    parseVaultUpdateId,
+    parseRelativePath,
+    parseStateTag,
     type SyncSettings,
     type StoredClient
 } from "sync-client";
@@ -17,6 +22,8 @@ import {
 import { VaultState } from "../src/vault-state";
 import { createTestMount } from "./test-mount";
 import { NodeFileSystemOperations, ClientPersistence } from "sync-client/node";
+
+const noteId = parseDocumentId("12345678-0000-0000-0000-000000000001");
 
 interface StateFixture {
     root: string;
@@ -52,14 +59,14 @@ test("one writer owns durable receipts and releases its lock on close", async (t
     const state = open();
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
-        docs: { id: { path: "x" } },
+        docs: { [noteId]: { path: parseRelativePath("x") } },
         remoteDocs: {},
         inFlight: {
-            id: {
+            [noteId]: {
                 kind: "upload",
-                baseStateTag: "0:empty",
+                baseStateTag: parseStateTag("0:empty"),
                 requestId: "r",
-                path: "x",
+                path: parseRelativePath("x"),
                 parentVersion: null
             }
         }
@@ -222,15 +229,15 @@ test("a failed receipt transaction rolls back its document and can be retried", 
 
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
-        docs: { note: { path: "note" } },
+        docs: { [noteId]: { path: parseRelativePath("note") } },
         remoteDocs: {},
         inFlight: {
-            note: {
+            [noteId]: {
                 kind: "upload",
-                baseStateTag: "0:empty",
+                baseStateTag: parseStateTag("0:empty"),
                 requestId: "same-request",
                 parentVersion: null,
-                path: "note"
+                path: parseRelativePath("note")
             }
         }
     };
@@ -259,7 +266,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
     const final = open();
 
     try {
-        const receipt = (await final.load()).sync?.inFlight?.note;
+        const receipt = (await final.load()).sync?.inFlight?.[noteId];
 
         assert.equal(receipt?.kind, "upload");
         assert.equal(receipt.requestId, "same-request");
@@ -267,3 +274,144 @@ test("a failed receipt transaction rolls back its document and can be retried", 
         final.close();
     }
 });
+
+test("a lost SQLite commit result cannot leave an abandoned row after retry", async (t) => {
+    const { dir, settings, disk, open } = await fixture(t);
+    let interrupt = false;
+    const state = VaultState.open(dir, settings, disk.verifyRoot, undefined, (point) => {
+        if (interrupt && point === "native:sqlite-after-commit") {
+            throw Error("lost commit");
+        }
+    });
+    const empty = {vaultKey:"v",docs:{},remoteDocs:{}};
+    const draft = {...empty,docs:{[noteId]:{path:parseRelativePath("x")}}};
+
+    try {
+        await state.save({sync:empty});
+        interrupt=true;
+        await assert.rejects(state.save({sync:draft}), /lost commit/);
+        interrupt=false;
+        await state.save({sync:empty},new Set());
+    } finally {
+        state.close();
+    }
+
+    const restarted = open();
+
+    try {
+        assert.deepEqual(Object.keys((await restarted.load()).sync!.docs),[]);
+    } finally {
+        restarted.close();
+    }
+});
+
+test("preview only accepts an idle, initialized, empty database", async (t) => {
+    const { checkpoint, open } = await fixture(t);
+    const writer = open();
+
+    try {
+        assert.equal(VaultState.isEmpty(checkpoint), false);
+    } finally {
+        writer.close();
+    }
+
+    const before = await fs.readFile(checkpoint);
+
+    assert.equal(VaultState.isEmpty(checkpoint), true);
+    assert.deepEqual(await fs.readFile(checkpoint), before);
+
+    const bound = open();
+    try {
+        await bound.save({ sync: { vaultKey: "v", docs: {}, remoteDocs: {} } });
+    } finally {
+        bound.close();
+    }
+
+    assert.equal(VaultState.isEmpty(checkpoint), false);
+
+    const db = new DatabaseSync(checkpoint);
+    db.exec("DELETE FROM state; PRAGMA application_id=0");
+    db.close();
+
+    assert.equal(VaultState.isEmpty(checkpoint), false);
+});
+
+for (const damage of ["missing remote", "legacy", "missing local"]) {
+    test("checkpoint recovery with " + damage + " rows", async (t) => {
+        const { checkpoint, open } = await fixture(t);
+        const version = parseVaultUpdateId(1);
+        const stateTag = parseStateTag("1:h");
+        const path = parseRelativePath("note.md");
+        const contentHash = parseContentHash("a".repeat(64));
+        const sync = {
+            vaultKey: "v",
+            stateTag,
+            headEventId: version,
+            docs: {
+                [noteId]: {
+                    path,
+                    basePath: path,
+                    baseVersion: version,
+                    baseContent: { version, hash: contentHash },
+                    observedHash: contentHash
+                }
+            },
+            remoteDocs: {
+                [noteId]: {
+                    path,
+                    version,
+                    contentVersion: version,
+                    contentHash,
+                    contentSize: 5,
+                    userId: "peer"
+                }
+            }
+        };
+        const writer = open();
+        try {
+            await writer.save({ sync });
+        } finally {
+            writer.close();
+        }
+
+        const db = new DatabaseSync(checkpoint);
+
+        if (damage === "legacy") {
+            db.exec("UPDATE state SET value=json_remove(value, '$.contentHash', '$.counts')");
+        } else {
+            db.prepare("DELETE FROM state WHERE region=?").run(
+                damage === "missing remote" ? "remoteDocs" : "docs"
+            );
+        }
+
+        db.close();
+        const repair = open();
+
+        try {
+            if (damage === "missing local") {
+                await assert.rejects(repair.load(), /Incomplete local/u);
+                return;
+            }
+
+            const { sync: recovered } = await repair.load();
+
+            assert.equal(recovered?.pendingStateTag, stateTag);
+            assert.deepEqual(recovered.docs[noteId], sync.docs[noteId]);
+
+            await repair.save({ sync }, new Set([noteId]));
+        } finally {
+            repair.close();
+        }
+
+        const restarted = open();
+
+        try {
+            const current = await restarted.load();
+
+            assert.equal(current.sync?.pendingStateTag, undefined);
+            assert.deepEqual(current.sync?.remoteDocs[noteId], sync.remoteDocs[noteId]);
+        } finally {
+            restarted.close();
+        }
+    });
+}

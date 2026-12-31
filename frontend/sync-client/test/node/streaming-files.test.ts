@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { LocalChangesDuringReconciliation } from "sync-client";
+import { SyncError } from "sync-client";
 import { MERGE_LIMIT } from "../../src/consts";
 import { StreamingFiles } from "../../node/streaming-files";
 
@@ -20,7 +20,7 @@ test("uploads use bounded chunks and reject a replaced source", async (t) => {
     const content = Buffer.alloc(3 * 65536 + 1, 0xac);
 
     await fs.write("x", { content });
-    await assert.rejects(fs.read("x"), LocalChangesDuringReconciliation);
+    await assert.rejects(fs.read("x"), SyncError.isLocalChange);
 
     const source = await fs.streams.inspect("x");
     assert.ok(source);
@@ -44,11 +44,11 @@ test("uploads use bounded chunks and reject a replaced source", async (t) => {
 
     await assert.rejects(
         source.pump(async () => undefined),
-        LocalChangesDuringReconciliation
+        SyncError.isLocalChange
     );
     await assert.rejects(
         fs.streams.delete("x", source.hash),
-        LocalChangesDuringReconciliation
+        SyncError.isLocalChange
     );
     assert.deepEqual((await fs.read("x"))?.content, Buffer.from([1]));
 });
@@ -76,6 +76,28 @@ test("truncated, oversized and interrupted downloads leave no file", async (t) =
     assert.deepEqual((await fs.listFilesRecursively()).files, []);
 });
 
+test("a pause stops directory traversal and streamed hashing", async (t) => {
+    const fs = await vault(t);
+    const controller = new AbortController();
+    const reason = new Error("paused");
+    await fs.write("note.md", { content: Buffer.alloc(2 * 65536) });
+
+    const listing = fs.listFilesRecursively({
+        signal: controller.signal,
+        skip: () => {
+            controller.abort(reason);
+            return false;
+        }
+    });
+
+    await assert.rejects(listing, reason);
+    await assert.rejects(
+        fs.streams.inspect("note.md", controller.signal),
+        reason
+    );
+    assert.equal((await fs.streams.inspect("note.md"))?.size, 2 * 65536);
+});
+
 test("publication checks for edits and preserves the new local file", async (t) => {
     const fs = await vault(t);
     await fs.write("note.md", { content: Buffer.alloc(MERGE_LIMIT) });
@@ -96,11 +118,11 @@ test("publication checks for edits and preserves the new local file", async (t) 
 
         await assert.rejects(
             staged.publish("note.md", original.hash),
-            LocalChangesDuringReconciliation
+            SyncError.isLocalChange
         );
         await assert.rejects(
             staged.publish("note.md", undefined),
-            LocalChangesDuringReconciliation
+            SyncError.isLocalChange
         );
         assert.deepEqual(
             (await fs.read("note.md"))?.content,
