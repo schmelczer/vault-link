@@ -1,0 +1,12 @@
+server:
+  host: 127.0.0.1
+  max_body_size_mb: 8192
+users:
+  - name: admin
+    token: test-token-change-me
+  - name: other-admin
+    token: test-token-change-me2
+  - name: test
+    token: other-test-token
+    allowed_vaults:
+      - default

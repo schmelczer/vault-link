@@ -1,8 +1,14 @@
 use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 
-use super::{VaultHead, WriteTransaction};
-use crate::{consts::CHUNK_SIZE, vault::document::VaultDocument, vault::ids::DocumentId};
+use super::{VaultHead, WriteTransaction, trash_cutoff};
+use crate::{
+    consts::CHUNK_SIZE,
+    vault::{
+        document::VaultDocument,
+        ids::{DocumentId, UserId, VaultUpdateId},
+    },
+};
 
 impl WriteTransaction {
     pub async fn allocate_event(
@@ -34,8 +40,8 @@ impl WriteTransaction {
         let size = i64::try_from(document.content_size)?;
 
         sqlx::query(
-            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(version)
         .bind(document.document_id.hyphenated())
@@ -43,6 +49,7 @@ impl WriteTransaction {
         .bind(&document.user_id)
         .bind(&document.device_id)
         .bind(size)
+        .bind(&document.content_hash)
         .execute(&mut *self.tx)
         .await?;
 
@@ -90,12 +97,72 @@ impl WriteTransaction {
         Ok(())
     }
 
-    pub async fn delete_current_document(&mut self, document_id: &DocumentId) -> Result<()> {
+    pub async fn delete_current_document(
+        &mut self,
+        document_id: &DocumentId,
+        deleted_version: VaultUpdateId,
+        user_id: &UserId,
+        device_id: &str,
+        retention_days: u16,
+    ) -> Result<()> {
+        // Keep version history and retry receipts even after trash expiry.
+        sqlx::query("DELETE FROM deleted_documents WHERE deleted_date <= ?")
+            .bind(trash_cutoff(retention_days))
+            .execute(&mut *self.tx)
+            .await?;
+
+        if retention_days > 0 {
+            sqlx::query(
+                "INSERT INTO deleted_documents(deleted_version, content_version, path, deleted_date, user_id, device_id)
+                 SELECT ?, content_version, path, ?, ?, ? FROM current_documents WHERE document_id = ?",
+            )
+            .bind(deleted_version)
+            .bind(time::OffsetDateTime::now_utc().unix_timestamp())
+            .bind(user_id)
+            .bind(device_id)
+            .bind(document_id.hyphenated())
+            .execute(&mut *self.tx)
+            .await?;
+        }
+
         sqlx::query("DELETE FROM current_documents WHERE document_id = ?")
             .bind(document_id.hyphenated())
             .execute(&mut *self.tx)
             .await?;
 
         Ok(())
+    }
+
+    pub async fn restore_version(
+        &mut self,
+        document_id: &DocumentId,
+        deleted_version: VaultUpdateId,
+        version: VaultUpdateId,
+        updated_date: time::OffsetDateTime,
+        user_id: &UserId,
+        device_id: &str,
+    ) -> Result<(usize, Option<String>)> {
+        // Point directly at the original chunks, even on a second restore.
+        let (size, hash): (i64, Option<String>) = sqlx::query_as(
+            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
+             SELECT ?, ?, ?, ?, ?, content_size, content_hash, COALESCE(chunk_version, content_version)
+             FROM deleted_documents JOIN documents ON vault_update_id = content_version
+             WHERE deleted_version = ? RETURNING content_size, content_hash",
+        )
+        .bind(version)
+        .bind(document_id.hyphenated())
+        .bind(updated_date)
+        .bind(user_id)
+        .bind(device_id)
+        .bind(deleted_version)
+        .fetch_one(&mut *self.tx)
+        .await?;
+
+        sqlx::query("DELETE FROM deleted_documents WHERE deleted_version = ?")
+            .bind(deleted_version)
+            .execute(&mut *self.tx)
+            .await?;
+
+        Ok((usize::try_from(size)?, hash))
     }
 }

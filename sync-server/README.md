@@ -54,7 +54,8 @@ From the repository root, run the pull request scenarios against the latest serv
 export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
 docker pull "$SYNC_FUZZ_IMAGE"
 
-(cd frontend && npm ci --workspace sync-client --workspace local-client-cli && npm run build --workspace sync-client)
+scripts/install-frontend.sh -w sync-client -w local-client-cli -w sync-fuzz
+npm --prefix frontend run build -w sync-client
 node frontend/sync-fuzz/run.ts --corpus --races --cases 4
 ```
 
@@ -94,6 +95,7 @@ WebSocket authenticates its first message.
 | Endpoint                                                                    | Purpose                                                                              |
 | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | `GET /vault-snapshot`                                                       | Read all live documents and `stateTag` (`ETag` / `If-None-Match` → `304`).           |
+| `GET /trash?page_size=S`                                                    | List recent deletions, newest first. Use `&before=N` for older entries.              |
 | `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`. |
 | `GET /documents/:document_id/history?page_size=S`                           | Read version metadata. `S` is required (1–256). Add `&before=N` for older versions.  |
 | `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a content upload committed by the given checkpoint.                    |
@@ -102,6 +104,28 @@ WebSocket authenticates its first message.
 
 Document IDs and request IDs use lowercase, hyphenated UUIDs in the `8-4-4-4-12`
 format.
+
+### Restoring a deleted file
+
+Request `GET /trash?page_size=20` with a page size between 1 and 256. The response
+includes `documents`, `totalCount`, `totalBytes`, `retentionDays` and `nextBefore`.
+Pass a non-null `nextBefore` as `before` to read the next page. Totals cover all
+recoverable files in this vault. Each entry records the path at deletion, the
+deleting user and device, the deletion time, and the last content version.
+
+To restore an entry, choose a **fresh** document UUID. Send a metadata-only
+`PUT /documents/:document_id` with a new `requestId`, the restoring `deviceId`,
+`parentVersionId: null`, the entry’s `stateTag` as `baseStateTag` and its
+`deletedVersion` as `restoreFrom`. Set `path` to the original path or a new
+destination. If the path is occupied, the entry has expired or another
+client restored it first, the server returns `Conflict`. Retry a lost response
+using the same document ID and request ID.
+
+Restoring creates a new document and removes the recycle bin entry atomically.
+The new version reads the original immutable chunks. Earlier versions remain
+available under the old document ID. The server stops offering restores after
+`server.trash_retention_days` days (default 30, zero disables the bin) and
+removes expired entries on the next deletion. Expiry preserves version history.
 
 ### Downloading a version
 
@@ -151,6 +175,7 @@ with each new content version and preserves the original ID on retries.
 | Edit, optionally with rename | Current version   | Target path | File bytes | Hex digest |
 | Rename                       | Current version   | New path    | Omitted    | Omitted    |
 | Delete                       | Current version   | `null`      | Omitted    | Omitted    |
+| Restore with `restoreFrom`   | `null`            | New path    | Omitted    | Omitted    |
 
 Send the original bytes in `file` and their 64-character hexadecimal SHA-256
 digest in `sha256`. Include both fields even for a zero-byte file. Only
@@ -277,6 +302,7 @@ server:
   port: 3000
   max_concurrent_transfers: 1
   max_clients_per_vault: 256
+  trash_retention_days: 30
   response_timeout: 30m
   websocket_timeout: 10s
   cors_allowed_origins:

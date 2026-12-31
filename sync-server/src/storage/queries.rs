@@ -1,10 +1,12 @@
 use anyhow::Result;
 
-use super::{EMPTY_STATE_TAG, VaultHead, VaultRead};
+use super::{EMPTY_STATE_TAG, VaultHead, VaultRead, trash_cutoff};
 use crate::{
     utils::portable_path::paths_conflict,
     vault::{
-        document::{DocumentVersionWithoutContent, UploadStatus, VaultDocument},
+        document::{
+            DeletedDocument, DocumentVersionWithoutContent, TrashPage, UploadStatus, VaultDocument,
+        },
         ids::{DocumentId, VaultUpdateId},
     },
 };
@@ -191,7 +193,7 @@ impl VaultRead<'_> {
 
         Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
-                    content_size, event_id || ':' || event_token AS state_tag
+                    content_size, content_hash, event_id || ':' || event_token AS state_tag
              FROM documents JOIN events ON event_id = vault_update_id
              WHERE document_id = ? AND vault_update_id < ?
              ORDER BY vault_update_id DESC
@@ -204,17 +206,89 @@ impl VaultRead<'_> {
         .await?)
     }
 
-    pub async fn content_size(
+    pub async fn get_trash(
+        &mut self,
+        before: Option<VaultUpdateId>,
+        page_size: usize,
+        retention_days: u16,
+    ) -> Result<TrashPage> {
+        let mut page = TrashPage {
+            documents: Vec::new(),
+            total_count: 0,
+            total_bytes: 0,
+            next_before: None,
+            retention_days,
+        };
+
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(page);
+        };
+
+        let cutoff = trash_cutoff(retention_days);
+        (page.total_count, page.total_bytes) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(content_size), 0)
+             FROM deleted_documents JOIN documents ON vault_update_id = content_version
+             WHERE deleted_date > ?",
+        )
+        .bind(cutoff)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        page.documents = sqlx::query_as::<_, DeletedDocument>(
+            "SELECT d.document_id, t.path, t.deleted_version,
+                    e.event_id || ':' || e.event_token AS state_tag,
+                    t.content_version, d.content_size, t.deleted_date, t.user_id, t.device_id
+             FROM deleted_documents t
+             JOIN events e ON e.event_id = t.deleted_version
+             JOIN documents d ON d.vault_update_id = t.content_version
+             WHERE t.deleted_date > ? AND t.deleted_version < ?
+             ORDER BY t.deleted_version DESC LIMIT ?",
+        )
+        .bind(cutoff)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(i64::try_from(page_size)? + 1)
+        .fetch_all(tx)
+        .await?;
+
+        if page.documents.len() > page_size {
+            page.documents.pop();
+            page.next_before = page.documents.last().map(|doc| doc.deleted_version);
+        }
+
+        Ok(page)
+    }
+
+    pub async fn can_restore(
+        &mut self,
+        deleted_version: VaultUpdateId,
+        retention_days: u16,
+    ) -> Result<bool> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(false);
+        };
+
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM deleted_documents
+                           WHERE deleted_version = ? AND deleted_date > ?)",
+        )
+        .bind(deleted_version)
+        .bind(trash_cutoff(retention_days))
+        .fetch_one(tx)
+        .await?)
+    }
+
+    // Validate the requested document and version before resolving shared chunks.
+    pub async fn content_source(
         &mut self,
         document_id: &DocumentId,
         version: VaultUpdateId,
-    ) -> Result<Option<i64>> {
+    ) -> Result<Option<(i64, VaultUpdateId)>> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(None);
         };
 
-        Ok(sqlx::query_scalar(
-            "SELECT content_size
+        Ok(sqlx::query_as(
+            "SELECT content_size, COALESCE(chunk_version, vault_update_id)
              FROM documents WHERE vault_update_id = ? AND document_id = ?",
         )
         .bind(version)
@@ -244,14 +318,14 @@ impl VaultRead<'_> {
         document_id: &DocumentId,
         version: VaultUpdateId,
     ) -> Result<Option<Vec<u8>>> {
-        let Some(len) = self.content_size(document_id, version).await? else {
+        let Some((len, source)) = self.content_source(document_id, version).await? else {
             return Ok(None);
         };
 
         let mut out = Vec::new();
 
         for i in 0..usize::try_from(len)?.div_ceil(crate::consts::CHUNK_SIZE) {
-            out.extend(self.content_chunk(version, i64::try_from(i)?).await?);
+            out.extend(self.content_chunk(source, i64::try_from(i)?).await?);
         }
 
         Ok(Some(out))

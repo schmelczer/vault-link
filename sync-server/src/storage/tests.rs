@@ -39,6 +39,7 @@ async fn insert_document(
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
         content_size: content.len(),
+        content_hash: None,
     };
 
     tx.insert_document_version(&doc, content).await.unwrap();
@@ -167,7 +168,10 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
     let vault = vault("rename");
 
     let raw = open_raw_pool(&config, &vault).await;
-    Database::run_migrations(&raw).await.unwrap();
+
+    // Seed a pre-recycle-bin vault and let the server migrate it on reopen.
+    let bootstrap = MIGRATOR.iter().next().unwrap().version;
+    MIGRATOR.run_to(bootstrap, &raw).await.unwrap();
 
     sqlx::raw_sql(
         "
@@ -198,6 +202,7 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
         panic!("expected one live document")
     };
 
+    assert_eq!(doc.content_hash, None);
     assert_eq!(
         (
             &*doc.path,
@@ -246,13 +251,20 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
     insert_document(&database, &v, deleted_id, "gone.md", b"deleted").await;
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
-    tx.delete_current_document(&deleted_id).await.unwrap();
-
     let head = tx
         .allocate_event(uuid::Uuid::new_v4(), b"delete")
         .await
         .unwrap();
 
+    tx.delete_current_document(
+        &deleted_id,
+        head.event_id,
+        &UserId::from("user"),
+        "device",
+        30,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
 
     let mut tx = database.create_readonly_transaction(&v).await.unwrap();
@@ -669,6 +681,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
         content_size: 5,
+        content_hash: None,
     };
 
     tx.insert_document_version(&doc, &b"other"[..])

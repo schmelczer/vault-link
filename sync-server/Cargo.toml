@@ -4,7 +4,7 @@ rust-version = "1.100.1"
 authors = ["Andras Schmelczer <andras@schmelczer.dev>"]
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/schmelczer/vault-link"
+repository = "https://git.schmelczer.dev/andras/vault-link"
 version = "0.14.0"
 
 [dependencies]
@@ -43,7 +43,6 @@ ts-rs = { version = "12.0.1", features = ["uuid-impl", "no-serde-warnings"] }
 [profile.release]
 codegen-units = 1
 lto = true
-opt-level = 3
 strip = "debuginfo"  # Keep some info for better panics
 
 [lints.rust]
@@ -60,8 +59,4 @@ str_to_string = "warn"
 todo = "warn"
 verbose_file_reads = "warn"
 
-large_stack_arrays = { level = "allow", priority = 1 } # https://github.com/rust-lang/rust-clippy/issues/13774
-struct_field_names = { level = "allow", priority = 1 }
-similar_names = { level = "allow", priority = 1 }
-
-pedantic = { level = "warn", priority = 0 }
+pedantic = { level = "warn", priority = -1 }

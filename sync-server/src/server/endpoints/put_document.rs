@@ -25,6 +25,7 @@ pub async fn put_document(
         database: &state.database,
         shutdown: &state.shutdown,
         hubs: &state.vault_hubs,
+        trash_retention_days: state.config.trash_retention_days,
     };
     let response = writer.apply(ctx.vault_id, upload).await?;
 

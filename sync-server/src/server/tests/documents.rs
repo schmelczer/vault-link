@@ -215,6 +215,35 @@ async fn upload_status_matches_only_this_documents_content_writes_at_the_checkpo
         parent = reply["document"]["version"].clone();
     }
 
+    for (through, parent, name, expected) in [
+        (2, 2, "new.md", None),
+        (4, 2, "new.md", Some(3)),
+        (4, 1, "new.md", None),
+        (4, 2, "other.md", None),
+    ] {
+        let tag = tags[through].as_str().unwrap();
+        let uri = format!(
+            "{path}/upload-status?requestId={rename}&baseStateTag={tag}&renamePath={name}&parentVersionId={parent}"
+        );
+
+        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["version"], json!(expected));
+    }
+
+    for (through, parent, expected) in [(3, 3, None), (4, 3, Some(4)), (4, 2, None)] {
+        let tag = tags[through].as_str().unwrap();
+        let uri = format!(
+            "{path}/upload-status?requestId={delete}&baseStateTag={tag}&parentVersionId={parent}"
+        );
+
+        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["version"], json!(expected));
+    }
+
     for (doc, request_id, through, version, has_history) in [
         (&path, create, 0, None, false),
         (&path, create, 4, Some(1), true),

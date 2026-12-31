@@ -1,6 +1,7 @@
 mod access;
 mod documents;
 mod transport;
+mod trash;
 mod websocket;
 
 use axum::{

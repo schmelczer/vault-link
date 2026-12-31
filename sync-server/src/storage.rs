@@ -29,6 +29,14 @@ const VAULT_DATABASE_DIRECTORY: &str = "vaults";
 
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("src/storage/migrations");
 
+fn trash_cutoff(retention_days: u16) -> i64 {
+    if retention_days == 0 {
+        return i64::MAX;
+    }
+
+    time::OffsetDateTime::now_utc().unix_timestamp() - i64::from(retention_days) * 86_400
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultHead {
     pub event_id: VaultUpdateId,

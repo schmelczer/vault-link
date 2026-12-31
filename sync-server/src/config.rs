@@ -125,6 +125,7 @@ pub struct ServerConfig {
     pub max_body_size_mb: Option<NonZeroUsize>,
     pub max_concurrent_transfers: usize,
     pub max_clients_per_vault: usize,
+    pub trash_retention_days: u16,
     #[serde(with = "config_duration")]
     pub cursor_timeout: Duration,
     #[serde(with = "config_duration")]
@@ -149,6 +150,7 @@ impl Default for ServerConfig {
             max_body_size_mb: None,
             max_concurrent_transfers: 1,
             max_clients_per_vault: 256,
+            trash_retention_days: 30,
             cursor_timeout: Duration::from_mins(1),
             response_timeout: Duration::from_mins(30),
             websocket_timeout: Duration::from_secs(10),
@@ -360,6 +362,7 @@ mod tests {
         for config in [fresh, reread, omitted, explicit] {
             assert_eq!(config.database.max_connections_per_vault, 2);
             assert_eq!(config.server.max_concurrent_transfers, 1);
+            assert_eq!(config.server.trash_retention_days, 30);
             assert_eq!(config.server.cursor_timeout, Duration::from_mins(1));
             assert_eq!(config.server.response_timeout, Duration::from_mins(30));
             assert_eq!(config.server.websocket_timeout, Duration::from_secs(10));
@@ -390,13 +393,14 @@ mod tests {
         let config = Config::parse(
             "database: { max_connections_per_vault: 3 }\n\
              server: { max_body_size_mb: 512, cursor_timeout: 2m, response_timeout: 4m,
-                       websocket_timeout: 250ms }\n\
+                       websocket_timeout: 250ms, trash_retention_days: 7 }\n\
              users: []",
         )
         .unwrap();
 
         assert_eq!(config.database.max_connections_per_vault, 3);
         assert_eq!(config.server.max_body_bytes(), 512 * 1024 * 1024);
+        assert_eq!(config.server.trash_retention_days, 7);
         assert_eq!(config.server.cursor_timeout, Duration::from_mins(2));
         assert_eq!(config.server.response_timeout, Duration::from_mins(4));
         assert_eq!(config.server.websocket_timeout, Duration::from_millis(250));
@@ -413,6 +417,7 @@ mod tests {
             "server: { max_body_size_mb: 0 }",
             "server: { max_clients_per_vault: 0 }",
             "server: { max_concurrent_transfers: 0 }",
+            "server: { trash_retention_days: -1 }",
             "server: { response_timeout: 0s }",
             "server: { response_timeout: 18446744073709551615s }",
             "server: { websocket_timeout: 0s }",

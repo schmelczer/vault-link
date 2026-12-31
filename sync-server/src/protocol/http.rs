@@ -18,6 +18,9 @@ pub struct PutDocument {
     pub base_state_tag: String,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub path: Option<String>,
+    // Deletion event to restore into a new document, without a file upload.
+    #[cfg_attr(test, ts(optional))]
+    pub restore_from: Option<VaultUpdateId>,
 }
 
 /// Response to a unified document create / edit / rename / delete request.
@@ -61,6 +64,15 @@ pub struct ServerConfigResponse {
     /// API version that must match exactly between the client
     /// and server.
     pub supported_api_version: u32,
+
+    // Short cursor leases require a refresh before the default heartbeat.
+    #[cfg_attr(test, ts(optional))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor_heartbeat_ms: Option<u32>,
+
+    // Receipt queries can also verify metadata-only updates.
+    #[cfg_attr(test, ts(optional))]
+    pub metadata_receipts: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]

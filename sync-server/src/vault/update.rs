@@ -33,6 +33,7 @@ pub struct DocumentWriter<'a> {
     pub database: &'a Database,
     pub shutdown: &'a ShutdownCoordinator,
     pub hubs: &'a VaultHubs,
+    pub trash_retention_days: u16,
 }
 
 #[derive(Debug)]
@@ -53,8 +54,14 @@ impl Destination {
 }
 
 #[derive(Debug)]
+enum ContentSource {
+    Upload(StagedContent),
+    Restore(VaultUpdateId),
+}
+
+#[derive(Debug)]
 enum Action {
-    Write(Destination, StagedContent),
+    Write(Destination, ContentSource),
     Rename(Destination),
     Delete,
 }
@@ -89,6 +96,7 @@ impl DocumentUpload {
             base_state_tag,
             parent_version_id: parent,
             path,
+            restore_from,
         } = metadata;
 
         if device_id.trim().is_empty() {
@@ -101,12 +109,27 @@ impl DocumentUpload {
             );
         }
 
-        // The request ID indexes the receipt. A retry may have a newer checkpoint.
-        let hash = content.as_ref().map(StagedContent::hash);
-        let operation =
-            serde_json::to_vec(&(document_id, parent, &path, hash)).map_err(anyhow::Error::from)?;
+        // Preserve existing retry fingerprints across upgrades. Include the
+        // deletion event for restores so a retry cannot pick different bytes.
+        let operation = if let Some(version) = restore_from {
+            if version <= 0 || parent.is_some() || path.is_none() || content.is_some() {
+                return Err(ErrorKind::ClientError.error(anyhow!(
+                    "restoreFrom requires a positive deletion version, new document, path and no file"
+                )));
+            }
 
-        let action = match (parent, path, content) {
+            serde_json::to_vec(&(document_id, "restore", &path, version))
+        } else {
+            let hash = content.as_ref().map(StagedContent::hash);
+            serde_json::to_vec(&(document_id, parent, &path, hash))
+        }
+        .map_err(anyhow::Error::from)?;
+
+        let source = content
+            .map(ContentSource::Upload)
+            .or_else(|| restore_from.map(ContentSource::Restore));
+
+        let action = match (parent, path, source) {
             (None, None, _) => Err("Delete requires parentVersionId"),
             (_, None, Some(_)) => Err("Cannot provide content when deleting a document"),
             (None, Some(_), None) => Err("Creating a document requires content"),
@@ -148,7 +171,10 @@ impl DocumentWriter<'_> {
             // creating a database for a rejected first request.
             let mut read = self.database.create_readonly_transaction(&vault).await?;
 
-            if let Precondition::Reply(reply) = upload.check_preconditions(read.queries()).await? {
+            if let Precondition::Reply(reply) = upload
+                .check_preconditions(read.queries(), self.trash_retention_days)
+                .await?
+            {
                 return Ok(reply);
             }
 
@@ -159,12 +185,19 @@ impl DocumentWriter<'_> {
         };
 
         // A queued writer may have lost the race since its read-only check.
-        let result = match upload.check_preconditions(tx.queries()).await {
+        let result = match upload
+            .check_preconditions(tx.queries(), self.trash_retention_days)
+            .await
+        {
             Ok(Precondition::Reply(reply)) => {
                 tx.rollback().await?;
                 return Ok(reply);
             }
-            Ok(Precondition::Ready(current)) => upload.write(&mut tx, current).await,
+            Ok(Precondition::Ready(current)) => {
+                upload
+                    .write(&mut tx, current, self.trash_retention_days)
+                    .await
+            }
             Err(error) => Err(error),
         };
 
@@ -216,9 +249,15 @@ impl ValidatedUpload {
     async fn check_preconditions(
         &self,
         mut tx: VaultRead<'_>,
+        retention_days: u16,
     ) -> Result<Precondition, SyncServerError> {
+        let required_version = match &self.action {
+            Action::Write(_, ContentSource::Restore(deleted)) => *deleted,
+            _ => self.parent.unwrap_or(0),
+        };
+
         if tx
-            .resolve_state_tag(&self.base_state_tag, self.parent.unwrap_or(0))
+            .resolve_state_tag(&self.base_state_tag, required_version)
             .await?
             .is_none()
         {
@@ -227,6 +266,12 @@ impl ValidatedUpload {
 
         if let Some(reply) = self.replay_response(&mut tx).await? {
             return Ok(Precondition::Reply(reply));
+        }
+
+        if let Action::Write(_, ContentSource::Restore(deleted)) = &self.action
+            && !tx.can_restore(*deleted, retention_days).await?
+        {
+            return conflict(&mut tx).await;
         }
 
         let current = if let Some(parent) = self.parent {
@@ -299,6 +344,7 @@ impl ValidatedUpload {
         self,
         tx: &mut WriteTransaction,
         current: Option<VaultDocument>,
+        retention_days: u16,
     ) -> Result<(VaultUpdateId, DocumentUpdateResponse), SyncServerError> {
         let event = tx
             .allocate_event(self.request_id, &self.fingerprint)
@@ -308,18 +354,40 @@ impl ValidatedUpload {
 
         let (document, path_key) = match self.action {
             Action::Write(destination, content) => {
+                let updated_date = time::OffsetDateTime::now_utc();
+                let (content_size, content_hash) = match &content {
+                    ContentSource::Upload(upload) => {
+                        (upload.size, Some(hex::encode(upload.hash())))
+                    }
+                    ContentSource::Restore(deleted) => {
+                        tx.restore_version(
+                            &self.document_id,
+                            *deleted,
+                            vault_update_id,
+                            updated_date,
+                            &self.user_id,
+                            &self.device_id,
+                        )
+                        .await?
+                    }
+                };
+
                 let document = VaultDocument {
                     document_id: self.document_id,
                     path: destination.path,
                     version: vault_update_id,
                     content_version: vault_update_id,
-                    updated_date: time::OffsetDateTime::now_utc(),
+                    updated_date,
                     user_id: self.user_id,
                     device_id: self.device_id,
-                    content_size: content.size,
+                    content_size,
+                    content_hash,
                 };
 
-                tx.insert_document_version(&document, content.file).await?;
+                if let ContentSource::Upload(upload) = content {
+                    tx.insert_document_version(&document, upload.file).await?;
+                }
+
                 (document, destination.key)
             }
             Action::Rename(destination) => {
@@ -330,7 +398,14 @@ impl ValidatedUpload {
                 (current, destination.key)
             }
             Action::Delete => {
-                tx.delete_current_document(&self.document_id).await?;
+                tx.delete_current_document(
+                    &self.document_id,
+                    vault_update_id,
+                    &self.user_id,
+                    &self.device_id,
+                    retention_days,
+                )
+                .await?;
 
                 return Ok((
                     vault_update_id,

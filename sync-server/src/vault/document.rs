@@ -11,6 +11,36 @@ pub struct UploadStatus {
     pub has_history: bool,
 }
 
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedDocument {
+    #[sqlx(try_from = "uuid::fmt::Hyphenated")]
+    pub document_id: DocumentId,
+    pub path: String,
+    pub deleted_version: VaultUpdateId,
+    pub state_tag: String,
+    pub content_version: VaultUpdateId,
+    #[sqlx(try_from = "i64")]
+    pub content_size: usize,
+    #[serde(with = "time::serde::rfc3339")]
+    #[cfg_attr(test, ts(type = "string"))]
+    pub deleted_date: OffsetDateTime,
+    pub user_id: UserId,
+    pub device_id: DeviceId,
+}
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TrashPage {
+    pub documents: Vec<DeletedDocument>,
+    pub total_count: i64,
+    pub total_bytes: i64,
+    pub next_before: Option<VaultUpdateId>,
+    pub retention_days: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +57,9 @@ pub struct DocumentVersionWithoutContent {
     pub device_id: DeviceId,
     #[sqlx(try_from = "i64")]
     pub content_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -49,6 +82,9 @@ pub struct VaultDocument {
 
     #[sqlx(try_from = "i64")]
     pub content_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

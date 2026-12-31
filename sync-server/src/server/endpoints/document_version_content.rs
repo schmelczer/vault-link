@@ -67,9 +67,9 @@ pub async fn fetch_document_version_content(
         )));
     }
 
-    let content_len = tx
+    let (content_len, source) = tx
         .queries()
-        .content_size(&document_id, vault_update_id)
+        .content_source(&document_id, vault_update_id)
         .await?
         .ok_or_else(|| {
             ErrorKind::NotFound.error(anyhow!(
@@ -93,13 +93,11 @@ pub async fn fetch_document_version_content(
                 ));
             }
 
-            let chunk = tokio::time::timeout_at(
-                deadline,
-                tx.queries().content_chunk(vault_update_id, index),
-            )
-            .await
-            .map_err(io::Error::other)?
-            .map_err(io::Error::other)?;
+            let chunk =
+                tokio::time::timeout_at(deadline, tx.queries().content_chunk(source, index))
+                    .await
+                    .map_err(io::Error::other)?
+                    .map_err(io::Error::other)?;
 
             let len = remaining.min(CHUNK_SIZE);
 

@@ -44,6 +44,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
             "/vault-snapshot",
             get(endpoints::vault_snapshot::vault_snapshot),
         )
+        .route("/trash", get(endpoints::document_history::recently_deleted))
         .route(
             "/documents/{document_id}",
             put(endpoints::put_document::put_document),

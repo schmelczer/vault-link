@@ -88,6 +88,7 @@ impl TestVault {
             database: &self.database,
             shutdown: &self.shutdown,
             hubs: &self.hubs,
+            trash_retention_days: 30,
         }
     }
 
@@ -179,6 +180,7 @@ fn push(
             base_state_tag: crate::storage::EMPTY_STATE_TAG.into(),
             parent_version_id,
             path: path.map(str::to_owned),
+            restore_from: None,
         },
         content,
     }
