@@ -1,10 +1,15 @@
 import type { Channel } from "./latency.ts";
-import type { CursorSpan, SyncSettings } from "sync-client";
-import type { DocumentUpdateResponse } from "../../frontend/sync-client/src/services/types/DocumentUpdateResponse.ts";
-import type { PutDocument } from "../../frontend/sync-client/src/services/types/PutDocument.ts";
-import type { VaultSnapshot } from "../../frontend/sync-client/src/services/types/VaultSnapshot.ts";
+import type {
+    CursorSpan,
+    SyncSettings,
+    RemoteClientCursors
+} from "sync-client";
+import type { DocumentUpdateResponse } from "../sync-client/src/services/types/DocumentUpdateResponse.ts";
+import type { PutDocument } from "../sync-client/src/services/types/PutDocument.ts";
+import type { UploadStatus } from "../sync-client/src/services/types/UploadStatus.ts";
+import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 
-export type FileBytes = string | { base64: string };
+type FileBytes = string | { base64: string };
 
 export type Fault =
     | "hold"
@@ -38,6 +43,14 @@ export type SchedulePoint = [
 ];
 
 export type PowerProfile = "discard" | "sector-prefix";
+
+export type Status =
+    | "pending"
+    | "UP_TO_DATE"
+    | "EXCLUDED"
+    | "SYNCING_IS_DISABLED";
+
+export type Presence = [number, number] | "absent" | "stale";
 
 export type Step =
     | ClientAction
@@ -80,11 +93,21 @@ export type Step =
     | ["end", tag: string, errorSubstring?: string]
     | ["parallel", actions: ClientAction[]]
     | ["retain", path: string, data: FileBytes]
+    | ["discard-sibling", actor: string, source: string, data: FileBytes]
+    | ["protect", actor: string, path: string]
+    | ["checkpoint", actor: string]
+    | ["status", actor: string, path: string, status: Status]
+    | ["presence", actor: string, path: string, expected: Presence]
+    | ["allow", path: string, data: FileBytes, authors?: string[]]
+    | ["displaced", path: string, occupied: string]
+    | ["revisions", path: string, sequences: FileBytes[][]]
     | ["disk", actor: string, tree: Record<string, FileBytes | null>]
     | ["expect", path: string, data: FileBytes];
 
 export interface Scenario {
     version: 1;
+    cli?: string[];
+    chunkBytes?: number;
     powerProfile?: PowerProfile;
     latency?: "wan";
     idSeed?: number;
@@ -98,13 +121,15 @@ export type WorkerCommand =
           metadata: string,
           base: string,
           token: string,
-          latency?: "wan" | undefined
+          latency?: "wan" | undefined,
+          cli?: Settings | undefined,
+          chunkBytes?: number | undefined
       ]
     | ["arm", tag: string, pattern: string, effect: Fault, nth: number]
     | ["freeze"]
     | ["tick", number]
     | ["gates", [tag: string, boundary: string][]]
-    | ["diagnose"]
+    | ["diagnose", path?: string]
     | ["idle" | "close" | "observe" | "reset" | "disconnect"]
     | ["settings", Settings]
     | ["cursor", Cursors]
@@ -113,8 +138,31 @@ export type WorkerCommand =
     | ["network", boolean]
     | ["continue", string];
 
-// The oracle captures a copy of the raw request body for byte comparisons.
-export type CapturedWrite = PutDocument & { content?: string };
+export type CapturedWrite = PutDocument & { hash?: string };
+
+export interface Attempt {
+    // The driver knows which worker sent a request, even across device resets.
+    actor?: string;
+    // The last user change known to the driver at the first dispatch.
+    authoredThrough?: number;
+    documentId: string;
+    request: CapturedWrite;
+}
+
+interface StatusRead {
+    documentId: string;
+    requestId: string;
+    through: number;
+    result: UploadStatus;
+}
+
+interface Conflict {
+    path: string;
+    since: number;
+    through: number;
+    winner: string;
+    candidates: Set<string>;
+}
 
 export interface AcceptedWrite {
     documentId: string;
@@ -134,17 +182,34 @@ export interface RejectedWrite {
 
 type Delay = { channel: Channel; ordinal: number; ms: number };
 
+export type Delivery =
+    | { seenHead: number; reset: boolean }
+    | {
+          download: {
+              id: string;
+              version: number;
+              path?: string;
+              hash: string;
+          };
+      };
+
 export type WorkerEvent =
+    | Delivery
+    | { sessionDevice: string }
     | { delay: Delay }
+    | { sent: Attempt }
+    | { statusRead: StatusRead }
     | RejectedWrite
     | AcceptedWrite
-    | { hit: string; label: string; observed?: string; requestId?: string }
+    | { hit: string; label: string; observed?: string; upload?: Attempt }
     | { delivered: string }
     | { violation: string };
 
 export interface Diagnostics {
     failures: string[];
     counts: Record<string, number>;
+    status?: string;
+    cursors?: RemoteClientCursors[];
 }
 
 export type WorkerReply =
@@ -152,13 +217,43 @@ export type WorkerReply =
     | { id: number; result?: Diagnostics | void; error?: string };
 
 export interface Ledger {
+    names?: import("./namespace.ts").NameWindow[];
     acks: Map<string, AcceptedWrite>;
+    attempts?: Map<string, Attempt[]>;
+    statusReads?: StatusRead[];
+    conflicts?: Conflict[];
+    orderedSaves?: {
+        path: string;
+        since: number;
+        through: number;
+        writers: Map<string, string[]>;
+        moved: boolean;
+        merges?: Map<string, Map<string, string>>;
+    }[];
+    revisions?: {
+        path: string;
+        since: number;
+        through?: number;
+        sequences: string[][];
+    }[];
     snapshot?: VaultSnapshot;
     retryConflicts?: { id: string; head: number }[];
 }
 
 export type Observation =
+    | ({ actor: string } & Delivery)
+    | { transition: string; actor: string }
+    | { branch: string; verifiedHead: number }
+    | { lineage: ReturnType<typeof import("./differential.ts").lineage> }
+    | { protected: string; actor: string; location: string }
+    | {
+          checked: "presence" | "status" | "checkpoint";
+          actor: string;
+          path?: string;
+      }
     | { actor: string; delay: Delay }
+    | { actor: string; sent: Attempt }
+    | { actor: string; statusRead: StatusRead }
     | { step: number; cmd: Step }
     | { settled: number }
     | { actor: string; rejected: string; status: number; conflictHead?: number }

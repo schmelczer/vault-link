@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { LogicalClock } from "./clock.ts";
 import { BoundarySchedule } from "./schedule.ts";
 import { exploreSchedules } from "./races.ts";
-import { validate } from "./scenario.ts";
+import { validate } from "./validate.ts";
 import race, {
     competingWriteOrders,
     threeWriterOrders,

@@ -1,28 +1,24 @@
-import {
-    errorOf,
-    type Observation,
-    type Step,
-    type SchedulePoint,
-    type Scenario
-} from "./types.ts";
-import type { Sandbox } from "./server.ts";
+import { lifecycle } from "./properties.ts";
+import { metamorphic, variants, comparable } from "./metamorphic.ts";
+import { adapterCuts } from "./cuts.ts";
+import { Coverage, pickSeed } from "./coverage.ts";
+import { differentialProgram, type lineage } from "./differential.ts";
+import { mutate, mutations } from "./mutations.ts";
+import { createExecutor } from "./execute.ts";
+import type { Step, Scenario } from "./types.ts";
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import {
     mkdtempSync,
     readFileSync,
     writeFileSync,
-    appendFileSync,
-    existsSync,
     renameSync,
     readdirSync,
-    mkdirSync,
-    rmSync
+    mkdirSync
 } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
-import { isDeepStrictEqual, parseArgs } from "node:util";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
     competingWriteOrders,
@@ -37,8 +33,8 @@ import firstWriters from "./corpus/first-writers.ts";
 import { recoveryCuts } from "./corpus/repeated-recovery.ts";
 import { competingRenames } from "./corpus/competing-renames.ts";
 import { rotation } from "./corpus/rename-cycle.ts";
-import { serverImage, sandbox, verifyMemory } from "./server.ts";
-import { validate, replay } from "./scenario.ts";
+import { serverImage } from "./server.ts";
+import { validate } from "./validate.ts";
 
 const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -50,10 +46,16 @@ const { values, positionals } = parseArgs({
         cases: { type: "string" },
         "duration-seconds": { type: "string" },
         rounds: { type: "string" },
+        batches: { type: "string" },
         budget: { type: "string" },
         "max-schedules": { type: "string" },
         races: { type: "boolean" },
         sweep: { type: "boolean" },
+        differential: { type: "boolean" },
+        metamorphic: { type: "boolean" },
+        lifecycle: { type: "boolean" },
+        mutations: { type: "boolean" },
+        guided: { type: "boolean" },
         artifacts: { type: "string" },
         runtime: { type: "string" },
         corpus: { type: "boolean" },
@@ -80,6 +82,7 @@ const seed = integer(
 
 const budget = integer(values.budget ?? 32_000_000, 1, Number.MAX_SAFE_INTEGER);
 const rounds = integer(values.rounds ?? 4, 1, 10000);
+const batches = integer(values.batches ?? 1, 1, Math.floor(10000 / rounds));
 const fileBytes = integer(values["file-bytes"] ?? 1024, 3, 1024 * 1024);
 const clients =
     values.clients === undefined ? undefined : integer(values.clients, 2, 128);
@@ -121,14 +124,29 @@ assert(
     "choose a case count or a duration"
 );
 
+assert(
+    [values.differential, values.metamorphic, values.lifecycle].filter(Boolean)
+        .length <= 1,
+    "choose one generated workload"
+);
+
 const cases = integer(
-    values.cases ?? (files.length || values.sweep || values.races ? 0 : 1),
+    values.cases ??
+        (!values.differential &&
+        !values.metamorphic &&
+        !values.lifecycle &&
+        (files.length || values.sweep || values.races || values.mutations)
+            ? 0
+            : 1),
     0,
     100000
 );
 
 assert(
-    files.length + cases > 0 || values.sweep || values.races,
+    files.length + cases > 0 ||
+        values.sweep ||
+        values.races ||
+        values.mutations,
     "empty campaign"
 );
 
@@ -141,345 +159,59 @@ const maxSchedules =
         : integer(values["max-schedules"], 1, 100000);
 const image = serverImage();
 const runtime = snapshotRuntime(root, values.runtime);
+const coverage = new Coverage();
 
-async function run(
-    trace: Scenario,
-    label: string,
-    onEvent?: (event: Observation) => void
-) {
-    const dir = mkdtempSync(join(root, label + "-"));
+const execute = createExecutor({
+    root,
+    image,
+    runtime,
+    coverage,
+    budget,
+    shrink: values.shrink ?? false
+});
 
-    writeFileSync(
-        join(dir, "trace.json"),
-        JSON.stringify(trace, null, 2) + "\n"
-    );
+if (values.mutations) {
+    const controls = new Set<Scenario>();
+    const results: Record<string, string> = {};
 
-    // Keep trace.json as the original input. Flush the replayable grant prefix
-    // before unblocking each recorded operation, even on a later timeout.
-    const replayTrace = structuredClone(trace);
-    const recording = trace.steps.some(
-        ([op, mode]) => op === "schedule" && mode === "record"
-    );
-
-    function saveReplay() {
-        writeFileSync(
-            join(dir, "replay.tmp"),
-            JSON.stringify(replayTrace, null, 2)
-        );
-        renameSync(join(dir, "replay.tmp"), join(dir, "replay.json"));
-    }
-
-    const scheduled = trace.steps.some(([op]) => op === "schedule");
-
-    if (scheduled) {
-        for (const step of replayTrace.steps) {
-            if (step[0] === "schedule") {
-                step[1] = "replay";
-            }
-        }
-
-        saveReplay();
-    }
-
-    const grants = new Map<number, Map<number, SchedulePoint>>();
-    const observations: (number | [number, string, string])[] = [];
-
-    const record = (e: Observation) => {
-        if ("settled" in e) {
-            observations.push(e.settled);
-        }
-
-        if ("scheduleStep" in e) {
-            observations.push([e.scheduleStep, e.point[0], e.label]);
-            const command = trace.steps[e.scheduleStep];
-
-            assert(command?.[0] === "schedule");
-
-            const order =
-                grants.get(e.scheduleStep) ?? new Map<number, SchedulePoint>();
-            grants.set(e.scheduleStep, order);
-            order.set(e.granted, [e.point[0], e.point[1], e.label]);
-
-            const points = command[2];
-
-            replayTrace.steps[e.scheduleStep] = [
-                "schedule",
-                "replay",
-                [
-                    ...order.values(),
-                    ...points.filter((_, index) => !order.has(index))
-                ]
-            ];
-            saveReplay();
-        }
-
-        onEvent?.(e);
-        appendFileSync(join(dir, "events.jsonl"), JSON.stringify(e) + "\n");
-    };
-
-    const disk = mkdtempSync(join(tmpdir(), "vault-link-actors-"));
-    let server: Sandbox | undefined,
-        failure: Error | undefined,
-        counters: Record<string, string> | undefined,
-        peak: number | undefined,
-        head: number | undefined;
-
-    function recordFailure(cause: unknown) {
-        const e = errorOf(cause);
-
-        failure = failure
-            ? new AggregateError(
-                  [failure, e],
-                  failure.message + "; " + e.message
-              )
-            : e;
-    }
-
-    try {
-        validate(trace);
-
-        const power = trace.steps.some(
-            (step) =>
-                step[1] === "server" &&
-                (step[0] === "powerloss" ||
-                    (step[0] === "arm" && step[3].endsWith(" sector")))
-        );
-
-        server = await sandbox(
-            image,
-            randomUUID(),
-            budget,
-            trace.steps.some(([op]) => op === "storage"),
-            power ||
-                trace.steps.some(([op, a]) => op === "arm" && a === "server")
-                ? disk
-                : undefined,
-            power ? (trace.powerProfile ?? "discard") : undefined,
-            trace.steps.some(([op]) => op === "server-prepared")
-        );
-
-        head = await replay(trace, server, disk, record, runtime.worker);
-    } catch (e) {
-        failure = errorOf(e);
-    } finally {
-        if (server) {
-            try {
-                counters = server.memory();
-                peak = Number(counters["memory.peak"]);
-                verifyMemory(counters, budget);
-            } catch (e) {
-                recordFailure(e);
-            }
-
-            if (failure) {
-                try {
-                    writeFileSync(join(dir, "server.log"), server.logs());
-                } catch (e) {
-                    recordFailure(e);
-                }
-
-                try {
-                    server.saveDatabase(join(dir, "database"));
-                } catch (e) {
-                    recordFailure(e);
-                }
-            }
-
-            try {
-                server.close();
-            } catch (e) {
-                recordFailure(e);
-            }
-        }
-
-        if (failure) {
-            // The trace directory contains synthetic test files only.
-            const { cpSync } = await import("node:fs");
-            cpSync(disk, join(dir, "clients"), { recursive: true });
-        }
-
-        rmSync(disk, { recursive: true, force: true });
-    }
-
-    const result = {
-        image,
-        clientBundleSha256: runtime.clientBundleSha256,
-        runtime: runtime.directory,
-        head,
-        counters,
-        peakBytes: peak,
-        budgetBytes: budget,
-        error: failure?.message
-    };
-
-    writeFileSync(
-        join(dir, "result.json"),
-        JSON.stringify(result, null, 2) + "\n"
-    );
-    console.log(failure ? "FAIL" : "PASS", label, dir, JSON.stringify(result));
-
-    return { failure, replayTrace, recording, scheduled, dir, observations };
-}
-
-// Infrastructure allocates a new container and temp root on every attempt.
-// Keep document and request identities exact during replay. Reduction may
-// remove earlier commands and change later deterministic UUID ordinals.
-function signature(error: Error | undefined, shrinking = false) {
-    const message = error?.message
-        .replace(/(docker exec )[0-9a-f]{64}\b/g, "$1<container>")
-        .replace(/(vault-link-actors-)[a-zA-Z0-9]{6}(?=[/\\])/g, "$1<temp>");
-
-    return shrinking
-        ? message
-              ?.replace(/^step \d+ /, "")
-              .replace(
-                  /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi,
-                  "<uuid>"
-              )
-        : message;
-}
-
-function saveReproducer(result: Awaited<ReturnType<typeof run>>) {
-    const imageFile = join(root, "server-image.tar");
-    if (!existsSync(imageFile)) {
-        execFileSync("docker", ["save", "-o", imageFile + ".tmp", image]);
-        renameSync(imageFile + ".tmp", imageFile);
-    }
-
-    const trace = result.scheduled ? "replay.json" : "trace.json";
-
-    writeFileSync(
-        join(result.dir, "replay.sh"),
-        [
-            "#!/usr/bin/env bash",
-            "",
-            "set -euo pipefail",
-            "",
-            'here=$(CDPATH="" cd -- "$(dirname -- "$0")" && pwd)',
-            'runtime="$here/' + relative(result.dir, runtime.directory) + '"',
-            "export SYNC_FUZZ_IMAGE=" + image,
-            'docker image inspect "$SYNC_FUZZ_IMAGE" >/dev/null 2>&1 || docker load -i "$here/../server-image.tar"',
-            'if [ -f "$here/clients/sqlite-probe.so" ]; then export SYNC_FUZZ_PROBE="$here/clients/sqlite-probe.so"; fi',
-            'exec node "$runtime/scripts/sync-fuzz/run.ts" "$here/' +
-                trace +
-                '" --runtime "$runtime" --budget ' +
-                budget,
-            ""
-        ].join("\n"),
-        { mode: 0o755 }
-    );
-}
-
-async function execute(
-    trace: Scenario,
-    label: string,
-    onEvent?: (event: Observation) => void
-) {
-    const result = await run(trace, label, onEvent);
-    const error = result.failure;
-
-    if (error) {
-        saveReproducer(result);
-    }
-
-    if (result.recording || error) {
-        const repeat = await run(result.replayTrace, label + "-verify");
-
-        const sameObservations = isDeepStrictEqual(
-            result.observations,
-            repeat.observations
-        );
-        const matched =
-            sameObservations && signature(error) === signature(repeat.failure);
-
-        writeFileSync(
-            join(result.dir, "reproduction.json"),
-            JSON.stringify(
-                {
-                    matched,
-                    sameObservations,
-                    original: error?.message ?? null,
-                    replay: repeat.failure?.message ?? null,
-                    replayDirectory: repeat.dir,
-                    trace: join(
-                        result.dir,
-                        result.scheduled ? "replay.json" : "trace.json"
-                    ),
-                    runtime: runtime.directory,
-                    image,
-                    budget
-                },
-                null,
-                2
-            )
-        );
-
-        if (!matched) {
-            saveReproducer(result);
-            console.error(
-                "Replay outcome diverged; compare",
-                result.dir,
-                repeat.dir
+    for (const defect of mutations) {
+        if (!controls.has(defect.trace)) {
+            assert(
+                await execute(defect.trace, "control-" + defect.label),
+                "mutation control failed"
             );
-
-            process.exitCode = 1;
-            return false;
+            controls.add(defect.trace);
         }
 
-        if (error) {
-            console.log("Reproduced failure", label);
-        }
+        const variant = snapshotRuntime(root, undefined, (bundle) =>
+            mutate(bundle, defect)
+        );
+        const experiment = createExecutor({
+            root,
+            image,
+            budget,
+            runtime: variant,
+            shrink: false
+        });
+        const result = await experiment.run(
+            defect.trace,
+            "mutant-" + defect.label
+        );
+        const message = result.failure?.message;
+        results[defect.label] = !message
+            ? "survived"
+            : defect.expected.test(message)
+              ? "detected"
+              : "unexpected failure";
+        writeFileSync(
+            join(root, "mutations.json"),
+            JSON.stringify(results, null, 2) + "\n"
+        );
     }
 
-    if (!error) {
-        return true;
+    for (const [label, result] of Object.entries(results)) {
+        assert.equal(result, "detected", label);
     }
-
-    process.exitCode = 1;
-
-    if (!values.shrink) {
-        return false;
-    }
-
-    let best = result.replayTrace,
-        width = Math.floor(trace.steps.length / 2);
-
-    while (width >= 1) {
-        let reduced = false;
-
-        for (let i = 0; i + width < best.steps.length; i++) {
-            const smaller = {
-                ...best,
-                steps: best.steps.filter((_, j) => j < i || j >= i + width)
-            };
-
-            try {
-                validate(smaller);
-            } catch {
-                continue;
-            }
-
-            if (
-                signature((await run(smaller, "reduce")).failure, true) ===
-                signature(error, true)
-            ) {
-                best = smaller;
-                reduced = true;
-                break;
-            }
-        }
-
-        if (!reduced) {
-            width = Math.floor(width / 2);
-        }
-    }
-
-    writeFileSync(
-        join(root, label + "-minimal.json"),
-        JSON.stringify(best, null, 2) + "\n"
-    );
-
-    return false;
 }
 
 const builtInRacePath = fileURLToPath(
@@ -642,6 +374,10 @@ async function crashSweep(
 }
 
 if (values.sweep) {
+    for (const [name, trace] of adapterCuts()) {
+        await execute(trace, "adapter-cut-" + name);
+    }
+
     let recoveryCut = 0;
 
     for (const trace of recoveryCuts()) {
@@ -684,6 +420,30 @@ if (values.sweep) {
         3
     );
 
+    await crashSweep(
+        "replace-delete",
+        [
+            ["freeze", "A"],
+            ["write", "A", "replace.bin", "old version"],
+            ["write", "A", "delete.bin", "deleted version"],
+            ["start", "A"],
+            ["start", "B"],
+            ["settle"],
+            ["disconnect", "A"],
+            ["idle", "A"],
+            ["arm", "A", "fetch", "before http GET vault-snapshot", "defer"],
+            ["notify", "A", "replace.bin"],
+            ["hit", "fetch"],
+            ["write", "B", "replace.bin", "new version"],
+            ["remove", "B", "delete.bin"],
+            ["notify", "B", "replace.bin"],
+            ["notify", "B", "delete.bin"],
+            ["settle", ["B"]]
+        ],
+        ["release", "fetch"],
+        4
+    );
+
     await crashSweep("rotation", rotation, ["release", "fetch"], 7);
 }
 
@@ -691,6 +451,74 @@ const start = performance.now();
 const startedAt = new Date().toISOString();
 let consecutive = 0;
 let attempted = 0;
+const candidates: number[] = [];
+let queued = 0;
+
+function program(s: number) {
+    if (values.lifecycle) {
+        return lifecycle(s, rounds);
+    }
+
+    if (values.metamorphic) {
+        return metamorphic(s, "control");
+    }
+
+    return values.differential
+        ? differentialProgram(s, rounds)
+        : generate(s, rounds, clients, joinFiles, fileBytes, batches);
+}
+
+async function generated(s: number) {
+    const neighbor =
+        values.guided &&
+        duration !== undefined &&
+        !values.metamorphic &&
+        !values.differential &&
+        !values.lifecycle &&
+        attempted % 5 === 0
+            ? coverage.neighbor(s)
+            : undefined;
+    const trace = neighbor ?? program(s);
+    const label = (neighbor ? "neighbor-" : "seed-") + s;
+
+    if (!values.differential && !values.metamorphic) {
+        return execute(trace, label);
+    }
+
+    async function compare(scenario: Scenario, suffix: string) {
+        let observed: ReturnType<typeof lineage> | undefined;
+        const ok = await execute(scenario, label + "-" + suffix, (event) => {
+            if ("lineage" in event) {
+                observed = event.lineage;
+            }
+        });
+
+        assert(ok && observed, "missing adapter result for " + label);
+        return observed;
+    }
+
+    if (values.metamorphic) {
+        const control = comparable(await compare(trace, "control"), "control");
+
+        for (const variant of variants.slice(1)) {
+            const result = await compare(metamorphic(s, variant), variant);
+
+            assert.deepEqual(
+                comparable(result, variant),
+                control,
+                "inconsistent " + variant + " history for " + label
+            );
+        }
+
+        return true;
+    }
+
+    const node = await compare({ ...trace, cli: [] }, "node");
+    const cli = await compare({ ...trace, cli: ["A", "B", "Fresh"] }, "cli");
+
+    assert.deepEqual(cli, node, "adapter history differs for " + label);
+    return true;
+}
 
 function saveCampaign(status: "running" | "failed" | "passed") {
     if (duration === undefined) {
@@ -703,7 +531,10 @@ function saveCampaign(status: "running" | "failed" | "passed") {
         updatedAt: new Date().toISOString(),
         elapsedSeconds: (performance.now() - start) / 1000,
         durationSeconds: duration,
+        batches,
+        rounds,
         firstSeed: seed,
+        guided: !!values.guided,
         attempted,
         consecutive,
         image,
@@ -725,13 +556,32 @@ try {
             ? attempted < cases
             : !process.exitCode && performance.now() - start < duration * 1000
     ) {
-        const s = (seed + attempted++) >>> 0;
+        // Finite runs cover the complete requested range. A timed run
+        // samples a fresh group every time so rare behavior gets more runs.
+        if (duration !== undefined) {
+            candidates.length = 0;
+        }
+
+        if (!candidates.length) {
+            const width = values.guided && attempted ? 4 : 1;
+
+            for (
+                let i = 0;
+                i < width && (duration !== undefined || queued < cases);
+                i++
+            ) {
+                candidates.push((seed + queued++) >>> 0);
+            }
+        }
+
+        const s =
+            candidates.length === 1
+                ? candidates.pop()!
+                : pickSeed(candidates, coverage, program);
+        attempted++;
         console.log("Seed", s);
 
-        const passed = await execute(
-            generate(s, rounds, clients, joinFiles, fileBytes),
-            "seed-" + s
-        );
+        const passed = await generated(s);
         consecutive = passed ? consecutive + 1 : 0;
         saveCampaign(passed ? "running" : "failed");
     }

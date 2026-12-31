@@ -1,22 +1,24 @@
 import type { AcceptedWrite } from "./types.ts";
-import type { VaultDocument } from "../../frontend/sync-client/src/services/types/VaultDocument.ts";
-import type { VaultSnapshot } from "../../frontend/sync-client/src/services/types/VaultSnapshot.ts";
+import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
+import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import type { StoredClient } from "sync-client";
 import { Expectations } from "./expectations.ts";
 import { test } from "node:test";
+import { inspect } from "./inspection.ts";
 import {
     checkRecoveryMetadata,
     checkIdentities,
+    moveIdentities,
     recordPutReply,
     Tree,
     bytes,
+    digest,
     safePath,
-    inspect,
     replaceOnce
 } from "./oracle.ts";
-import { validate } from "./scenario.ts";
+import { validate } from "./validate.ts";
 import { generate } from "./generate.ts";
 
 test("converging on missing, duplicated, or misplaced bytes fails the independent tree oracle", () => {
@@ -85,13 +87,20 @@ const first: VaultDocument = {
     version: 1,
     contentVersion: 1,
     contentSize: 1,
+    contentHash: digest(bytes("a")),
     userId: "test",
     deviceId: "A",
     updatedDate: "2026-01-01T00:00:00Z"
 };
 
 const renamed = { ...first, path: "b.md", version: 2 };
-const edited = { ...renamed, version: 3, contentVersion: 3, contentSize: 2 };
+const edited = {
+    ...renamed,
+    version: 3,
+    contentVersion: 3,
+    contentSize: 2,
+    contentHash: digest(bytes("ab"))
+};
 
 const mutations = [
     {
@@ -102,7 +111,7 @@ const mutations = [
             deviceId: first.deviceId,
             path: first.path,
             parentVersionId: null,
-            content: "YQ=="
+            hash: first.contentHash
         },
         ack: { type: "Accepted", document: first, stateTag: "one" }
     },
@@ -125,7 +134,7 @@ const mutations = [
             deviceId: first.deviceId,
             path: edited.path,
             parentVersionId: 2,
-            content: "YWI="
+            hash: edited.contentHash
         },
         ack: { type: "Accepted", document: edited, stateTag: "three" }
     },
@@ -397,6 +406,7 @@ test("settled recovery metadata is anchored to each live identity, path, version
         version: 2,
         contentVersion: 1,
         contentSize: 1,
+        contentHash: first.contentHash,
         userId: first.userId
     };
     const hash = createHash("sha256").update("a").digest("hex");
@@ -479,7 +489,7 @@ test("concurrent deadline edits require the exact merged note when both writers 
     assert.throws(check, /inventory/);
 });
 
-test("conflict retention binds bytes to this document and permits either recovered sibling assignment", () => {
+test("without receipts, retention alone binds both competing values to the same document", () => {
     const model = new Expectations();
     const a = model.replica("A"),
         b = model.replica("B");
@@ -592,4 +602,238 @@ test("a stale delete must preserve unseen bytes even when a third replica is off
     const live = new Tree();
     live.write("x.bin", edit);
     model.shared(["A", "B"], live).tree.compareFiles(live, "server");
+});
+
+test("acknowledged content must identify the uploader even when the snapshot agrees", async () => {
+    for (const change of [{ deviceId: "B" }, { userId: "wrong" }]) {
+        const document = { ...first, ...change };
+        const write = {
+            ...mutations[0],
+            ack: { ...mutations[0].ack, document }
+        };
+        const server = makeServer({
+            headEventId: 1,
+            stateTag: "one",
+            documents: [document]
+        });
+
+        await assert.rejects(
+            inspect(server, receipts([write])),
+            /wrong upload/
+        );
+    }
+});
+
+test("an earlier accepted binary edit cannot be moved to the conflict sibling", () => {
+    const path = "a.bin";
+    const sibling = "a (conflict 12345678-0000-0000-0000-000000000001).bin";
+    const model = new Expectations();
+    const actual = new Tree();
+    const base = bytes("base");
+
+    model.change("A", path, base);
+    model.shared(["A", "B"], model.authored).confirm(1);
+    model.change("B", path, bytes("b"), { overwrite: true, seen: base });
+    model.change("A", path, bytes("a"), { overwrite: true, seen: base });
+
+    const winner: AcceptedWrite = {
+        ...mutations[0],
+        request: { ...mutations[0].request, path, parentVersionId: 1 },
+        ack: {
+            ...mutations[0].ack,
+            document: { ...first, path, version: 2, contentVersion: 2 }
+        }
+    };
+    const check = () =>
+        model
+            .shared(["A", "B"], actual, [winner])
+            .tree.compareFiles(actual, "server");
+
+    actual.write(path, bytes("b"));
+    actual.write(sibling, bytes("a"));
+
+    assert.throws(check, /first accepted conflict/);
+
+    actual.write(path, bytes("a"));
+    actual.write(sibling, bytes("b"));
+
+    check();
+});
+
+test("the merge model checks the extension, UTF-8 validity and byte budget of each input", () => {
+    const path = "nested/NOTE.Markdown";
+    const base = bytes("Due Monday");
+    const left = bytes("Due Tuesday");
+    const right = bytes("Due Friday");
+
+    function modelFor(original: Buffer, a: Buffer, b: Buffer) {
+        const model = new Expectations();
+        const overwrite = { overwrite: true, seen: original };
+
+        model.change("A", path, original);
+        model.change("A", path, a, overwrite);
+        model.change("B", path, b, overwrite);
+
+        return model;
+    }
+
+    const model = modelFor(base, left, right);
+
+    assert.deepEqual(
+        model.authored.files.get(path),
+        bytes("Due Friday Tuesday")
+    );
+
+    const independent = modelFor(
+        bytes("title: abc"),
+        bytes("title: Aabc"),
+        bytes("title: abcB")
+    );
+    assert.deepEqual(
+        independent.authored.files.get(path),
+        bytes("title: AabcB")
+    );
+
+    const limit = bytes("é".repeat(8192));
+    const atLimit = modelFor(limit, left, right);
+
+    assert.doesNotThrow(() => atLimit.shared(["A", "B"], atLimit.authored));
+
+    for (const invalid of [
+        Buffer.concat([limit, bytes("a")]),
+        Buffer.from([255]),
+        bytes("a\0")
+    ]) {
+        for (const conflict of [
+            modelFor(invalid, left, right),
+            modelFor(base, invalid, right),
+            modelFor(base, left, invalid)
+        ]) {
+            assert.throws(
+                () => conflict.shared(["A", "B"], conflict.authored),
+                /retained edit/
+            );
+        }
+    }
+});
+
+test("only unique nonempty content identifies a move to a vacant name", () => {
+    const ids = new Map([
+        ["single", "1"],
+        ["a", "2"],
+        ["b", "3"],
+        ["empty", "4"]
+    ]);
+    const retired = new Set<string>();
+    const moves = new Map([
+        ["single", { to: "new/single", data: bytes("unique") }],
+        ["a", { to: "new/a", data: bytes("same") }],
+        ["b", { to: "new/b", data: bytes("same") }],
+        ["empty", { to: "new/empty", data: bytes("") }]
+    ]);
+
+    moveIdentities(ids, retired, moves, false);
+
+    assert.deepEqual([...ids], [["new/single", "1"]]);
+    assert.deepEqual(retired, new Set(["2", "3", "4"]));
+    const reused = { ...first, documentId: "4", path: "new/empty" };
+
+    assert.throws(
+        () => checkIdentities(ids, [reused], new Map(), retired),
+        /ambiguous move/
+    );
+});
+
+test("tracked moves preserve native identity across empty, duplicate and occupied paths", () => {
+    const ids = new Map([
+        ["one", "1"],
+        ["two", "2"],
+        ["empty", "3"],
+        ["occupied", "4"]
+    ]);
+    const retired = new Set<string>();
+    const moves = new Map([
+        ["one", { to: "occupied", data: bytes("same"), tracked: true }],
+        ["two", { to: "next", data: bytes("same"), tracked: true }],
+        ["empty", { to: "moved", data: bytes(""), tracked: true }]
+    ]);
+
+    moveIdentities(ids, retired, moves, true);
+
+    assert.deepEqual(
+        ids,
+        new Map([
+            ["occupied", "1"],
+            ["next", "2"],
+            ["moved", "3"]
+        ])
+    );
+    assert.equal(retired.size, 0);
+});
+
+test("directory collisions only allow a suffix at the blocked component", () => {
+    const model = new Expectations();
+    const winner = "work/Notes";
+    const local = "work/Notes/ideas/one.md";
+    const suffix = " (conflict 12345678-0000-0000-0000-000000000001)";
+    const displaced = "work/Notes" + suffix + "/ideas/one.md";
+    const actual = new Tree();
+
+    model.change("A", winner, bytes("published"));
+    model.change("B", local, bytes("unsent"));
+    model.displace(local, winner);
+    actual.write(winner, bytes("published"));
+    actual.write(displaced, bytes("unsent"));
+
+    const check = () =>
+        model.shared(["A", "B"], actual).tree.compareFiles(actual, "server");
+
+    check();
+    actual.write(displaced, bytes("published"));
+    assert.throws(check, /bytes/);
+
+    actual.files.delete(displaced);
+    actual.write("work" + suffix + "/Notes/ideas/one.md", bytes("unsent"));
+    assert.throws(check, /missing displaced/);
+    assert.throws(() => model.displace(local, local));
+});
+
+test("moving a stale file retains the other author's pending upload at its new path", () => {
+    const model = new Expectations();
+    const edited = bytes("edited");
+    const hash = createHash("sha256").update(edited).digest("hex");
+
+    model.change("A", "old", edited);
+    model.change("B", "new", edited, { local: bytes("original") });
+    model.change("B", "old", undefined);
+    model.moveObligations("old", "new");
+    model.replica("B").started = true;
+    model.offer("B");
+
+    assert.throws(() => model.checkUpload("new", hash), /unauthored/);
+
+    model.replica("A").started = true;
+    model.offer("A");
+
+    model.checkUpload("new", hash, "A");
+    model.checkRename("new", "B");
+    assert.throws(() => model.checkRename("elsewhere", "B"), /unauthored/);
+});
+
+test("replacing a file before moving it cannot withhold the moved bytes on reconnection", () => {
+    const model = new Expectations();
+    const copy = bytes("copy");
+
+    model.change("A", "old", copy);
+    model.change("A", "new", copy);
+    model.change("A", "old", undefined);
+    model.moveObligations("old", "new");
+    model.replica("A").started = true;
+    model.offer("A");
+
+    model.checkUpload(
+        "new",
+        createHash("sha256").update(copy).digest("hex"),
+        "A"
+    );
 });

@@ -12,18 +12,6 @@ export const raceKinds = [
 ] as const;
 export type RaceKind = (typeof raceKinds)[number];
 
-function lanes(...actors: string[]): SchedulePoint[][] {
-    return actors.map((actor) => [
-        [actor, "deliver http PUT documents/*"],
-        [actor, "after http PUT documents/* 200"]
-    ]);
-}
-
-const base = "Left.\n\nKeep this paragraph.\n\nRight.";
-
-const initialText = (kind: RaceKind) =>
-    kind === "overlap" ? "Due Monday" : base;
-
 export function raceSteps(
     kind: RaceKind,
     a: string,
@@ -101,87 +89,10 @@ export function raceSteps(
     ];
 }
 
-function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
-    const path = kind === "binary" ? "note.bin" : "note.md";
-
-    return {
-        version: 1,
-        steps: [
-            // Initialize the vault so the WAL gate holds a document commit.
-            [
-                "write",
-                "A",
-                kind === "create-create" ? "existing.md" : path,
-                initialText(kind)
-            ],
-            ["start", "A"],
-            ["settle"],
-            ["start", "B"],
-            ["settle"],
-
-            ...raceSteps(kind, "A", "B", path, "race", order),
-            ...(kind === "delete-edit"
-                ? []
-                : [["events", kind === "delete-delete" ? 2 : 3] as Step]),
-
-            ["start", "Fresh"],
-            ["quiet"]
-        ]
-    };
-}
-
 export function* competingWriteOrders(kind: RaceKind = "disjoint") {
     for (const order of interleavings(lanes("A", "B"))) {
         yield competingWrites(kind, order);
     }
-}
-
-const writers = ["A", "B", "C"];
-
-function threeWriters(window: Step[]): Scenario {
-    const path = "three.bin";
-    const steps: Step[] = [
-        ["write", "A", path, "common"],
-        ["start", "A"],
-        ["settle"],
-
-        [
-            "parallel",
-            [
-                ["start", "B"],
-                ["start", "C"]
-            ]
-        ],
-        ["settle"]
-    ];
-
-    for (const actor of writers) {
-        steps.push(
-            ["arm", actor, actor, "before http PUT documents/*", "defer"],
-            ["write", actor, path, "version " + actor]
-        );
-    }
-
-    steps.push([
-        "parallel",
-        writers.map((actor): ClientAction => ["notify", actor, path])
-    ]);
-
-    for (const actor of writers) {
-        steps.push(["hit", actor]);
-    }
-
-    steps.push(
-        ...window,
-        ["drain"],
-        ["settle"],
-
-        ["events", 4],
-        ["start", "Fresh"],
-        ["quiet"]
-    );
-
-    return { version: 1, steps };
 }
 
 // All 6!/(2!^3) logical request delivery and client-visible reply orders.
@@ -245,6 +156,95 @@ export function randomConflict(
         ["settle"],
         ...raceSteps(kind, a, b, path, tag, orders[order])
     ];
+}
+
+function lanes(...actors: string[]): SchedulePoint[][] {
+    return actors.map((actor) => [
+        [actor, "deliver http PUT documents/*"],
+        [actor, "after http PUT documents/* 200"]
+    ]);
+}
+
+const base = "Left.\n\nKeep this paragraph.\n\nRight.";
+
+const initialText = (kind: RaceKind) =>
+    kind === "overlap" ? "Due Monday" : base;
+
+function competingWrites(kind: RaceKind, order?: SchedulePoint[]): Scenario {
+    const path = kind === "binary" ? "note.bin" : "note.md";
+
+    return {
+        version: 1,
+        steps: [
+            // Initialize the vault so the WAL gate holds a document commit.
+            [
+                "write",
+                "A",
+                kind === "create-create" ? "existing.md" : path,
+                initialText(kind)
+            ],
+            ["start", "A"],
+            ["settle"],
+            ["start", "B"],
+            ["settle"],
+
+            ...raceSteps(kind, "A", "B", path, "race", order),
+            ...(kind === "delete-edit"
+                ? []
+                : [["events", kind === "delete-delete" ? 2 : 3] as Step]),
+
+            ["start", "Fresh"],
+            ["quiet"]
+        ]
+    };
+}
+
+const writers = ["A", "B", "C"];
+
+function threeWriters(window: Step[]): Scenario {
+    const path = "three.bin";
+    const steps: Step[] = [
+        ["write", "A", path, "common"],
+        ["start", "A"],
+        ["settle"],
+
+        [
+            "parallel",
+            [
+                ["start", "B"],
+                ["start", "C"]
+            ]
+        ],
+        ["settle"]
+    ];
+
+    for (const actor of writers) {
+        steps.push(
+            ["arm", actor, actor, "before http PUT documents/*", "defer"],
+            ["write", actor, path, "version " + actor]
+        );
+    }
+
+    steps.push([
+        "parallel",
+        writers.map((actor): ClientAction => ["notify", actor, path])
+    ]);
+
+    for (const actor of writers) {
+        steps.push(["hit", actor]);
+    }
+
+    steps.push(
+        ...window,
+        ["drain"],
+        ["settle"],
+
+        ["events", 4],
+        ["start", "Fresh"],
+        ["quiet"]
+    );
+
+    return { version: 1, steps };
 }
 
 export default competingWrites("disjoint");

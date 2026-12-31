@@ -2,18 +2,6 @@
     "extends": "../tsconfig.base.json",
     "compilerOptions": {
         "noEmit": true,
-        "allowImportingTsExtensions": true,
-        "paths": {
-            "sync-client": ["../sync-client"],
-            "reconcile-text": [
-                "../sync-client/node_modules/reconcile-text",
-                "../node_modules/reconcile-text"
-            ],
-            "minimatch": [
-                "../sync-client/node_modules/minimatch",
-                "../node_modules/minimatch"
-            ]
-        }
-    },
-    "include": ["**/*.ts"]
+        "allowImportingTsExtensions": true
+    }
 }

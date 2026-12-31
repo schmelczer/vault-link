@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -47,22 +48,74 @@ test("a replay archive pins the driver, adapters, and corpus, and rejects change
         readFileSync(join(original.directory, "manifest.json"))
     );
 
-    const worker = join(copy.directory, "scripts/sync-fuzz/worker.ts");
+    const worker = join(copy.directory, "frontend/sync-fuzz/worker.ts");
     writeFileSync(worker, "// changed");
 
     assert.throws(
         () => snapshotRuntime(root, copy.directory),
-        /runtime hash mismatch: scripts\/sync-fuzz\/worker.ts/
+        /runtime hash mismatch: frontend\/sync-fuzz\/worker.ts/
     );
 
     const trace = join(
         original.directory,
-        "scripts/sync-fuzz/corpus/first-writers.ts"
+        "frontend/sync-fuzz/corpus/first-writers.ts"
     );
     rmSync(trace);
 
     assert.throws(
         () => snapshotRuntime(root, original.directory),
-        /missing or changed archived file: scripts\/sync-fuzz\/corpus\/first-writers.ts/
+        /missing or changed archived file: frontend\/sync-fuzz\/corpus\/first-writers.ts/
+    );
+});
+
+test("a replay requires the current worker and adapter layout", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "vault-link-runtime-test-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const { directory } = snapshotRuntime(root);
+    const path = join(directory, "manifest.json");
+    const manifest: { hashes: Record<string, string> } = JSON.parse(
+        readFileSync(path, "utf8")
+    );
+
+    delete manifest.hashes["frontend/local-client-cli/adapters.cjs"];
+    writeFileSync(path, JSON.stringify(manifest));
+
+    assert.throws(
+        () => snapshotRuntime(root, directory),
+        /Incomplete runtime archive/
+    );
+});
+
+test("an archived runner starts without workspace dependencies or build tools", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "vault-link-archive-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+
+    const { directory } = snapshotRuntime(root);
+
+    execFileSync(
+        process.execPath,
+        [
+            "--input-type=module",
+            "--eval",
+            `
+                import assert from "node:assert/strict";
+                import { writeFileSync } from "node:fs";
+                import "./execute.ts";
+                import "./worker.ts";
+                import "../../frontend/local-client-cli/adapters.cjs";
+                import { readCheckpoint } from "./checkpoint.ts";
+
+                const snapshot = { settings: { vaultName: "test" } };
+                writeFileSync("client.json", JSON.stringify(snapshot));
+
+                const restored = await readCheckpoint("client.json", false);
+
+                assert.deepEqual(restored, snapshot);
+            `
+        ],
+        {
+            cwd: join(directory, "frontend/sync-fuzz"),
+            timeout: 10_000
+        }
     );
 });

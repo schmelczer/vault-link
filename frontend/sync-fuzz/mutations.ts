@@ -1,0 +1,281 @@
+import assert from "node:assert/strict";
+import type { Scenario, Step } from "./types.ts";
+
+export interface Mutation {
+    label: string;
+    original: string;
+    replacement: string;
+    expected: RegExp;
+    trace: Scenario;
+}
+
+const path = "note.md";
+const start: Step[] = [
+    ["write", "A", path, "hello"],
+    ["start", "A"],
+    ["start", "B"],
+    ["settle"]
+];
+
+const pending: Scenario = {
+    version: 1,
+    cli: ["A"],
+    steps: [
+        ...start,
+        ["arm", "A", "put", "before http PUT documents/*", "defer"],
+        ["write", "A", path, "hello again"],
+        ["notify", "A", path],
+        ["hit", "put"],
+        ["prepared", "put"],
+        ["status", "A", path, "pending"],
+        ["release", "put"],
+        ["delta", 1],
+        ["quiet"]
+    ]
+};
+
+const merge: Scenario = {
+    version: 1,
+    steps: [
+        ...start,
+        ["kill", "A"],
+        ["edit", "B", path, "hello", "hello world"],
+        ["notify", "B", path],
+        ["settle", ["B"]],
+        ["edit", "A", path, "hello", "say hello"],
+        ["start", "A"],
+        ["settle"]
+    ]
+};
+
+const cursor: Scenario = {
+    version: 1,
+    steps: [
+        ...start,
+        ["cursor", "A", { [path]: [{ start: 0, end: 4 }] }],
+        ["presence", "B", path, [0, 4]],
+        ["quiet"]
+    ]
+};
+
+const publish = "async putDocument(id, metadata, file, onProgress) {";
+
+export const mutations: Mutation[] = [
+    {
+        label: "cursor-owner",
+        original: "visible.push({ userName, deviceId, documentsWithCursors });",
+        replacement:
+            'visible.push({ userName, deviceId: "wrong", documentsWithCursors });',
+        expected: /wrong cursor owner/,
+        trace: cursor
+    },
+    {
+        label: "wrong-session",
+        original: "const upload = { ...metadata, deviceId: this.deviceId };",
+        replacement:
+            'const upload = { ...metadata, deviceId: "previous-session" };',
+        expected: /wrong session device for upload/,
+        trace: { version: 1, steps: start }
+    },
+    {
+        label: "foreign-save",
+        original: "body: { metadata: JSON.stringify(upload), file }",
+        replacement:
+            'body: { metadata: JSON.stringify(upload), file: file?.content && new TextDecoder().decode(file.content) === "local" ? await toHashedSnapshot({content: new TextEncoder().encode("elsewhere")}) : file }',
+        expected: /unseen upload by B/,
+        trace: {
+            version: 1,
+            steps: [
+                ["start", "A"],
+                ["start", "B"],
+                ["settle"],
+                ["arm", "A", "unsent", "before http PUT documents/*", "defer"],
+                ["write", "A", "file.bin", "elsewhere"],
+                ["notify", "A", "file.bin"],
+                ["hit", "unsent"],
+                ["write", "B", "file.bin", "local"],
+                ["notify", "B", "file.bin"],
+                ["idle", "B"],
+                ["release", "unsent"],
+                ["settle"]
+            ]
+        }
+    },
+    {
+        label: "rename-bounce",
+        original: publish,
+        replacement:
+            publish +
+            `
+            if (metadata.path === "new.md" && !file && !this.bounced) {
+                this.bounced = true;
+                const result = await this.putDocument(id, metadata);
+                let current = result;
+                for (const path of ["old.md", "new.md"]) {
+                    current = await this.putDocument(id, {
+                        path, parentVersionId: current.document.version,
+                        requestId: crypto.randomUUID(), baseStateTag: current.stateTag
+                    });
+                }
+                return result;
+            }`,
+        expected: /unexplained rename new.md -> old.md/,
+        trace: {
+            version: 1,
+            steps: [
+                ["start", "A"],
+                ["settle"],
+                ["write", "A", "old.md", "saved"],
+                ["notify", "A", "old.md"],
+                ["idle", "A"],
+                ["move", "A", "old.md", "new.md"],
+                ["notify", "A", "new.md", "old.md"],
+                ["settle"]
+            ]
+        }
+    },
+    {
+        label: "repeat-read",
+        original:
+            "const content = await service.getDocumentVersionContent(version, {",
+        replacement:
+            "for (let i = 0; i < 8; i++) await service.getDocumentVersionContent(version); const content = await service.getDocumentVersionContent(version, {",
+        expected: /repeated download without progress/,
+        trace: { version: 1, steps: start }
+    },
+    {
+        label: "ignored-upload",
+        original: "return this.matches(path);",
+        replacement: 'return path !== "ignored.md" && this.matches(path);',
+        expected: /unauthored or excluded upload at ignored.md/,
+        trace: {
+            version: 1,
+            steps: [
+                ...start,
+                ["settings", "A", { ignorePatterns: ["ignored.md"] }],
+                ["write", "A", "ignored.md", "excluded"],
+                ["notify", "A", "ignored.md"],
+                ["settle"]
+            ]
+        }
+    },
+    {
+        label: "restore-ancestor",
+        original: "const text = mergeChanges(original, localText, remoteText);",
+        replacement: "const text = original;",
+        expected: /unauthored or excluded upload/,
+        trace: merge
+    },
+    {
+        label: "early-checkpoint",
+        original: "let paths = reconcileManifest(journal.state, manifest);",
+        replacement:
+            "let paths = reconcileManifest(journal.state, manifest); journal.advance(manifest.headEventId, stateTag); await journal.commit();",
+        expected: /durable head advanced before download/,
+        trace: {
+            version: 1,
+            cli: ["B"],
+            steps: [
+                ...start,
+                [
+                    "arm",
+                    "B",
+                    "apply",
+                    "native:validated-replace:" + path,
+                    "hold"
+                ],
+                ["write", "A", path, "remote"],
+                ["notify", "A", path],
+                ["hit", "apply"],
+                ["checkpoint", "B"],
+                ["disk", "B", { [path]: "hello" }],
+                ["release", "apply"],
+                ["delta", 1],
+                ["quiet"]
+            ]
+        }
+    },
+    {
+        label: "overwrite-binary",
+        original: 'kind: clean ? "replace" : "preserve",',
+        replacement: 'kind: "replace",',
+        expected: /no recoverable copy of protected edit/,
+        trace: {
+            version: 1,
+            steps: [
+                ["write", "A", "x.bin", "base"],
+                ["start", "A"],
+                ["start", "B"],
+                ["settle"],
+                ["kill", "A"],
+                ["write", "B", "x.bin", "accepted"],
+                ["notify", "B", "x.bin"],
+                ["settle", ["B"]],
+                ["write", "A", "x.bin", "local"],
+                ["start", "A"],
+                ["idle", "A"],
+                ["delta", 1],
+                ["quiet"]
+            ]
+        }
+    },
+    {
+        label: "premature-success",
+        original: "return DocumentSyncStatus.SYNCING;",
+        replacement: "return DocumentSyncStatus.UP_TO_DATE;",
+        expected: /unresolved upload reported UP_TO_DATE/,
+        trace: pending
+    },
+    {
+        label: "missing-receipt",
+        original: "...(operation && { operation })",
+        replacement: "...{}",
+        expected: /request was not durable before delivery/,
+        trace: pending
+    },
+    {
+        label: "wrong-receipt-path",
+        original: "...(operation && { operation })",
+        replacement:
+            '...(operation && { operation: { ...operation, path: "wrong.bin" } })',
+        expected: /durable receipt differs from pending upload/,
+        trace: pending
+    },
+    {
+        label: "duplicate-paragraph",
+        original: "const text = mergeChanges(original, localText, remoteText);",
+        replacement:
+            "const text = mergeChanges(original, localText, remoteText) + original;",
+        expected: /unauthored or excluded upload/,
+        trace: merge
+    },
+    {
+        label: "truncated-upload",
+        original: "body: { metadata: JSON.stringify(upload), file }",
+        replacement:
+            "body: { metadata: JSON.stringify(upload), file: file?.content ? await toHashedSnapshot({ content: file.content.slice(1) }) : file }",
+        expected: /unauthored or excluded upload/,
+        trace: merge
+    },
+    {
+        label: "cursor-offset",
+        original: "end: Math.max(start, end) };",
+        replacement: "end: Math.max(start, end) + 1 };",
+        expected: /wrong cursor selection/,
+        trace: cursor
+    }
+];
+
+// Only modify the bytes entering a new runtime archive. A build change
+// invalidating a mutation is a harness failure, never a successful detection.
+export function mutate(source: Buffer, defect: Mutation) {
+    const text = source.toString();
+    const parts = text.split(defect.original);
+
+    assert.equal(
+        parts.length,
+        2,
+        "expected one mutation site for " + defect.label
+    );
+    return Buffer.from(parts.join(defect.replacement));
+}

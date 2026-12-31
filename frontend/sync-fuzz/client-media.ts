@@ -16,6 +16,46 @@ interface Device {
     mediaIds?: Map<string, string>;
 }
 
+export async function flushDevice(
+    device: Device,
+    image: string,
+    profile: PowerProfile
+) {
+    // The scenario only calls this while the device is stopped.
+    await rm(image, { recursive: true, force: true });
+    await mkdir(image, { recursive: true });
+    await copyIfPresent(device.root, join(image, "files"));
+    await copyIfPresent(device.metadata, join(image, "metadata"));
+
+    if (profile === "sector-prefix") {
+        await rememberFiles(device);
+    }
+}
+
+export async function recoverDevice(
+    device: Device,
+    image: string,
+    profile: PowerProfile
+) {
+    const files = join(image, "files");
+
+    if (profile === "sector-prefix" && device.mediaIds) {
+        for (const [path, id] of device.mediaIds) {
+            await persistSector(join(files, path), join(device.root, path), id);
+        }
+    }
+
+    await rm(device.root, { recursive: true, force: true });
+    await rm(device.metadata, { recursive: true, force: true });
+    await mkdir(device.root, { recursive: true });
+    await copyIfPresent(files, device.root);
+    await copyIfPresent(join(image, "metadata"), device.metadata);
+
+    if (profile === "sector-prefix") {
+        await rememberFiles(device);
+    }
+}
+
 async function statIfPresent(path: string) {
     try {
         return await lstat(path, { bigint: true });
@@ -59,22 +99,6 @@ async function rememberFiles(device: Device) {
 
     await visit("");
     device.mediaIds = ids;
-}
-
-export async function flushDevice(
-    device: Device,
-    image: string,
-    profile: PowerProfile
-) {
-    // The scenario only calls this while the device is stopped.
-    await rm(image, { recursive: true, force: true });
-    await mkdir(image, { recursive: true });
-    await copyIfPresent(device.root, join(image, "files"));
-    await copyIfPresent(device.metadata, join(image, "metadata"));
-
-    if (profile === "sector-prefix") {
-        await rememberFiles(device);
-    }
 }
 
 async function persistSector(stable: string, live: string, id: string) {
@@ -125,29 +149,5 @@ async function persistSector(stable: string, live: string, id: string) {
         }
     } finally {
         await file.close();
-    }
-}
-
-export async function recoverDevice(
-    device: Device,
-    image: string,
-    profile: PowerProfile
-) {
-    const files = join(image, "files");
-
-    if (profile === "sector-prefix" && device.mediaIds) {
-        for (const [path, id] of device.mediaIds) {
-            await persistSector(join(files, path), join(device.root, path), id);
-        }
-    }
-
-    await rm(device.root, { recursive: true, force: true });
-    await rm(device.metadata, { force: true });
-    await mkdir(device.root, { recursive: true });
-    await copyIfPresent(files, device.root);
-    await copyIfPresent(join(image, "metadata"), device.metadata);
-
-    if (profile === "sector-prefix") {
-        await rememberFiles(device);
     }
 }

@@ -18,25 +18,30 @@ const cli = "frontend/local-client-cli";
 const adapters = "frontend/sync-client/dist/node.js";
 
 // Replay scripts and manifest hashes use this path inside runtime archives.
-const driver = "scripts/sync-fuzz";
-const matcher = "frontend/sync-client/node_modules/minimatch/index.cjs";
-const reconciler = "frontend/sync-client/node_modules/reconcile-text/index.js";
+const driver = "frontend/sync-fuzz";
+const matcher = driver + "/node_modules/minimatch/index.cjs";
+const reconciler = driver + "/node_modules/reconcile-text/index.js";
 
 interface Manifest {
     node: string;
     hashes: Record<string, string>;
 }
 
-export function snapshotRuntime(artifacts: string, source = project) {
+export function snapshotRuntime(
+    artifacts: string,
+    source = project,
+    variant?: (bundle: Buffer) => Buffer
+) {
     const file = join(source, "manifest.json");
     const manifest: Manifest | undefined = existsSync(file)
         ? JSON.parse(readFileSync(file, "utf8"))
         : undefined;
 
-    // The repository's plugin manifest has no runtime hashes.
     const archived = manifest?.hashes;
 
-    if (archived) {
+    if (manifest) {
+        assert(archived, "Missing runtime manifest hashes");
+        assert(!variant, "cannot mutate a recorded replay");
         assert.equal(
             manifest.node,
             process.version,
@@ -65,19 +70,25 @@ export function snapshotRuntime(artifacts: string, source = project) {
 
     const copy = (name: string) => save(name, readFileSync(join(source, name)));
 
-    // Older archives include their own driver and separately built adapters.
-    // Replay exactly the files recorded by that driver.
     if (archived) {
-        assert(
-            archived[client] && archived[driver + "/worker.ts"],
-            "Incomplete runtime archive"
-        );
+        for (const name of [
+            client,
+            adapters,
+            cli + "/adapters.cjs",
+            driver + "/worker.ts",
+            driver + "/run.ts",
+            matcher,
+            reconciler,
+            "frontend/node_modules/sync-client/index.js",
+            "frontend/node_modules/sync-client/node.js"
+        ]) {
+            assert(archived[name], "Incomplete runtime archive: " + name);
+        }
 
         for (const name of Object.keys(archived)) {
             assert(
-                /^(?:frontend|scripts|sync-server)\/[a-z0-9._/-]+$/iu.test(
-                    name
-                ) && !name.split("/").includes(".."),
+                /^(?:frontend|sync-server)\/[a-z0-9._/-]+$/iu.test(name) &&
+                    !name.split("/").includes(".."),
                 "Invalid archive path"
             );
 
@@ -88,8 +99,10 @@ export function snapshotRuntime(artifacts: string, source = project) {
             copy(name);
         }
     } else {
+        const bundle = readFileSync(join(source, client));
+        save(client, variant ? variant(bundle) : bundle);
+
         for (const name of [
-            client,
             adapters,
             "frontend/sync-client/package.json",
             cli + "/package.json",
@@ -100,7 +113,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
 
         // Keep the oracle, scheduler, generator, fault probe and replay entry point
         // alongside the worker. A later checkout can replay the archived driver.
-        const driverRoot = join(source, "frontend/sync-fuzz");
+        const driverRoot = join(source, driver);
 
         for (const folder of ["", "/corpus", "/witnesses"]) {
             for (const entry of readdirSync(join(driverRoot, folder))) {
@@ -117,19 +130,31 @@ export function snapshotRuntime(artifacts: string, source = project) {
         }
 
         // Replays need only Node and Docker. Always use the original dependencies.
-        const matcherPackage =
-            "frontend/sync-client/node_modules/minimatch/package.json";
+        const matcherPackage = driver + "/node_modules/minimatch/package.json";
         const clientModule = "frontend/node_modules/sync-client/index.js";
 
-        const requireCli = createRequire(join(source, cli, "package.json"));
-        const esbuild = requireCli(
-            "esbuild"
-        ) as typeof import("../../frontend/node_modules/esbuild/lib/main");
-        const requireClient = createRequire(
-            join(source, "frontend/sync-client/package.json")
-        );
+        // Archived replays skip this branch and need no build tools.
+        const requireFuzz = createRequire(join(driverRoot, "package.json"));
+        const esbuild = requireFuzz("esbuild") as typeof import("esbuild");
 
-        save(reconciler, readFileSync(requireClient.resolve("reconcile-text")));
+        const adaptersBundle = esbuild.buildSync({
+            stdin: {
+                contents:
+                    'export { VaultState } from "./vault-state"; export { nodeTransport } from "./http";',
+                resolveDir: join(source, cli, "src")
+            },
+            external: ["sync-client", "sync-client/node"],
+            bundle: true,
+            write: false,
+            platform: "node",
+            format: "cjs",
+            target: "node26"
+        });
+        const [adapter] = adaptersBundle.outputFiles;
+        assert(adapter, "missing CLI adapters");
+        save(cli + "/adapters.cjs", adapter.contents);
+
+        save(reconciler, readFileSync(requireFuzz.resolve("reconcile-text")));
         save(matcherPackage, JSON.stringify({ main: "index.cjs" }));
 
         save(
@@ -143,7 +168,7 @@ export function snapshotRuntime(artifacts: string, source = project) {
         );
 
         const built = esbuild.buildSync({
-            entryPoints: [requireClient.resolve("minimatch")],
+            entryPoints: [requireFuzz.resolve("minimatch")],
             bundle: true,
             write: false,
             platform: "node",

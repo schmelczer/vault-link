@@ -4,15 +4,16 @@ import {
     type AcceptedWrite,
     type RejectedWrite
 } from "./types.ts";
-import type { Sandbox } from "./server.ts";
-import type { DocumentVersionWithoutContent } from "../../frontend/sync-client/src/services/types/DocumentVersionWithoutContent.ts";
-import type { VaultDocument } from "../../frontend/sync-client/src/services/types/VaultDocument.ts";
-import type { VaultSnapshot } from "../../frontend/sync-client/src/services/types/VaultSnapshot.ts";
-import type { StoredClient } from "sync-client";
 import { createHash } from "node:crypto";
+import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
+import type { StoredClient } from "sync-client";
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
+
+export function digest(data: Uint8Array) {
+    return createHash("sha256").update(data).digest("hex");
+}
 
 export function bytes(value: unknown) {
     if (typeof value === "string") {
@@ -103,16 +104,20 @@ export class Tree {
         );
 
         for (const [path, expected] of this.files) {
-            assert.deepEqual(
-                other.files.get(path),
-                expected,
-                where + ": bytes of " + path
-            );
+            // Transient mismatches during a transfer are common. Building a
+            // line diff of a large byte array can exhaust the settle timeout.
+            const actual = other.files.get(path)!;
+
+            if (!actual.equals(expected)) {
+                assert.fail(
+                    `${where}: bytes of ${path} (${actual.length} bytes, expected ${expected.length})`
+                );
+            }
         }
     }
 }
 
-export async function readDisk(root: string) {
+export async function readDisk(root: string, requireCleanup = false) {
     const tree = new Tree();
 
     async function visit(dir: string) {
@@ -125,10 +130,19 @@ export async function readDisk(root: string) {
                     e.name
                 )
             ) {
+                assert(
+                    !requireCleanup,
+                    "abandoned staging file " + posix.join(dir, e.name)
+                );
                 continue;
             }
 
             const path = posix.join(dir, e.name);
+
+            if (path === ".vault-link-sync" && e.isDirectory()) {
+                // Offline recovery copies are not part of the shared tree.
+                continue;
+            }
 
             if (e.isDirectory()) {
                 tree.mkdir(path);
@@ -147,7 +161,7 @@ export async function readDisk(root: string) {
 
 // Check the file namespace at each known commit, including aliases of directory
 // components. A lost response breaks knowledge of the preceding occupants.
-class Namespace {
+export class Namespace {
     private paths = new Map<string, string>();
     private prefixes = new Map<
         string,
@@ -211,95 +225,6 @@ class Namespace {
     }
 }
 
-// Snapshots attest to ownership from a document's last change through the
-// snapshot head. A later exact CAS parent attests to the same interval, even
-// if an unrelated writer's receipt was lost.
-function checkNamespaceHistory(
-    writes: AcceptedWrite[],
-    snapshots: VaultSnapshot[]
-) {
-    const events = new Map<
-        number,
-        { id: string; path: string | null; until: number }
-    >();
-
-    function add(
-        version: number,
-        id: string,
-        path: string | null,
-        until: number
-    ) {
-        const old = events.get(version);
-
-        if (old) {
-            assert(
-                old.id === id && old.path === path,
-                "inconsistent path or owner at version " + version
-            );
-
-            old.until = Math.max(old.until, until);
-        } else {
-            events.set(version, { id, path, until });
-        }
-    }
-
-    for (const w of writes) {
-        add(eventId(w), w.documentId, w.request.path, eventId(w));
-    }
-
-    for (const snapshot of snapshots) {
-        for (const doc of snapshot.documents) {
-            add(doc.version, doc.documentId, doc.path, snapshot.headEventId);
-        }
-    }
-
-    for (const w of writes) {
-        const prior = events.get(w.request.parentVersionId ?? 0);
-
-        if (prior) {
-            assert.equal(
-                prior.id,
-                w.documentId,
-                "CAS parent belongs to another document"
-            );
-
-            prior.until = Math.max(prior.until, eventId(w) - 1);
-        }
-    }
-
-    const namespace = new Namespace();
-    const knownUntil = new Map<string, number>();
-    let previous = 0;
-
-    for (const [version, event] of [...events].sort(([a], [b]) => a - b)) {
-        if (version > previous + 1) {
-            for (const [id, until] of knownUntil) {
-                if (until >= version - 1) {
-                    continue;
-                }
-
-                namespace.remove(id);
-                knownUntil.delete(id);
-            }
-        }
-
-        assert(
-            (knownUntil.get(event.id) ?? 0) < version,
-            "document changed inside a confirmed ownership interval"
-        );
-
-        if (event.path === null) {
-            namespace.remove(event.id);
-            knownUntil.delete(event.id);
-        } else {
-            namespace.put(event.id, event.path);
-            knownUntil.set(event.id, event.until);
-        }
-
-        previous = version;
-    }
-}
-
 export function recordPutReply(
     ledger: Ledger,
     reply: AcceptedWrite | RejectedWrite
@@ -349,14 +274,62 @@ export function recordPutReply(
     (ledger.retryConflicts ??= []).push({ id, head: reply.conflictHead });
 }
 
+// A native file object can survive a rename even when it is empty or
+// identical to its neighbors. Only unmatched files use content inference.
+export function moveIdentities(
+    prior: Map<string, string>,
+    retired: Set<string>,
+    moved: Map<string, { to: string; data: Buffer; tracked?: boolean }>,
+    replace: boolean
+) {
+    const counts = new Map<string, number>();
+
+    for (const { data, tracked } of moved.values()) {
+        if (tracked) {
+            continue;
+        }
+
+        const hash = digest(data);
+        counts.set(hash, (counts.get(hash) ?? 0) + 1);
+    }
+
+    for (const [from, { to, data, tracked }] of moved) {
+        const id = prior.get(from);
+        prior.delete(from);
+
+        // A tracked source wins over an occupied destination. Without a
+        // stable identity the destination instead sees a content edit.
+        if (!tracked && replace && prior.has(to)) {
+            continue;
+        }
+
+        prior.delete(to);
+
+        if (
+            id &&
+            (tracked || (data.length && counts.get(digest(data)) === 1))
+        ) {
+            prior.set(to, id);
+        } else if (id) {
+            retired.add(id);
+        }
+    }
+}
+
 export function checkIdentities(
     prior: Map<string, string>,
     documents: VaultDocument[],
-    recoveryPaths: Map<string, Set<string>>
+    recoveryPaths: Map<string, Set<string>>,
+    retired: ReadonlySet<string> = new Set()
 ) {
     const byId = new Map(documents.map((doc) => [doc.documentId, doc.path]));
 
     for (const { path, documentId } of documents) {
+        assert(
+            !retired.has(documentId),
+            "ambiguous move reused identity at " + path
+        );
+
         const old = prior.get(path);
         if (!old || old === documentId) {
             continue;
@@ -396,9 +369,7 @@ export function checkRecoveryMetadata(
         const doc = sync.docs[id];
         assert(doc, where + ": missing recovery document " + id);
 
-        const hash = createHash("sha256")
-            .update(server.files.get(remote.path)!)
-            .digest("hex");
+        const hash = digest(server.files.get(remote.path)!);
         const label = where + ": recovery metadata for " + remote.path;
 
         assert.equal(doc.path, remote.path, label);
@@ -411,6 +382,7 @@ export function checkRecoveryMetadata(
         );
         assert.equal(doc.observedHash, hash, label);
         assert.equal(doc.discardedBranchHash, undefined, label);
+        assert.equal(doc.discardedWriteHash, undefined, label);
     }
 
     for (const [id, doc] of Object.entries(sync.docs)) {
@@ -423,266 +395,4 @@ export function checkRecoveryMetadata(
             where + ": stale recovery document " + id
         );
     }
-}
-
-// Every read here is bounded by the snapshot head or names immutable bytes.
-// Other workers can commit while an observation is in progress.
-export async function inspect(server: Pick<Sandbox, "get">, ledger: Ledger) {
-    const snapshot: VaultSnapshot = await (
-        await server.get("/vault-snapshot")
-    ).json();
-    const { headEventId: head, stateTag, documents } = snapshot;
-
-    assert(
-        Number.isSafeInteger(head) &&
-            head >= 0 &&
-            typeof stateTag === "string" &&
-            stateTag.length
-    );
-
-    if (ledger.snapshot) {
-        assert(
-            head >= ledger.snapshot.headEventId,
-            "previously observed head rolled back"
-        );
-
-        if (head === ledger.snapshot.headEventId) {
-            assert.deepEqual(
-                snapshot,
-                ledger.snapshot,
-                "previously observed snapshot changed"
-            );
-        }
-    }
-
-    const immutable = new Map<string, Buffer>();
-
-    async function content(id: string, version: number) {
-        const path = `/documents/${id}/versions/${version}/content?baseStateTag=${encodeURIComponent(stateTag)}`;
-        if (!immutable.has(path)) {
-            const response = await server.get(path);
-            immutable.set(path, Buffer.from(await response.arrayBuffer()));
-        }
-
-        return immutable.get(path)!;
-    }
-
-    const tree = new Tree();
-    const live = new Map<string, VaultDocument>();
-    const liveVersions = new Set<number>();
-
-    for (const doc of documents) {
-        assert(
-            !live.has(doc.documentId),
-            "duplicate document " + doc.documentId
-        );
-        assert(!tree.files.has(doc.path), "duplicate path " + doc.path);
-        assert(
-            Number.isSafeInteger(doc.contentVersion) &&
-                Number.isSafeInteger(doc.version) &&
-                !liveVersions.has(doc.version) &&
-                doc.contentVersion > 0 &&
-                doc.contentVersion <= doc.version &&
-                doc.version <= head,
-            "invalid snapshot document version"
-        );
-
-        const data = await content(doc.documentId, doc.contentVersion);
-        assert.equal(data.length, doc.contentSize, "snapshot content size");
-
-        tree.write(safePath(doc.path), data);
-        live.set(doc.documentId, doc);
-        liveVersions.add(doc.version);
-    }
-
-    // A killed client can leave a committed request without a captured reply.
-    // Within an uninterrupted sequence of receipts, the exact CAS parent and
-    // final live document are known. Across a gap the public content history
-    // still identifies the bytes that must survive a rename.
-    const writes = [...ledger.acks.values()].sort(
-        (a, b) => eventId(a) - eventId(b)
-    );
-    const latest = new Map<string, VaultDocument | null>();
-    const observedVersions = new Set<number>();
-    let previous = 0,
-        lastGap = 0;
-
-    for (const write of writes) {
-        const { ack, request, documentId } = write;
-        const version = eventId(write);
-
-        assert(
-            Number.isSafeInteger(version) && version > previous,
-            "duplicate or invalid acknowledged version"
-        );
-        assert(version <= head, "acknowledged request missing");
-
-        if (version > previous + 1) {
-            lastGap = version - 1;
-        }
-
-        previous = version;
-
-        if (version === head) {
-            assert.equal(ack.stateTag, stateTag, "acknowledged state tag");
-        }
-
-        const prior = latest.get(documentId);
-        const parent = request.parentVersionId;
-
-        assert(prior !== null, "deleted identity reused");
-        assert(
-            parent === null || (parent > 0 && parent < version),
-            "invalid CAS parent"
-        );
-
-        if (parent !== (prior?.version ?? null)) {
-            assert(
-                parent !== null &&
-                    parent > (prior?.version ?? 0) &&
-                    parent <= lastGap &&
-                    !observedVersions.has(parent),
-                "accepted against the wrong parent"
-            );
-        }
-
-        observedVersions.add(version);
-
-        if (ack.type === "Deleted") {
-            assert.equal(ack.documentId, documentId);
-            assert(
-                parent !== null &&
-                    request.path === null &&
-                    request.content === undefined
-            );
-
-            latest.set(documentId, null);
-            continue;
-        }
-
-        const doc = ack.document;
-
-        assert.equal(doc.documentId, documentId);
-        assert.equal(doc.path, request.path, "acknowledged path");
-
-        const data = await content(documentId, doc.contentVersion);
-        assert.equal(data.length, doc.contentSize);
-
-        if (request.content !== undefined) {
-            assert.equal(doc.contentVersion, version, "content write version");
-            assert.equal(typeof request.content, "string");
-            assert.deepEqual(
-                data,
-                bytes({ base64: request.content }),
-                "immutable acknowledged bytes"
-            );
-        } else {
-            assert(parent !== null, "rename without a parent");
-
-            let base = prior?.contentVersion;
-
-            if (prior?.version !== parent) {
-                const history: DocumentVersionWithoutContent[] = await (
-                    await server.get(
-                        `/documents/${documentId}/history?before=${version}&page_size=1`
-                    )
-                ).json();
-
-                const row = history[0];
-
-                assert(
-                    row?.documentId === documentId &&
-                        row.vaultUpdateId <= parent,
-                    "missing parent content"
-                );
-
-                base = row.vaultUpdateId;
-            }
-
-            assert(base !== undefined);
-            assert.equal(
-                doc.contentVersion,
-                base,
-                "rename changed content version"
-            );
-        }
-
-        latest.set(documentId, doc);
-    }
-
-    if (head > previous) {
-        lastGap = head;
-    }
-
-    for (const [id, doc] of latest) {
-        const actual = live.get(id);
-
-        if (!doc) {
-            assert(!actual, "acknowledged deletion still live");
-        } else if (
-            doc.version >= lastGap ||
-            (actual && actual.version <= doc.version)
-        ) {
-            assert.deepEqual(
-                actual,
-                doc,
-                "acknowledged document differs from snapshot"
-            );
-        }
-    }
-
-    if (lastGap === 0) {
-        for (const id of live.keys()) {
-            assert(latest.has(id), "document without a committed write");
-        }
-    }
-
-    checkNamespaceHistory(
-        writes,
-        ledger.snapshot ? [ledger.snapshot, snapshot] : [snapshot]
-    );
-
-    for (const conflict of ledger.retryConflicts ?? []) {
-        assert(conflict.head <= head, "retry conflict reported a future head");
-
-        const original = ledger.acks.get(conflict.id)!;
-        const version = eventId(original);
-        const subsequent = writes.filter(
-            (w) => eventId(w) > version && eventId(w) <= conflict.head
-        );
-
-        // A gap may contain a superseding change. In a fully observed interval
-        // another document advancing the head cannot supersede this write.
-        if (subsequent.length === conflict.head - version) {
-            assert(
-                subsequent.some((w) => w.documentId === original.documentId),
-                "current document version lost its receipt"
-            );
-        }
-
-        const current = live.get(original.documentId);
-
-        assert(
-            !current || current.version > version,
-            "current document version lost its receipt"
-        );
-    }
-
-    const remoteDocs = Object.fromEntries(
-        documents.map(
-            ({
-                documentId,
-                path,
-                version,
-                contentVersion,
-                contentSize,
-                userId
-            }) => [
-                documentId,
-                { path, version, contentVersion, contentSize, userId }
-            ]
-        )
-    );
-
-    return { tree, head, snapshot, remoteDocs };
 }

@@ -1,5 +1,18 @@
 import type { Scenario } from "../types.ts";
 
+export function* recoveryCuts() {
+    for (const phase of ["move-staged", "copied", "unlinked"]) {
+        const first = "native:" + phase + ":old.md->new.md";
+
+        for (const boundary of ["before", "after"]) {
+            yield restartTwice(
+                first,
+                boundary + " fs recoverableRename old.md"
+            );
+        }
+    }
+}
+
 function restartTwice(first: string, recovery: string): Scenario {
     return {
         version: 1,
@@ -28,19 +41,6 @@ function restartTwice(first: string, recovery: string): Scenario {
             ["quiet"]
         ]
     };
-}
-
-export function* recoveryCuts() {
-    for (const phase of ["move-staged", "copied", "unlinked"]) {
-        const first = "native:" + phase + ":old.md->new.md";
-
-        for (const boundary of ["before", "after"]) {
-            yield restartTwice(
-                first,
-                boundary + " fs recoverableRename old.md"
-            );
-        }
-    }
 }
 
 // Restart with the old name detached, then interrupt publication during recovery.

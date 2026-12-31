@@ -1,13 +1,12 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { LocalChangesDuringReconciliation } from "sync-client";
+import { SyncError } from "sync-client";
 import { Vault } from "../src/storage";
 import { applyFilePlan } from "../../sync-client/src/file-operations/file-apply";
 import { ClientStore } from "../../sync-client/src/persistence/store";
 import { SyncJournal } from "../../sync-client/src/persistence/journal";
 import { createEmptySyncState } from "../../sync-client/src/persistence/state";
-import { WebSocketManager } from "../../sync-client/src/services/websocket-manager";
 import { SyncClient } from "../../sync-client/src/sync-client";
 import { scanLocal } from "../../sync-client/src/sync-operations/local-scan";
 import { pendingTransfers } from "../../sync-client/src/sync-operations/pending-transfers";
@@ -16,6 +15,7 @@ import { memoryServer } from "../../sync-client/test/memory-server";
 import {
     bytes,
     fileFixture,
+    MemoryWebSocket,
     vaultDoc
 } from "../../sync-client/test/test-helpers";
 
@@ -179,6 +179,35 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
     );
 });
 
+test("an incoming file displaces an entire explicit folder and keeps its parent spelling consistent", async (t) => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    const store = await ClientStore.load(vault.persistence);
+    await vault.createFolder("Notes/Trip/Empty");
+    const { context, journal, manifest } = fileFixture(
+        vault,
+        store,
+        { a: vaultDoc("a", "notes/trip", 1, "peer") },
+        { 1: bytes("peer") }
+    );
+
+    await applyFilePlan(context, journal, manifest);
+    await vault.close();
+
+    const reopened = await Vault.open(name);
+    t.after(async () => reopened.close());
+
+    assert.deepEqual(reopened.folders, [
+        "notes",
+        "notes/trip (conflict a)",
+        "notes/trip (conflict a)/Empty"
+    ]);
+    assert.deepEqual(
+        (await reopened.read("notes/trip"))?.content,
+        bytes("peer")
+    );
+});
+
 test("a download cannot recreate a folder deleted after destination selection", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
     t.after(async () => vault.close());
@@ -198,7 +227,7 @@ test("a download cannot recreate a folder deleted after destination selection", 
 
     await assert.rejects(
         applyFilePlan(context, journal, manifest),
-        LocalChangesDuringReconciliation
+        SyncError.isLocalChange
     );
 
     assert.deepEqual(vault.folders, ["Notes"]);
@@ -208,7 +237,6 @@ test("a download cannot recreate a folder deleted after destination selection", 
 for (const change of ["delete", "edit"]) {
     test(`a concurrent remote ${change} preserves the local file's identity after upload`, async (t) => {
         const vault = await Vault.open(crypto.randomUUID());
-        t.mock.method(WebSocketManager.prototype, "start", () => undefined);
         const path = "file.bin";
         const uploads: string[] = [];
 
@@ -228,6 +256,7 @@ for (const change of ["delete", "edit"]) {
         const client = await SyncClient.create({
             fs: vault,
             persistence: vault.persistence,
+            webSocket: MemoryWebSocket,
             transport
         });
         t.after(async () => {

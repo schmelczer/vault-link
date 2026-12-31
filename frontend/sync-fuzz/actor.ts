@@ -67,14 +67,15 @@ export class Actor {
             }
         });
 
-        this.exit.then(([code, signal]) => {
+        void this.exit.then(([code, signal]) => {
             for (const call of this.pending.values()) {
                 call.reject(Error("worker exited: " + (signal ?? code)));
             }
         });
     }
-    call(cmd: "diagnose"): Promise<Diagnostics>;
-    call(...cmd: Exclude<WorkerCommand, ["diagnose"]>): Promise<void>;
+
+    call(...cmd: ["diagnose", path?: string]): Promise<Diagnostics>;
+    call(...cmd: Exclude<WorkerCommand, ["diagnose", string?]>): Promise<void>;
     async call(...cmd: WorkerCommand): Promise<Diagnostics | void> {
         const id = ++this.seq;
         const call = Promise.withResolvers<Diagnostics | void>();
