@@ -1,13 +1,12 @@
-import type { CursorPosition } from "reconcile-text";
+import { parseContentHash, type ContentHash } from "../domain";
 
 export interface FileSnapshot {
     content: Uint8Array;
-    cursors?: CursorPosition[];
 }
 
-export interface HashedSnapshot {
+export interface HashedSnapshot extends FileSnapshot {
     content: Uint8Array<ArrayBuffer>;
-    hash: string;
+    hash: ContentHash;
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -44,7 +43,7 @@ export function isFileTypeMergeable(
     );
 }
 
-export async function hash(content: Uint8Array): Promise<string> {
+export async function hash(content: Uint8Array): Promise<ContentHash> {
     const digest = await globalThis.crypto.subtle.digest(
         "SHA-256",
         content.buffer instanceof ArrayBuffer
@@ -56,17 +55,18 @@ export async function hash(content: Uint8Array): Promise<string> {
             : new Uint8Array(content)
     );
 
-    return Array.from(new Uint8Array(digest), (byte) =>
-        byte.toString(16).padStart(2, "0")
-    ).join("");
+    return parseContentHash(
+        Array.from(new Uint8Array(digest), (byte) =>
+            byte.toString(16).padStart(2, "0")
+        ).join("")
+    );
 }
 
 export async function toHashedSnapshot({
     content: source
-}: {
-    content: Uint8Array;
-}): Promise<HashedSnapshot> {
+}: FileSnapshot): Promise<HashedSnapshot> {
     // Own the bytes so later adapter mutations cannot invalidate the hash.
     const content = new Uint8Array(source);
+
     return { content, hash: await hash(content) };
 }

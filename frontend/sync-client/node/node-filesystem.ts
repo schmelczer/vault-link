@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { constants, rmSync, type BigIntStats } from "node:fs";
+import { constants, readdirSync, renameSync, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+    fileRecovery, parsePublicationId,
     FileKind,
-    LocalChangesDuringReconciliation,
+    SyncError,
     type FileListing,
     type FileListOptions,
     type FileSnapshot,
@@ -15,14 +16,20 @@ import {
     type TextWithCursors
 } from "sync-client";
 import {
+    removeValidated,
     hashFile,
     identity,
+    type NativeFileProbes
+} from "./staged-files";
+import {
     moveFile,
     finishMove,
     readDirectoryAfterRecovery,
-    recoverStagedLink,
+    recoverStagedLink
+} from "./move-recovery";
+import {
+    checkDestination,
     replaceFile,
-    type NativeFileProbes,
     type WriteCondition
 } from "./file-staging";
 import {
@@ -33,13 +40,37 @@ import {
     ifMissing,
     isIndependentFile,
     pinPath,
+    sameFile,
     sameVersion,
     type VaultPath
 } from "./fs-utils";
 
-export type { NativeFileProbes } from "./file-staging";
+export type { NativeFileProbes } from "./staged-files";
 
 export class NodeFileSystemOperations {
+    public readonly recovery = fileRecovery(
+        this,
+        async (source, target, digest) => {
+            const from = await this.resolve(source);
+            const to = await this.resolve(target);
+
+            await fs.copyFile(
+                from.absolute,
+                to.absolute,
+                constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE
+            );
+
+            if (hashFile(to.absolute) !== digest) {
+                await fs.unlink(to.absolute);
+                throw SyncError.localChange(source);
+            }
+
+            flush(to.absolute);
+            flush(path.dirname(to.absolute), true);
+            this.probes.checkpoint?.(`native:archived:${source}`);
+        }
+    );
+
     public readonly verifyRoot: () => void;
 
     public constructor(
@@ -54,6 +85,10 @@ export class NodeFileSystemOperations {
         const entry = await entryAt(absolute);
 
         return entry && describe(entry);
+    }
+
+    public async checkWritable(relative: string): Promise<void> {
+        checkDestination(await this.resolve(relative), "present");
     }
 
     public async read(relative: string): Promise<FileSnapshot | undefined> {
@@ -78,6 +113,9 @@ export class NodeFileSystemOperations {
     public async listFilesRecursively({
         root = "",
         skip,
+        signal,
+        readOnly = false,
+        pendingMoves,
         unsupported = "throw"
     }: FileListOptions = {}): Promise<FileListing> {
         await this.resolve(root);
@@ -85,21 +123,40 @@ export class NodeFileSystemOperations {
         const files: FileListing["files"] = [];
         const blocked: string[] = [];
         const directories = [root];
+        const versions = new Map<string, BigIntStats>();
 
         for (;;) {
+            signal?.throwIfAborted();
+
             const parent = directories.pop();
             if (parent === undefined) {
                 break;
             }
 
             const directory = path.join(this.root, parent);
-            if ((await entryAt(directory))?.isDirectory() !== true) {
-                throw new LocalChangesDuringReconciliation(parent);
-            }
+            const { names, version, rollbacks } = await listDirectory(
+                directory,
+                readOnly,
+                pendingMoves
+            );
+            versions.set(directory, version);
 
-            for (const name of await readDirectoryAfterRecovery(directory)) {
-                const relative = parent ? `${parent}/${name}` : name;
+            for (const name of names) {
+                signal?.throwIfAborted();
+
+                const relative = parent.length > 0 ? `${parent}/${name}` : name;
                 if (skip?.(relative) ?? false) {
+                    this.probes.skipped?.(relative);
+                    continue;
+                }
+
+                if (
+                    unsupported === "report" &&
+                    (name.includes("\\") ||
+                        (process.platform === "win32" && name.includes(":")))
+                ) {
+                    blocked.push(relative);
+                    this.probes.unsupported?.(relative);
                     continue;
                 }
 
@@ -107,13 +164,29 @@ export class NodeFileSystemOperations {
 
                 const entry = await entryAt(path.join(directory, name));
                 if (!entry) {
-                    throw new LocalChangesDuringReconciliation(relative);
+                    throw SyncError.localChange(relative);
                 }
 
                 if (entry.isDirectory()) {
                     directories.push(relative);
                 } else if (isIndependentFile(entry)) {
-                    files.push({ path: relative, stat: describe(entry) });
+                    // macOS stores extended attributes in adjacent AppleDouble
+                    // files on exFAT. Protect them, including staging sidecars.
+                    if (
+                        name.startsWith("._") &&
+                        (await isAppleDouble(path.join(directory, name)))
+                    ) {
+                        blocked.push(relative);
+                        continue;
+                    }
+
+                    const stat = describe(entry);
+                    const rolledBack = rollbacks.get(identity(entry));
+                    if (rolledBack !== undefined) {
+                        stat.rolledBack = parsePublicationId(rolledBack);
+                    }
+
+                    files.push({ path: relative, stat });
                 } else if (unsupported === "report") {
                     blocked.push(relative);
                     this.probes.unsupported?.(relative);
@@ -123,10 +196,17 @@ export class NodeFileSystemOperations {
             }
         }
 
+        await verifyDirectories(versions, signal);
         this.verifyRoot();
         files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-        return { files, blocked };
+        return {
+            files,
+            blocked,
+            verifyRemoval: (relative, id): void => {
+                checkVolume(this.root, versions, relative, id);
+            }
+        };
     }
 
     public async createDirectory(relative: string): Promise<void> {
@@ -145,6 +225,8 @@ export class NodeFileSystemOperations {
                 if (!hasCode(error, "EEXIST")) {
                     throw error;
                 }
+
+                await alignDirectory(next, part, relative);
             }
 
             if (!(await fs.lstat(next)).isDirectory()) {
@@ -176,6 +258,34 @@ export class NodeFileSystemOperations {
         }
     }
 
+    public async renameDirectory(from: string, to: string): Promise<void> {
+        assert(from && to && parentOf(from) === parentOf(to));
+
+        const source = await this.resolve(from);
+        const destination = await this.resolve(to);
+        this.verifyRoot();
+
+        // Keep the last check and the sibling rename in one event-loop turn.
+        if (
+            entryAtSync(source.absolute)?.isDirectory() !== true ||
+            entryAtSync(destination.absolute)
+        ) {
+            throw SyncError.localChange(from);
+        }
+
+        try {
+            renameSync(source.absolute, destination.absolute);
+        } catch (error) {
+            if (hasCode(error, "ENOENT", "EEXIST", "ENOTEMPTY", "ENOTDIR")) {
+                throw SyncError.localChange(from);
+            }
+
+            throw error;
+        }
+
+        flush(path.dirname(source.absolute), true);
+    }
+
     public async write(
         relative: string,
         snapshot: FileSnapshot,
@@ -203,10 +313,11 @@ export class NodeFileSystemOperations {
         recordPublication?: RecordPublication
     ): Promise<string> {
         const file = await this.resolve(relative);
+        const before = entryAtSync(file.absolute);
         const snapshot = await this.read(relative);
 
-        if (!snapshot) {
-            throw new LocalChangesDuringReconciliation(relative);
+        if (!before || !snapshot) {
+            throw SyncError.localChange(relative);
         }
 
         const expected = snapshot.content;
@@ -216,7 +327,18 @@ export class NodeFileSystemOperations {
         this.probes.checkpoint?.(`native:text-read:${relative}`);
 
         const result = updater({ text, cursors: [] });
+
         if (text !== result.text) {
+            // No publication has started yet. Retry a concurrent edit against
+            // the shared base before recording a replacement receipt.
+            const current = entryAtSync(file.absolute);
+            if (
+                !sameVersion(before, current) ||
+                before.size !== current?.size
+            ) {
+                throw SyncError.localChange(relative);
+            }
+
             await replaceFile(file, result.text, this.probes, {
                 expected,
                 recordPublication
@@ -245,7 +367,7 @@ export class NodeFileSystemOperations {
 
         if (typeof expected === "string") {
             if (hashFile(absolute) !== expected) {
-                throw new LocalChangesDuringReconciliation(relative);
+                throw SyncError.localChange(relative);
             }
         } else if (expected !== undefined) {
             const live = await this.read(relative);
@@ -254,7 +376,7 @@ export class NodeFileSystemOperations {
             }
 
             if (Buffer.compare(live.content, expected) !== 0) {
-                throw new LocalChangesDuringReconciliation(relative);
+                throw SyncError.localChange(relative);
             }
         }
 
@@ -264,11 +386,11 @@ export class NodeFileSystemOperations {
         }
 
         if (!sameVersion(before, current)) {
-            throw new LocalChangesDuringReconciliation(relative);
+            throw SyncError.localChange(relative);
         }
 
-        rmSync(absolute, { force: true });
-        flush(path.dirname(absolute), true);
+        this.probes.checkpoint?.(`native:validated-unlink:${relative}`);
+        removeValidated({ absolute, relative }, before, expected, this.probes);
     }
 
     public async deleteIfUnchanged(
@@ -286,7 +408,7 @@ export class NodeFileSystemOperations {
         await this.finishRename(to, ticket);
 
         if (!moved) {
-            throw new LocalChangesDuringReconciliation(to);
+            throw SyncError.localChange(to);
         }
     }
 
@@ -349,6 +471,130 @@ export class NodeFileSystemOperations {
 
         return { absolute, relative };
     }
+}
+
+async function listDirectory(
+    directory: string,
+    readOnly: boolean,
+    pendingMoves?: ReadonlySet<string>
+): Promise<{
+    names: string[];
+    version: BigIntStats;
+    rollbacks: Map<string, string>;
+}> {
+    const before = await entryAt(directory);
+    if (before?.isDirectory() !== true) {
+        throw SyncError.localChange();
+    }
+
+    let version = before;
+    const rollbacks = new Map<string, string>();
+    const names = readOnly
+        ? await fs.readdir(directory)
+        : await readDirectoryAfterRecovery(
+              directory,
+              pendingMoves,
+              rollbacks,
+              () => {
+                  const restored = entryAtSync(directory);
+                  if (!restored || !sameFile(before, restored)) {
+                      throw SyncError.localChange();
+                  }
+
+                  version = restored;
+              }
+          );
+
+    return { names, version, rollbacks };
+}
+
+// A move from an unvisited directory into one already listed can
+// hide both names. Reject the mixed listing before inferring deletes.
+async function verifyDirectories(
+    versions: ReadonlyMap<string, BigIntStats>,
+    signal?: AbortSignal
+): Promise<void> {
+    for (const [directory, before] of versions) {
+        signal?.throwIfAborted();
+
+        const after = await entryAt(directory);
+        if (!sameVersion(before, after) || before.mtimeNs !== after?.mtimeNs) {
+            throw SyncError.localChange();
+        }
+    }
+}
+
+// The publication ID starts with the device number. Compare the
+// closest surviving parent, including when a whole subtree vanished.
+function checkVolume(
+    root: string,
+    versions: ReadonlyMap<string, BigIntStats>,
+    relative: string,
+    publicationId: string
+): void {
+    const device = /^(-?\d+):\d+:-?\d+$/u.exec(publicationId)?.[1];
+    if (device === undefined) {
+        return;
+    }
+
+    let parent = parentOf(relative);
+    while (parent && !versions.has(path.join(root, parent))) {
+        parent = parentOf(parent);
+    }
+
+    const current = versions.get(path.join(root, parent));
+    if (current && String(current.dev) !== device) {
+        throw new SyncError(`Volume changed under “${relative}”.`, {
+            kind: "storage",
+            action: "checkVolume",
+            retry: "automatic",
+            path: relative
+        });
+    }
+}
+
+// A pre-existing empty directory on a case-insensitive volume must not
+// turn the first download into a user-authored rename on the next scan.
+async function alignDirectory(
+    absolute: string,
+    part: string,
+    relative: string
+): Promise<void> {
+    const entry = await entryAt(absolute);
+    if (entry?.isDirectory() !== true) {
+        throw SyncError.localChange(relative);
+    }
+
+    const actual = path.basename(await fs.realpath(absolute));
+    if (actual.normalize() === part.normalize()) {
+        return;
+    }
+
+    const parent = path.dirname(absolute);
+    const from = path.join(parent, actual);
+    if (
+        !sameFile(entry, entryAtSync(from)) ||
+        !sameFile(entry, entryAtSync(absolute)) ||
+        readdirSync(from).length
+    ) {
+        throw SyncError.localChange(relative);
+    }
+
+    renameSync(from, absolute);
+    flush(parent, true);
+}
+
+async function isAppleDouble(absolute: string): Promise<boolean> {
+    const signature = Buffer.from("00051607000200004d6163204f532058", "hex");
+    const bytes = Buffer.alloc(signature.length);
+    await using handle = await fs.open(
+        absolute,
+        constants.O_RDONLY | constants.O_NOFOLLOW
+    );
+
+    const { bytesRead } = await handle.read(bytes);
+
+    return bytesRead === signature.length && bytes.equals(signature);
 }
 
 function parentOf(relative: string): string {

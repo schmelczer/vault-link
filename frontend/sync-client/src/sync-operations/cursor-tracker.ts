@@ -1,28 +1,26 @@
+import {
+    parseDeviceId, type DeviceId, type DocumentId,
+    type RelativePath,
+    type VaultUpdateId,
+    parseRelativePath,
+    parseDocumentId,
+    parseVaultUpdateId,
+    type PathInput
+} from "../domain";
 import { systemClock, type SyncClock } from "../services/clock";
 import type { ClientStore } from "../persistence/store";
-import type {
-    DocumentId,
-    RelativePath,
-    VaultUpdateId
-} from "../persistence/state";
 import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
 import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
+import { isCursorSpan, MAX_DOCUMENTS, MAX_SPANS, MAX_PATH_BYTES, MAX_TOTAL_PATH_BYTES, MAX_MESSAGE_BYTES } from "../services/websocket-message";
 import type { WebSocketManager } from "../services/websocket-manager";
 import { EventListeners } from "../utils/data-structures/event-listeners";
-import { CURSOR_HEARTBEAT_INTERVAL_MS } from "../consts";
 
-// Keep these budgets in sync with sync-server/src/consts.rs. The socket
-// limit includes JSON escaping, the message type and document metadata.
-const MAX_DOCUMENTS = 128;
-const MAX_SPANS = 1024;
-const MAX_PATH_BYTES = 4096;
-const MAX_TOTAL_PATH_BYTES = 16 * 1024;
-const MAX_MESSAGE_BYTES = 64 * 1024;
 const encoder = new TextEncoder();
 
-export interface MaybeOutdatedClientCursors extends ClientCursors {
-    isOutdated: boolean;
+export interface RemoteClientCursors extends ClientCursors {
+    deviceId: DeviceId;
+    documentsWithCursors: (DocumentWithCursors & { isOutdated: boolean })[];
 }
 
 /**
@@ -31,10 +29,11 @@ export interface MaybeOutdatedClientCursors extends ClientCursors {
  */
 export class CursorTracker {
     public readonly onRemoteCursorsUpdated = new EventListeners<
-        [cursors: MaybeOutdatedClientCursors[]]
+        [cursors: RemoteClientCursors[]]
     >();
 
     private latestRemoteCursors: ClientCursors[] = [];
+    private heartbeatMs: number | undefined;
     private lastCursorMessage = "[]";
     private localCursors: [RelativePath, CursorSpan[]][] = [];
     private cancelHeartbeat: (() => void) | undefined;
@@ -79,12 +78,12 @@ export class CursorTracker {
     }
 
     public sendLocalCursorsToServer(
-        documentToCursors: Record<RelativePath, CursorSpan[]>
+        documentToCursors: Record<PathInput, CursorSpan[]>
     ): void {
         this.localCursors = Object.entries(documentToCursors).map(
             ([path, spans]) => [
-                path,
-                spans.filter(validSpan).slice(0, MAX_SPANS).map(orderedSpan)
+                parseRelativePath(path),
+                spans.filter(isCursorSpan).slice(0, MAX_SPANS).map(orderedSpan)
             ]
         );
 
@@ -109,6 +108,21 @@ export class CursorTracker {
         }
     }
 
+    public setHeartbeatInterval(interval: number): void {
+        if (interval === this.heartbeatMs) {
+            return;
+        }
+
+        this.heartbeatMs = interval;
+        if (
+            this.lastCursorMessage !== "[]" &&
+            this.webSocketManager.isWebSocketConnected
+        ) {
+            this.stopHeartbeat();
+            this.startHeartbeat();
+        }
+    }
+
     public reset(): void {
         this.stopHeartbeat();
         this.resetHistory();
@@ -126,8 +140,12 @@ export class CursorTracker {
     }
 
     private startHeartbeat(): void {
+        if (this.heartbeatMs === undefined) {
+            return;
+        }
+
         this.cancelHeartbeat ??= this.clock.every(
-            CURSOR_HEARTBEAT_INTERVAL_MS,
+            this.heartbeatMs,
             () => {
                 this.publishLocalCursors(true);
             },
@@ -218,43 +236,48 @@ export class CursorTracker {
     }
 
     private emitVisibleRemoteCursors(): void {
-        const visible: MaybeOutdatedClientCursors[] = [];
+        const visible: RemoteClientCursors[] = [];
 
         for (const client of this.latestRemoteCursors) {
-            const documentsWithCursors: DocumentWithCursors[] = [];
-            let isAhead = false;
-            let isOutdated = false;
+            const documentsWithCursors: RemoteClientCursors["documentsWithCursors"] =
+                [];
 
             for (const document of client.documentsWithCursors) {
-                const { documentId, vaultUpdateId } = document;
+                const documentId = parseDocumentId(document.documentId);
+                const vaultUpdateId =
+                    document.vaultUpdateId === null
+                        ? null
+                        : parseVaultUpdateId(document.vaultUpdateId);
                 const doc = this.store.state.docs[documentId];
-                const relativePath = doc?.path ?? document.relativePath;
+                const relativePath = doc?.path;
 
-                if (this.isExcluded(documentId, relativePath)) {
+                if (
+                    relativePath === undefined ||
+                    doc?.observedHash === undefined ||
+                    this.store.findDocumentId(relativePath) !== documentId ||
+                    this.isExcluded(documentId, relativePath)
+                ) {
                     continue;
                 }
 
-                const version = doc?.baseContent?.version ?? 0;
-                if (
-                    vaultUpdateId !== null &&
-                    (doc?.path === undefined || version < vaultUpdateId)
-                ) {
-                    isAhead = true;
-                    break;
+                const version = doc.baseContent?.version ?? 0;
+                if (vaultUpdateId !== null && version < vaultUpdateId) {
+                    continue;
                 }
 
-                if (
+                const isOutdated =
                     vaultUpdateId === null ||
-                    !this.isCleanAtVersion(documentId, vaultUpdateId)
-                ) {
-                    isOutdated = true;
-                }
-
-                documentsWithCursors.push({ ...document, relativePath });
+                    !this.isCleanAtVersion(documentId, vaultUpdateId);
+                documentsWithCursors.push({
+                    ...document,
+                    relativePath,
+                    isOutdated
+                });
             }
 
-            if (!isAhead && documentsWithCursors.length) {
-                visible.push({ ...client, documentsWithCursors, isOutdated });
+            if (documentsWithCursors.length) {
+                const { userName, deviceId } = client;
+                visible.push({ userName, deviceId: parseDeviceId(deviceId), documentsWithCursors });
             }
         }
 
@@ -274,15 +297,6 @@ export class CursorTracker {
             !this.isPathDirty(doc.path)
         );
     }
-}
-
-function validSpan({ start, end }: CursorSpan): boolean {
-    return (
-        Number.isSafeInteger(start) &&
-        start >= 0 &&
-        Number.isSafeInteger(end) &&
-        end >= 0
-    );
 }
 
 function orderedSpan({ start, end }: CursorSpan): CursorSpan {

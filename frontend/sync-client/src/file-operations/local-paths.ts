@@ -1,5 +1,5 @@
+import type { PathInput } from "../domain";
 import { posix } from "path";
-import type { RelativePath } from "../persistence/state";
 import { createIgnoreMatcher } from "../persistence/settings";
 import {
     PathIndex,
@@ -15,10 +15,10 @@ const ignored = createIgnoreMatcher([]);
 
 /** Validate a local destination before writing, excluding the subtree being moved. */
 export function validatePath(
-    path: RelativePath,
-    files: Iterable<RelativePath> = [],
-    folders: Iterable<RelativePath> = [],
-    movingFolder?: RelativePath
+    path: PathInput,
+    files: Iterable<PathInput> = [],
+    folders: Iterable<PathInput> = [],
+    movingFolder?: PathInput
 ): void {
     if (!path.isWellFormed() || path !== normalizePath(path) || ignored(path)) {
         throw new Error(
@@ -39,7 +39,7 @@ export function validatePath(
         throw new Error("A folder cannot be moved inside itself.");
     }
 
-    const moving = (other: RelativePath): boolean =>
+    const moving = (other: PathInput): boolean =>
         movingFolder !== undefined &&
         (other === movingFolder || other.startsWith(movingFolder + "/"));
 
@@ -67,11 +67,11 @@ export function validatePath(
 
 /** Suggest a free filename, falling back to the nearest usable parent if blocked. */
 export function suggestPath(
-    path: RelativePath,
-    files: Iterable<RelativePath>,
-    folders: Iterable<RelativePath> = [],
+    path: PathInput,
+    files: Iterable<PathInput>,
+    folders: Iterable<PathInput> = [],
     suffix: string | ((attempt: number) => string) = ""
-): RelativePath {
+): PathInput {
     const occupied = new PathIndex(files, folders);
     const parts = path.split("/");
     const filename = parts.at(-1) ?? "";

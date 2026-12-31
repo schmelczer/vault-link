@@ -272,7 +272,8 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
 
             def sync(folder, label, require_commit=False):
                 command = [
-                    "node", cli_path, "--log-level", "DEBUG",
+                    "node", "--max-old-space-size=16", "--max-semi-space-size=1",
+                    cli_path, "--log-level", "DEBUG",
                     "-l", work / folder, "-r", ready[1], "-v", "load-test",
                     "-t", "load-test", "--max-file-size-mb", str(file_mib),
                 ]

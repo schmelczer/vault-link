@@ -1,14 +1,8 @@
+import { parseRequestId, type DocumentId, type RelativePath, documentEntries } from "../domain";
 import type { FileSystemOperations } from "./filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
-import type {
-    DocState,
-    LocalOperation,
-    DocumentId
-} from "../persistence/state";
-import {
-    LocalChangesDuringReconciliation,
-    rethrowUnlessStorageFull
-} from "../errors/errors";
+import type { DocState, LocalOperation } from "../persistence/state";
+import { SyncError, rethrowUnlessStorageFull } from "../errors/errors";
 import { inspectFile } from "./streams";
 import {
     createParentDirectory,
@@ -22,16 +16,18 @@ export async function moveFile(
     fs: FileSystemOperations,
     journal: SyncJournal,
     id: DocumentId,
-    { path, folders }: Destination
+    { path, folders }: Destination,
+    remotePath?: RelativePath
 ): Promise<boolean> {
     // A previous step may have parked this file under a temporary name.
     const { path: from, observedHash, ...expected } = journal.requireFile(id);
     const op: Move = {
         kind: "move",
-        requestId: crypto.randomUUID(),
+        requestId: parseRequestId(crypto.randomUUID()),
         from,
         path,
         expectedHash: observedHash,
+        ...(remotePath !== undefined && { remotePath }),
         recoverable: fs.recoverableRename !== undefined
     };
 
@@ -55,12 +51,8 @@ export async function moveFile(
                 folders
             );
             committedFingerprint = committed?.fingerprint;
-        } else if (op.recoverable) {
-            if (!(await publishMove(fs, op, false))) {
-                throw new LocalChangesDuringReconciliation(from);
-            }
-        } else {
-            await fs.rename(from, path);
+        } else if (!(await publishMove(fs, op, false))) {
+            throw SyncError.localChange(from);
         }
     } catch (error) {
         // The file may already have moved. Keep its receipt for recovery.
@@ -69,14 +61,27 @@ export async function moveFile(
     }
 
     await finishMove(fs, journal, id, op, true, committedFingerprint);
+
+    if (
+        !fs.renameIfUnchanged &&
+        (await inspectFile(fs, path))?.hash !== observedHash
+    ) {
+        throw SyncError.localChange(path);
+    }
+
     return true;
 }
 
 export async function recoverPathChanges(
     fs: FileSystemOperations,
-    journal: SyncJournal
-): Promise<void> {
-    for (const [id, op] of Object.entries(journal.state.inFlight ?? {})) {
+    journal: SyncJournal,
+    signal: AbortSignal
+): Promise<Map<DocumentId, Move>> {
+    const deferred = new Map<DocumentId, Move>();
+
+    for (const [id, op] of documentEntries(journal.state.inFlight ?? {})) {
+        signal.throwIfAborted();
+
         const doc = journal.state.docs[id];
 
         if (op.kind === "delete" && doc?.path !== undefined) {
@@ -84,13 +89,22 @@ export async function recoverPathChanges(
             // If the file survived, its parent is still occupied.
             await removeEmptyParents(fs, doc.path);
         } else if (op.kind === "move") {
-            const published = op.recoverable
-                ? await publishMove(fs, op, true)
-                : await wasMoved(fs, op, doc);
+            let published = false;
+            try {
+                published = op.recoverable
+                    ? await publishMove(fs, op, true)
+                    : await wasMoved(fs, op, doc);
+            } catch (error) {
+                rethrowUnlessStorageFull(error);
+                deferred.set(id, op);
+                continue;
+            }
 
             await finishMove(fs, journal, id, op, published);
         }
     }
+
+    return deferred;
 }
 
 async function wasMoved(
@@ -127,6 +141,16 @@ async function finishMove(
 
     if (published && next) {
         next.path = op.path;
+        if (op.recoverable) {
+            const moved = await fs.stat(op.path);
+            if (moved?.publicationId !== undefined) {
+                next.publicationId = moved.publicationId;
+            }
+        }
+
+        if (op.remotePath !== undefined) {
+            next.basePath = op.remotePath;
+        }
 
         if (fingerprint === undefined) {
             delete next.fingerprint;

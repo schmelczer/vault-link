@@ -61,10 +61,12 @@ export function flush(name: string, directory = false): void {
         return;
     }
 
+    // Windows FlushFileBuffers requires a handle opened for writing.
+    const access =
+        process.platform === "win32" ? constants.O_WRONLY : constants.O_RDONLY;
     const fd = openSync(
         name,
-        constants.O_RDONLY |
-            (directory ? constants.O_DIRECTORY : constants.O_NOFOLLOW)
+        access | (directory ? constants.O_DIRECTORY : constants.O_NOFOLLOW)
     );
 
     try {

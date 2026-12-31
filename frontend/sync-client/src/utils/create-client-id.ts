@@ -1,10 +1,7 @@
-declare const __CURRENT_VERSION__: string;
+import {parseDeviceId, type DeviceId} from "../domain";
+import packageJson from "../../package.json";
 
-export function createClientId(): string {
-    const version =
-        typeof __CURRENT_VERSION__ === "undefined"
-            ? "development"
-            : __CURRENT_VERSION__;
+export function createClientId(): DeviceId {
     const platform =
         typeof navigator !== "undefined"
             ? navigator.platform
@@ -12,5 +9,5 @@ export function createClientId(): string {
               ? process.platform
               : "unknown";
 
-    return `vault-link/${version} (${crypto.randomUUID()}; ${platform})`;
+    return parseDeviceId(`vault-link/${packageJson.version} (${crypto.randomUUID()}; ${platform})`);
 }

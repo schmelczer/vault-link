@@ -1,26 +1,22 @@
+import { parseRequestId, type DocumentId, type RelativePath, documentKeys } from "../domain";
+import { FileKind } from "../file-operations/filesystem-operations";
 import { inspectFile, type LocalFile } from "../file-operations/streams";
 import type { SyncJournal } from "../persistence/journal";
 import {
     requireCheckpoint,
-    type DocumentId,
     type InFlightDoc,
-    type RelativePath,
     type SyncSnapshot,
     documentIds
 } from "../persistence/state";
-import type { DocumentUpdateResponse } from "../services/types/DocumentUpdateResponse";
-import {
-    LocalChangesDuringReconciliation,
-    PermanentSyncError,
-    UploadSizeError
-} from "../errors/errors";
+import type { DocumentUpdateResponse } from "../services/http-response";
+import { SyncError } from "../errors/errors";
 import {
     describeWrite,
     SyncStatus,
     SyncType,
     type SyncHistory
 } from "../tracing/sync-history";
-import { PathIndex } from "../utils/portable-path";
+import { PathIndex, pathsConflict } from "../utils/portable-path";
 import type { PassResult, SyncContext } from "./reconcile";
 import { allocateParkingPath, planMoves } from "./moves";
 import { remoteDocMeta } from "./manifest";
@@ -29,8 +25,8 @@ interface UploadStep {
     id: DocumentId;
     path: RelativePath;
     // History uses the original name even after a temporary rename.
-    from?: RelativePath | undefined;
-    kind: "delete" | "park" | "rename" | "write";
+    from?: RelativePath;
+    kind: "delete" | "park" | "rename" | "stage" | "write";
 }
 
 interface PendingMove {
@@ -83,15 +79,21 @@ export function pendingUpload(
 // Persist each request before sending it. Its acknowledgement can share
 // the next request's commit, except when we have to stop and rescan.
 export async function uploadChanges(
-    { service, fs, history, signal }: SyncContext,
+    { service, fs, history, signal, transfers }: SyncContext,
     journal: SyncJournal,
     excluded: ReadonlySet<DocumentId>,
-    deferred: ReadonlyMap<DocumentId, RelativePath>
+    deferred: ReadonlyMap<DocumentId, RelativePath>,
+    edits?: ReadonlySet<DocumentId>
 ): Promise<PassResult> {
     const skipped = new Set([...excluded, ...deferred.keys()]);
-    const steps = planUploads(journal, skipped);
+    const steps = planUploads(journal, skipped, edits);
+    transfers.plan(steps.filter(hasContent).length);
+
     const blocked = new PathIndex();
-    let rejected: UploadSizeError | undefined = undefined;
+    const destinationFor = uploadDestinations(journal, steps);
+    let rejected: SyncError | undefined = undefined;
+    let dependency: ReturnType<typeof deletionDependencies> | undefined =
+        undefined;
 
     // A rejected move did not vacate its source. Follow the dependency
     // chain, including directory collisions, in upload order.
@@ -104,36 +106,50 @@ export async function uploadChanges(
         skipped.add(id);
     }
 
-    for (const planned of steps) {
+    for (const step of steps) {
         if (signal.aborted) {
             await journal.commit();
             return "complete";
         }
 
-        // Earlier acknowledgements may have freed or occupied parking names.
-        const step =
-            planned.kind === "park"
-                ? {
-                      ...planned,
-                      path: parkingPath(planned, journal, steps)
-                  }
-                : planned;
         const { id, path, kind } = step;
 
-        if (kind !== "delete" && blocked.conflicts(path)) {
+        if (skipped.has(id)) {
+            continue;
+        }
+
+        if (kind === "delete") {
+            dependency ??= deletionDependencies(journal.state, skipped);
+            const upload = dependency(step);
+
+            if (upload !== undefined) {
+                const held = heldDeletion(history, path, upload);
+                rejected ??= held;
+                defer(id);
+                continue;
+            }
+        } else if (kind !== "park" && blocked.conflicts(path)) {
             defer(id);
             continue;
         }
 
         let snapshot: LocalFile | undefined = undefined;
 
-        if (kind === "write") {
-            snapshot = await inspectFile(fs, path);
+        if (hasContent(step)) {
+            try {
+                snapshot = await inspectFile(fs, path, signal);
+                signal.throwIfAborted();
+            } catch (error) {
+                // The previous acknowledgement was waiting for this receipt.
+                await journal.commit();
+                throw error;
+            }
+
             if (
                 !snapshot ||
                 snapshot.hash !== journal.state.docs[id]?.observedHash
             ) {
-                throw new LocalChangesDuringReconciliation(path);
+                throw SyncError.localChange(path);
             }
 
             if (journal.files.isOversized(snapshot.size)) {
@@ -143,38 +159,72 @@ export async function uploadChanges(
         }
 
         const previous = journal.state.inFlight?.[id];
-        const receipt = uploadReceipt(journal.state, step, snapshot);
+        const receipt = uploadReceipt(
+            journal.state,
+            id,
+            destinationFor(step),
+            snapshot
+        );
         journal.setOperation(id, receipt);
         await journal.commit();
 
-        const reply = await service
-            .putDocument(
-                id,
-                {
-                    requestId: receipt.requestId,
-                    baseStateTag: receipt.baseStateTag,
-                    parentVersionId: receipt.parentVersion,
-                    path: receipt.path
-                },
-                snapshot
-            )
-            .catch((error: unknown) => {
-                if (error instanceof PermanentSyncError) {
-                    history.addHistoryEntry({
-                        status: SyncStatus.ERROR,
-                        message: error.message,
-                        details: { type: SyncType.SKIPPED, relativePath: path }
-                    });
+        // Persisting a receipt can take long enough for the user to undo
+        // a removal. Withdraw the unsent request before scanning again.
+        if (
+            kind === "delete" &&
+            !journal.hasOwner(path) &&
+            (await fs.stat(path))?.kind === FileKind.File
+        ) {
+            journal.setOperation(id, previous);
+            await journal.commit();
+            throw SyncError.localChange(path);
+        }
 
-                    if (snapshot && error.status === 413) {
-                        return new UploadSizeError(path, error);
-                    }
-                }
+        const metadata = {
+            requestId: receipt.requestId,
+            baseStateTag: receipt.baseStateTag,
+            parentVersionId: receipt.parentVersion,
+            path: receipt.path
+        };
+        const request = snapshot
+            ? transfers.track("upload", path, snapshot.size, async (report) =>
+                  service.putDocument(id, metadata, snapshot, report)
+              )
+            : service.putDocument(id, metadata);
 
+        const reply = await request.catch((error: unknown) => {
+            if (
+                !(error instanceof SyncError) ||
+                error.failure.retry === "automatic"
+            ) {
                 throw error;
+            }
+
+            const { failure } = error;
+            const localError =
+                failure.action === "reduceFileSize" && failure.path !== path
+                    ? new SyncError(
+                          error.message,
+                          { ...failure, path },
+                          { cause: error }
+                      )
+                    : error;
+
+            history.addHistoryEntry({
+                status: SyncStatus.ERROR,
+                error: localError.failure,
+                details: { type: SyncType.SKIPPED, relativePath: path }
             });
 
-        if (reply instanceof UploadSizeError) {
+            if (error.failure.retry === "manual") {
+                throw error;
+            }
+
+            return localError;
+        });
+
+        // A size rejection affects only this file and its dependent moves.
+        if (reply instanceof SyncError) {
             rejected ??= reply;
             defer(id);
             journal.setOperation(id, previous);
@@ -188,7 +238,7 @@ export async function uploadChanges(
         }
     }
 
-    for (const id of Object.keys(journal.state.inFlight ?? {})) {
+    for (const id of documentKeys(journal.state.inFlight ?? {})) {
         if (!skipped.has(id)) {
             journal.setOperation(id, undefined);
         }
@@ -204,19 +254,162 @@ export async function uploadChanges(
     return "complete";
 }
 
-// Plan against one snapshot. Deletes free their paths before any moves.
+function hasContent(step: UploadStep): boolean {
+    return step.kind === "write" || step.kind === "stage";
+}
+
+function heldDeletion(
+    history: SyncHistory,
+    path: RelativePath,
+    upload: RelativePath
+): SyncError {
+    const error = new SyncError(
+        `Holding deletion of “${path}” until “${upload}” can sync.`,
+        {
+            kind: "storage",
+            action: "awaitUpload",
+            retry: "nextSync",
+            path,
+            upload
+        }
+    );
+
+    history.addHistoryEntry({
+        status: SyncStatus.ERROR,
+        details: { type: SyncType.SKIPPED, relativePath: path },
+        error: error.failure
+    });
+
+    return error;
+}
+
+// Reserve every destination and temporary name for the whole pass. Upload
+// blocked edits in place. Only new files and rename cycles need temporary
+// names. The step keeps its local path for reads, diagnostics and history.
+function uploadDestinations(
+    journal: SyncJournal,
+    steps: readonly UploadStep[]
+): (step: UploadStep) => RelativePath | null {
+    let occupied: PathIndex | undefined = undefined;
+
+    return ({ id, kind, path }) => {
+        if (kind === "delete") {
+            return null;
+        }
+
+        if (kind === "stage") {
+            const source = journal.state.remoteDocs[id]?.path;
+            if (source !== undefined) {
+                return source;
+            }
+        } else if (kind !== "park") {
+            return path;
+        }
+
+        occupied ??= parkingIndex(journal.state, steps);
+        const temporary = allocateParkingPath(
+            occupied,
+            path,
+            id,
+            journal.files
+        );
+        occupied.reserve(temporary);
+
+        return temporary;
+    };
+}
+
+// At the deletion barrier every write has either succeeded or been skipped.
+// Index the latter once, including writes excluded since a previous rejection.
+function deletionDependencies(
+    state: SyncSnapshot,
+    skipped: ReadonlySet<DocumentId>
+): (step: UploadStep) => RelativePath | undefined {
+    interface Candidate {
+        path: RelativePath;
+        generation: number;
+    }
+
+    const paths = new PathIndex<RelativePath>();
+    const identified = new Map<string, Candidate>();
+    let latest: Candidate | undefined = undefined;
+    let unidentified: Candidate | undefined = undefined;
+
+    for (const id of skipped) {
+        const doc = state.docs[id];
+        const file =
+            doc?.oversized ??
+            (doc?.observedHash !== undefined &&
+            pendingUpload(state, id)?.kind === "write"
+                ? doc
+                : undefined);
+
+        if (!file) {
+            continue;
+        }
+
+        const candidate = {
+            path: file.path,
+            generation: doc?.changeGeneration ?? 0
+        };
+        paths.reserve(file.path, file.path);
+
+        if (!latest || candidate.generation > latest.generation) {
+            latest = candidate;
+        }
+
+        if (file.localId !== undefined) {
+            identified.set(file.localId, candidate);
+        } else if (
+            !unidentified ||
+            candidate.generation > unidentified.generation
+        ) {
+            unidentified = candidate;
+        }
+    }
+
+    return ({ id, path }) => {
+        for (const target of paths.candidates(path)) {
+            if (pathsConflict(path, target)) {
+                return target;
+            }
+        }
+
+        // Stable adapter IDs distinguish independent files. Native IDs can
+        // change on save, so require evidence from an earlier scan instead.
+        const before = state.docs[id];
+        const localId = before?.localId;
+        if (localId !== undefined && identified.has(localId)) {
+            return identified.get(localId)?.path;
+        }
+
+        const candidate = localId === undefined ? latest : unidentified;
+        if (
+            candidate &&
+            candidate.generation >= (before?.changeGeneration ?? 0)
+        ) {
+            return candidate.path;
+        }
+
+        return undefined;
+    };
+}
+
+// Plan against one snapshot, ordering deletes around their dependents.
 function planUploads(
     { state, files }: SyncJournal,
-    skipped: Set<DocumentId>
+    skipped: Set<DocumentId>,
+    edits?: ReadonlySet<DocumentId>
 ): UploadStep[] {
     const steps: UploadStep[] = [];
     const pending: PendingMove[] = [];
+    const deletes: UploadStep[] = [];
 
-    for (const id of documentIds(state)) {
+    for (const id of edits ?? documentIds(state)) {
         const change = pendingUpload(state, id);
         if (change?.kind === "delete") {
             if (!skipped.has(id)) {
-                steps.push(change);
+                deletes.push(change);
             }
         } else if (change) {
             pending.push(change);
@@ -232,6 +425,12 @@ function planUploads(
         }
     }
 
+    // Moves that need a deleted path (including through a chain of moves)
+    // can only finish after deletion. Get their bytes acknowledged first.
+    const after: UploadStep[] = [];
+    const delayed = new PathIndex(deletes.map((step) => step.path));
+    const writes = pending.some((move) => move.kind === "write");
+
     for (const { move, park } of plan.steps) {
         const { id, from, to, kind } = move;
         if (plan.blocked.has(move)) {
@@ -239,17 +438,37 @@ function planUploads(
             continue;
         }
 
-        steps.push({ id, from, path: to, kind: park ? "park" : kind });
+        const step: UploadStep = {
+            id,
+            ...(from !== undefined && { from }),
+            path: to,
+            kind: park ? "park" : kind
+        };
+
+        if (!writes) {
+            after.push(step);
+        } else if (park || !delayed.conflicts(to)) {
+            steps.push(step);
+        } else {
+            if (from !== undefined) {
+                delayed.reserve(from);
+            }
+
+            if (kind === "write") {
+                steps.push({ ...step, kind: "stage" });
+            }
+
+            after.push({ ...step, kind: "rename" });
+        }
     }
 
-    return steps;
+    return [...steps, ...deletes, ...after];
 }
 
-function parkingPath(
-    { id, path }: UploadStep,
-    { state, files }: SyncJournal,
+function parkingIndex(
+    state: SyncSnapshot,
     steps: readonly UploadStep[]
-): RelativePath {
+): PathIndex {
     const occupied = new PathIndex();
 
     for (const remote of Object.values(state.remoteDocs)) {
@@ -262,19 +481,19 @@ function parkingPath(
         }
     }
 
-    return allocateParkingPath(occupied, path, id, files);
+    return occupied;
 }
 
 function uploadReceipt(
     state: SyncSnapshot,
-    { id, kind, path }: UploadStep,
+    id: DocumentId,
+    destination: RelativePath | null,
     snapshot?: LocalFile
 ): InFlightDoc {
     const remote = state.remoteDocs[id];
     const parentVersion = remote
         ? (state.docs[id]?.baseVersion ?? remote.version)
         : null;
-    const destination = kind === "delete" ? null : path;
     const saved = state.inFlight?.[id];
 
     if (
@@ -288,7 +507,7 @@ function uploadReceipt(
 
     return {
         kind: "upload",
-        requestId: crypto.randomUUID(),
+        requestId: parseRequestId(crypto.randomUUID()),
         baseStateTag: requireCheckpoint(state).stateTag,
         parentVersion,
         path: destination,
@@ -316,12 +535,6 @@ function acknowledge(
         return { conflict: path, stateTag };
     }
 
-    if ((kind === "delete") !== (reply.type === "Deleted")) {
-        throw new PermanentSyncError(
-            `Unexpected response type for ${kind}: ${reply.type}`
-        );
-    }
-
     const doc = journal.state.docs[id];
     const version =
         reply.type === "Deleted" ? reply.vaultUpdateId : reply.document.version;
@@ -332,7 +545,7 @@ function acknowledge(
 
         history.addHistoryEntry({
             status: SyncStatus.SUCCESS,
-            message: "Document deleted",
+            origin: "local",
             details: { type: SyncType.DELETE, relativePath: path }
         });
     } else {
@@ -343,6 +556,11 @@ function acknowledge(
         const { document } = reply;
         // Winning the parent rules out any earlier timed-out attempts.
         const { unconfirmed: _unconfirmed, ...confirmed } = doc;
+
+        if (snapshot) {
+            delete confirmed.changeGeneration;
+        }
+
         journal.setDoc(id, {
             ...confirmed,
             basePath: document.path,
@@ -363,10 +581,10 @@ function acknowledge(
 
         journal.setRemote(id, remoteDocMeta(document));
 
-        if (kind !== "park") {
+        if (kind !== "park" && kind !== "stage") {
             history.addHistoryEntry({
                 status: SyncStatus.SUCCESS,
-                message: "Document committed",
+                origin: "local",
                 details: describeWrite(from, path),
                 author: document.userId,
                 timestamp: new Date(document.updatedDate)

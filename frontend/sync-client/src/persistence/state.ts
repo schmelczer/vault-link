@@ -1,26 +1,42 @@
-import { PermanentSyncError } from "../errors/errors";
+import { SyncError } from "../errors/errors";
 import type { VaultDocument } from "../services/types/VaultDocument";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    type ContentHash,
+    type RequestId, type PublicationId, type DocumentId,
+    type RelativePath,
+    type StateTag,
+    type VaultUpdateId,
+    documentKeys
+} from "../domain";
 
-export type VaultUpdateId = number;
-export type DocumentId = string;
-export type RelativePath = string;
-
-export type RemoteDocMeta = Pick<
-    VaultDocument,
-    "path" | "version" | "contentVersion" | "contentSize" | "userId"
->;
-
-export interface ContentBase {
+export interface RemoteDocMeta
+    extends Pick<VaultDocument, "contentSize" | "userId"> {
+    path: RelativePath;
     version: VaultUpdateId;
-    hash: string;
+    contentVersion: VaultUpdateId;
+    contentHash: ContentHash;
 }
 
-// These groups share the flat on-disk format used by existing hosts.
+interface ContentBase {
+    version: VaultUpdateId;
+    hash: ContentHash;
+}
+
 // A content write and its rename can be acknowledged at different times.
 export interface DocumentBase {
     basePath?: RelativePath;
     baseVersion?: VaultUpdateId;
     baseContent?: ContentBase;
+
+    // Order local disappearances and possible replacements across restarts.
+    // Only pending changes need this evidence. Older checkpoints start at 0.
+    changeGeneration?: number;
+
+    // A size exclusion has no verified hash. Remember its stat separately
+    // so it never claims a document path or a spot in the hash cache.
+    oversized?: FileRevision & { path: RelativePath };
 
     // Earlier requests can still commit against the same parent after a
     // timeout, even if a new edit (or a revert) superseded their payload.
@@ -28,8 +44,8 @@ export interface DocumentBase {
 
     // A restore invalidates server versions. Keep the last shared digest and,
     // for a skipped file, the possible result of an interrupted clean write.
-    discardedBranchHash?: string;
-    discardedWriteHash?: string;
+    discardedBranchHash?: ContentHash;
+    discardedWriteHash?: ContentHash;
 }
 
 export interface FileRevision {
@@ -38,11 +54,13 @@ export interface FileRevision {
 
     // A change token can be reused by a different file.
     fingerprint?: string;
+    // Native replacement identity. It follows a move but can change on save.
+    publicationId?: PublicationId;
 }
 
 export interface MaterializedFile extends FileRevision {
     path: RelativePath;
-    observedHash: string;
+    observedHash: ContentHash;
 }
 
 // A missing file can still reserve a path for a pending download.
@@ -51,16 +69,21 @@ interface MissingFile {
     localId?: string;
     observedHash?: never;
     fingerprint?: never;
+    publicationId?: never;
 }
 
 export type DocState = DocumentBase & (MaterializedFile | MissingFile);
 
 export type PendingOperation = InFlightDoc | LocalOperation;
 
+// A native copy supplies its final file identity. A host that can only
+// verify bytes acknowledges the staged token without persisting a file ID.
+export type PublicationOutcome = "copied" | "restored" | "verified";
+
 // The same content metadata is used when a write completes immediately
 // and when a later scan verifies its result after a restart.
 export interface DownloadedContent {
-    resultHash: string;
+    resultHash: ContentHash;
     base: ContentBase;
     baseVersion: VaultUpdateId;
     basePath?: RelativePath;
@@ -70,61 +93,66 @@ export type LocalOperation =
     | ({
           kind: "write";
           path: RelativePath;
-          publicationId?: string;
+          publicationId?: PublicationId;
       } & DownloadedContent)
     | { kind: "delete" }
     | {
           kind: "move";
-          requestId: string;
+          requestId: RequestId;
           from: RelativePath;
           path: RelativePath;
-          expectedHash: string;
+          expectedHash: ContentHash;
+          remotePath?: RelativePath;
           recoverable: boolean;
       };
 
 export interface InFlightDoc {
     kind: "upload";
-    requestId: string;
-    baseStateTag: string;
+    requestId: RequestId;
+    baseStateTag: StateTag;
     parentVersion: VaultUpdateId | null;
     path: RelativePath | null;
-    hash?: string;
+    hash?: ContentHash;
+    noHistoryAt?: StateTag;
 }
 
 export interface Checkpoint {
     headEventId: VaultUpdateId;
-    stateTag: string;
+    stateTag: StateTag;
 }
 
 export interface SyncState extends Partial<Checkpoint> {
     readonly vaultKey: string;
 
     // A checkpoint covering operations newer than the last complete snapshot.
-    pendingStateTag?: string;
+    pendingStateTag?: StateTag;
     remoteDocs: Record<DocumentId, RemoteDocMeta>;
     docs: Record<DocumentId, DocState>;
     inFlight?: Record<DocumentId, PendingOperation>;
 }
 
-type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
+type DeepReadonly<T> = T extends string | number
+    ? T
+    : { readonly [K in keyof T]: DeepReadonly<T[K]> };
 
 export type SyncSnapshot = DeepReadonly<SyncState>;
 
-export function sharedContentHash(doc: DocumentBase): string | undefined {
+export function sharedContentHash(doc: DocumentBase): ContentHash | undefined {
     return doc.baseContent?.hash ?? doc.discardedBranchHash;
 }
 
 // Keep the same local fields whether the source is a stat or a stored document.
 export function observedFile(
     path: RelativePath,
-    observedHash: string,
-    { localId, fingerprint }: FileRevision
+    observedHash: ContentHash,
+    { localId, fingerprint, publicationId }: FileRevision
 ): MaterializedFile {
     return {
         path,
         observedHash,
         ...(localId !== undefined && { localId }),
-        ...(fingerprint !== undefined && { fingerprint })
+        ...(fingerprint !== undefined && { fingerprint }),
+        ...(publicationId !== undefined && { publicationId })
     };
 }
 
@@ -154,6 +182,12 @@ export function withFile(
     }
 
     delete next.discardedBranchHash;
+
+    // A three-way merge can still contain unpublished local changes.
+    if (file.observedHash === download.base.hash) {
+        delete next.changeGeneration;
+    }
+
     return next;
 }
 
@@ -162,6 +196,8 @@ export function withoutFile(doc: DocState): DocState {
         path: _path,
         observedHash: _hash,
         fingerprint: _fingerprint,
+        publicationId: _publicationId,
+        oversized: _oversized,
         ...base
     } = doc;
 
@@ -170,22 +206,26 @@ export function withoutFile(doc: DocState): DocState {
 
 export function documentIds(
     state: SyncSnapshot,
-    remote = state.remoteDocs
+    remote: SyncSnapshot["remoteDocs"] = state.remoteDocs
 ): Set<DocumentId> {
-    return new Set([...Object.keys(state.docs), ...Object.keys(remote)]);
+    return new Set([...documentKeys(state.docs), ...documentKeys(remote)]);
 }
 
-export function requireCheckpoint(
-    state: Partial<Checkpoint> | undefined
-): Checkpoint {
+export function requireCheckpoint(state: Partial<Checkpoint> | undefined): {
+    headEventId: VaultUpdateId;
+    stateTag: StateTag;
+} {
     if (
         typeof state?.headEventId !== "number" ||
         typeof state.stateTag !== "string"
     ) {
-        throw new PermanentSyncError("Missing vault snapshot checkpoint");
+        throw SyncError.protocol("Missing vault snapshot checkpoint", "manual");
     }
 
-    return { headEventId: state.headEventId, stateTag: state.stateTag };
+    return {
+        headEventId: parseVaultUpdateId(state.headEventId),
+        stateTag: parseStateTag(state.stateTag)
+    };
 }
 
 export function createEmptySyncState(vaultKey: string): SyncState {

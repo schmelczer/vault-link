@@ -111,7 +111,7 @@ For a native Linux check, keep `VAULTLINK_TEST_CLI` set and point `VAULTLINK_TES
 VAULTLINK_TEST_SERVER="$HOME/Downloads/sync-server-linux-x86_64" scripts/load-test.py --conflicts
 ```
 
-Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets both file limits to fit the case and keeps the [default memory settings](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). File counts and concurrent clients can still increase memory usage.
+Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets both file limits to fit the case and opts into the [small Node heap](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). The CLI normally uses Node's default heap. File counts and concurrent clients can increase memory usage.
 
 #### Run E2E tests and replay sync failures
 

@@ -1,47 +1,27 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import webpack, { type Configuration } from "webpack";
-import { merge } from "webpack-merge";
-import packageJson from "./package.json" with { type: "json" };
+import type { Configuration } from "webpack";
+
+// The Node build covers the package entry points and emits all declarations.
+// The UMD build only needs JavaScript, including in watch mode.
+function typescript(browser: boolean): NonNullable<Configuration["module"]> {
+    const options = browser
+        ? { transpileOnly: true }
+        : { configFile: "tsconfig.build.json" };
+
+    return {
+        rules: [{ test: /\.ts$/u, use: { loader: "ts-loader", options } }]
+    };
+}
 
 const common = {
-    module: {
-        rules: [
-            {
-                test: /\.ts$/,
-                use: [
-                    {
-                        loader: "ts-loader",
-                        options: {
-                            configFile: "tsconfig.build.json"
-                        }
-                    }
-                ]
-            },
-            {
-                test: /\.wasm$/,
-                type: "asset/inline"
-            }
-        ]
-    },
-
-    plugins: [
-        new webpack.DefinePlugin({
-            __CURRENT_VERSION__: JSON.stringify(packageJson.version)
-        })
-    ],
-
     optimization: {
         // the consuming project should take care of minification
         minimize: false
     },
 
     resolve: {
-        extensions: [".ts", ".js"],
-        alias: {
-            root: import.meta.dirname,
-            src: path.resolve(import.meta.dirname, "src")
-        }
+        extensions: [".ts", ".js"]
     },
 
     performance: {
@@ -50,8 +30,10 @@ const common = {
 } satisfies Configuration;
 
 export default [
-    merge<Configuration>(common, {
+    {
+        ...common,
         target: "web",
+        module: typescript(true),
         entry: "./src/index.ts",
         output: {
             path: path.resolve(import.meta.dirname, "dist"),
@@ -63,16 +45,20 @@ export default [
             globalObject: "this"
         },
         resolve: {
+            ...common.resolve,
             fallback: {
                 path: fileURLToPath(import.meta.resolve("path-browserify"))
             }
         }
-    }),
+    },
 
-    merge<Configuration>(common, {
+    {
+        ...common,
         target: "node26",
+        module: typescript(false),
         entry: {
             "sync-client.node": "./src/index.ts",
+            presentation: "./src/presentation.ts",
             node: "./node/index.ts"
         },
         // Share error classes and runtime state with the host's client.
@@ -80,10 +66,8 @@ export default [
         output: {
             path: path.resolve(import.meta.dirname, "dist"),
             filename: "[name].js",
-            // Both targets emit declarations. One compiler cleans obsolete
-            // declarations and leaves the browser bundle in place.
             clean: { keep: /^sync-client\.web\.js$/u },
             library: { type: "commonjs2" }
         }
-    })
-];
+    }
+] satisfies Configuration[];

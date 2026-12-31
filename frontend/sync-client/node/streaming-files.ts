@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import {
-    LocalChangesDuringReconciliation,
+    SyncError,
     type FileSnapshot,
     type FileStreams,
     type StagedFile,
     type UploadSource,
-    type Download
+    type Download,
+    parseContentHash
 } from "sync-client";
 import { MERGE_LIMIT } from "../src/consts";
 import { NodeFileSystemOperations } from "./node-filesystem";
@@ -26,7 +27,7 @@ const flags = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW;
 
 export class StreamingFiles extends NodeFileSystemOperations {
     public readonly streams: FileStreams = {
-        inspect: async (path) => {
+        inspect: async (path, signal) => {
             const source = this.source(await this.resolve(path));
             if (!source) {
                 return undefined;
@@ -35,10 +36,11 @@ export class StreamingFiles extends NodeFileSystemOperations {
             const digest = createHash("sha256");
 
             await source.pump(async (chunk) => {
+                signal?.throwIfAborted();
                 digest.update(chunk);
             });
 
-            return { ...source, hash: digest.digest("hex") };
+            return { ...source, hash: parseContentHash(digest.digest("hex")) };
         },
         stage: async (download, size, currentPath) =>
             this.stage(download, size, currentPath),
@@ -56,7 +58,7 @@ export class StreamingFiles extends NodeFileSystemOperations {
         }
 
         if (source.size > MERGE_LIMIT) {
-            throw new LocalChangesDuringReconciliation(relative);
+            throw SyncError.localChange(relative);
         }
 
         const content = Buffer.alloc(source.size);
@@ -79,7 +81,7 @@ export class StreamingFiles extends NodeFileSystemOperations {
         }
 
         if (!isIndependentFile(before)) {
-            throw new LocalChangesDuringReconciliation(file.relative);
+            throw SyncError.localChange(file.relative);
         }
 
         const size = Number(before.size);
@@ -99,9 +101,7 @@ export class StreamingFiles extends NodeFileSystemOperations {
                         ) ||
                         !sameVersion(before, entryAtSync(file.absolute))
                     ) {
-                        throw new LocalChangesDuringReconciliation(
-                            file.relative
-                        );
+                        throw SyncError.localChange(file.relative);
                     }
                 };
 
@@ -118,13 +118,14 @@ export class StreamingFiles extends NodeFileSystemOperations {
                     );
 
                     if (!n) {
-                        throw new LocalChangesDuringReconciliation(
-                            file.relative
-                        );
+                        throw SyncError.localChange(file.relative);
                     }
 
                     offset += n;
                     await write(buffer.subarray(0, n));
+                    this.probes.checkpoint?.(
+                        `native:stream-read:${file.relative}`
+                    );
 
                     if (offset % (8 * 1024 * 1024) === 0) {
                         await setImmediate();
@@ -182,13 +183,14 @@ export class StreamingFiles extends NodeFileSystemOperations {
 
                 digest.update(chunk);
                 fs.writeFileSync(fd, chunk);
+                this.probes.checkpoint?.("native:download-chunk");
             });
 
             if (length !== size) {
                 throw Error("Incomplete download");
             }
 
-            const hash = digest.digest("hex");
+            const hash = parseContentHash(digest.digest("hex"));
 
             return {
                 hash,
@@ -206,6 +208,7 @@ export class StreamingFiles extends NodeFileSystemOperations {
                         fd,
                         hash,
                         expected,
+                        this.probes,
                         recordPublication
                     );
                 }

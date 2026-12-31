@@ -1,4 +1,12 @@
+import {
+    type DocumentId,
+    type RelativePath,
+    documentEntries,
+    type PathInput,
+    parseRelativePath
+} from "../domain";
 import { posix } from "path";
+import { SyncError } from "../errors/errors";
 import {
     FileKind,
     type FileSystemOperations,
@@ -7,7 +15,6 @@ import {
 import type { FileManifestEntries } from "../sync-operations/manifest";
 import { allocateParkingPath } from "../sync-operations/moves";
 import type { FilePolicy } from "../persistence/settings";
-import type { DocumentId, RelativePath } from "../persistence/state";
 import {
     PathIndex,
     arePathAliases,
@@ -21,7 +28,69 @@ export interface Destination {
     folders?: FolderChanges;
 }
 
-type DestinationCheck = Destination | { collision: RelativePath };
+type DestinationCheck =
+    | Destination
+    | { collision: RelativePath; folder?: RelativePath };
+
+// The server already owns this name. Move a remaining directory after the
+// planned child moves and deletions. A late file needs a fresh scan.
+export async function resolveIncoming(
+    fs: FileSystemOperations,
+    paths: Readonly<FileManifestEntries>,
+    id: DocumentId,
+    wanted: RelativePath,
+    moved: Map<RelativePath, RelativePath>,
+    signal?: AbortSignal
+): Promise<Destination> {
+    const first = await checkDestination(fs, wanted);
+    if ("path" in first) {
+        return first;
+    }
+
+    // Portable stores may report a nested child or a different spelling.
+    const depth = wanted.split("/").length;
+    const from = parseRelativePath(
+        (first.folder ?? first.collision).split("/").slice(0, depth).join("/")
+    );
+
+    if (
+        !arePathAliases(from, wanted) ||
+        (await fs.stat(from))?.kind !== FileKind.Directory
+    ) {
+        throw SyncError.localChange(wanted);
+    }
+
+    const occupied = new PathIndex(Object.values(paths));
+    occupied.reserve(wanted);
+
+    for (;;) {
+        signal?.throwIfAborted();
+
+        const candidate = occupied.allocate(wanted, id, "folder");
+        const result = await checkDestination(fs, candidate);
+        if ("collision" in result) {
+            occupied.reserve(result.collision);
+            continue;
+        }
+
+        signal?.throwIfAborted();
+        const sibling = posix.join(
+            posix.dirname(from),
+            posix.basename(candidate)
+        );
+        await fs.renameDirectory(from, sibling);
+        moved.set(parseRelativePath(from), candidate);
+        break;
+    }
+
+    // Recompute folder spelling changes and reject a new occupant.
+    const destination = await checkDestination(fs, wanted);
+    if ("collision" in destination) {
+        throw SyncError.localChange(wanted);
+    }
+
+    return destination;
+}
 
 export async function resolveDestination(
     fs: FileSystemOperations,
@@ -38,7 +107,7 @@ export async function resolveDestination(
 
     const occupied = new PathIndex(first ? [first.collision] : []);
 
-    for (const [other, path] of Object.entries(paths)) {
+    for (const [other, path] of documentEntries(paths)) {
         if (parking || other !== id) {
             occupied.reserve(path);
         }
@@ -99,7 +168,7 @@ async function checkDestination(
         const info = await fs.stat(prefix);
 
         if (info && (info.kind === FileKind.File || i === parts.length - 1)) {
-            return { collision: prefix };
+            return { collision: parseRelativePath(prefix) };
         }
     }
 
@@ -112,12 +181,12 @@ async function checkDestination(
  */
 function planSyncedPath(
     path: RelativePath,
-    files: Iterable<RelativePath>,
-    folders: Iterable<RelativePath>
+    files: Iterable<PathInput>,
+    folders: Iterable<PathInput>
 ): DestinationCheck {
     for (const file of files) {
         if (pathsConflict(path, file)) {
-            return { collision: file };
+            return { collision: parseRelativePath(file) };
         }
     }
 
@@ -125,7 +194,8 @@ function planSyncedPath(
     const add: RelativePath[] = [];
     const remove: RelativePath[] = [];
 
-    for (const folder of folders) {
+    for (const input of folders) {
+        const folder = parseRelativePath(input);
         const parts = folder.split("/");
 
         for (const [index, part] of parts.entries()) {
@@ -137,9 +207,9 @@ function planSyncedPath(
             parts[index] = parent;
         }
 
-        const aligned = parts.join("/");
+        const aligned = parseRelativePath(parts.join("/"));
         if (conflictsWithFolder(path, aligned)) {
-            return { collision: aligned };
+            return { collision: aligned, folder };
         }
 
         if (folder !== aligned) {

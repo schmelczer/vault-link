@@ -1,6 +1,11 @@
+import {
+    type DocumentId,
+    type PathInput,
+    type RelativePath,
+    parseRelativePath
+} from "../domain";
 import { INTERNAL_DIRECTORY } from "../consts";
-import { ConflictingPathError } from "../errors/errors";
-import type { DocumentId, RelativePath } from "../persistence/state";
+import { SyncError } from "../errors/errors";
 import { getPathKey, normalizePath } from "./path-unicode";
 
 export { getPathKey, normalizePath };
@@ -12,21 +17,19 @@ const writeTemporaryName =
 export const isWriteTemporaryPath = (path: string): boolean =>
     path.split("/").some((part) => writeTemporaryName.test(part));
 
-export const arePathAliases = (
-    left: RelativePath,
-    right: RelativePath
-): boolean => getPathKey(left) === getPathKey(right);
+export const arePathAliases = (left: PathInput, right: PathInput): boolean =>
+    getPathKey(left) === getPathKey(right);
 
-export const isInternalPath = (path: RelativePath): boolean =>
+export const isInternalPath = (path: PathInput): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
 
 export function matchesPathOrAncestor(
-    path: RelativePath,
-    matches: (entry: RelativePath) => boolean
+    path: PathInput,
+    matches: (entry: PathInput) => boolean
 ): boolean {
     let entry = path;
 
-    while (entry) {
+    while (entry.length > 0) {
         if (matches(entry)) {
             return true;
         }
@@ -43,16 +46,13 @@ export function matchesPathOrAncestor(
 }
 
 /** True if two file paths cannot coexist (exact/alias match, file/dir prefix, or case-alias parent dir). */
-export function pathsConflict(
-    left: RelativePath,
-    right: RelativePath
-): boolean {
+export function pathsConflict(left: PathInput, right: PathInput): boolean {
     return findConflictIndex(left.split("/"), right.split("/")) !== undefined;
 }
 
 export function conflictsWithFolder(
-    path: RelativePath,
-    folder: RelativePath
+    path: PathInput,
+    folder: PathInput
 ): boolean {
     return !path.startsWith(folder + "/") && pathsConflict(path, folder);
 }
@@ -82,8 +82,8 @@ export class PathIndex<T = never> {
     private readonly root = new Map<string, PathNode<T>>();
 
     public constructor(
-        paths: Iterable<RelativePath> = [],
-        folders: Iterable<RelativePath> = []
+        paths: Iterable<PathInput> = [],
+        folders: Iterable<PathInput> = []
     ) {
         for (const path of paths) {
             this.reserve(path);
@@ -95,7 +95,7 @@ export class PathIndex<T = never> {
     }
 
     public reserve(
-        path: RelativePath,
+        path: PathInput,
         owner?: T,
         kind: "file" | "folder" = "file"
     ): void {
@@ -103,7 +103,7 @@ export class PathIndex<T = never> {
     }
 
     // Only a portable namespace with one owner per entry can remove paths.
-    public release(path: RelativePath, owner: T): void {
+    public release(path: PathInput, owner: T): void {
         let parent = this.root;
 
         for (const part of path.split("/")) {
@@ -122,7 +122,7 @@ export class PathIndex<T = never> {
         }
     }
 
-    public conflicts(path: RelativePath): boolean {
+    public conflicts(path: PathInput): boolean {
         return this.findConflict(path.split("/")) !== undefined;
     }
 
@@ -132,30 +132,33 @@ export class PathIndex<T = never> {
 
     // A mixed-spelling local directory can contain both matching and
     // conflicting descendants. Callers check these candidates individually.
-    public candidates(path: RelativePath): Iterable<T> {
+    public candidates(path: PathInput): Iterable<T> {
         return this.findConflict(path.split("/"))?.node.owners ?? [];
     }
 
-    public allocate(wanted: RelativePath, id: DocumentId): RelativePath {
+    public allocate(
+        wanted: PathInput,
+        id: DocumentId,
+        kind: "file" | "folder" = "file"
+    ): RelativePath {
         const parts = wanted.split("/").map(sanitizeSegment);
         if (isInternalPath(parts.join("/"))) {
             parts[0] = "_" + parts[0];
         }
 
         const current = [...parts];
-        const suffix =
-            " (conflict " + sanitizeSegment(id.replaceAll("/", "_")) + ")";
+        const suffix = " (conflict " + id + ")";
 
         for (let attempt = 0; ; attempt++) {
             const index = this.conflict(current);
             if (index === undefined) {
-                return current.join("/");
+                return parseRelativePath(current.join("/"));
             }
 
             const candidate = appendSuffix(
                 parts[index] ?? "_",
                 suffix + (attempt ? " (" + attempt + ")" : ""),
-                index === current.length - 1
+                kind === "file" && index === current.length - 1
             );
 
             if (candidate === current[index]) {
@@ -168,11 +171,7 @@ export class PathIndex<T = never> {
         }
     }
 
-    private insert(
-        path: RelativePath,
-        kind: "file" | "folder",
-        owner?: T
-    ): void {
+    private insert(path: PathInput, kind: "file" | "folder", owner?: T): void {
         let parent = this.root;
         const parts = path.split("/");
 
@@ -230,24 +229,24 @@ export class PathIndex<T = never> {
 // Maintain one index per kind. A folder can be a parent of a new file,
 // while a file at the same prefix blocks every descendant.
 export class PortablePathIndex {
-    private readonly paths = new PathIndex<RelativePath>();
+    private readonly paths = new PathIndex<PathInput>();
 
     public constructor(private readonly kind: "file" | "folder") {}
 
-    public add(path: RelativePath): void {
+    public add(path: PathInput): void {
         this.paths.reserve(path, path, this.kind);
     }
 
-    public delete(path: RelativePath): void {
+    public delete(path: PathInput): void {
         this.paths.release(path, path);
     }
 
-    public candidates(path: RelativePath): Iterable<RelativePath> {
+    public candidates(path: PathInput): Iterable<PathInput> {
         return this.paths.candidates(path);
     }
 }
 
-export function validatePortablePaths(paths: Iterable<RelativePath>): void {
+export function validatePortablePaths(paths: Iterable<PathInput>): void {
     const occupied = new PathIndex();
 
     for (const path of paths) {
@@ -256,11 +255,19 @@ export function validatePortablePaths(paths: Iterable<RelativePath>): void {
             isInternalPath(path) ||
             !path.split("/").every(isPortableSegment)
         ) {
-            throw new Error("Invalid portable path: " + path);
+            throw SyncError.protocol(
+                "Invalid portable path: " + path,
+                "automatic"
+            );
         }
 
         if (occupied.conflicts(path)) {
-            throw new ConflictingPathError(path);
+            throw new SyncError("Conflicting path: " + path, {
+                kind: "conflict",
+                action: "reviewConflict",
+                retry: "automatic",
+                path
+            });
         }
 
         occupied.reserve(path);

@@ -1,5 +1,6 @@
+import type { DocumentId, RelativePath } from "../domain";
 import { posix } from "path";
-import { PermanentSyncError } from "../errors/errors";
+import { SyncError } from "../errors/errors";
 import type { FilePolicy } from "../persistence/settings";
 import { PathIndex, pathsConflict } from "../utils/portable-path";
 
@@ -103,22 +104,28 @@ export function planMoves<T extends { from: string | undefined; to: string }>(
 // Temporary names must still be visible to the next scan after a crash.
 export function allocateParkingPath(
     occupied: PathIndex,
-    wanted: string,
-    id: string,
+    wanted: RelativePath,
+    id: DocumentId,
     files: Pick<FilePolicy, "isIgnored">
-): string {
+): RelativePath {
     const candidate = occupied.allocate(wanted, id);
     if (!files.isIgnored(candidate)) {
         return candidate;
     }
 
     const fallback = occupied.allocate(
-        "vaultlink-move-" + id.replaceAll("/", "_") + posix.extname(wanted),
+        "vaultlink-move-" + id + posix.extname(wanted),
         id
     );
     if (files.isIgnored(fallback)) {
-        throw new PermanentSyncError(
-            `Ignore patterns block temporary names for “${wanted}”. Adjust them to finish the rename.`
+        throw new SyncError(
+            `Ignore patterns block temporary names for “${wanted}”. Adjust them to finish the rename.`,
+            {
+                kind: "conflict",
+                action: "adjustIgnoreRules",
+                retry: "manual",
+                path: wanted
+            }
         );
     }
 

@@ -1,14 +1,12 @@
 {
     "extends": "../tsconfig.base.json",
     "compilerOptions": {
-        "noEmit": true,
-        "paths": { "sync-client": ["./src/index.ts"] }
+        "noEmit": true
     },
     "include": [
         "src/**/*.ts",
         "node/**/*.ts",
         "test/**/*.ts",
         "webpack.config.mts"
-    ],
-    "exclude": ["./dist"]
+    ]
 }

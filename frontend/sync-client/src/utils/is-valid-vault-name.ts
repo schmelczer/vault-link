@@ -5,6 +5,6 @@ export function isValidVaultName(value: string): boolean {
         name !== "" &&
         name !== "." &&
         name !== ".." &&
-        !/[/\\\p{Cc}]/u.test(value)
+        !/[/\\\p{Cc}\uFEFF]/u.test(value)
     );
 }

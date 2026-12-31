@@ -1,6 +1,9 @@
+import {type DeviceId} from "../domain";
 import { systemClock, type SyncClock } from "./clock";
+import { SyncError, SyncResetError } from "../errors/errors";
 import type { Logger } from "../tracing/logger";
 import { getVaultUrl, type SyncSettings } from "../persistence/settings";
+import { isClientMessage, isServerMessage, MAX_MESSAGE_BYTES } from "./websocket-message";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
@@ -43,7 +46,10 @@ export class WebSocketManager {
         [cursors: ClientCursors[]]
     >();
 
-    private isStopped = true;
+    // Only a session that completed its first handshake may reconnect.
+    private started = false;
+    private startup: PromiseWithResolvers<undefined> | undefined;
+    private ready = false;
     private cancelReceiveTimeout: (() => void) | undefined;
     private cancelPing: (() => void) | undefined;
     private cancelReconnect: (() => void) | undefined;
@@ -52,7 +58,7 @@ export class WebSocketManager {
     private webSocket: ClientSocket | undefined;
 
     public constructor(
-        private readonly deviceId: string,
+        private readonly deviceId: DeviceId,
         private readonly logger: Logger,
         private readonly getSettings: () => SyncSettings,
         private readonly WebSocketImpl: WebSocketConstructor = globalThis.WebSocket,
@@ -60,20 +66,46 @@ export class WebSocketManager {
     ) {}
 
     public get isWebSocketConnected(): boolean {
-        return this.webSocket?.readyState === this.WebSocketImpl.OPEN;
+        return (
+            this.ready && this.webSocket?.readyState === this.WebSocketImpl.OPEN
+        );
     }
 
-    public start(): void {
-        if (!this.isStopped) {
+    public async start(signal?: AbortSignal): Promise<void> {
+        if (this.started) {
             return;
         }
 
-        this.isStopped = false;
-        this.connect();
+        if (this.startup) {
+            return this.startup.promise;
+        }
+
+        signal?.throwIfAborted();
+
+        const startup = Promise.withResolvers<undefined>();
+        this.startup = startup;
+
+        const cancel = (): void => {
+            if (this.startup === startup) {
+                this.stop();
+            }
+        };
+
+        signal?.addEventListener("abort", cancel, { once: true });
+
+        try {
+            this.connect();
+            await startup.promise;
+        } finally {
+            signal?.removeEventListener("abort", cancel);
+        }
     }
 
     public stop(): void {
-        this.isStopped = true;
+        this.started = false;
+        this.startup?.reject(new SyncResetError());
+        this.startup = undefined;
+
         this.cancelReconnect?.();
         this.cancelReconnect = undefined;
         this.closeSocket();
@@ -131,7 +163,13 @@ export class WebSocketManager {
     }
 
     private send(socket: ClientSocket, message: WebSocketClientMessage): void {
-        socket.send(JSON.stringify(message));
+        const text = JSON.stringify(message);
+
+        if (!isClientMessage(message) || new TextEncoder().encode(text).length > MAX_MESSAGE_BYTES) {
+            throw SyncError.protocol("Invalid WebSocket message", "manual");
+        }
+
+        socket.send(text);
     }
 
     private resetReceiveDeadline(socket: ClientSocket): void {
@@ -140,10 +178,7 @@ export class WebSocketManager {
         this.cancelReceiveTimeout = this.clock.after(
             WEBSOCKET_RECEIVE_TIMEOUT_MS,
             () => {
-                if (this.webSocket === socket) {
-                    this.logger.warn("WebSocket receive deadline expired");
-                    this.reconnect(socket);
-                }
+                this.fail(socket, "WebSocket receive deadline expired");
             },
             true
         );
@@ -165,8 +200,11 @@ export class WebSocketManager {
                 try {
                     this.send(socket, { type: "ping" });
                 } catch (error) {
-                    this.logger.warn(`WebSocket ping failed: ${String(error)}`);
-                    this.reconnect(socket);
+                    this.fail(
+                        socket,
+                        `WebSocket ping failed: ${String(error)}`,
+                        error
+                    );
                 }
             },
             true
@@ -188,6 +226,7 @@ export class WebSocketManager {
             return;
         }
 
+        this.ready = false;
         this.webSocket = undefined;
         socket.onopen = null;
         socket.onclose = null;
@@ -206,17 +245,41 @@ export class WebSocketManager {
         }
     }
 
-    private reconnect(socket: ClientSocket): void {
+    private fail(
+        socket: ClientSocket | undefined,
+        message: string,
+        cause?: unknown
+    ): void {
         if (this.webSocket !== socket) {
             return;
         }
 
-        this.closeSocket();
+        this.logger.warn(message);
+
+        this.startup?.reject(
+            new SyncError(
+                message,
+                {
+                    kind: "connectivity",
+                    action: "checkWebSocket",
+                    retry: "manual"
+                },
+                { cause }
+            )
+        );
+        this.startup = undefined;
+
+        if (socket) {
+            this.closeSocket();
+        } else {
+            this.onWebSocketStatusChanged.trigger(false);
+        }
+
         this.scheduleReconnect();
     }
 
     private scheduleReconnect(): void {
-        if (this.isStopped) {
+        if (!this.started) {
             return;
         }
 
@@ -232,7 +295,7 @@ export class WebSocketManager {
     }
 
     private connect(): void {
-        if (this.isStopped) {
+        if (!this.started && !this.startup) {
             return;
         }
 
@@ -245,9 +308,11 @@ export class WebSocketManager {
             this.logger.info(`Connecting to WebSocket at ${wsUri.toString()}`);
             this.webSocket = new this.WebSocketImpl(wsUri);
         } catch (error) {
-            this.logger.warn(`Cannot initialize WebSocket: ${String(error)}`);
-            this.onWebSocketStatusChanged.trigger(false);
-            this.scheduleReconnect();
+            this.fail(
+                undefined,
+                `Cannot initialize WebSocket: ${String(error)}`,
+                error
+            );
 
             return;
         }
@@ -256,8 +321,7 @@ export class WebSocketManager {
         this.resetReceiveDeadline(socket);
 
         socket.onerror = (): void => {
-            this.logger.warn("WebSocket transport error");
-            this.reconnect(socket);
+            this.fail(socket, "WebSocket transport error");
         };
 
         socket.onopen = (): void => {
@@ -272,17 +336,13 @@ export class WebSocketManager {
                     deviceId: this.deviceId
                 });
                 this.startPing(socket);
-                this.logger.info("WebSocket connection opened");
-                this.onWebSocketStatusChanged.trigger(true);
-
-                if (this.webSocket !== socket) {
-                    this.onWebSocketStatusChanged.trigger(false);
-                }
+                this.logger.info("WebSocket handshake sent");
             } catch (error) {
-                this.logger.warn(
-                    `WebSocket handshake failed: ${String(error)}`
+                this.fail(
+                    socket,
+                    `WebSocket handshake failed: ${String(error)}`,
+                    error
                 );
-                this.reconnect(socket);
             }
         };
 
@@ -292,11 +352,24 @@ export class WebSocketManager {
             }
 
             try {
-                // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion
-                const message = JSON.parse(
-                    String(event.data)
-                ) as WebSocketServerMessage;
-                this.handleMessage(socket, message);
+                const message: unknown = JSON.parse(String(event.data));
+
+                // An invalid frame cannot confirm the handshake or extend the deadline.
+                if (!isServerMessage(message)) {
+                    return;
+                }
+
+                if (!this.ready) {
+                    this.ready = true;
+                    this.started = true;
+                    this.startup?.resolve(undefined);
+                    this.startup = undefined;
+                    this.onWebSocketStatusChanged.trigger(true);
+                }
+
+                if (this.webSocket === socket) {
+                    this.handleMessage(socket, message);
+                }
             } catch (error) {
                 this.logger.error(
                     `Error parsing WebSocket message: ${String(error)}`
@@ -305,10 +378,10 @@ export class WebSocketManager {
         };
 
         socket.onclose = (event: Pick<CloseEvent, "code" | "reason">): void => {
-            this.logger.warn(
+            this.fail(
+                socket,
                 `WebSocket closed with code ${event.code} (${event.reason === "" ? "unknown reason" : event.reason})`
             );
-            this.reconnect(socket);
         };
     }
 

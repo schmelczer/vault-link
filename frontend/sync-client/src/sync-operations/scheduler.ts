@@ -1,13 +1,13 @@
+import { type RelativePath, type PathInput, isRelativePath } from "../domain";
 import { reconcile, type PassResult, type SyncContext } from "./reconcile";
-import type { RelativePath } from "../persistence/state";
 import { isInternalPath } from "../utils/portable-path";
 import { systemClock, type SyncClock } from "../services/clock";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import {
-    isPermanentFailure,
-    LocalChangesDuringReconciliation,
-    SyncResetError,
-    UploadSizeError
+    asSyncError,
+    SyncError,
+    type SyncFailure,
+    SyncResetError
 } from "../errors/errors";
 
 export enum SyncAttemptStatus {
@@ -18,7 +18,7 @@ export enum SyncAttemptStatus {
 
 interface SchedulerHooks {
     startAttempt: (signal: AbortSignal) => Promise<SyncContext>;
-    onFailure: (error: unknown) => void;
+    onFailure: (error: SyncError) => void;
     interval: (failed: boolean) => number | undefined;
     onPathsChanged: () => void;
 }
@@ -31,11 +31,14 @@ export class SyncScheduler {
     private session: AbortController | undefined;
     private activeAttempt: Promise<void> | undefined;
     private cancelRetry: (() => void) | undefined;
-    private failure: Error | undefined;
+    private cancelPoll: (() => void) | undefined;
+    private attemptError: SyncError | undefined;
 
     // An empty set queues a pass even when no specific path changed.
     private pendingPaths: Set<RelativePath> | undefined;
+    private fullScanDue = false;
     private refreshQueued = false;
+    private completedPass = false;
     private scanningPaths: ReadonlySet<RelativePath> | undefined;
 
     public constructor(
@@ -43,18 +46,23 @@ export class SyncScheduler {
         private readonly clock: SyncClock = systemClock
     ) {}
 
+    public get lastFailure(): SyncFailure | undefined {
+        return this.attemptError?.failure;
+    }
+
     public get syncAttemptStatus(): SyncAttemptStatus {
         if (this.activeAttempt !== undefined) {
             return SyncAttemptStatus.SYNCING;
         }
 
-        return this.failure === undefined
+        return this.attemptError === undefined
             ? SyncAttemptStatus.IDLE
             : SyncAttemptStatus.FAILED;
     }
 
     public resume(session: AbortController): void {
         this.session = session;
+        this.completedPass = false;
         this.requestSync();
     }
 
@@ -64,6 +72,7 @@ export class SyncScheduler {
 
         session?.abort(new SyncResetError());
         this.clearRetry();
+        this.clearPoll();
 
         await this.activeAttempt;
     }
@@ -80,7 +89,7 @@ export class SyncScheduler {
         }
 
         this.clearRetry();
-        this.failure = undefined;
+        this.attemptError = undefined;
 
         const { signal } = this.session;
         this.activeAttempt = Promise.resolve()
@@ -95,20 +104,29 @@ export class SyncScheduler {
             .finally(() => {
                 this.activeAttempt = undefined;
                 this.onSyncAttemptStatusChanged.trigger(this.syncAttemptStatus);
-                this.reschedule();
+                this.scheduleNext();
             });
 
         this.onSyncAttemptStatusChanged.trigger(SyncAttemptStatus.SYNCING);
     }
 
-    public localFilesChanged(paths: Iterable<RelativePath>): void {
+    public localFilesChanged(paths: Iterable<PathInput>): void {
         let changed = false;
 
         for (const path of paths) {
-            if (!isInternalPath(path)) {
-                (this.pendingPaths ??= new Set()).add(path);
-                changed = true;
+            if (isInternalPath(path)) {
+                continue;
             }
+
+            // A watcher can report the root or an unsupported native name.
+            // Let the filesystem listing decide which entries are eligible.
+            if (isRelativePath(path)) {
+                (this.pendingPaths ??= new Set()).add(path);
+            } else {
+                this.fullScanDue = true;
+            }
+
+            changed = true;
         }
 
         if (!changed) {
@@ -139,38 +157,67 @@ export class SyncScheduler {
             await this.activeAttempt;
         }
 
-        if (this.failure !== undefined) {
-            throw this.failure;
+        if (this.attemptError !== undefined) {
+            throw this.attemptError;
         }
     }
 
     public reschedule(): void {
         this.clearRetry();
+        this.clearPoll();
+        this.scheduleNext();
+    }
 
-        if (
-            !this.session ||
-            this.activeAttempt !== undefined ||
-            isPermanentFailure(this.failure)
-        ) {
+    private scheduleNext(): void {
+        if (!this.session || this.activeAttempt !== undefined) {
+            return;
+        }
+
+        const retry = this.lastFailure?.retry;
+        if (retry === "manual" || retry === "automatic") {
+            this.clearPoll();
+
+            const delay = this.hooks.interval(true);
+            if (retry === "automatic" && delay !== undefined && delay !== 0) {
+                this.cancelRetry = this.clock.after(delay, () => {
+                    this.requestSync();
+                });
+            }
+
             return;
         }
 
         // A notification may arrive as the last pass finishes.
-        const failed =
-            this.failure !== undefined &&
-            !(this.failure instanceof UploadSizeError);
-        if (this.pendingPaths !== undefined && !failed) {
+        if (this.pendingPaths !== undefined) {
             this.requestSync();
             return;
         }
 
-        const intervalMs = this.hooks.interval(failed);
+        this.schedulePoll();
+    }
 
-        if (intervalMs !== undefined && intervalMs !== 0) {
-            this.cancelRetry = this.clock.after(intervalMs, () => {
-                this.requestSync();
-            });
+    // Targeted edits must never postpone the next full namespace listing.
+    private schedulePoll(): void {
+        const interval = this.hooks.interval(false);
+        if (
+            this.cancelPoll ||
+            this.fullScanDue ||
+            interval === undefined ||
+            interval === 0
+        ) {
+            return;
         }
+
+        this.cancelPoll = this.clock.after(interval, () => {
+            this.cancelPoll = undefined;
+            this.fullScanDue = true;
+            this.requestSync();
+        });
+    }
+
+    private clearPoll(): void {
+        this.cancelPoll?.();
+        this.cancelPoll = undefined;
     }
 
     private clearRetry(): void {
@@ -189,9 +236,23 @@ export class SyncScheduler {
             this.pendingPaths = undefined;
             this.scanningPaths = paths;
 
+            // Only a completed pass can be the baseline for targeted edits.
+            if (!this.completedPass || this.fullScanDue) {
+                delete context.previousScan;
+            }
+
+            this.fullScanDue = false;
+            this.completedPass = false;
+
             try {
                 const result = await reconcile(context, paths);
+                this.completedPass = result === "complete" && !signal.aborted;
                 retriedPaths.clear();
+
+                // A continuous stream of edits can keep one attempt active.
+                if (this.completedPass) {
+                    this.schedulePoll();
+                }
 
                 // One fresh snapshot can resolve a lost acknowledgement.
                 // Repeating the same conflict without progress needs backoff.
@@ -201,8 +262,14 @@ export class SyncScheduler {
                     result.stateTag === previous.stateTag &&
                     result.conflict === previous.conflict
                 ) {
-                    throw new Error(
-                        `Repeated upload conflict for “${result.conflict}”`
+                    throw new SyncError(
+                        `Repeated upload conflict for “${result.conflict}”`,
+                        {
+                            kind: "conflict",
+                            action: "reviewConflict",
+                            retry: "automatic",
+                            path: result.conflict
+                        }
                     );
                 }
 
@@ -211,7 +278,10 @@ export class SyncScheduler {
                     this.pendingPaths ??= new Set();
                 }
             } catch (error) {
-                if (error instanceof UploadSizeError) {
+                if (
+                    error instanceof SyncError &&
+                    error.failure.retry === "nextSync"
+                ) {
                     // The rest of the pass finished. Only replay notifications
                     // received since the scan, not this same batch of paths.
                     throw error;
@@ -226,16 +296,20 @@ export class SyncScheduler {
 
                 // Retry each local race once before using the normal delay.
                 // A stale listing can otherwise keep requesting snapshots.
-                if (
-                    !(error instanceof LocalChangesDuringReconciliation) ||
-                    retriedPaths.has(error.path)
-                ) {
+                if (!SyncError.isLocalChange(error)) {
                     throw error;
                 }
 
-                retriedPaths.add(error.path);
-                if (error.path !== undefined) {
-                    paths.add(error.path);
+                const path = isRelativePath(error.failure.path)
+                    ? error.failure.path
+                    : undefined;
+                if (retriedPaths.has(path)) {
+                    throw error;
+                }
+
+                retriedPaths.add(path);
+                if (path !== undefined) {
+                    paths.add(path);
                 }
             } finally {
                 this.scanningPaths = undefined;
@@ -249,11 +323,7 @@ export class SyncScheduler {
             return;
         }
 
-        this.hooks.onFailure(error);
-
-        this.failure =
-            error instanceof Error
-                ? error
-                : new Error(String(error), { cause: error });
+        this.attemptError = asSyncError(error);
+        this.hooks.onFailure(this.attemptError);
     }
 }

@@ -1,4 +1,6 @@
+import type { PathInput } from "../domain";
 import { Minimatch } from "minimatch";
+import { SyncError } from "../errors/errors";
 import type { Logger } from "../tracing/logger";
 import {
     getPathKey,
@@ -6,7 +8,6 @@ import {
     isWriteTemporaryPath,
     matchesPathOrAncestor
 } from "../utils/portable-path";
-import type { RelativePath } from "./state";
 
 export interface SyncSettings {
     remoteUri: string;
@@ -18,7 +19,7 @@ export interface SyncSettings {
     webSocketRetryIntervalMs: number;
     requestTimeoutMs: number;
     networkRetryIntervalMs: number;
-    syncIntervalMs?: number | undefined;
+    syncIntervalMs: number | undefined;
 }
 
 export const DEFAULT_SETTINGS: SyncSettings = {
@@ -34,14 +35,45 @@ export const DEFAULT_SETTINGS: SyncSettings = {
     syncIntervalMs: undefined
 };
 
+export function validateServerUrl(value: string): void {
+    const url = typeof value === "string" ? URL.parse(value) : null;
+
+    if (
+        url === null ||
+        !/^https?:\/\/[^/\s]/iu.test(value) ||
+        /[?#\\\p{Cc}]/u.test(value) ||
+        url.hostname === "" ||
+        url.username ||
+        url.password
+    ) {
+        throw SyncError.settings(
+            "Enter an HTTP or HTTPS server URL without credentials, a query or a fragment."
+        );
+    }
+}
+
+export function validateSettings(settings: Partial<SyncSettings>): void {
+    if (settings.vaultName?.includes("\uFEFF") === true) {
+        throw SyncError.settings(
+            "Remove the invisible byte order mark from the vault name."
+        );
+    }
+
+    if ("remoteUri" in settings || settings.isSyncEnabled === true) {
+        validateServerUrl(settings.remoteUri ?? "");
+    }
+}
+
 export function resolveSettings(
-    partial: Partial<SyncSettings> | undefined
+    partial: Partial<SyncSettings> = {}
 ): SyncSettings {
+    validateSettings(partial);
+
     return {
         ...DEFAULT_SETTINGS,
-        ...structuredClone(partial ?? {}),
+        ...structuredClone(partial),
         // JSON stores Infinity as null. Preserve explicit limits, including zero.
-        maxFileSizeMB: partial?.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB
+        maxFileSizeMB: partial.maxFileSizeMB ?? DEFAULT_SETTINGS.maxFileSizeMB
     };
 }
 
@@ -52,11 +84,17 @@ export function getVaultKey(
 
     return JSON.stringify([
         resolved.remoteUri.replace(/\/$/u, ""),
-        resolved.vaultName.trim().toLowerCase()
+        resolved.vaultName
+            .replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "")
+            .toLowerCase()
     ]);
 }
 
 export function getVaultUrl({ remoteUri, vaultName }: SyncSettings): string {
+    if (remoteUri === "") {
+        throw SyncError.settings("Enter a server URL before connecting.");
+    }
+
     return `${remoteUri.replace(/\/$/u, "")}/vaults/${encodeURIComponent(vaultName)}`;
 }
 
@@ -67,39 +105,42 @@ export function redactSettings(value: Partial<SyncSettings>): object {
     };
 }
 
-// Obsidian configuration directories can be renamed. Protect both clients' state
-// and its temporary/backup siblings independently of user-supplied ignore globs.
-const clientMetadata =
-    /^(?:\.vaultlink(?:\/|$)|(?:.*\/)?plugins\/vault-link\/data\.json(?:[./]|$))/iu;
+const clientMetadata = /^\.vaultlink(?:\/|$)/iu;
+
+// Keep path-specific exclusions in force when sync displaces a directory.
+const folderSuffix = / \(conflict [^/]+?\)(?: \(\d+\))?(?=\/)/gu;
 
 export function createIgnoreMatcher(
     globs: readonly string[],
     logger?: Logger
-): (path: RelativePath) => boolean {
-    const patterns = globs
-        .map((glob) => new Minimatch(glob, { dot: true }))
-        .filter((pattern) => {
-            if (pattern.makeRe() !== false) {
-                return true;
-            }
+): (path: PathInput) => boolean {
+    const patterns = globs.map((glob) => {
+        const pattern = new Minimatch(glob, { dot: true, nocomment: true });
 
-            logger?.warn(
-                `Failed to parse '${pattern.pattern}' as a glob pattern, skipping it`
-            );
+        if (pattern.makeRe() === false) {
+            const message = `Invalid ignore pattern '${glob}'`;
+            logger?.error(message);
+            throw SyncError.settings(message);
+        }
 
-            return false;
-        });
+        return pattern;
+    });
 
     const matches = (entry: string): boolean =>
         patterns.some(
             (pattern) => pattern.match(entry) || pattern.match(entry + "/")
         );
 
-    return (path) =>
+    const ignored = (path: string): boolean =>
         isInternalPath(path) ||
         isWriteTemporaryPath(path) ||
         clientMetadata.test(path) ||
         (patterns.length > 0 && matchesPathOrAncestor(path, matches));
+
+    return (path) =>
+        ignored(path) ||
+        (path.includes(" (conflict ") &&
+            ignored(path.replace(folderSuffix, "")));
 }
 
 export function settingsEffects(
@@ -135,12 +176,12 @@ export function settingsEffects(
 }
 
 export class FilePolicy {
-    private readonly matches: (path: RelativePath) => boolean;
+    private readonly matches: (path: PathInput) => boolean;
     private readonly metadataKey: string | undefined;
 
     public constructor(
         private readonly settings: SyncSettings,
-        metadataPath?: RelativePath,
+        metadataPath?: PathInput,
         logger?: Logger
     ) {
         this.matches = createIgnoreMatcher(settings.ignorePatterns, logger);
@@ -148,7 +189,11 @@ export class FilePolicy {
             metadataPath === undefined ? undefined : getPathKey(metadataPath);
     }
 
-    public isIgnored(path: RelativePath): boolean {
+    public get maxFileBytes(): number {
+        return this.settings.maxFileSizeMB * 1024 * 1024;
+    }
+
+    public isIgnored(path: PathInput): boolean {
         const file = this.metadataKey;
 
         if (file !== undefined) {
@@ -167,10 +212,14 @@ export class FilePolicy {
     }
 
     public isOversized(size: number): boolean {
-        return size > this.settings.maxFileSizeMB * 1024 * 1024;
+        return size > this.maxFileBytes;
     }
 
-    public isProtected(path: RelativePath, size: number): boolean {
+    public containsMetadata(path: PathInput): boolean {
+        return this.metadataKey?.startsWith(getPathKey(path) + "/") === true;
+    }
+
+    public isProtected(path: PathInput, size: number): boolean {
         return this.isIgnored(path) || this.isOversized(size);
     }
 }

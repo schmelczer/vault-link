@@ -1,4 +1,5 @@
-export { ClientPersistence } from "./client-persistence";
+export { nodeCheckpointFiles } from "./node-checkpoint";
+export { ClientPersistence, JsonSnapshot } from "./client-persistence";
 export {
     NodeFileSystemOperations,
     type NativeFileProbes

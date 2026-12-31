@@ -1,11 +1,16 @@
+import {
+    type PathInput,
+    type RelativePath,
+    type DocumentId,
+    documentKeys
+} from "../domain";
+import { validateStoredState } from "./validate-state";
 import type { Logger } from "../tracing/logger";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import { Lock } from "../utils/data-structures/locks";
 import {
     createEmptySyncState,
     isSyncStateEmpty,
-    type DocumentId,
-    type RelativePath,
     type SyncState,
     type SyncSnapshot
 } from "./state";
@@ -14,6 +19,7 @@ import {
     resolveSettings,
     getVaultKey,
     redactSettings,
+    validateSettings,
     type SyncSettings
 } from "./settings";
 
@@ -24,10 +30,12 @@ export interface StoredClient {
 
 // Replace the complete metadata value atomically.
 export interface MetadataPersistenceProvider {
-    // Also protect metadata in a host-specific installation directory.
-    readonly vaultRelativePath?: RelativePath;
+    // Protect an active configuration file stored inside the vault.
+    readonly vaultRelativePath?: PathInput;
+
     load: () => Promise<StoredClient | undefined>;
 
+    // Read tables by row or serialize as JSON. Large tables use copy-on-write proxies.
     // Incremental commits can name the only document IDs whose rows changed.
     save: (
         data: StoredClient,
@@ -44,6 +52,7 @@ export class ClientStore {
     private policy: FilePolicy;
     private syncState: SyncState;
     private owners: Map<RelativePath, DocumentId>;
+    private uncertainSave = false;
 
     private constructor(
         stored: StoredClient,
@@ -65,6 +74,8 @@ export class ClientStore {
             this.currentSettings,
             structuredClone(stored.sync)
         );
+
+        validateStoredState(this.syncState);
         this.owners = indexPaths(this.syncState);
     }
 
@@ -108,22 +119,24 @@ export class ClientStore {
         nextSettings: SyncSettings
     ): Promise<{ current: SyncSettings; previous: SyncSettings }> {
         return this.lock.withLock(async () => {
+            const settings = this.storedSettings(nextSettings);
+            validateSettings(settings);
+
             const previous = this.settingsSnapshot();
             const nextSync = bindVault(nextSettings, this.syncState);
 
-            await this.persistence.save({
-                settings: nextSettings,
-                sync: nextSync
-            });
-
-            this.currentSettings = nextSettings;
-            this.syncState = nextSync;
-
-            this.policy = new FilePolicy(
+            const policy = new FilePolicy(
                 nextSettings,
                 this.persistence.vaultRelativePath,
                 this.logger
             );
+
+            await this.persist({ settings, sync: nextSync });
+
+            this.currentSettings = nextSettings;
+            this.syncState = nextSync;
+
+            this.policy = policy;
 
             this.logger?.debug(
                 `Updated settings: ${JSON.stringify(redactSettings(nextSettings))}`
@@ -140,9 +153,9 @@ export class ClientStore {
         await this.lock.withLock(async () => {
             const paths = indexPaths(snapshot, changedIds, this.owners);
 
-            await this.persistence.save(
+            await this.persist(
                 {
-                    settings: this.currentSettings,
+                    settings: this.storedSettings(),
                     sync: snapshot
                 },
                 changedIds
@@ -170,6 +183,35 @@ export class ClientStore {
 
         this.onSyncStateChanged.trigger();
     }
+
+    private async persist(
+        data: StoredClient,
+        changedIds?: ReadonlySet<DocumentId>
+    ): Promise<void> {
+        // A rejected save may already have committed rows from a discarded
+        // draft. The next draft's changed IDs cannot describe those rows.
+        const ids = this.uncertainSave ? undefined : changedIds;
+        this.uncertainSave = true;
+
+        await this.persistence.save(data, ids);
+        this.uncertainSave = false;
+    }
+
+    private storedSettings(
+        settings = this.currentSettings
+    ): Partial<SyncSettings> {
+        // Only an unconfigured client can save local preferences without a URL.
+        if (
+            this.currentSettings.remoteUri === "" &&
+            settings.remoteUri === ""
+        ) {
+            const { remoteUri: _remoteUri, ...local } = settings;
+
+            return local;
+        }
+
+        return settings;
+    }
 }
 
 function indexPaths(
@@ -179,7 +221,7 @@ function indexPaths(
 ): Map<RelativePath, DocumentId> {
     const paths = new Map<RelativePath, DocumentId>();
 
-    for (const id of ids ?? Object.keys(snapshot.docs)) {
+    for (const id of ids ?? documentKeys(snapshot.docs)) {
         const path = snapshot.docs[id]?.path;
 
         if (path === undefined) {

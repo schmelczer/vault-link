@@ -21,4 +21,4 @@ mergeableFileExtensions: Array<string>,
  * API version that must match exactly between the client
  * and server.
  */
-supportedApiVersion: number, };
+supportedApiVersion: number, cursorHeartbeatMs: number, };

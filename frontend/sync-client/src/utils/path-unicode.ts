@@ -5,7 +5,7 @@ import {
     decompositions
 } from "../services/types/PathUnicode";
 
-// Use the server's Unicode tables even when the host ships older ICU data.
+// Path equality is a protocol rule. Apply the same Unicode data to every path.
 // Hangul syllables and Jamo use the stable, algorithmic normalization rules.
 const ascii = /^\p{ASCII}*$/u;
 const syllable = /^[\uac00-\ud7a3]$/u;

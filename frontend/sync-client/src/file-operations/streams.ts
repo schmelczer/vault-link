@@ -1,4 +1,5 @@
-import { LocalChangesDuringReconciliation } from "../errors/errors";
+import type { ContentHash, PathInput } from "../domain";
+import { SyncError } from "../errors/errors";
 import type {
     FileSystemOperations,
     RecordPublication
@@ -12,7 +13,7 @@ export type Download = (consume: (chunk: Uint8Array) => void) => Promise<void>;
 export interface FileDigest {
     readonly content?: never;
     size: number;
-    hash: string;
+    hash: ContentHash;
 }
 
 export interface UploadSource extends FileDigest {
@@ -21,21 +22,24 @@ export interface UploadSource extends FileDigest {
 
 export interface StagedFile extends FileDigest {
     publish: (
-        path: string,
-        expectedHash: string | undefined,
+        path: PathInput,
+        expectedHash: ContentHash | undefined,
         recordPublication?: RecordPublication
     ) => Promise<void>;
     dispose: () => void;
 }
 
 export interface FileStreams {
-    inspect: (path: string) => Promise<UploadSource | undefined>;
+    inspect: (
+        path: PathInput,
+        signal?: AbortSignal
+    ) => Promise<UploadSource | undefined>;
     stage: (
         download: Download,
         size: number,
-        currentPath?: string
+        currentPath?: PathInput
     ) => Promise<StagedFile>;
-    delete: (path: string, expectedHash: string) => Promise<void>;
+    delete: (path: PathInput, expectedHash: ContentHash) => Promise<void>;
 }
 
 export type LocalFile = UploadSource | (HashedSnapshot & { size: number });
@@ -44,14 +48,18 @@ export type LocalFile = UploadSource | (HashedSnapshot & { size: number });
 // for every operation except the bounded three-way text merge.
 export async function inspectFile(
     fs: Pick<FileSystemOperations, "read" | "streams">,
-    path: string,
+    path: PathInput,
+    signal?: AbortSignal,
     forMerge = false
 ): Promise<LocalFile | undefined> {
+    signal?.throwIfAborted();
+
     if (fs.streams && !forMerge) {
-        return fs.streams.inspect(path);
+        return fs.streams.inspect(path, signal);
     }
 
     const file = await fs.read(path);
+    signal?.throwIfAborted();
 
     return (
         file && { ...(await toHashedSnapshot(file)), size: file.content.length }
@@ -60,8 +68,8 @@ export async function inspectFile(
 
 export async function deleteFile(
     fs: FileSystemOperations,
-    path: string,
-    expectedHash: string
+    path: PathInput,
+    expectedHash: ContentHash
 ): Promise<void> {
     if (fs.streams) {
         return fs.streams.delete(path, expectedHash);
@@ -70,7 +78,7 @@ export async function deleteFile(
     const live = await inspectFile(fs, path);
 
     if (!live?.content || live.hash !== expectedHash) {
-        throw new LocalChangesDuringReconciliation(path);
+        throw SyncError.localChange(path);
     }
 
     await fs.deleteIfUnchanged(path, live.content);

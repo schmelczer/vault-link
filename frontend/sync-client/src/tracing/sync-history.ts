@@ -1,5 +1,6 @@
+import type { RelativePath } from "../domain";
 import { MAX_HISTORY_ENTRY_COUNT, HISTORY_MERGE_INTERVAL_MS } from "../consts";
-import type { RelativePath } from "../persistence/state";
+import type { SyncFailure } from "../errors/errors";
 import type { UserId } from "../services/types/UserId";
 import type { Logger } from "./logger";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -28,13 +29,15 @@ export type SyncDetails =
     | { type: SyncType.DELETE; relativePath: RelativePath }
     | { type: SyncType.SKIPPED; relativePath: RelativePath };
 
-export interface HistoryEntry {
-    status: SyncStatus;
-    message: string;
+type HistoryEvent = {
     details: SyncDetails;
     author?: UserId;
-    timestamp: Date;
-}
+} & (
+    | { status: SyncStatus.SUCCESS; origin: "local" | "remote" }
+    | { status: SyncStatus.ERROR; error: SyncFailure }
+);
+
+export type HistoryEntry = HistoryEvent & { timestamp: Date };
 
 export interface HistoryStats {
     success: number;
@@ -66,10 +69,8 @@ export class SyncHistory {
         return this._entries;
     }
 
-    public addHistoryEntry(
-        entry: Omit<HistoryEntry, "timestamp"> & { timestamp?: Date }
-    ): void {
-        const { timestamp = new Date(), details, message, status } = entry;
+    public addHistoryEntry(entry: HistoryEvent & { timestamp?: Date }): void {
+        const { timestamp = new Date(), details, status } = entry;
         const { relativePath, type } = details;
         let removed: HistoryEntry | undefined = undefined;
 
@@ -97,14 +98,18 @@ export class SyncHistory {
             }
         }
 
-        const label = `${relativePath} - ${message} (${type.toLocaleLowerCase()})`;
+        const label = `${relativePath} (${type.toLowerCase()})`;
 
         if (status === SyncStatus.SUCCESS) {
             this.totals.success++;
-            this.logger.info(`History entry: ${label}`);
+            this.logger.info(`History entry: ${entry.origin} ${label}`);
         } else {
             this.totals.error++;
-            this.logger.error(`Cannot sync file: ${label}`);
+            this.logger.error(
+                entry.error.action === "awaitUpload"
+                    ? `Holding deletion of “${relativePath}” until the possible replacement “${entry.error.upload}” can sync. Check size limits and ignore rules.`
+                    : `Cannot sync file: ${label} - ${entry.error.kind} (${entry.error.action})`
+            );
         }
 
         this.onHistoryUpdated.trigger(this.stats, this._entries[0], removed);
