@@ -183,9 +183,8 @@ export const mutations: Mutation[] = [
     },
     {
         label: "cursor-owner",
-        original: "visible.push({ userName, deviceId, documentsWithCursors });",
-        replacement:
-            'visible.push({ userName, deviceId: "wrong", documentsWithCursors });',
+        original: "deviceId: parseDeviceId(deviceId),",
+        replacement: 'deviceId: "wrong",',
         expected: /wrong cursor owner/,
         trace: cursor
     },

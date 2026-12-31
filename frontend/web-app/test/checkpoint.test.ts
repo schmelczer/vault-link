@@ -54,7 +54,11 @@ test("the first save commits the header and all rows atomically", async (t) => {
 
     assert.equal(await db.count("syncRows"), 2);
     assert.deepEqual(await db.get("client", "metadata"), {
-        checkpoint: { vaultKey: "workspace", pendingStateTag: "1:first" }
+        checkpoint: {
+            vaultKey: "workspace",
+            pendingStateTag: "1:first",
+            counts: { docs: 2, remoteDocs: 0, inFlight: 1 }
+        }
     });
 });
 

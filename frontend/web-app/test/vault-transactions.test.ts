@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
     contentHash,
+    parseRecoveryId,
     parseRelativePath,
     SyncError,
     type RecoveryEntry
@@ -60,7 +61,7 @@ test("recovery saves matching bytes and rejects stale entries without partial re
     const vault = await Vault.open(name);
     const bytes = Uint8Array.of(0, 1, 255);
     const entry: RecoveryEntry = {
-        id: crypto.randomUUID(),
+        id: parseRecoveryId(crypto.randomUUID()),
         path: parseRelativePath("Original.bin"),
         hash: await contentHash(bytes),
         reason: "replace",
@@ -71,7 +72,7 @@ test("recovery saves matching bytes and rejects stale entries without partial re
     await vault.recovery.save(entry);
     await vault.write(entry.path, { content: Uint8Array.of(2) });
 
-    const stale = { ...entry, id: crypto.randomUUID() };
+    const stale = { ...entry, id: parseRecoveryId(crypto.randomUUID()) };
 
     await assert.rejects(vault.recovery.save(stale), SyncError.isLocalChange);
     await vault.close();

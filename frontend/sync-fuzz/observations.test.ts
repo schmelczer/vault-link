@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -7,6 +8,10 @@ import { recordAttempt } from "./history.ts";
 import { checkPresence, checkStatus, locateEdit } from "./observations.ts";
 import { digest } from "./oracle.ts";
 import type { Diagnostics, Ledger } from "./types.ts";
+
+const { parseDeviceId }: typeof import("sync-client") = createRequire(
+    import.meta.url
+)("sync-client");
 
 test("a selection needs a matching identity, version and valid UTF-16 offsets", () => {
     const path = "cursor.md";
@@ -39,7 +44,7 @@ test("a selection needs a matching identity, version and valid UTF-16 offsets", 
         cursors: [
             {
                 userName: "test",
-                deviceId: "B",
+                deviceId: parseDeviceId("B"),
                 documentsWithCursors: [item]
             }
         ]

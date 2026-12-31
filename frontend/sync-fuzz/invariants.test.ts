@@ -20,6 +20,8 @@ const {
     parseRelativePath,
     parseContentHash,
     parseDocumentId,
+    parsePublicationId,
+    parseRequestId,
     parseStateTag
 }: typeof import("sync-client") = createRequire(import.meta.url)("sync-client");
 const documentId = parseDocumentId("00000000-0000-0000-0000-000000000001");
@@ -27,12 +29,13 @@ const path = parseRelativePath("item.bin");
 const hash = parseContentHash(digest(bytes("base")));
 const base = parseStateTag("0:empty");
 const tag = parseStateTag("1:one");
+const firstRequestId = parseRequestId("00000000-0000-0000-0000-000000000002");
 const creation = {
     actor: "A",
     documentId,
     request: {
         deviceId: "A",
-        requestId: "first",
+        requestId: firstRequestId,
         parentVersionId: null,
         baseStateTag: base,
         path,
@@ -174,7 +177,7 @@ test("settled metadata must match native file identity and a dispatched request"
     const ledger: Ledger = { acks: new Map() };
     const receipt = {
         kind: "upload",
-        requestId: "first",
+        requestId: firstRequestId,
         parentVersion: null,
         baseStateTag: base,
         path,
@@ -183,7 +186,7 @@ test("settled metadata must match native file identity and a dispatched request"
     const doc = { path, observedHash: hash };
     const check = (fields: {
         fingerprint?: string;
-        publicationId?: string;
+        publicationId?: ReturnType<typeof parsePublicationId>;
         unconfirmed?: (typeof receipt)[];
     }) =>
         checkSettledCheckpoint(
@@ -201,7 +204,7 @@ test("settled metadata must match native file identity and a dispatched request"
     await check({});
     await assert.rejects(check({ fingerprint: "old" }), /stale fingerprint/);
     await assert.rejects(
-        check({ publicationId: "old" }),
+        check({ publicationId: parsePublicationId("old") }),
         /stale native identity/
     );
     await assert.rejects(
@@ -209,7 +212,7 @@ test("settled metadata must match native file identity and a dispatched request"
         /unexplained unconfirmed/
     );
 
-    ledger.attempts = new Map([["first", [creation]]]);
+    ledger.attempts = new Map([[firstRequestId, [creation]]]);
     await check({ unconfirmed: [receipt] });
     await assert.rejects(
         check({ unconfirmed: [receipt, receipt] }),
@@ -257,7 +260,7 @@ test("a failed save may commit or roll back, but cannot mix the two checkpoints"
 test("changing IDs and advancing unrelated files cannot mask a retry cycle", () => {
     const audit = new CheckpointAudit();
     const progress = new Progress();
-    const save = (requestId: string, stateTag = base) =>
+    const save = (stateTag = base) =>
         audit.saved({
             sync: {
                 vaultKey: "v",
@@ -267,7 +270,7 @@ test("changing IDs and advancing unrelated files cannot mask a retry cycle", () 
                 inFlight: {
                     [documentId]: {
                         kind: "upload",
-                        requestId,
+                        requestId: parseRequestId(crypto.randomUUID()),
                         parentVersion: null,
                         baseStateTag: base,
                         path,
@@ -283,15 +286,15 @@ test("changing IDs and advancing unrelated files cannot mask a retry cycle", () 
         });
 
     for (let i = 0; i < 12; i++) {
-        save(String(i));
+        save();
         conflict(i);
         progress.accepted("other", i + 1);
     }
 
-    assert.throws(() => save("again"), /repeated checkpoint/);
+    assert.throws(() => save(), /repeated checkpoint/);
     assert.throws(() => conflict(12), /repeated conflict cycle/);
 
-    save("new", tag);
+    save(tag);
     progress.accepted(documentId, 13);
     conflict(13);
 });
