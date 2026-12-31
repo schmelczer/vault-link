@@ -7,6 +7,7 @@ import {
     fileFixture,
     MemoryDisk,
     MemoryPersistence,
+    setSyncBase,
     vaultDoc
 } from "../test-helpers";
 import { ClientStore } from "../../src/persistence/store";
@@ -21,6 +22,43 @@ import { toHashedSnapshot } from "../../src/utils/content-utils";
 const defaultKey = getVaultKey(undefined);
 
 describe("applyFilePlan", () => {
+    it("applies edits in scan order even when document IDs sort in reverse", async () => {
+        const disk = new MemoryDisk();
+        const initial = createEmptySyncState(defaultKey);
+        const first = vaultDoc("z", "first.md", 1, "old");
+        const second = vaultDoc("a", "second.md", 2, "old");
+
+        for (const doc of [first, second]) {
+            await disk.userWrite(doc.path, bytes("old"));
+            initial.docs[doc.documentId] = {
+                path: doc.path,
+                observedHash: doc.contentHash
+            };
+            setSyncBase(initial, doc);
+        }
+
+        const store = await ClientStore.load(
+            new MemoryPersistence({ sync: initial })
+        );
+        const { context, journal, manifest } = fileFixture(
+            disk,
+            store,
+            {
+                [first.documentId]: vaultDoc("z", first.path, 3, "new"),
+                [second.documentId]: vaultDoc("a", second.path, 4, "new")
+            },
+            { 3: bytes("new") }
+        );
+
+        await assert.rejects(
+            applyFilePlan(context, journal, manifest),
+            /Unexpected download of version 4/
+        );
+
+        assert.deepEqual(disk.userFiles().get(first.path), bytes("new"));
+        assert.deepEqual(disk.userFiles().get(second.path), bytes("old"));
+    });
+
     it("journals a conflicting three-way merge before publication and commits cleanly", async () => {
         const disk = new MemoryDisk();
         const base = await toHashedSnapshot({

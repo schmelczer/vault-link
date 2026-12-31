@@ -2,6 +2,7 @@ import {
     parseRequestId,
     type DocumentId,
     type RelativePath,
+    type RequestId,
     documentEntries
 } from "../domain";
 import type { FileSystemOperations } from "./filesystem-operations";
@@ -19,7 +20,9 @@ import {
 type Move = Extract<LocalOperation, { kind: "move" }>;
 
 export interface PathRecovery {
-    moves: Map<DocumentId, Move>;
+    deferred: Map<DocumentId, RelativePath>;
+    protectedPaths: Set<RelativePath>;
+    pendingMoves: Set<RequestId>;
     failure?: SyncError;
 }
 
@@ -89,7 +92,11 @@ export async function recoverPathChanges(
     journal: SyncJournal,
     signal: AbortSignal
 ): Promise<PathRecovery> {
-    const recovery: PathRecovery = { moves: new Map() };
+    const recovery: PathRecovery = {
+        deferred: new Map(),
+        protectedPaths: new Set(),
+        pendingMoves: new Set()
+    };
 
     for (const [id, op] of documentEntries(journal.state.inFlight ?? {})) {
         signal.throwIfAborted();
@@ -108,7 +115,12 @@ export async function recoverPathChanges(
                     : await wasMoved(fs, op, doc);
             } catch (error) {
                 deferStorageError(recovery, error, op.path);
-                recovery.moves.set(id, op);
+
+                // Either name can still hold the file until the move completes.
+                recovery.deferred.set(id, op.path);
+                recovery.protectedPaths.add(op.from);
+                recovery.protectedPaths.add(op.path);
+                recovery.pendingMoves.add(op.requestId);
                 continue;
             }
 

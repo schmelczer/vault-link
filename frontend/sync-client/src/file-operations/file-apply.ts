@@ -2,7 +2,12 @@ import { MERGE_LIMIT } from "../consts";
 import { documentEntries, type DocumentId, type RelativePath } from "../domain";
 import type { SyncError } from "../errors/errors";
 import type { SyncJournal } from "../persistence/journal";
-import { documentIds, sharedContentHash, withFile, type SyncSnapshot } from "../persistence/state";
+import {
+    documentIds,
+    sharedContentHash,
+    withFile,
+    type SyncSnapshot
+} from "../persistence/state";
 import {
     prepareDownload,
     type DownloadContext,
@@ -43,7 +48,7 @@ export async function applyFilePlan(
     manifest: Manifest,
     changes = new Map<DocumentId, SyncDetails>()
 ): Promise<FileChanges> {
-    context.signal?.throwIfAborted();
+    context.signal.throwIfAborted();
 
     const paths = await reconcileManifest(journal.state, manifest);
     const files: FileChanges = {
@@ -62,11 +67,11 @@ export async function applyFilePlan(
         manifest,
         paths
     );
-    context.transfers?.plan(transfers);
+    context.transfers.plan(transfers);
 
     // Merge at the old paths. A conflict adds a document and needs a new name.
     const conflicts = await updateExisting(batch, updates);
-    context.signal?.throwIfAborted();
+    context.signal.throwIfAborted();
 
     if (conflicts.size) {
         for (const id of conflicts.keys()) {
@@ -81,7 +86,7 @@ export async function applyFilePlan(
     const applied = await applyPathChanges(batch, manifest);
     await createMissing(batch, applied, conflicts);
 
-    context.signal?.throwIfAborted();
+    context.signal.throwIfAborted();
     recordManifest(
         journal,
         applied,
@@ -142,7 +147,7 @@ async function updateExisting(
     let remaining = MERGE_LIMIT;
 
     for (const target of updates) {
-        batch.context.signal?.throwIfAborted();
+        batch.context.signal.throwIfAborted();
 
         const conflict = await applyContent(batch, target);
         if (!conflict) {
@@ -168,7 +173,7 @@ async function createMissing(
     conflicts: ReadonlyMap<DocumentId, HashedSnapshot | undefined>
 ): Promise<void> {
     for (const [id, path] of documentEntries(batch.paths)) {
-        batch.context.signal?.throwIfAborted();
+        batch.context.signal.throwIfAborted();
 
         const remote = remoteDocs[id];
         if (
@@ -216,7 +221,7 @@ async function applyContent(
     const { write, content } = download;
 
     try {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
 
         if (!write) {
             const file = journal.requireFile(id);
@@ -243,7 +248,7 @@ async function applyContent(
             return undefined;
         }
 
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
         const published = await publishContent(
             batch,
             id,

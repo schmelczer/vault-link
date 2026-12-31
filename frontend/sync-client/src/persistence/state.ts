@@ -193,7 +193,10 @@ export function documentIds(
     return new Set([...documentKeys(state.docs), ...documentKeys(remote)]);
 }
 
-export function requireCheckpoint({ headEventId, stateTag }: Partial<Checkpoint>): Checkpoint {
+export function requireCheckpoint({
+    headEventId,
+    stateTag
+}: Partial<Checkpoint>): Checkpoint {
     if (headEventId === undefined || stateTag === undefined) {
         throw SyncError.protocol("Missing vault snapshot checkpoint", "manual");
     }

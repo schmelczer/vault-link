@@ -6,8 +6,10 @@ import {
 } from "../domain";
 import { SyncError } from "../errors/errors";
 import { applyFilePlan } from "../file-operations/file-apply";
-import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import { recoverPathChanges, type PathRecovery } from "../file-operations/rename";
+import {
+    recoverPathChanges,
+    type PathRecovery
+} from "../file-operations/rename";
 import { SyncJournal } from "../persistence/journal";
 import type { ClientStore } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
@@ -17,12 +19,16 @@ import {
     type SyncDetails,
     type SyncHistory
 } from "../tracing/sync-history";
+import type { DownloadContext } from "./content";
 import { resolvePath } from "./document-policy";
 import { scanEdits, scanLocal } from "./local-scan";
 import { planScan, type Manifest, type Scan } from "./manifest";
 import { recoverUploads } from "./recovery";
-import { readSnapshot, resetHistory, type RemoteSnapshot } from "./remote-snapshot";
-import type { TransferTracker } from "./transfer-progress";
+import {
+    readSnapshot,
+    resetHistory,
+    type RemoteSnapshot
+} from "./remote-snapshot";
 import { uploadChanges } from "./upload";
 
 export type PassResult =
@@ -30,16 +36,12 @@ export type PassResult =
     | "rescan"
     | { conflict: RelativePath; stateTag: StateTag };
 
-export interface SyncContext {
-    fs: FileSystemOperations;
+export interface SyncContext extends DownloadContext {
     store: ClientStore;
     service: SyncService;
     history: SyncHistory;
-    transfers: TransferTracker;
-    signal: AbortSignal;
-    mergeableFileExtensions: string[];
     onHistoryReset: () => void;
-    verify?: boolean;
+    verify: boolean;
     previousScan?: Scan;
     onScan: (scan: Scan) => void;
 }
@@ -54,16 +56,21 @@ export async function reconcile(
     const snapshot = await readSnapshot(service, store.state);
 
     // A 304 and a known set of in-place edits let us skip folder planning.
-    if (snapshot.source === "cache" && dirtyPaths.size && context.previousScan && !context.verify) {
-        const edits = await scanEdits(fs, store, journal, dirtyPaths, context.previousScan, signal);
-
+    if (snapshot.source === "cache") {
+        const edits = await scanEdits(context, journal, dirtyPaths);
         if (edits) {
             await journal.commit();
             return uploadChanges(context, journal, { edits });
         }
     }
 
-    const manifest = await scanVault(context, journal, snapshot, recovery, dirtyPaths);
+    const manifest = await scanVault(
+        context,
+        journal,
+        snapshot,
+        recovery,
+        dirtyPaths
+    );
     const files = await applyRemoteChanges(context, journal, manifest);
 
     if (signal.aborted) {
@@ -75,11 +82,13 @@ export async function reconcile(
         return "rescan";
     }
 
-    for (const [id, move] of recovery.moves) {
-        files.deferred.set(id, move.path);
+    for (const [id, path] of recovery.deferred) {
+        files.deferred.set(id, path);
     }
 
-    const failure = files.failure ?? recovery.failure ??
+    const failure =
+        files.failure ??
+        recovery.failure ??
         deferredFailure(manifest.blockedDownload, files.deferred);
     const result = await uploadChanges(context, journal, {
         blockedIds: [...manifest.blockedIds, ...files.deferred.keys()],
@@ -98,21 +107,21 @@ async function scanVault(
     context: SyncContext,
     journal: SyncJournal,
     snapshot: RemoteSnapshot,
-    { moves }: PathRecovery,
+    { protectedPaths, pendingMoves }: PathRecovery,
     dirtyPaths: ReadonlySet<RelativePath>
 ): Promise<Manifest> {
     const { store, service, signal } = context;
     const { remoteDocs, stateTag, headEventId } = snapshot;
     const reset = snapshot.source === "restore";
 
-    if (reset && moves.size) {
+    if (reset && pendingMoves.size) {
         throw new SyncError(
             "Free storage to finish pending file moves before resetting history.",
             {
                 kind: "storage",
                 action: "freeSpace",
                 retry: "automatic",
-                deferred: moves.size
+                deferred: pendingMoves.size
             }
         );
     }
@@ -121,15 +130,13 @@ async function scanVault(
         context.onHistoryReset();
     }
 
-    const pending = [...moves.values()];
-    const protectedPaths = new Set(pending.flatMap((move) => [move.from, move.path]));
     const blockedPaths = await scanLocal(context.fs, journal, {
         dirtyPaths,
         protectedPaths,
-        pendingMoves: new Set(pending.map((move) => move.requestId)),
+        pendingMoves,
         remoteDocs,
         historyReset: reset,
-        verify: context.verify ?? false,
+        verify: context.verify,
         signal
     });
 
@@ -137,7 +144,13 @@ async function scanVault(
         resetHistory(journal, remoteDocs);
     }
 
-    const scan = planScan(journal.state, remoteDocs, store, blockedPaths, protectedPaths);
+    const scan = planScan(
+        journal.state,
+        remoteDocs,
+        store,
+        blockedPaths,
+        protectedPaths
+    );
     const manifest = {
         ...scan,
         firstSync: store.state.headEventId === undefined,
@@ -151,7 +164,10 @@ async function scanVault(
     await recoverUploads(journal, manifest, service);
 
     for (const [id, doc] of documentEntries(journal.state.docs)) {
-        if (!scan.blockedIds.has(id) && resolvePath(doc, remoteDocs[id]).kind === "fork") {
+        if (
+            !scan.blockedIds.has(id) &&
+            resolvePath(doc, remoteDocs[id]).kind === "fork"
+        ) {
             journal.fork(id);
         }
     }
@@ -178,7 +194,12 @@ async function applyRemoteChanges(
         });
     };
 
-    const files = await applyFilePlan(context, journal, manifest, changes).finally(() => {
+    const files = await applyFilePlan(
+        context,
+        journal,
+        manifest,
+        changes
+    ).finally(() => {
         // A pause can interrupt a batch after earlier operations committed.
         for (const details of changes.values()) {
             record(details);

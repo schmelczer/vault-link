@@ -1,7 +1,9 @@
 import type { ContentHash, DocumentId, RelativePath } from "../domain";
 import {
     sharedContentHash,
+    type DocumentBase,
     type DocState,
+    type MaterializedFile,
     type RemoteDocMeta,
     type SyncSnapshot
 } from "../persistence/state";
@@ -62,6 +64,21 @@ export function chooseContent(
     }
 
     return local === shared ? "replace" : "conflict";
+}
+
+// Watcher fast paths and the activity view need the same definition of clean.
+export function matchesSnapshot(
+    doc: DocState | undefined,
+    remote: RemoteDocMeta | undefined,
+    path: RelativePath
+): doc is DocumentBase & MaterializedFile {
+    return (
+        doc?.path === path &&
+        remote?.path === path &&
+        doc.baseVersion === remote.version &&
+        doc.baseContent?.version === remote.contentVersion &&
+        doc.observedHash === doc.baseContent.hash
+    );
 }
 
 // Once remote changes have been applied, any remaining difference is local.

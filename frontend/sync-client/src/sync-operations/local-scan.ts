@@ -18,10 +18,10 @@ import {
     type DocState,
     type SyncSnapshot
 } from "../persistence/state";
-import type { ClientStore } from "../persistence/store";
 import { PathIndex } from "../utils/portable-path";
-import type { Scan } from "./manifest";
+import { matchesSnapshot } from "./document-policy";
 import { matchFiles, type ScannedFile } from "./match-files";
+import type { SyncContext } from "./reconcile";
 import { recordScan } from "./record-scan";
 
 type ScanFileSystem = Pick<
@@ -64,33 +64,29 @@ export async function scanLocal(
 // A watcher batch may skip the full scan only if every edit is in place.
 // Validate the entire batch before updating the journal.
 export async function scanEdits(
-    fs: ScanFileSystem,
-    store: ClientStore,
+    { fs, store, previousScan, verify, signal }: SyncContext,
     journal: SyncJournal,
-    paths: ReadonlySet<RelativePath>,
-    previous: Scan,
-    signal: AbortSignal
+    paths: ReadonlySet<RelativePath>
 ): Promise<ReadonlySet<DocumentId> | undefined> {
+    if (verify || !previousScan || !paths.size) {
+        return undefined;
+    }
+
     const edits = new Map<DocumentId, DocState>();
 
     for (const path of paths) {
         signal.throwIfAborted();
 
         const id = store.findDocumentId(path);
-        if (id === undefined || previous.blockedIds.has(id)) {
+        if (id === undefined || previousScan.blockedIds.has(id)) {
             return undefined;
         }
 
         const doc = journal.state.docs[id];
         const remote = journal.state.remoteDocs[id];
         if (
-            doc?.observedHash === undefined ||
-            doc.path !== path ||
+            !matchesSnapshot(doc, remote, path) ||
             doc.basePath !== path ||
-            remote?.path !== path ||
-            doc.baseVersion !== remote.version ||
-            doc.baseContent?.version !== remote.contentVersion ||
-            doc.observedHash !== doc.baseContent.hash ||
             doc.unconfirmed
         ) {
             return undefined;

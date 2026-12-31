@@ -16,10 +16,7 @@ import {
     type RemoteDocMeta,
     type SyncSnapshot
 } from "../persistence/state";
-import {
-    PathIndex,
-    pathsConflict
-} from "../utils/portable-path";
+import { PathIndex, pathsConflict } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
@@ -161,30 +158,33 @@ export async function reconcileManifest(
             continue;
         }
 
-        const path = resolvePath(doc, remote).path;
+        const { path } = resolvePath(doc, remote);
         if (path !== undefined) {
             const group = path === remote?.path ? retained : local;
             group.push([id, path]);
         }
     }
 
+    // Server names take priority over local renames and new files.
+    for (const [id, path] of retained) {
+        paths[id] = occupied.allocate(path, id);
+        occupied.reserve(paths[id]);
+    }
+
+    // Local IDs are random on the first pass. Use the name and snapshot
+    // instead so a restart gives the same file the same conflict name.
     if (firstSync) {
         local.sort(([, left], [, right]) =>
             left < right ? -1 : left > right ? 1 : 0
         );
     }
 
-    // Keep server names ahead of local renames and new files.
-    for (const group of [retained, local]) {
-        for (const [id, path] of group) {
-            const candidate =
-                firstSync && group === local
-                    ? occupied.allocateInitial(path, stateTag)
-                    : occupied.allocate(path, id);
-            paths[id] =
-                typeof candidate === "string" ? candidate : await candidate;
-            occupied.reserve(paths[id]);
-        }
+    for (const [id, path] of local) {
+        const candidate = firstSync
+            ? occupied.allocateInitial(path, stateTag)
+            : occupied.allocate(path, id);
+        paths[id] = typeof candidate === "string" ? candidate : await candidate;
+        occupied.reserve(paths[id]);
     }
 
     return paths;
@@ -216,32 +216,31 @@ export function recordManifest(
     }
 
     for (const id of documentIds(state, remoteDocs)) {
-        const doc = state.docs[id];
-        if (blockedIds.has(id)) {
-            // A child carried by a moved folder keeps its identity and merge base.
-            if (doc?.path !== undefined) {
-                const from = displaced?.get(doc.path);
-                const to = from && movedDirectories?.get(from);
-                if (from && to) {
-                    journal.setDoc(id, {
-                        ...doc,
-                        path: parseRelativePath(
-                            to + doc.path.slice(from.length)
-                        )
-                    });
-                }
-            }
-
+        if (!blockedIds.has(id)) {
+            recordDocument(
+                journal,
+                id,
+                paths[id],
+                remoteDocs[id],
+                deferred.has(id)
+            );
             continue;
         }
 
-        recordDocument(
-            journal,
-            id,
-            paths[id],
-            remoteDocs[id],
-            deferred.has(id)
-        );
+        // A child carried by a moved folder keeps its identity and merge base.
+        const doc = state.docs[id];
+        if (doc?.path === undefined) {
+            continue;
+        }
+
+        const from = displaced?.get(doc.path);
+        const to = from && movedDirectories?.get(from);
+        if (from && to) {
+            journal.setDoc(id, {
+                ...doc,
+                path: parseRelativePath(to + doc.path.slice(from.length))
+            });
+        }
     }
 
     journal.advance(headEventId, stateTag);
@@ -274,9 +273,10 @@ function recordDocument(
 ): void {
     const doc = journal.state.docs[id];
     const version = deferred ? doc?.baseVersion : remote?.version;
+    const reserved = deferred && doc?.observedHash === undefined;
 
     if (
-        !(deferred && doc?.observedHash === undefined && doc?.baseContent) &&
+        (!reserved || !doc?.baseContent) &&
         doc?.path === path &&
         doc?.basePath === remote?.path &&
         doc?.baseVersion === version
@@ -322,7 +322,7 @@ function blockDependentMoves(
     }>();
 
     for (const id of ids) {
-        const path = resolvePath(state.docs[id], remoteDocs[id]).path;
+        const { path } = resolvePath(state.docs[id], remoteDocs[id]);
         if (path !== undefined && !blockedIds.has(id)) {
             destinations.reserve(path, { id, path });
         }

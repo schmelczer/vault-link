@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseRelativePath } from "../../src/domain";
-import { createEmptySyncState, type DocState } from "../../src/persistence/state";
+import {
+    createEmptySyncState,
+    type DocState
+} from "../../src/persistence/state";
 import {
     chooseContent,
     pendingUpload,
@@ -16,12 +19,22 @@ const renamed = vaultDoc("note", "plan.md", 2, "Monday", 1);
 const deleted = {
     basePath: original.path,
     baseVersion: original.version,
-    baseContent: { version: original.contentVersion, hash: original.contentHash }
+    baseContent: {
+        version: original.contentVersion,
+        hash: original.contentHash
+    }
 };
-const clean = { ...deleted, path: original.path, observedHash: original.contentHash };
+const clean = {
+    ...deleted,
+    path: original.path,
+    observedHash: original.contentHash
+};
 const localEdit = { ...clean, observedHash: testHash("Tuesday") };
 const localMove = { ...clean, path: parseRelativePath("local.md") };
-const localCreate = { path: localMove.path, observedHash: localEdit.observedHash };
+const localCreate = {
+    path: localMove.path,
+    observedHash: localEdit.observedHash
+};
 
 test("resolve each document before allocating names across the folder", () => {
     const cases = [
@@ -46,13 +59,16 @@ test("resolve each document before allocating names across the folder", () => {
     }
 });
 
-test("identical local and remote inputs can require three different outcomes", () => {
+test("the last shared version determines which edits to keep", () => {
     const local = localEdit.observedHash;
     const remote = edited.contentHash;
 
     assert.equal(chooseContent(local, remote, local), "replace");
     assert.equal(chooseContent(local, remote, remote), "keep");
-    assert.equal(chooseContent(local, remote, original.contentHash), "conflict");
+    assert.equal(
+        chooseContent(local, remote, original.contentHash),
+        "conflict"
+    );
     assert.equal(chooseContent(local, remote, undefined), "conflict");
     assert.equal(chooseContent(undefined, remote, remote), "replace");
     assert.equal(chooseContent(remote, remote, original.contentHash), "keep");
@@ -63,7 +79,7 @@ test("only differences left after applying the snapshot are uploaded", () => {
     const id = original.documentId;
     state.remoteDocs[id] = original;
 
-    function upload(doc: DocState) {
+    function upload(doc: DocState): string | undefined {
         state.docs[id] = doc;
 
         return pendingUpload(state, id)?.kind;

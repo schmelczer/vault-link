@@ -44,7 +44,7 @@ export async function applyPathChanges(
     }
 
     for (const [id, doc] of documentEntries(journal.state.docs)) {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
 
         const to = paths[id];
         if (
@@ -61,7 +61,7 @@ export async function applyPathChanges(
         }
 
         const info = await fs.stat(doc.path);
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
 
         if (info?.kind !== FileKind.File) {
             throw SyncError.localChange(doc.path);
@@ -113,7 +113,7 @@ export async function applyPathChanges(
     }
 
     for (const { move, park } of plan.steps) {
-        signal?.throwIfAborted();
+        signal.throwIfAborted();
 
         if (plan.blocked.has(move)) {
             continue;
@@ -171,7 +171,7 @@ async function applyMove(
         return false;
     }
 
-    signal?.throwIfAborted();
+    signal.throwIfAborted();
 
     // A parked incoming file must still follow the server after a restart.
     const remotePath = incoming ? destination.path : undefined;

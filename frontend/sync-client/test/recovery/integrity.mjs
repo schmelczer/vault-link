@@ -30,7 +30,7 @@ test("a short success response cannot be accepted as the current version", async
     v.intercept = (url) =>
         url.includes("/versions/") ? new Response("a lon") : undefined;
 
-    await assert.rejects(v.sync(), /Unexpected document length|saved digest/);
+    await assert.rejects(v.sync(), /Incomplete document version/);
     v.intercept = undefined;
     await v.restart();
 
@@ -75,7 +75,7 @@ test("a substituted common ancestor cannot produce a committed merge", async (t)
     v.intercept = (url) =>
         url.includes("/versions/1/") ? new Response("xxxxxxxxxx") : undefined;
 
-    await assert.rejects(v.sync(), /Unexpected document length|saved digest/);
+    await assert.rejects(v.sync(), /saved digest/);
     v.intercept = undefined;
     await v.restart();
 

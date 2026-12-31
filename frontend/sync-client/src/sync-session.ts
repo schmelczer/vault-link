@@ -20,6 +20,7 @@ import { WebSocketManager } from "./services/websocket-manager";
 import type { SyncClientOptions } from "./sync-client";
 import { TransferTracker } from "./sync-operations/transfer-progress";
 import type { SyncContext } from "./sync-operations/reconcile";
+import { matchesSnapshot } from "./sync-operations/document-policy";
 import type { Scan } from "./sync-operations/manifest";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
 import { SyncScheduler, SyncAttemptStatus } from "./sync-operations/scheduler";
@@ -260,26 +261,15 @@ export class SyncSession {
             return DocumentSyncStatus.BLOCKED;
         }
 
+        const doc = id === undefined ? undefined : state.docs[id];
         if (
             !this.lastScan ||
             id === undefined ||
             state.headEventId === undefined ||
             state.pendingStateTag !== undefined ||
             state.inFlight?.[id] ||
-            this.scheduler.isPathDirty(path)
-        ) {
-            return DocumentSyncStatus.SYNCING;
-        }
-
-        const doc = state.docs[id];
-        const remote = state.remoteDocs[id];
-
-        if (
-            doc?.path !== path ||
-            remote?.path !== path ||
-            doc.baseVersion !== remote.version ||
-            doc.baseContent?.version !== remote.contentVersion ||
-            doc.observedHash !== doc.baseContent.hash
+            this.scheduler.isPathDirty(path) ||
+            !matchesSnapshot(doc, state.remoteDocs[id], path)
         ) {
             return DocumentSyncStatus.SYNCING;
         }

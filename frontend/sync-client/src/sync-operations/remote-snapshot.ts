@@ -40,7 +40,7 @@ export async function readSnapshot(
     return {
         headEventId: snapshot.headEventId,
         stateTag: snapshot.stateTag,
-        source: snapshot.historyReset ? "restore" : "server",
+        source: snapshot.historyReset === true ? "restore" : "server",
         remoteDocs: indexSnapshot(snapshot)
     };
 }

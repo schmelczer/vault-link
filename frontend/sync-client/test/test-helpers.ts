@@ -25,6 +25,7 @@ import type {
 import { createEmptySyncState, type SyncState } from "../src/persistence/state";
 import { getVaultKey } from "../src/persistence/settings";
 import { SyncJournal } from "../src/persistence/journal";
+import { TransferTracker } from "../src/sync-operations/transfer-progress";
 import type { DownloadContext } from "../src/sync-operations/content";
 import type { Manifest } from "../src/sync-operations/manifest";
 import { SyncClient } from "../src/sync-client";
@@ -419,6 +420,8 @@ export function fileFixture(
 
     const context: DownloadContext = {
         fs,
+        signal: new AbortController().signal,
+        transfers: new TransferTracker(),
         mergeableFileExtensions: ["md"],
         service: {
             getDocumentVersionContent: async ({

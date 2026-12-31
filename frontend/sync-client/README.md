@@ -26,26 +26,41 @@ and writes history. Import `LogLine` as a type when handling logger events.
 
 ## Following an edit
 
-Start with [`reconcile`](src/sync-operations/reconcile.ts). A pass uses one
-[journal](src/persistence/journal.ts) from recovery through upload.
-`journal.state` is the working copy. Readers see `store.state` only after a
-successful commit.
+Start with the [rules for one document](src/sync-operations/document-policy.ts)
+and their [table of examples](test/sync-operations/document-policy.test.ts).
+Compare the file on disk, the server's copy and the last version they shared.
+Decide the path and the contents separately.
 
-1. **Scan.** Finish cleanup for interrupted moves and deletes, read the
-   server snapshot and [scan the disk](src/sync-operations/local-scan.ts).
-   A 304 response reuses a complete cached checkpoint. The scan matches
-   file identities before recording each changed file with its path and
-   hash. It can reuse a fingerprint for files the watcher left clean.
-2. **Apply remote changes.** The [file executor](src/file-operations/file-apply.ts)
-   [assigns paths](src/sync-operations/manifest.ts), updates existing content,
-   frees occupied paths, then creates missing files. It recalculates paths
-   after preserving conflicting edits. A rename reads its source from the
-   journal so it can pick up a file parked under a temporary name.
-3. **Upload.** [`uploadChanges`](src/sync-operations/upload.ts) compares
-   the observed hash with the last shared content hash. It verifies the
-   bytes again, saves a request ID before the PUT and records the server’s
-   acknowledgement. The client plans the upload order from one snapshot
-   and chooses temporary names as the server acknowledges each move.
+Suppose you edit `draft.md` offline and a teammate renames it to `plan.md`.
+`resolvePath` takes the server's new name. The server's content version
+hasn't changed, so there is nothing to download. After the local rename,
+`pendingUpload` sees just one write to `plan.md`.
+
+If your teammate also edited the file, `chooseContent` compares three
+hashes to decide whether to keep the local bytes, replace them or resolve
+a conflict. If your teammate deleted the file, your edit gets a new
+document ID because the server cannot reuse the deleted one.
+
+[`reconcile`](src/sync-operations/reconcile.ts) runs these rules for the
+whole folder. Each pass uses one [journal](src/persistence/journal.ts).
+`journal.state` is the working copy. Readers see changes in `store.state`
+after a successful commit.
+
+1. **Scan.** Finish interrupted moves and deletes, read the
+   [server snapshot](src/sync-operations/remote-snapshot.ts) and
+   [scan the disk](src/sync-operations/local-scan.ts). Match files to IDs
+   before recording changes. If the server replies 304 and all known edits
+   are in place, the client can skip straight to uploading those edits.
+2. **Apply remote changes.** [Assign names](src/sync-operations/manifest.ts)
+   across the folder. [Update existing files](src/file-operations/file-apply.ts)
+   at their old paths, merging concurrent text edits when possible. If an
+   edit needs a separate copy, assign names again. Free occupied paths
+   before creating missing files.
+3. **Upload.** [Order the remaining changes](src/sync-operations/upload-plan.ts)
+   so replacement bytes reach the server before a deletion can remove the
+   old copy. [Send each request](src/sync-operations/upload.ts) after checking
+   the bytes and saving its request ID. A lost reply can then be
+   [resolved on the next pass](src/sync-operations/recovery.ts).
 
 A server conflict, a gap in server versions or a concurrent local edit
 requests another pass within the same sync attempt. The scheduler keeps
@@ -206,19 +221,21 @@ up a newer local edit and associate it with the wrong content hash.
 
 ## Main boundaries
 
-| Boundary         | Start here                                                                             | Responsibility                                                         |
-| ---------------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| Client           | [SyncClient](src/sync-client.ts)                                                       | Public API, session cancellation, transport and cursor lifecycle.      |
-| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                          | Dirty paths, sync status, polling and retries.                         |
-| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                               | Snapshot, recovery, scan, file application and upload ordering.        |
-| Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)               | Serialize saves and publish committed snapshots and path ownership.    |
-| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts and settings changes.                        |
-| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)   | Protocol, deadlines, configuration and reconnection.                   |
-| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve path conflicts and three-way text merges.                      |
-| Local scan       | [Scanner](src/sync-operations/local-scan.ts)                                           | Infer moves and verify pending writes against disk.                    |
-| Uploads          | [Upload](src/sync-operations/upload.ts)                                                | Confirm replacement bytes before deletes and resume interrupted moves. |
-| File application | [Executor](src/file-operations/file-apply.ts), [moves](src/file-operations/rename.ts)  | Update in place, delete, rename and create files.                      |
-| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                | Track cursors in memory and refresh active selections.                 |
+| Boundary         | Start here                                                                                     | Responsibility                                                          |
+| ---------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Client           | [SyncClient](src/sync-client.ts), [session](src/sync-session.ts)                               | Public API, session cancellation, transport and cursor lifecycle.       |
+| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                                  | Dirty paths, sync status, polling and retries.                          |
+| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                                       | Snapshot, recovery, scan, file application and upload ordering.         |
+| Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)                       | Serialize saves and publish committed snapshots and path ownership.     |
+| Data             | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)                     | Document states, receipts and settings changes.                         |
+| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)           | Protocol, deadlines, configuration and reconnection.                    |
+| Decisions        | [Policy](src/sync-operations/document-policy.ts), [manifest](src/sync-operations/manifest.ts)  | Reconcile one document, then resolve competing names across the folder. |
+| Local scan       | [Match](src/sync-operations/match-files.ts), [record](src/sync-operations/record-scan.ts)      | Infer moves and verify pending writes against disk.                     |
+| Content          | [Download](src/sync-operations/content.ts), [merge](src/sync-operations/merge-text.ts)         | Fetch the necessary versions and merge text edits.                      |
+| File application | [Paths](src/file-operations/apply-paths.ts), [publication](src/file-operations/publication.ts) | Move files and guard against edits during a write.                      |
+| Uploads          | [Plan](src/sync-operations/upload-plan.ts), [send](src/sync-operations/upload.ts)              | Order uploads, verify bytes and record acknowledgements.                |
+| Restores         | [Restore](src/sync-operations/restore.ts)                                                      | Restore a deleted document or an earlier version.                       |
+| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                        | Track cursors in memory and refresh active selections.                  |
 
 ## Recovery and path handling
 

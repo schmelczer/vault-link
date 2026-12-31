@@ -1,10 +1,11 @@
 import {
+    type DocumentId,
     type RelativePath,
     documentKeys,
     type PathInput,
     parseRelativePath
 } from "../domain";
-import { documentIds } from "../persistence/state";
+import { documentIds, type SyncSnapshot } from "../persistence/state";
 import type { ClientStore } from "../persistence/store";
 import type { Scan } from "./manifest";
 import { pendingUpload } from "./document-policy";
@@ -50,6 +51,19 @@ export function pendingTransfers(
         uploads.add(dirty);
     }
 
+    function recordPending(id: DocumentId, indexedPath?: RelativePath): void {
+        const doc = state.docs[id];
+        const remote = state.remoteDocs[id];
+        const operation = state.inFlight?.[id];
+        const path = indexedPath ?? doc?.path ?? doc?.basePath ?? remote?.path;
+
+        if (operation?.kind === "upload") {
+            recordTarget(uploads, operation.path ?? path);
+        } else if (operation || remote?.version !== doc?.baseVersion) {
+            recordTarget(downloads, remote?.path ?? path);
+        }
+    }
+
     const ids = documentIds(state);
     for (const id of documentKeys(state.inFlight ?? {})) {
         ids.add(id);
@@ -71,36 +85,8 @@ export function pendingTransfers(
             continue;
         }
 
-        const remote = state.remoteDocs[id];
-        const operation = state.inFlight?.[id];
-        const path = file?.path ?? doc?.path ?? doc?.basePath ?? remote?.path;
-
-        if (operation?.kind === "upload") {
-            recordTarget(uploads, operation.path ?? path);
-        } else if (operation || remote?.version !== doc?.baseVersion) {
-            recordTarget(downloads, remote?.path ?? path);
-        }
-
-        const change = pendingUpload(state, id);
-
-        if (file && doc) {
-            // The live index can already contain another edit or rename.
-            if (
-                change ||
-                file.path === dirty ||
-                file.revision !== doc.fingerprint ||
-                file.path !== doc.path
-            ) {
-                uploads.add(file.path);
-            }
-        } else if (
-            doc?.basePath !== undefined &&
-            remote &&
-            ((doc.localId !== undefined && doc.observedHash !== undefined) ||
-                change?.kind === "delete")
-        ) {
-            uploads.add(doc.basePath);
-        }
+        recordPending(id, file?.path);
+        recordTarget(uploads, localUploadPath(state, id, file, dirty));
     }
 
     for (const entry of untracked.values()) {
@@ -110,6 +96,30 @@ export function pendingTransfers(
     }
 
     return { uploads: [...uploads], downloads: [...downloads] };
+}
+
+function localUploadPath(
+    state: SyncSnapshot,
+    id: DocumentId,
+    file: (IndexedFile & { path: RelativePath }) | undefined,
+    dirty: RelativePath | undefined
+): RelativePath | undefined {
+    const doc = state.docs[id];
+    const change = pendingUpload(state, id);
+
+    if (file && doc) {
+        // The live index can already contain another edit or rename.
+        const edited = file.path === dirty || file.revision !== doc.fingerprint;
+        return change || edited || file.path !== doc.path
+            ? file.path
+            : undefined;
+    }
+
+    const removed =
+        doc?.localId !== undefined && doc.observedHash !== undefined;
+    return state.remoteDocs[id] && (removed || change?.kind === "delete")
+        ? doc?.basePath
+        : undefined;
 }
 
 function recordTarget(

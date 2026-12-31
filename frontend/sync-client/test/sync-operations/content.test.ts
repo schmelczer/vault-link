@@ -20,15 +20,13 @@ async function planContentWrite(
     local: HashedSnapshot | undefined,
     remote: HashedSnapshot,
     mergeable: boolean,
-    base?: ReturnType<typeof ancestor>,
-    discarded?: HashedSnapshot["hash"]
+    base?: { hash: HashedSnapshot["hash"]; read?: () => Promise<Uint8Array> }
 ): ReturnType<typeof planWrite> {
     return planWrite(
         local,
         { hash: remote.hash, read: async () => remote },
         mergeable,
-        base,
-        discarded
+        base
     );
 }
 
@@ -241,20 +239,12 @@ describe("content reconciliation without file timestamps", () => {
         const restored = await createSnapshot("restored");
         const edited = await createSnapshot("local changes");
 
-        const clean = await planContentWrite(
-            discarded,
-            restored,
-            false,
-            undefined,
-            discarded.hash
-        );
-        const dirty = await planContentWrite(
-            edited,
-            restored,
-            false,
-            undefined,
-            discarded.hash
-        );
+        const clean = await planContentWrite(discarded, restored, false, {
+            hash: discarded.hash
+        });
+        const dirty = await planContentWrite(edited, restored, false, {
+            hash: discarded.hash
+        });
 
         assert.equal(clean?.kind, "replace");
         assert.equal(dirty?.kind, "preserve");
