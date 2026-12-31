@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { parse } from "yaml";
-import { MAX_TIMER_DELAY_MS } from "./consts";
+import { MAX_PORT, MAX_TIMER_DELAY_MS } from "./consts";
 
 // Commander uses these names for the corresponding long options.
 export interface ClientOptions {
@@ -148,8 +148,8 @@ function positiveInteger(value: string, max: number, message: string): number {
 function parseHealthPort(value: string): number {
     return positiveInteger(
         value,
-        65535,
-        "health_port must be between 1 and 65535"
+        MAX_PORT,
+        `health_port must be between 1 and ${MAX_PORT}`
     );
 }
 

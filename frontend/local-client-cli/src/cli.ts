@@ -22,14 +22,18 @@ import {
 import { StreamingFiles } from "sync-client/node";
 import { nodeTransport } from "./http";
 import { loadClientConfig } from "./config";
-import { METADATA_DIRECTORY } from "./consts";
+import {
+    CHECKPOINT_FILENAME,
+    METADATA_DIRECTORY,
+    SYNC_INTERVAL_MS
+} from "./consts";
 import { parseArgs } from "./args";
 import { checkHealth, serveHealth } from "./health";
 import { watchVault } from "./file-watcher";
 import { printLog } from "./logger-formatter";
 import packageJson from "../package.json";
 
-const checkpointPath = `${METADATA_DIRECTORY}/state.sqlite`;
+const checkpointPath = `${METADATA_DIRECTORY}/${CHECKPOINT_FILENAME}`;
 
 // V8 reads heap limits at process startup. Replace the current process so
 // direct Node invocations, the npm bin and containers use the same defaults.
@@ -128,7 +132,7 @@ async function run(): Promise<void> {
         isSyncEnabled: true,
         maxFileSizeMB: args.maxFileSizeMb,
         webSocketRetryIntervalMs: args.websocketRetryIntervalMs,
-        syncIntervalMs: 60_000,
+        syncIntervalMs: SYNC_INTERVAL_MS,
         ignorePatterns: [
             ...args.ignorePattern,
             "**/.[gG][iI][tT]/**",

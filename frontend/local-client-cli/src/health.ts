@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { healthPort } from "./config";
+import { HEALTH_CHECK_TIMEOUT_MS, HEALTH_HOST, HEALTH_PATH } from "./consts";
 
 // A live response also verifies that the daemon's event loop is making progress.
 export async function serveHealth(
@@ -8,7 +9,7 @@ export async function serveHealth(
     status: () => string
 ): Promise<() => Promise<void>> {
     const server = createServer((request, response) => {
-        if (request.method !== "GET" || request.url !== "/health") {
+        if (request.method !== "GET" || request.url !== HEALTH_PATH) {
             response.writeHead(404).end();
             return;
         }
@@ -23,7 +24,7 @@ export async function serveHealth(
             .end(message);
     });
 
-    server.listen(port, "127.0.0.1");
+    server.listen(port, HEALTH_HOST);
     await once(server, "listening");
 
     return async () => {
@@ -43,8 +44,8 @@ export async function checkHealth(configPort?: number): Promise<void> {
         );
     }
 
-    const result = await fetch(`http://127.0.0.1:${port}/health`, {
-        signal: AbortSignal.timeout(4000)
+    const result = await fetch(`http://${HEALTH_HOST}:${port}${HEALTH_PATH}`, {
+        signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS)
     });
     const message = await result.text();
 

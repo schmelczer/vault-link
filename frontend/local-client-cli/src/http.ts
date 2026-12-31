@@ -2,6 +2,7 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { randomUUID } from "node:crypto";
 import type { DocumentBody, HttpTransport, UploadSource } from "sync-client";
+import { MAX_ERROR_RESPONSE_BYTES } from "./consts";
 
 interface MultipartUpload {
     contentType: string;
@@ -45,7 +46,7 @@ export const nodeTransport: HttpTransport = async (
                     try {
                         if (ok && consume) {
                             consume(chunk);
-                        } else if (ok || buffered < 65536) {
+                        } else if (ok || buffered < MAX_ERROR_RESPONSE_BYTES) {
                             chunks.push(chunk);
                             buffered += chunk.length;
                         }

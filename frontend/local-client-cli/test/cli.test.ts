@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
+import { HEALTH_HOST, HEALTH_PATH } from "../src/consts";
 import { createTestMount } from "./test-mount";
 
 const executable = path.resolve(__dirname, "../dist/cli.js");
@@ -48,7 +49,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     await fs.writeFile(configPath, "token: test\n");
 
     const healthReservation = createServer();
-    healthReservation.listen(0, "127.0.0.1");
+    healthReservation.listen(0, HEALTH_HOST);
 
     await once(healthReservation, "listening");
 
@@ -294,7 +295,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     });
 
     const status = async (): Promise<number> =>
-        (await fetch("http://127.0.0.1:" + health + "/health")).status;
+        (await fetch(`http://${HEALTH_HOST}:${health}${HEALTH_PATH}`)).status;
 
     const diagnostic = (): string => output;
 

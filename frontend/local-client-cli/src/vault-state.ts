@@ -12,6 +12,7 @@ import {
     type SyncSettings
 } from "sync-client";
 import { flush, hasCode, pinPath } from "sync-client/node";
+import { CHECKPOINT_FILENAME, CHECKPOINT_SCHEMA_VERSION } from "./consts";
 
 type State = NonNullable<StoredClient["sync"]>;
 
@@ -69,7 +70,7 @@ export class VaultState implements MetadataPersistenceProvider {
     ): VaultState {
         verifyRoot();
         const verifyDirectory = pinPath(directory, true);
-        const file = join(directory, "state.sqlite");
+        const file = join(directory, CHECKPOINT_FILENAME);
 
         try {
             closeSync(openSync(file, "wx", 0o600));
@@ -110,11 +111,13 @@ export class VaultState implements MetadataPersistenceProvider {
                 format === 0 &&
                 !db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get()
             ) {
-                db.exec(`PRAGMA application_id=${vaultApplication}; PRAGMA user_version=1;
+                db.exec(`PRAGMA application_id=${vaultApplication};
+                    PRAGMA user_version=${CHECKPOINT_SCHEMA_VERSION};
                     CREATE TABLE state(region TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(region, id)) WITHOUT ROWID`);
             } else if (
                 format !== vaultApplication ||
-                db.prepare("PRAGMA user_version").get()?.user_version !== 1
+                db.prepare("PRAGMA user_version").get()?.user_version !==
+                    CHECKPOINT_SCHEMA_VERSION
             ) {
                 throw Error("Unsupported SQLite checkpoint format");
             }

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as assert from "node:assert/strict";
 import { parseArgs } from "../src/args";
-import { MAX_TIMER_DELAY_MS } from "../src/consts";
+import { MAX_PORT, MAX_TIMER_DELAY_MS } from "../src/consts";
 import { LogLevel } from "sync-client";
 
 const original = { ...process.env };
@@ -145,6 +145,14 @@ test("numeric limits", () => {
     }
 });
 
+test("the health listener accepts the highest valid port", () => {
+    process.env.VAULTLINK_HEALTH_PORT = String(MAX_PORT);
+
+    const options = parseArgs(required);
+
+    assert.equal(options.healthPort, MAX_PORT);
+});
+
 function configFile(t: TestContext, contents: string): string {
     const directory = mkdtempSync(join(tmpdir(), "vaultlink-config-"));
     t.after(() => {
@@ -248,7 +256,7 @@ test("config fails early for missing files, malformed YAML, unknown keys, and in
         ["[not, a, mapping]", /mapping/u],
         ["unknown: true", /Unknown option 'unknown'/u],
         ["local_path: ' '", /local_path/u],
-        ["health_port: 65536", /health.port/u],
+        [`health_port: ${MAX_PORT + 1}`, /health.port/u],
         ["ignore_patterns: '*.tmp'", /ignore_patterns/u],
         ["ignore_patterns: [true]", /ignore_patterns/u],
         ["quiet: 'false'", /quiet/u],

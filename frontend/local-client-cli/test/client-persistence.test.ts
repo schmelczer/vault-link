@@ -9,7 +9,11 @@ import {
     type SyncSettings,
     type StoredClient
 } from "sync-client";
-import { METADATA_DIRECTORY } from "../src/consts";
+import {
+    CHECKPOINT_FILENAME,
+    CHECKPOINT_SCHEMA_VERSION,
+    METADATA_DIRECTORY
+} from "../src/consts";
 import { VaultState } from "../src/vault-state";
 import { createTestMount } from "./test-mount";
 import { NodeFileSystemOperations, ClientPersistence } from "sync-client/node";
@@ -18,6 +22,7 @@ interface StateFixture {
     root: string;
     replace: () => Promise<void>;
     dir: string;
+    checkpoint: string;
     disk: NodeFileSystemOperations;
     settings: SyncSettings;
     open: () => VaultState;
@@ -29,6 +34,7 @@ async function fixture(t: TestContext): Promise<StateFixture> {
 
     const { root, replace } = await createTestMount(base);
     const dir = join(root, METADATA_DIRECTORY);
+    const checkpoint = join(dir, CHECKPOINT_FILENAME);
 
     await fs.mkdir(dir);
 
@@ -38,11 +44,11 @@ async function fixture(t: TestContext): Promise<StateFixture> {
     const open = (): VaultState =>
         VaultState.open(dir, settings, disk.verifyRoot);
 
-    return { root, replace, dir, disk, settings, open };
+    return { root, replace, dir, checkpoint, disk, settings, open };
 }
 
 test("one writer owns durable receipts and releases its lock on close", async (t) => {
-    const { dir, open, settings } = await fixture(t);
+    const { checkpoint, open, settings } = await fixture(t);
     const state = open();
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
@@ -82,7 +88,7 @@ test("one writer owns durable receipts and releases its lock on close", async (t
     }
 
     assert.equal(
-        (await fs.readFile(join(dir, "state.sqlite"))).includes(settings.token),
+        (await fs.readFile(checkpoint)).includes(settings.token),
         false
     );
 
@@ -99,11 +105,22 @@ test("one writer owns durable receipts and releases its lock on close", async (t
     }
 });
 
-test("checkpoint loading rejects orphaned rows and malformed regions", async (t) => {
-    const { dir, open } = await fixture(t);
+test("a newer checkpoint schema prevents startup", async (t) => {
+    const { checkpoint, open } = await fixture(t);
     open().close();
 
-    const db = new DatabaseSync(join(dir, "state.sqlite"));
+    const db = new DatabaseSync(checkpoint);
+    db.exec(`PRAGMA user_version=${CHECKPOINT_SCHEMA_VERSION + 1}`);
+    db.close();
+
+    assert.throws(open, /Unsupported SQLite checkpoint format/u);
+});
+
+test("checkpoint loading rejects orphaned rows and malformed regions", async (t) => {
+    const { checkpoint, open } = await fixture(t);
+    open().close();
+
+    const db = new DatabaseSync(checkpoint);
     db.exec("INSERT INTO state VALUES ('docs', 'id', '{}')");
     db.close();
 
@@ -115,7 +132,7 @@ test("checkpoint loading rejects orphaned rows and malformed regions", async (t)
         orphan.close();
     }
 
-    const corrupt = new DatabaseSync(join(dir, "state.sqlite"));
+    const corrupt = new DatabaseSync(checkpoint);
     corrupt.exec(`INSERT INTO state VALUES ('checkpoint', '', '{"vaultKey":"v"}'),
         ('checkpoint', 'unexpected', '{}')`);
     corrupt.close();
@@ -148,12 +165,9 @@ test("a replaced vault cannot be scanned or receive a checkpoint", async (t) => 
 });
 
 test("linked SQLite checkpoints stop startup", async (t) => {
-    const { dir, open } = await fixture(t);
-    await fs.symlink(
-        join(dir, "missing"),
-        join(dir, "state.sqlite"),
-        "junction"
-    );
+    const { dir, checkpoint, open } = await fixture(t);
+
+    await fs.symlink(join(dir, "missing"), checkpoint, "junction");
 
     assert.throws(open, /Unsupported metadata/);
 });
@@ -197,11 +211,10 @@ test("JSON host persistence validates the file and preserves the last complete s
 });
 
 test("a failed receipt transaction rolls back its document and can be retried", async (t) => {
-    const { dir, open } = await fixture(t);
+    const { checkpoint, open } = await fixture(t);
     open().close();
 
-    const file = join(dir, "state.sqlite");
-    const db = new DatabaseSync(file);
+    const db = new DatabaseSync(checkpoint);
     db.exec(
         "CREATE TRIGGER reject_receipt BEFORE INSERT ON state WHEN NEW.region='inFlight' BEGIN SELECT RAISE(ABORT, 'fault'); END"
     );
@@ -229,7 +242,7 @@ test("a failed receipt transaction rolls back its document and can be retried", 
         first.close();
     }
 
-    const repair = new DatabaseSync(file);
+    const repair = new DatabaseSync(checkpoint);
     assert.equal(repair.prepare("SELECT count(*) AS n FROM state").get()?.n, 0);
 
     repair.exec("DROP TRIGGER reject_receipt");

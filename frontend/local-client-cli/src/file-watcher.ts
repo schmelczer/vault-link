@@ -1,6 +1,7 @@
 import Watcher from "watcher";
 import * as path from "node:path";
 import { createIgnoreMatcher, type SyncClient } from "sync-client";
+import { WATCHER_RETRY_INTERVAL_MS } from "./consts";
 
 export function watchVault(
     root: string,
@@ -56,7 +57,7 @@ export function watchVault(
             client.logger.warn(
                 `File watcher failed, retrying: ${error.message}`
             );
-            retry = setTimeout(start, 3000);
+            retry = setTimeout(start, WATCHER_RETRY_INTERVAL_MS);
         });
     }
 
