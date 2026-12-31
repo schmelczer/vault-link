@@ -40,8 +40,8 @@ impl WriteTransaction {
         let size = i64::try_from(document.content_size)?;
 
         sqlx::query(
-            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(version)
         .bind(document.document_id.hyphenated())
@@ -50,6 +50,7 @@ impl WriteTransaction {
         .bind(&document.device_id)
         .bind(size)
         .bind(&document.content_hash)
+        .bind(version)
         .execute(&mut *self.tx)
         .await?;
 
@@ -141,11 +142,11 @@ impl WriteTransaction {
         updated_date: time::OffsetDateTime,
         user_id: &UserId,
         device_id: &str,
-    ) -> Result<(usize, Option<String>)> {
+    ) -> Result<(usize, String)> {
         // Point directly at the original chunks, even on a second restore.
-        let (size, hash): (i64, Option<String>) = sqlx::query_as(
+        let (size, hash): (i64, String) = sqlx::query_as(
             "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
-             SELECT ?, ?, ?, ?, ?, content_size, content_hash, COALESCE(chunk_version, content_version)
+             SELECT ?, ?, ?, ?, ?, content_size, content_hash, chunk_version
              FROM deleted_documents JOIN documents ON vault_update_id = content_version
              WHERE deleted_version = ? RETURNING content_size, content_hash",
         )

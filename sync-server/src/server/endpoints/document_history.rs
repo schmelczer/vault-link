@@ -6,7 +6,6 @@ use axum::{
     extract::{FromRequestParts, Query, State},
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tracing::debug;
 
 use crate::{
@@ -15,8 +14,9 @@ use crate::{
     errors::{ErrorKind, SyncServerError},
     server::{auth::VaultContext, extractors::DocumentParam},
     vault::{
-        document::{DocumentVersionWithoutContent, TrashPage, UploadStatus},
+        document::{HistoryVersion, TrashPage, UploadStatus},
         ids::{VaultUpdateId, deserialize_uuid},
+        update::request_fingerprint,
     },
 };
 
@@ -73,7 +73,7 @@ pub async fn document_history(
     DocumentParam { document_id }: DocumentParam,
     query: HistoryQuery,
     State(state): State<Arc<AppState>>,
-) -> Result<Json<Vec<DocumentVersionWithoutContent>>, SyncServerError> {
+) -> Result<Json<Vec<HistoryVersion>>, SyncServerError> {
     query.validate()?;
 
     debug!(
@@ -143,10 +143,10 @@ pub async fn upload_status(
                 read.find_event_by_request_id(query.request_id).await?
                 && event.event_id <= through
             {
-                let operation = serde_json::to_vec(&(document_id, parent, path, ()))
-                    .map_err(anyhow::Error::from)?;
+                let expected =
+                    request_fingerprint(document_id, Some(parent), path.as_deref(), None, None)?;
 
-                if fingerprint == Sha256::digest(operation).as_slice() {
+                if fingerprint == expected {
                     status.version = Some(event.event_id);
                 }
             }

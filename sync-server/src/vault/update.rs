@@ -20,6 +20,18 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) fn request_fingerprint(
+    document_id: DocumentId,
+    parent: Option<VaultUpdateId>,
+    path: Option<&str>,
+    hash: Option<[u8; 32]>,
+    restore_from: Option<VaultUpdateId>,
+) -> anyhow::Result<[u8; 32]> {
+    let operation = serde_json::to_vec(&(document_id, parent, path, hash, restore_from))?;
+
+    Ok(Sha256::digest(operation).into())
+}
+
 /// Hold admission from the first byte through the write transaction.
 #[derive(Debug)]
 pub struct DocumentUpload {
@@ -109,21 +121,21 @@ impl DocumentUpload {
             );
         }
 
-        // Preserve existing retry fingerprints across upgrades. Include the
-        // deletion event for restores so a retry cannot pick different bytes.
-        let operation = if let Some(version) = restore_from {
-            if version <= 0 || parent.is_some() || path.is_none() || content.is_some() {
-                return Err(ErrorKind::ClientError.error(anyhow!(
-                    "restoreFrom requires a positive deletion version, new document, path and no file"
-                )));
-            }
-
-            serde_json::to_vec(&(document_id, "restore", &path, version))
-        } else {
-            let hash = content.as_ref().map(StagedContent::hash);
-            serde_json::to_vec(&(document_id, parent, &path, hash))
+        if let Some(version) = restore_from
+            && (version <= 0 || parent.is_some() || path.is_none() || content.is_some())
+        {
+            return Err(ErrorKind::ClientError.error(anyhow!(
+                "restoreFrom requires a positive deletion version, new document, path and no file"
+            )));
         }
-        .map_err(anyhow::Error::from)?;
+
+        let fingerprint = request_fingerprint(
+            document_id,
+            parent,
+            path.as_deref(),
+            content.as_ref().map(StagedContent::hash),
+            restore_from,
+        )?;
 
         let source = content
             .map(ContentSource::Upload)
@@ -144,7 +156,7 @@ impl DocumentUpload {
             parent,
             document_id,
             request_id,
-            fingerprint: Sha256::digest(operation).into(),
+            fingerprint,
             base_state_tag,
             user_id,
             device_id,
@@ -356,9 +368,7 @@ impl ValidatedUpload {
             Action::Write(destination, content) => {
                 let updated_date = time::OffsetDateTime::now_utc();
                 let (content_size, content_hash) = match &content {
-                    ContentSource::Upload(upload) => {
-                        (upload.size, Some(hex::encode(upload.hash())))
-                    }
+                    ContentSource::Upload(upload) => (upload.size, hex::encode(upload.hash())),
                     ContentSource::Restore(deleted) => {
                         tx.restore_version(
                             &self.document_id,

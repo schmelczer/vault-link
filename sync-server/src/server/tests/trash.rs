@@ -340,3 +340,100 @@ async fn disabling_trash_skips_new_entries_even_when_enabled_again() {
 
     assert_eq!(trash(&reopened).await["documents"], json!([]));
 }
+
+#[tokio::test]
+async fn expiring_alternate_generations_keeps_their_receipts_and_the_live_namesake() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = app_state(&directory).await;
+    let router = build_router(state.clone());
+    let vault = VaultId::parse("myvault").unwrap();
+    let mut generations = Vec::new();
+
+    for i in 0..9 {
+        let id = Uuid::new_v4();
+        let value = format!("generation {i}");
+        let created = create(&router, id, "note.md", &value).await;
+        let remove = change(&created, None);
+        let receipt = update(&router, id, remove.clone()).await;
+
+        generations.push((id, value, remove, receipt));
+    }
+
+    // Each generation has one create and one delete. Expire generations
+    // 0, 2, 4, 6 and 8, then trigger actual cleanup with another deletion.
+    let mut tx = state
+        .database
+        .create_write_transaction(&vault)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE deleted_documents SET deleted_date = 0 WHERE deleted_version % 4 = 2")
+        .execute(tx.connection())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let trigger = Uuid::new_v4();
+    let extra = create(&router, trigger, "other.md", "").await;
+    update(&router, trigger, change(&extra, None)).await;
+
+    let live = Uuid::new_v4();
+    create(&router, live, "note.md", "live").await;
+    drop(router);
+    drop(state);
+
+    let reopened = app_state(&directory).await;
+    let router = build_router(reopened.clone());
+    let mut visible = Vec::new();
+    let mut page = trash(&router).await;
+
+    loop {
+        assert_eq!(page["totalCount"], 5);
+        visible.push(page["documents"][0]["deletedVersion"].as_i64().unwrap());
+
+        let Some(before) = page["nextBefore"].as_i64() else {
+            break;
+        };
+        assert!(visible.len() < 5);
+
+        let uri = format!("{LIST}&before={before}");
+        let (status, next) = request(router.clone(), &uri, "admin", None).await;
+
+        assert_eq!(status, StatusCode::OK);
+        page = next;
+    }
+
+    assert_eq!(visible, [20, 16, 12, 8, 4]);
+
+    for (i, (id, value, remove, receipt)) in generations.into_iter().enumerate() {
+        let retry = update(&router, id, remove).await;
+        let mut tx = reopened
+            .database
+            .create_readonly_transaction(&vault)
+            .await
+            .unwrap();
+        let bytes = tx
+            .queries()
+            .get_document_content(&id, i64::try_from(2 * i + 1).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(retry, receipt);
+        assert_eq!(bytes.unwrap(), value.as_bytes());
+    }
+
+    let mut tx = reopened
+        .database
+        .create_readonly_transaction(&vault)
+        .await
+        .unwrap();
+    let doc = tx
+        .queries()
+        .get_current_document(&live)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(doc.path, "note.md");
+    assert_eq!(doc.version, 21);
+    assert_eq!(tx.queries().get_vault_head().await.unwrap().event_id, 21);
+}

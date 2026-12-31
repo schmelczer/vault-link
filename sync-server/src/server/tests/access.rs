@@ -140,7 +140,7 @@ async fn http_keeps_unicode_vaults_separate_across_restart() {
 async fn configured_cors_controls_preflight_and_response_headers() {
     let directory = tempfile::tempdir().unwrap();
 
-    for allowed_origins in [vec!["app://obsidian.md"], vec![]] {
+    for allowed_origins in [vec!["app://notes.example"], vec![]] {
         let mut config = Config::default();
         config.database.databases_directory_path = directory.path().join("databases");
         config.server.cors_allowed_origins =
@@ -148,7 +148,7 @@ async fn configured_cors_controls_preflight_and_response_headers() {
 
         let router = build_router(AppState::try_new(config).await.unwrap());
 
-        for origin in ["app://obsidian.md", "https://other.example"] {
+        for origin in ["app://notes.example", "https://other.example"] {
             let send = |method| {
                 router.clone().oneshot(
                     Request::builder()
@@ -323,6 +323,7 @@ async fn method_not_allowed_returns_405_and_config_trims_bearer_token() {
         serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
 
     assert_eq!(body["isAuthenticated"], json!(true));
+    assert!((1..=15_000).contains(&body["cursorHeartbeatMs"].as_u64().unwrap()));
     assert_eq!(
         body["supportedApiVersion"],
         json!(crate::consts::SUPPORTED_API_VERSION)

@@ -23,11 +23,10 @@ pub async fn get_server_config(
         server_version: env!("CARGO_PKG_VERSION").to_owned(),
         is_authenticated,
         mergeable_file_extensions: state.config.mergeable_file_extensions.clone(),
-        cursor_heartbeat_ms: u32::try_from(state.config.cursor_timeout.as_millis() / 2)
-            .ok()
-            .filter(|ms| *ms < 15_000)
-            .map(|ms| ms.max(1)),
-        metadata_receipts: Some(true),
+        cursor_heartbeat_ms: u32::try_from(
+            (state.config.cursor_timeout.as_millis() / 2).clamp(1, 15_000),
+        )
+        .expect("heartbeat is bounded by 15 seconds"),
         supported_api_version: SUPPORTED_API_VERSION,
     })
 }

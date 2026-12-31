@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+
 use super::*;
 use crate::{
     utils::portable_path::path_sort_key,
@@ -39,7 +41,7 @@ async fn insert_document(
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
         content_size: content.len(),
-        content_hash: None,
+        content_hash: hex::encode(Sha256::digest(content)),
     };
 
     tx.insert_document_version(&doc, content).await.unwrap();
@@ -167,42 +169,35 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
     let database = Database::try_new(&config).await.unwrap();
     let vault = vault("rename");
 
-    let raw = open_raw_pool(&config, &vault).await;
+    let id = uuid::Uuid::new_v4();
+    let (_, mut original) = insert_document(&database, &vault, id, "Old.bin", &[0, 255]).await;
+    let request_id = uuid::Uuid::new_v4();
 
-    // Seed a pre-recycle-bin vault and let the server migrate it on reopen.
-    let bootstrap = MIGRATOR.iter().next().unwrap().version;
-    MIGRATOR.run_to(bootstrap, &raw).await.unwrap();
+    let mut tx = database.create_write_transaction(&vault).await.unwrap();
+    let rename = tx.allocate_event(request_id, b"rename").await.unwrap();
+    original.path = "New.bin".to_owned();
+    original.version = rename.event_id;
 
-    sqlx::raw_sql(
-        "
-        INSERT INTO events VALUES (1, 'first', '00000000-0000-0000-0000-000000000001', X'01'),
-                                 (2, 'rename', '00000000-0000-0000-0000-000000000002', X'02');
-        INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size) VALUES (1, '00000000-0000-0000-0000-000000000003',
-                                      '2026-12-06T00:00:00Z', 'alice', 'laptop', 2);
-        INSERT INTO document_chunks VALUES (1, 0, X'00FF');
-        INSERT INTO current_documents VALUES ('00000000-0000-0000-0000-000000000003',
-                                              'New.bin', 'NEW.BIN', 2, 1);
-    ",
-    )
-    .execute(&raw)
-    .await
-    .unwrap();
+    tx.upsert_current_document(&original, &path_sort_key(&original.path))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    drop(database);
 
-    raw.close().await;
-
+    let database = Database::try_new(&config).await.unwrap();
     let mut tx = database.create_readonly_transaction(&vault).await.unwrap();
     let mut reads = tx.queries();
 
     let head = reads.get_vault_head().await.unwrap();
     let documents = reads.get_current_documents().await.unwrap();
 
-    assert_eq!(head.state_tag, "2:rename");
+    assert_eq!(head, rename);
 
     let [doc] = documents.as_slice() else {
         panic!("expected one live document")
     };
 
-    assert_eq!(doc.content_hash, None);
+    assert_eq!(doc.content_hash, hex::encode(Sha256::digest([0, 255])));
     assert_eq!(
         (
             &*doc.path,
@@ -222,14 +217,14 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
     );
 
     let (event, fingerprint) = reads
-        .find_event_by_request_id(uuid::Uuid::from_u128(1))
+        .find_event_by_request_id(request_id)
         .await
         .unwrap()
         .unwrap();
 
     assert_eq!(
         (event.state_tag.as_str(), fingerprint.as_slice()),
-        ("1:first", &[1][..])
+        (rename.state_tag.as_str(), &b"rename"[..])
     );
 }
 
@@ -681,7 +676,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
         user_id: UserId::from("user"),
         device_id: "device".to_owned(),
         content_size: 5,
-        content_hash: None,
+        content_hash: hex::encode(Sha256::digest(b"other")),
     };
 
     tx.insert_document_version(&doc, &b"other"[..])

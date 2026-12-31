@@ -65,14 +65,7 @@ pub struct ServerConfigResponse {
     /// and server.
     pub supported_api_version: u32,
 
-    // Short cursor leases require a refresh before the default heartbeat.
-    #[cfg_attr(test, ts(optional))]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor_heartbeat_ms: Option<u32>,
-
-    // Receipt queries can also verify metadata-only updates.
-    #[cfg_attr(test, ts(optional))]
-    pub metadata_receipts: Option<bool>,
+    pub cursor_heartbeat_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]

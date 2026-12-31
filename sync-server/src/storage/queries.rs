@@ -4,9 +4,7 @@ use super::{EMPTY_STATE_TAG, VaultHead, VaultRead, trash_cutoff};
 use crate::{
     utils::portable_path::paths_conflict,
     vault::{
-        document::{
-            DeletedDocument, DocumentVersionWithoutContent, TrashPage, UploadStatus, VaultDocument,
-        },
+        document::{DeletedDocument, HistoryVersion, TrashPage, UploadStatus, VaultDocument},
         ids::{DocumentId, VaultUpdateId},
     },
 };
@@ -182,7 +180,7 @@ impl VaultRead<'_> {
         id: &DocumentId,
         before: Option<VaultUpdateId>,
         page_size: usize,
-    ) -> Result<Vec<DocumentVersionWithoutContent>> {
+    ) -> Result<Vec<HistoryVersion>> {
         let limit = i64::try_from(page_size)?;
 
         let Some(tx) = self.0.as_deref_mut() else {
@@ -191,7 +189,7 @@ impl VaultRead<'_> {
 
         let upper_bound = before.unwrap_or(i64::MAX);
 
-        Ok(sqlx::query_as::<_, DocumentVersionWithoutContent>(
+        Ok(sqlx::query_as::<_, HistoryVersion>(
             "SELECT vault_update_id, document_id, updated_date, user_id, device_id,
                     content_size, content_hash, event_id || ':' || event_token AS state_tag
              FROM documents JOIN events ON event_id = vault_update_id
@@ -288,7 +286,7 @@ impl VaultRead<'_> {
         };
 
         Ok(sqlx::query_as(
-            "SELECT content_size, COALESCE(chunk_version, vault_update_id)
+            "SELECT content_size, chunk_version
              FROM documents WHERE vault_update_id = ? AND document_id = ?",
         )
         .bind(version)

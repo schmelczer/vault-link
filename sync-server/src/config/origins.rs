@@ -178,7 +178,7 @@ mod tests {
                     "HTTPS://Notes.Example.ORG:443",
                     "HTTP://Example.ORG:80",
                     "http://[::1]:8080",
-                    "app://obsidian.md",
+                    "app://notes.example",
                     "null"
                 ]
             },
@@ -192,7 +192,7 @@ mod tests {
                 HeaderValue::from_static("https://notes.example.org"),
                 HeaderValue::from_static("http://example.org"),
                 HeaderValue::from_static("http://[::1]:8080"),
-                HeaderValue::from_static("app://obsidian.md"),
+                HeaderValue::from_static("app://notes.example"),
                 HeaderValue::from_static("null"),
             ])
         );

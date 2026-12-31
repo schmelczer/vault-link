@@ -44,7 +44,7 @@ pub struct TrashPage {
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
-pub struct DocumentVersionWithoutContent {
+pub struct HistoryVersion {
     pub vault_update_id: VaultUpdateId,
     // Checkpoint of this exact content event, including across restores.
     pub state_tag: String,
@@ -57,9 +57,7 @@ pub struct DocumentVersionWithoutContent {
     pub device_id: DeviceId,
     #[sqlx(try_from = "i64")]
     pub content_size: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub content_hash: Option<String>,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -82,9 +80,7 @@ pub struct VaultDocument {
 
     #[sqlx(try_from = "i64")]
     pub content_size: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(test, ts(optional))]
-    pub content_hash: Option<String>,
+    pub content_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

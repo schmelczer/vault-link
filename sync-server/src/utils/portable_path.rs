@@ -7,7 +7,7 @@ const INTERNAL_DIRECTORY_KEY: &str = ".VAULT-LINK-SYNC";
 mod unicode;
 
 // Lowercase first so both ẞ and ß expand to SS. The client uses this exact
-// scalar mapping, independent of the browser's Unicode version.
+// scalar mapping.
 fn fold_case(c: char) -> impl Iterator<Item = char> {
     c.to_lowercase().flat_map(char::to_uppercase)
 }

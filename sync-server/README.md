@@ -82,14 +82,16 @@ With the former 12-connection SQLite pool, the kernel OOM-killed the server in b
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v8
+## API v9
 
-Every content download requires a checkpoint, including previews, restores
-and merge bases.
+Clients require an exact API version match. Each snapshot document and history
+entry includes a SHA-256 `contentHash` and a byte count in `contentSize`.
+Downloads require a checkpoint, including previews, restores and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. The public `GET /config` reports the server version, API version,
-mergeable extensions, and whether the token grants access to the vault. The
+mergeable extensions, cursor refresh interval in milliseconds (`cursorHeartbeatMs`),
+and whether the token grants access to the vault. The
 WebSocket authenticates its first message.
 
 | Endpoint                                                                    | Purpose                                                                              |
@@ -149,6 +151,10 @@ at that checkpoint. A stale checkpoint returns HTTP 409 (`HistoryReset`).
   If the document is missing from the snapshot, this distinguishes a deleted
   document from an unused ID.
 
+For a metadata-only update, also send the original parent as `parentVersionId`.
+Include `renamePath` for a rename and omit it for a deletion. The server checks
+the request fingerprint before returning the committed event version.
+
 ### Unified document updates
 
 `PUT /documents/:document_id` accepts `multipart/form-data`. Each request
@@ -180,8 +186,8 @@ with each new content version and preserves the original ID on retries.
 Send the original bytes in `file` and their 64-character hexadecimal SHA-256
 digest in `sha256`. Include both fields even for a zero-byte file. Only
 `metadata.path` determines the destination. Failed or incomplete transfers
-publish no version. A rename advances `version` and keeps `contentVersion`
-and `contentSize` unchanged. Both `path` and `parentVersionId` are required,
+publish no version. A rename advances `version` and keeps `contentVersion`,
+`contentSize` and `contentHash` unchanged. Both `path` and `parentVersionId` are required,
 even when null. Omitting either returns HTTP 422.
 
 Send the `stateTag` from the snapshot or acknowledgement used to prepare the operation
@@ -328,8 +334,7 @@ connections (at least one). Durations accept units such as `250ms`, `5s`, or
 `server.websocket_timeout` (default `10s`) sets the time allowed for the first
 authentication message after upgrade and for each WebSocket write. The server
 sends keepalive pings at this same interval and closes the socket if it receives
-no frame by the next ping. When upgrading, replace the separate WebSocket send,
-handshake, and ping settings with this single positive duration.
+no frame by the next ping.
 
 `server.cursor_timeout` sets how long a device's cursors remain visible
 without an update. It defaults to one minute.

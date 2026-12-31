@@ -17,7 +17,10 @@ CREATE TABLE documents (
     updated_date TEXT NOT NULL,
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
-    content_size INTEGER NOT NULL CHECK(content_size >= 0)
+    content_size INTEGER NOT NULL CHECK(content_size >= 0),
+    content_hash TEXT NOT NULL CHECK(length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),
+    -- Restores reference the original immutable chunks. Uploads reference themselves.
+    chunk_version INTEGER NOT NULL REFERENCES documents(vault_update_id)
 );
 
 CREATE INDEX documents_by_id ON documents(document_id);
@@ -40,5 +43,16 @@ CREATE TABLE current_documents (
 
 CREATE VIEW live_document_metadata AS
 SELECT c.document_id, c.path, c.version, c.content_version,
-       d.updated_date, d.user_id, d.device_id, d.content_size
+       d.updated_date, d.user_id, d.device_id, d.content_size, d.content_hash
 FROM current_documents c JOIN documents d ON d.vault_update_id = c.content_version;
+
+CREATE TABLE deleted_documents (
+    deleted_version INTEGER PRIMARY KEY REFERENCES events(event_id),
+    content_version INTEGER NOT NULL REFERENCES documents(vault_update_id),
+    path TEXT NOT NULL,
+    deleted_date INTEGER NOT NULL,
+    user_id TEXT NOT NULL,
+    device_id TEXT NOT NULL
+);
+
+CREATE INDEX deleted_documents_by_date ON deleted_documents(deleted_date);

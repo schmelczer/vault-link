@@ -17,6 +17,7 @@ pub struct DocumentWithCursors {
     // None when the document is locally dirty; clients still render presence
     // and interpolate cursors, while the exact offset is provisional.
     #[cfg_attr(test, ts(as = "Option<f64>"))]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     pub vault_update_id: Option<VaultUpdateId>,
 
     #[serde(deserialize_with = "crate::vault::ids::deserialize_uuid")]
@@ -257,6 +258,17 @@ mod tests {
 
         let deserialized: DocumentWithCursors = serde_json::from_value(serialized).unwrap();
         assert_eq!(deserialized, document);
+
+        let mut draft = serde_json::to_value(&document).unwrap();
+        draft["vaultUpdateId"] = serde_json::Value::Null;
+
+        let decoded: DocumentWithCursors = serde_json::from_value(draft.clone()).unwrap();
+
+        assert_eq!(decoded.vault_update_id, None);
+
+        draft.as_object_mut().unwrap().remove("vaultUpdateId");
+
+        assert!(serde_json::from_value::<DocumentWithCursors>(draft).is_err());
 
         let snake_case = serde_json::json!({
             "vault_update_id": 7,
