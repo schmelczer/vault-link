@@ -120,10 +120,13 @@ export const mutations: Mutation[] = [
         expected: /B: bytes of note.md/
     },
     {
+        // Replace the file before both the request and the acknowledgement
+        // check so the oracle can detect who authored the uploaded bytes.
         label: "unseen-merge",
-        original: "body: { metadata: JSON.stringify(upload), file }",
+        original: publish,
         replacement:
-            'body: { metadata: JSON.stringify(upload), file: file?.content && new TextDecoder().decode(file.content) === "hello world" ? await toHashedSnapshot({content: new TextEncoder().encode("say hello world")}) : file }',
+            publish +
+            ' if (file?.content && new TextDecoder().decode(file.content) === "hello world") file = await toHashedSnapshot({content: new TextEncoder().encode("say hello world")});',
         expected: /unseen upload by B/,
         trace: {
             version: 1,
@@ -198,9 +201,10 @@ export const mutations: Mutation[] = [
     },
     {
         label: "foreign-save",
-        original: "body: { metadata: JSON.stringify(upload), file }",
+        original: publish,
         replacement:
-            'body: { metadata: JSON.stringify(upload), file: file?.content && new TextDecoder().decode(file.content) === "local" ? await toHashedSnapshot({content: new TextEncoder().encode("elsewhere")}) : file }',
+            publish +
+            ' if (file?.content && new TextDecoder().decode(file.content) === "local") file = await toHashedSnapshot({content: new TextEncoder().encode("elsewhere")});',
         expected: /unseen upload by B/,
         trace: {
             version: 1,
@@ -436,6 +440,7 @@ export function mutate(source: Buffer, defect: Mutation) {
     } else if (defect.label === "cursor-offset") {
         site = "end: (" + signal + ", Math.max(start, end) + 1) };";
     } else if (
+        defect.label === "cursor-owner" ||
         defect.label === "overwrite-binary" ||
         defect.label === "wrong-parent"
     ) {

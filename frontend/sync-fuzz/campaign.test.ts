@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Script } from "node:vm";
 import { Coverage, observeFeatures, pickSeed } from "./coverage.ts";
 import { adapterCuts } from "./cuts.ts";
 import { differentialProgram, lineage } from "./differential.ts";
@@ -28,6 +29,14 @@ test("each sync defect changes exactly one site in a copy of the current bundle"
         const changed = mutate(input, defect);
 
         assert(!input.equals(changed), defect.label);
+
+        if (!defect.target || defect.target.endsWith(".js")) {
+            assert.doesNotThrow(
+                () => new Script(changed.toString()),
+                defect.label
+            );
+        }
+
         assert.throws(
             () => mutate(Buffer.from(defect.original.repeat(2)), defect),
             /one mutation site/
