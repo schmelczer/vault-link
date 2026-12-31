@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
+import { createTestMount } from "./test-mount";
 
 const executable = path.resolve(__dirname, "../dist/cli.js");
 
@@ -41,9 +42,7 @@ async function until(
 
 test("built CLI retries, watches, reports live health, protects missing mounts and releases its writer lock", async (t) => {
     const base = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-cli-"));
-    const root = path.join(base, "notes");
-
-    await fs.mkdir(root);
+    const { root, replace, restore } = await createTestMount(base);
 
     const configPath = path.join(root, "private[config].yaml");
     await fs.writeFile(configPath, "token: test\n");
@@ -68,6 +67,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
             version: number;
             contentVersion: number;
             contentSize: number;
+            contentHash: string;
         }
     >();
     const deletes: string[] = [];
@@ -103,7 +103,8 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
             send({
                 serverVersion: "test",
-                supportedApiVersion: 8,
+                cursorHeartbeatMs: 15_000,
+                supportedApiVersion: 9,
                 isAuthenticated: true,
                 mergeableFileExtensions: ["md"]
             });
@@ -183,12 +184,17 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                     stateTag: head + ":test"
                 });
             } else {
+                const contentHash =
+                    form.get("sha256") ?? docs.get(id)?.contentHash;
+                assert.ok(typeof contentHash === "string");
+
                 const document = {
                     documentId: id,
                     path: body.path,
                     version: head,
                     contentVersion: head,
                     contentSize: file?.size ?? 0,
+                    contentHash,
                     updatedDate: new Date().toISOString(),
                     userId: "user",
                     deviceId: "test"
@@ -217,6 +223,13 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     });
 
     const sockets = new WebSocketServer({ server });
+    sockets.on("connection", (socket) => {
+        socket.once("message", () => {
+            socket.send(
+                JSON.stringify({ type: "vaultChanged", headEventId: head })
+            );
+        });
+    });
     server.listen(0, "127.0.0.1");
 
     await once(server, "listening");
@@ -317,7 +330,11 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     );
 
     await fs.unlink(path.join(root, "note.md"));
-    await fs.symlink(path.join(base, "outside"), path.join(root, "note.md"));
+    await fs.symlink(
+        path.join(base, "outside"),
+        path.join(root, "note.md"),
+        "junction"
+    );
 
     const attachment = Buffer.concat([
         Buffer.alloc(65536, 255),
@@ -339,8 +356,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     assert.equal(docs.size, 2);
     assert.deepEqual(deletes, []);
 
-    await fs.rename(root, root + "-saved");
-    await fs.mkdir(root);
+    await replace();
     attachmentReply.resolve(undefined);
 
     for (const socket of sockets.clients) {
@@ -358,10 +374,14 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     assert.deepEqual(await fs.readdir(root), []);
 
     child.kill("SIGTERM");
-    assert.deepEqual(await exited, [0, null]);
+    // Windows terminates the child immediately. Restart must release the
+    // writer lock and recover the pending upload even after a forced exit.
+    assert.deepEqual(
+        await exited,
+        process.platform === "win32" ? [null, "SIGTERM"] : [0, null]
+    );
 
-    await fs.rmdir(root);
-    await fs.rename(root + "-saved", root);
+    await restore();
 
     const restarted = start();
     const ended = once(restarted, "exit");
@@ -383,7 +403,10 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
         assert.deepEqual(deletes, []);
 
         restarted.kill("SIGINT");
-        assert.deepEqual(await ended, [0, null]);
+        assert.deepEqual(
+            await ended,
+            process.platform === "win32" ? [null, "SIGINT"] : [0, null]
+        );
     } finally {
         if (restarted.exitCode === null && restarted.signalCode === null) {
             restarted.kill("SIGKILL");
@@ -391,4 +414,155 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
 
         await ended;
     }
+});
+
+for (const retryConfig of [false, true]) {
+    test(`the CLI exits if the WebSocket upgrade fails (config retry: ${retryConfig})`, async (t) => {
+        const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-socket-"));
+        t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+        const config = "GET /vaults/notes/config";
+        const requests: string[] = [];
+        const server = createServer((req, res) => {
+            requests.push(`${req.method} ${req.url}`);
+
+            if (req.url?.endsWith("/config") === true) {
+                if (retryConfig && requests.length === 1) {
+                    res.writeHead(503).end();
+                    return;
+                }
+
+                res.end(
+                    JSON.stringify({
+                        cursorHeartbeatMs: 15_000,
+                        supportedApiVersion: 9,
+                        serverVersion: "test",
+                        isAuthenticated: true,
+                        mergeableFileExtensions: ["md"]
+                    })
+                );
+                return;
+            }
+
+            res.writeHead(404).end();
+        });
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        t.after(async () => server[Symbol.asyncDispose]());
+
+        const child = spawn(
+            process.execPath,
+            [
+                executable,
+                "-l",
+                root,
+                "-r",
+                "http://127.0.0.1:" + portOf(server),
+                "-v",
+                "notes",
+                "-t",
+                "test"
+            ],
+            { timeout: 5000 }
+        );
+        const [stderr] = await Promise.all([
+            buffer(child.stderr),
+            once(child, "close")
+        ]);
+
+        assert.equal(child.exitCode, 1, stderr.toString());
+        assert.match(stderr.toString(), /WebSocket/u);
+        assert.deepEqual(requests, [
+            ...(retryConfig ? [config] : []),
+            config,
+            "GET /vaults/notes/ws"
+        ]);
+    });
+}
+
+test("CLI preview exits after read-only requests and leaves staging files alone", async (t) => {
+    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-preview-"));
+    t.after(async () => fs.rm(root, { recursive: true, force: true }));
+    const staged = ".vaultlink-write-00000000-0000-0000-0000-000000000001.tmp";
+    const config = path.join(root, "config.yaml");
+
+    await fs.writeFile(path.join(root, "local.md"), "local");
+    await fs.writeFile(path.join(root, staged), "unfinished");
+    await fs.writeFile(config, "token: preview-test-token\n");
+
+    const requests: string[] = [];
+    const server = createServer((req, res) => {
+        requests.push(`${req.method} ${req.url}`);
+
+        const data =
+            req.url?.endsWith("/config") === true
+                ? {
+                      cursorHeartbeatMs: 15_000,
+                      supportedApiVersion: 9,
+                      serverVersion: "test",
+                      isAuthenticated: true,
+                      mergeableFileExtensions: ["md"]
+                  }
+                : {
+                      headEventId: 0,
+                      stateTag: "0:empty",
+                      documents: []
+                  };
+
+        res.end(JSON.stringify(data));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => server[Symbol.asyncDispose]());
+
+    const preview = async (folder: string): Promise<string> => {
+        const run = spawn(
+            process.execPath,
+            [
+                executable,
+                "--preview",
+                "--config",
+                config,
+                "-r",
+                "http://127.0.0.1:" + portOf(server),
+                "-v",
+                "notes",
+                "-l",
+                folder
+            ],
+            { timeout: 10_000 }
+        );
+
+        const [stdout, stderr] = await Promise.all([
+            buffer(run.stdout),
+            buffer(run.stderr),
+            once(run, "close")
+        ]);
+
+        assert.equal(run.exitCode, 0, stderr.toString());
+        return stdout.toString();
+    };
+
+    const initial = await fs.readdir(root);
+
+    const result = await preview(root);
+    const missing = await preview(path.join(root, "not-created"));
+
+    assert.match(result, /Uploads \(1\)\s+local\.md/u);
+    assert.doesNotMatch(
+        result,
+        /preview-test-token|config\.yaml|vaultlink-write/u
+    );
+    assert.match(missing, /Uploads \(0\)/u);
+    assert.deepEqual(await fs.readdir(root), initial);
+    assert.equal(
+        await fs.readFile(path.join(root, staged), "utf8"),
+        "unfinished"
+    );
+    assert.deepEqual(requests, [
+        "GET /vaults/notes/config",
+        "GET /vaults/notes/vault-snapshot",
+        "GET /vaults/notes/config",
+        "GET /vaults/notes/vault-snapshot"
+    ]);
 });

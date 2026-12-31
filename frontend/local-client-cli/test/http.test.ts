@@ -1,0 +1,60 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { test } from "node:test";
+import { contentHash } from "sync-client";
+import { nodeTransport } from "../src/http";
+
+test("the CLI counts file payloads without multipart framing or response metadata", async () => {
+    await using server = createServer((request, response) => {
+        request.resume();
+        request.on("end", () => {
+            response.end(
+                request.method === "PUT" ? "response metadata" : "hello"
+            );
+        });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address !== null && typeof address !== "string");
+
+    const url = `http://127.0.0.1:${address.port}`;
+    const sent: number[] = [];
+    const received: number[] = [];
+    const options = {
+        headers: {},
+        signal: AbortSignal.timeout(3000),
+        consume: undefined
+    };
+    const content = Uint8Array.of(1, 2, 3, 4, 5);
+
+    await nodeTransport(url, {
+        ...options,
+        body: {
+            metadata: "{}",
+            file: {
+                hash: await contentHash(content),
+                size: content.length,
+                pump: async (write) => {
+                    await write(content.subarray(0, 2));
+                    await write(content.subarray(2));
+                }
+            }
+        },
+        onProgress: (size) => {
+            sent.push(size);
+        }
+    });
+    const reply = await nodeTransport(url, {
+        ...options,
+        body: undefined,
+        onProgress: (size) => {
+            received.push(size);
+        }
+    });
+
+    assert.deepEqual(sent, [2, 5]);
+    assert.equal(received.at(-1), 5);
+    assert.equal(await reply.text(), "hello");
+});

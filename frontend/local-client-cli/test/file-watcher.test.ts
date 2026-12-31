@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import Watcher from "watcher";
 import { Logger } from "sync-client";
-import { watchVault } from "./file-watcher";
+import { watchVault } from "../src/file-watcher";
 
 test("watcher recovery requests a fresh scan and shutdown cancels pending retries", (t) => {
     t.mock.timers.enable({ apis: ["setTimeout"] });

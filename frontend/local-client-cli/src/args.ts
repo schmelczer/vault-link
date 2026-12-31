@@ -2,7 +2,7 @@ import { Command, Option } from "commander";
 import {
     DEFAULT_SETTINGS,
     LogLevel,
-    SyncClient,
+    validateServerUrl,
     isValidVaultName
 } from "sync-client";
 import {
@@ -20,36 +20,7 @@ interface Options
     logLevel: LogLevel;
     healthPort: number | undefined;
     configPath?: string;
-}
-
-function baseUrl(value: string): string {
-    try {
-        SyncClient.validateServerUrl(value);
-    } catch {
-        throw Error(
-            "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
-        );
-    }
-
-    return new URL(value).href.replace(/\/+$/u, "");
-}
-
-function vaultName(value: string): string {
-    const name = value.trim().toLowerCase();
-
-    if (!isValidVaultName(name)) {
-        throw Error("Invalid --vault-name");
-    }
-
-    return name;
-}
-
-function required(value: string | undefined, flag: string): string {
-    if (value === undefined || value.trim().length === 0) {
-        throw new Error(`required option '${flag}' not specified`);
-    }
-
-    return value;
+    mode: "sync" | "preview";
 }
 
 export function parseArgs(argv: string[]): Options {
@@ -107,16 +78,25 @@ export function parseArgs(argv: string[]): Options {
 
     program
         .option(
+            "--preview",
+            "Preview the first sync and exit without changing files or connecting a folder"
+        )
+        .option(
             "--ignore-pattern <glob...>",
             "Exclude matching paths (VAULTLINK_IGNORE_PATTERNS accepts a JSON array)"
         )
         .option(
             "-q, --quiet",
-            "Suppress startup banner (VAULTLINK_QUIET=true or false)"
+            "Suppress startup banner and transfer progress (VAULTLINK_QUIET=true or false)"
         );
     program.parse(argv);
 
-    const overrides = program.opts<ClientOptions & { config?: string }>();
+    const overrides = program.opts<
+        ClientOptions & {
+            config?: string;
+            preview?: boolean;
+        }
+    >();
 
     if (
         overrides.ignorePattern === undefined &&
@@ -169,6 +149,7 @@ export function parseArgs(argv: string[]): Options {
     }
 
     return {
+        mode: overrides.preview === true ? "preview" : "sync",
         ...((overrides.config ?? "") && { configPath: overrides.config }),
         localPath: required(options.localPath, "--local-path"),
         remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
@@ -183,4 +164,34 @@ export function parseArgs(argv: string[]): Options {
         ignorePattern: options.ignorePattern ?? [],
         healthPort: healthPort(options.healthPort)
     };
+}
+
+function baseUrl(value: string): string {
+    try {
+        validateServerUrl(value);
+    } catch {
+        throw Error(
+            "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
+        );
+    }
+
+    return new URL(value).href.replace(/\/+$/u, "");
+}
+
+function vaultName(value: string): string {
+    const name = value.trim().toLowerCase();
+
+    if (!isValidVaultName(name)) {
+        throw Error("Invalid --vault-name");
+    }
+
+    return name;
+}
+
+function required(value: string | undefined, flag: string): string {
+    if (value === undefined || value.trim().length === 0) {
+        throw new Error(`required option '${flag}' not specified`);
+    }
+
+    return value;
 }

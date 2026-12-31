@@ -4,6 +4,8 @@
 !tsconfig.base.json
 !sync-client/
 !local-client-cli/
+*/test
+*/README.md
 **/node_modules
 **/dist
 **/*.log

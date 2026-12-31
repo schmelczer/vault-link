@@ -1,21 +1,35 @@
+#!/usr/bin/env node
+
+import { lstatSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import * as path from "node:path";
 import { Command, CommanderError, Option } from "commander";
 import {
-    isPermanentFailure,
+    classifySyncError,
+    SyncError,
+    previewFirstSync,
     DEFAULT_SETTINGS,
     Logger,
     SyncAttemptStatus,
     SyncClient
 } from "sync-client";
+import {
+    previewGroups,
+    syncFailureMessage,
+    previewNote,
+    transferDetails
+} from "sync-client/presentation";
 import { StreamingFiles } from "sync-client/node";
 import { nodeTransport } from "./http";
 import { loadClientConfig } from "./config";
+import { METADATA_DIRECTORY } from "./consts";
 import { parseArgs } from "./args";
 import { checkHealth, serveHealth } from "./health";
 import { watchVault } from "./file-watcher";
 import { printLog } from "./logger-formatter";
 import packageJson from "../package.json";
+
+const checkpointPath = `${METADATA_DIRECTORY}/state.sqlite`;
 
 // V8 reads heap limits at process startup. Replace the current process so
 // direct Node invocations, the npm bin and containers use the same defaults.
@@ -40,6 +54,24 @@ if (heapDefaults.length && process.execve) {
         ],
         process.env
     );
+}
+
+async function metadataPath(
+    root: string,
+    file: string | undefined
+): Promise<string | undefined> {
+    if (file === undefined || file.length === 0) {
+        return undefined;
+    }
+
+    const config = path.relative(await realpath(root), await realpath(file));
+
+    return config &&
+        !path.isAbsolute(config) &&
+        config !== ".." &&
+        !config.startsWith(".." + path.sep)
+        ? config.split(path.sep).join("/")
+        : undefined;
 }
 
 async function run(): Promise<void> {
@@ -75,15 +107,18 @@ async function run(): Promise<void> {
         );
     }
 
-    await mkdir(root, { recursive: true });
+    if (args.mode === "sync") {
+        await mkdir(root, { recursive: true });
+    }
 
-    const disk = new StreamingFiles(root, {
-        unsupported: (name): void => {
-            logger.warn(`Skipping unsupported file: ${name}`);
-        }
-    });
-
-    await disk.createDirectory(".vaultlink");
+    const disk =
+        args.mode === "sync" || lstatSync(root, { throwIfNoEntry: false })
+            ? new StreamingFiles(root, {
+                  unsupported: (name): void => {
+                      logger.warn(`Skipping unsupported file: ${name}`);
+                  }
+              })
+            : undefined;
 
     const settings = {
         ...DEFAULT_SETTINGS,
@@ -97,32 +132,52 @@ async function run(): Promise<void> {
         ignorePatterns: [
             ...args.ignorePattern,
             "**/.[gG][iI][tT]/**",
-            "**/.[oO][bB][sS][iI][dD][iI][aA][nN]/**",
             "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**"
         ]
     };
 
-    const { VaultState } = await import(
-        /* webpackMode: "eager" */ "./vault-state"
-    );
-    const config =
-        args.configPath !== undefined && args.configPath.length > 0
-            ? path.relative(
-                  await realpath(root),
-                  await realpath(args.configPath)
-              )
-            : "";
+    const vaultConfig = disk
+        ? await metadataPath(root, args.configPath)
+        : undefined;
 
-    const vaultConfig =
-        config &&
-        !path.isAbsolute(config) &&
-        config !== ".." &&
-        !config.startsWith(".." + path.sep)
-            ? config.split(path.sep).join("/")
-            : undefined;
+    if (args.mode === "preview") {
+        if (await disk?.stat(checkpointPath)) {
+            throw new Error(
+                "First-sync preview requires a folder without an existing VaultLink checkpoint."
+            );
+        }
+
+        const preview = await previewFirstSync({
+            settings,
+            transport: nodeTransport,
+            ...(disk && { fs: disk }),
+            ...(vaultConfig !== undefined && { metadataPath: vaultConfig })
+        });
+
+        console.log("First-sync preview");
+        console.log(previewNote);
+
+        for (const [label, paths] of previewGroups(preview)) {
+            console.log(`${label} (${paths.length})`);
+
+            for (const file of paths) {
+                console.log("  " + file);
+            }
+        }
+
+        return;
+    }
+
+    if (!disk) {
+        throw new Error("The local folder is missing.");
+    }
+
+    const { VaultState } = await import("./vault-state");
+
+    await disk.createDirectory(METADATA_DIRECTORY);
 
     const state = VaultState.open(
-        path.join(root, ".vaultlink"),
+        path.join(root, METADATA_DIRECTORY),
         settings,
         disk.verifyRoot,
         vaultConfig
@@ -156,6 +211,29 @@ async function run(): Promise<void> {
     });
 
     cleanup.defer(async () => client.destroy());
+
+    if (process.stderr.isTTY && !args.quiet) {
+        const clear = (): void => {
+            process.stderr.clearLine(0);
+            process.stderr.cursorTo(0);
+        };
+
+        cleanup.defer(clear);
+        cleanup.defer(
+            client.onTransferProgress.add((progress) => {
+                clear();
+
+                if (progress) {
+                    const arrow = progress.direction === "upload" ? "↑" : "↓";
+                    const text = `${arrow} ${transferDetails(progress)} · ${JSON.stringify(progress.path)}`;
+                    process.stderr.write(
+                        text.slice(0, Math.max(0, process.stderr.columns - 1))
+                    );
+                }
+            })
+        );
+    }
+
     let watching = false;
     let lastSuccess: number | undefined = undefined;
 
@@ -188,6 +266,18 @@ async function run(): Promise<void> {
         return "healthy";
     };
 
+    let retryingStartup = false;
+
+    const onStartupFailure = (error: unknown): void => {
+        if (classifySyncError(error).retry === "manual") {
+            stopped.reject(error);
+            return;
+        }
+
+        // A transient config failure can defer the first handshake to a retry.
+        retryingStartup = !client.isWebSocketConnected;
+    };
+
     client.onSyncAttemptStatusChanged.add((current) => {
         if (current === SyncAttemptStatus.IDLE) {
             lastSuccess = performance.now();
@@ -195,13 +285,29 @@ async function run(): Promise<void> {
 
         if (current === SyncAttemptStatus.FAILED) {
             lastSuccess = undefined;
+
+            if (retryingStartup) {
+                void client.waitUntilFinished().catch(onStartupFailure);
+            }
+
+            const failure = client.lastFailure;
+            if (
+                failure &&
+                (failure.retry !== "manual" || client.isWebSocketConnected)
+            ) {
+                logger.error(syncFailureMessage(failure));
+            }
         }
 
         logger.debug(`Sync status: ${current}`);
     });
 
-    client.onWebSocketStatusChanged.add(() => {
+    client.onWebSocketStatusChanged.add((connected) => {
         lastSuccess = undefined;
+
+        if (connected) {
+            retryingStartup = false;
+        }
     });
 
     if (port !== undefined) {
@@ -215,12 +321,7 @@ async function run(): Promise<void> {
         })
     );
 
-    void client.start().catch((error: unknown) => {
-        if (isPermanentFailure(error)) {
-            stopped.reject(error);
-        }
-        // The sync engine schedules retries for transient failures.
-    });
+    void client.start().catch(onStartupFailure);
 
     await stopped.promise;
 }
@@ -231,6 +332,12 @@ void run().catch((error: unknown) => {
         return;
     }
 
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(
+        error instanceof SyncError
+            ? syncFailureMessage(error.failure)
+            : error instanceof Error
+              ? error.message
+              : String(error)
+    );
     process.exitCode = 1;
 });

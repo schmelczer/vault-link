@@ -9,50 +9,14 @@ interface MultipartUpload {
     pump: UploadSource["pump"];
 }
 
-// Frame the file without buffering it. Only fixed field names appear in part headers.
-function multipart({ metadata, file }: DocumentBody): MultipartUpload {
-    const boundary = "vaultlink-" + randomUUID();
-    const field = (name: string): string =>
-        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"`;
-
-    let start = `${field("metadata")}\r\n\r\n${metadata}`;
-
-    if (file) {
-        start += `\r\n${field("sha256")}\r\n\r\n${file.hash}`;
-        start += `\r\n${field("file")}; filename="file"\r\nContent-Type: application/octet-stream\r\n\r\n`;
-    }
-
-    const prefix = Buffer.from(start);
-    const suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
-    const size = file ? ("pump" in file ? file.size : file.content.length) : 0;
-
-    return {
-        contentType: `multipart/form-data; boundary=${boundary}`,
-        size: prefix.length + size + suffix.length,
-        pump: async (write): Promise<void> => {
-            await write(prefix);
-
-            if (file) {
-                if ("pump" in file) {
-                    await file.pump(write);
-                } else {
-                    await write(file.content);
-                }
-            }
-
-            await write(suffix);
-        }
-    };
-}
-
 // Use the socket write callback as the ownership boundary for the reusable
 // upload buffer. File responses go directly to the synchronous disk sink.
 export const nodeTransport: HttpTransport = async (
     url,
-    { body, headers, signal, consume }
+    { body, headers, signal, consume, onProgress }
 ) => {
     const request = url.startsWith("https:") ? https.request : http.request;
-    const upload = body && multipart(body);
+    const upload = body && multipart(body, onProgress);
 
     return new Promise((resolve, reject) => {
         const req = request(
@@ -73,6 +37,7 @@ export const nodeTransport: HttpTransport = async (
                 const ok = status >= 200 && status < 300;
                 const chunks: Buffer[] = [];
                 let buffered = 0;
+                let received = 0;
 
                 res.on("error", reject);
 
@@ -83,6 +48,11 @@ export const nodeTransport: HttpTransport = async (
                         } else if (ok || buffered < 65536) {
                             chunks.push(chunk);
                             buffered += chunk.length;
+                        }
+
+                        if (ok && !body && onProgress) {
+                            received += chunk.length;
+                            onProgress(received);
                         }
                     } catch (error) {
                         reject(
@@ -146,3 +116,49 @@ export const nodeTransport: HttpTransport = async (
         }
     });
 };
+
+// Frame the file without buffering it. Only fixed field names appear in part headers.
+function multipart(
+    { metadata, file }: DocumentBody,
+    onProgress?: (bytes: number) => void
+): MultipartUpload {
+    const boundary = "vaultlink-" + randomUUID();
+    const field = (name: string): string =>
+        `--${boundary}\r\nContent-Disposition: form-data; name="${name}"`;
+
+    let start = `${field("metadata")}\r\n\r\n${metadata}`;
+
+    if (file) {
+        start += `\r\n${field("sha256")}\r\n\r\n${file.hash}`;
+        start += `\r\n${field("file")}; filename="file"\r\nContent-Type: application/octet-stream\r\n\r\n`;
+    }
+
+    const prefix = Buffer.from(start);
+    const suffix = Buffer.from(`\r\n--${boundary}--\r\n`);
+    const size = file ? ("pump" in file ? file.size : file.content.length) : 0;
+
+    return {
+        contentType: `multipart/form-data; boundary=${boundary}`,
+        size: prefix.length + size + suffix.length,
+        pump: async (write): Promise<void> => {
+            await write(prefix);
+
+            if (file) {
+                if ("pump" in file) {
+                    let sent = 0;
+
+                    await file.pump(async (chunk) => {
+                        await write(chunk);
+                        sent += chunk.length;
+                        onProgress?.(sent);
+                    });
+                } else {
+                    await write(file.content);
+                    onProgress?.(file.content.length);
+                }
+            }
+
+            await write(suffix);
+        }
+    };
+}

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { LogLine } from "sync-client";
 import { Logger, LogLevel } from "sync-client";
-import { formatLogLine } from "./logger-formatter";
+import { formatLogLine } from "../src/logger-formatter";
 
 test("headless logging filters at source, keeps no history and preserves message bytes", () => {
     const logger = new Logger(0, LogLevel.WARNING);

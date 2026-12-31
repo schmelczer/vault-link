@@ -9,11 +9,14 @@ import {
     type SyncSettings,
     type StoredClient
 } from "sync-client";
-import { VaultState } from "./vault-state";
+import { METADATA_DIRECTORY } from "../src/consts";
+import { VaultState } from "../src/vault-state";
+import { createTestMount } from "./test-mount";
 import { NodeFileSystemOperations, ClientPersistence } from "sync-client/node";
 
 interface StateFixture {
     root: string;
+    replace: () => Promise<void>;
     dir: string;
     disk: NodeFileSystemOperations;
     settings: SyncSettings;
@@ -24,10 +27,10 @@ async function fixture(t: TestContext): Promise<StateFixture> {
     const base = await fs.mkdtemp(join(tmpdir(), "vaultlink-state-"));
     t.after(async () => fs.rm(base, { recursive: true, force: true }));
 
-    const root = join(base, "notes");
-    const dir = join(root, ".vaultlink");
+    const { root, replace } = await createTestMount(base);
+    const dir = join(root, METADATA_DIRECTORY);
 
-    await fs.mkdir(dir, { recursive: true });
+    await fs.mkdir(dir);
 
     const disk = new NodeFileSystemOperations(root);
     const settings = { ...DEFAULT_SETTINGS, token: "private-test-credential" };
@@ -35,7 +38,7 @@ async function fixture(t: TestContext): Promise<StateFixture> {
     const open = (): VaultState =>
         VaultState.open(dir, settings, disk.verifyRoot);
 
-    return { root, dir, disk, settings, open };
+    return { root, replace, dir, disk, settings, open };
 }
 
 test("one writer owns durable receipts and releases its lock on close", async (t) => {
@@ -127,12 +130,11 @@ test("checkpoint loading rejects orphaned rows and malformed regions", async (t)
 });
 
 test("a replaced vault cannot be scanned or receive a checkpoint", async (t) => {
-    const { root, disk, open } = await fixture(t);
+    const { root, disk, open, replace } = await fixture(t);
     const state = open();
 
     try {
-        await fs.rename(root, root + "-original");
-        await fs.mkdir(root);
+        await replace();
 
         await assert.rejects(disk.listFilesRecursively(), /replaced/);
         await assert.rejects(
@@ -147,14 +149,18 @@ test("a replaced vault cannot be scanned or receive a checkpoint", async (t) => 
 
 test("linked SQLite checkpoints stop startup", async (t) => {
     const { dir, open } = await fixture(t);
-    await fs.symlink(join(dir, "missing"), join(dir, "state.sqlite"));
+    await fs.symlink(
+        join(dir, "missing"),
+        join(dir, "state.sqlite"),
+        "junction"
+    );
 
     assert.throws(open, /Unsupported metadata/);
 });
 
 test("JSON host persistence validates the file and preserves the last complete save", async (t) => {
     const { dir } = await fixture(t);
-    const file = join(dir, "plugin.json");
+    const file = join(dir, "client.json");
     const store = new ClientPersistence(file);
 
     assert.equal(await store.load(), undefined);
@@ -165,6 +171,7 @@ test("JSON host persistence validates the file and preserves the last complete s
     };
 
     await store.save(data);
+    const savedFiles = await fs.readdir(dir);
 
     const invalid = {
         ...data,
@@ -175,14 +182,15 @@ test("JSON host persistence validates the file and preserves the last complete s
     };
 
     await assert.rejects(store.save(invalid), /failed to serialize/);
-    assert.deepEqual(await fs.readdir(dir), ["plugin.json"]);
+
+    assert.deepEqual(await fs.readdir(dir), savedFiles);
     assert.deepEqual(await store.load(), data);
 
     await fs.writeFile(file, "{");
-    await assert.rejects(store.load(), /plugin.json/);
+    await assert.rejects(store.load(), /client\.json/);
 
     await fs.unlink(file);
-    await fs.symlink(join(dir, "missing"), file);
+    await fs.symlink(join(dir, "missing"), file, "junction");
 
     await assert.rejects(store.load(), /metadata file/);
     await assert.rejects(store.save(data), /metadata file/);

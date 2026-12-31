@@ -1,6 +1,6 @@
 # VaultLink Local CLI
 
-Sync a folder bidirectionally with a VaultLink server. The CLI watches local changes and reconciles once a minute to catch missed notifications.
+Sync a folder bidirectionally with a VaultLink server. The CLI exits if the initial WebSocket handshake fails. Once connected, it watches local changes and reconciles once a minute to catch missed notifications.
 
 ## Installation
 
@@ -11,7 +11,7 @@ npm install --global --registry=https://git.schmelczer.dev/api/packages/andras/n
 vaultlink --version
 ```
 
-For Docker, Linux ARM64 with bundled Node.js and YAML configuration, see the [CLI guide](https://git.schmelczer.dev/andras/vault-link/src/branch/main/docs/guide/cli-client.md).
+For offline installation, Docker and YAML configuration, see the [CLI guide](https://git.schmelczer.dev/andras/vault-link/src/branch/main/docs/guide/cli-client.md).
 
 Set the token in the environment and start the client with a new folder.
 
@@ -38,7 +38,7 @@ Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI sett
 | `-q, --quiet`                   | `VAULTLINK_QUIET`                       | Suppress the startup banner. The environment accepts true or false                                |
 | YAML `health_port`              | `VAULTLINK_HEALTH_PORT`                 | Optional loopback health listener. Docker sets 8374                                               |
 
-The client excludes Git, Obsidian and VaultLink metadata directories at every depth, including case variants. Symlinks, hard links and special files are protected during reconciliation.
+The client excludes Git and VaultLink metadata directories at every depth, including case variants. Use `--ignore-pattern` to exclude private files in other hidden directories. Symlinks, hard links and special files are protected during reconciliation.
 
 ## Storage and recovery
 

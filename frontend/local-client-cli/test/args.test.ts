@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as assert from "node:assert/strict";
-import { parseArgs } from "./args";
+import { parseArgs } from "../src/args";
+import { MAX_TIMER_DELAY_MS } from "../src/consts";
 import { LogLevel } from "sync-client";
 
 const original = { ...process.env };
@@ -42,6 +43,14 @@ const required = [
     "-v",
     " Notes "
 ];
+
+test("sync is the default mode and preview is opt-in", () => {
+    const sync = parseArgs(required);
+    const preview = parseArgs([...required, "--preview"]);
+
+    assert.equal(sync.mode, "sync");
+    assert.equal(preview.mode, "preview");
+});
 
 test("required flags, canonical identity and defaults", () => {
     const opts = parseArgs(required);
@@ -125,16 +134,14 @@ test("numeric limits", () => {
         );
     }
 
-    for (const value of ["0", "1.5", "2147483648", "12ms"]) {
-        assert.throws(
-            () =>
-                parseArgs([
-                    ...required,
-                    "--websocket-retry-interval-ms",
-                    value
-                ]),
-            /retry-interval/
-        );
+    const retry = [...required, "--websocket-retry-interval-ms"];
+
+    const options = parseArgs([...retry, String(MAX_TIMER_DELAY_MS)]);
+
+    assert.equal(options.websocketRetryIntervalMs, MAX_TIMER_DELAY_MS);
+
+    for (const value of ["0", "1.5", String(MAX_TIMER_DELAY_MS + 1), "12ms"]) {
+        assert.throws(() => parseArgs([...retry, value]), /retry-interval/);
     }
 });
 
@@ -166,6 +173,7 @@ test("YAML config accepts all client settings and resolves paths beside the file
     const args = parseArgs(["node", "cli.js", "--config", file]);
 
     assert.deepEqual(args, {
+        mode: "sync",
         configPath: file,
         localPath: join(dirname(file), "files"),
         remoteUri: "http://127.0.0.1:3000",

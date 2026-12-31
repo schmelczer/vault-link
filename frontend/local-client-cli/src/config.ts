@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { parse } from "yaml";
+import { MAX_TIMER_DELAY_MS } from "./consts";
 
 // Commander uses these names for the corresponding long options.
 export interface ClientOptions {
@@ -32,29 +33,11 @@ export function parseFileSize(value: string): number {
     return mb;
 }
 
-function positiveInteger(value: string, max: number, message: string): number {
-    const number = Number(value);
-
-    if (!/^\d+$/u.test(value) || number < 1 || number > max) {
-        throw new Error(message);
-    }
-
-    return number;
-}
-
 export function parseRetryInterval(value: string): number {
     return positiveInteger(
         value,
-        2_147_483_647,
-        "--websocket-retry-interval-ms requires an integer between 1 and 2147483647"
-    );
-}
-
-function parseHealthPort(value: string): number {
-    return positiveInteger(
-        value,
-        65535,
-        "health_port must be between 1 and 65535"
+        MAX_TIMER_DELAY_MS,
+        `--websocket-retry-interval-ms requires an integer between 1 and ${MAX_TIMER_DELAY_MS}`
     );
 }
 
@@ -67,29 +50,9 @@ export function isIgnorePatternList(value: unknown): value is string[] {
     );
 }
 
-function numericOption(value: unknown, key: string): string {
-    if (typeof value !== "number") {
-        throw new Error(`${key} must be a number`);
-    }
-
-    return String(value);
-}
-
 export function healthPort(configPort?: number): number | undefined {
     const value = process.env.VAULTLINK_HEALTH_PORT;
     return value === undefined ? configPort : parseHealthPort(value);
-}
-
-function nonemptyString(value: unknown, key: string): string {
-    if (typeof value !== "string" || value.trim() === "") {
-        throw new Error(`${key} must be a nonempty string`);
-    }
-
-    return value;
-}
-
-function isMapping(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 export function loadClientConfig(file: string): ClientOptions {
@@ -170,4 +133,42 @@ export function loadClientConfig(file: string): ClientOptions {
     }
 
     return options;
+}
+
+function positiveInteger(value: string, max: number, message: string): number {
+    const number = Number(value);
+
+    if (!/^\d+$/u.test(value) || number < 1 || number > max) {
+        throw new Error(message);
+    }
+
+    return number;
+}
+
+function parseHealthPort(value: string): number {
+    return positiveInteger(
+        value,
+        65535,
+        "health_port must be between 1 and 65535"
+    );
+}
+
+function numericOption(value: unknown, key: string): string {
+    if (typeof value !== "number") {
+        throw new Error(`${key} must be a number`);
+    }
+
+    return String(value);
+}
+
+function nonemptyString(value: unknown, key: string): string {
+    if (typeof value !== "string" || value.trim() === "") {
+        throw new Error(`${key} must be a nonempty string`);
+    }
+
+    return value;
+}
+
+function isMapping(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
