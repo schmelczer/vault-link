@@ -4,6 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 source scripts/release/common.sh
+scripts/utils/prerequisites.sh node npm sha256sum curl jq
 
 publish_cli() (
     registry="$GITHUB_SERVER_URL/api/packages/${GITHUB_REPOSITORY%/*}/npm/"

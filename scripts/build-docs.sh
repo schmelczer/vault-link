@@ -2,8 +2,10 @@
 
 set -euo pipefail
 
-cd "$(dirname "$0")/../docs"
-../scripts/utils/check-node.sh
+cd "$(dirname "$0")/.."
+scripts/utils/prerequisites.sh node npm
+
+cd docs
 
 npm ci
 npm run format:check

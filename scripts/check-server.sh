@@ -2,12 +2,13 @@
 
 set -euo pipefail
 
-if (( $# > 1 )) || [[ $# == 1 && $1 != --fix ]]; then
-    echo "Usage: $0 [--fix]" >&2
-    exit 2
-fi
+cd "$(dirname "$0")/.."
+source scripts/utils/prerequisites.sh
 
-cd "$(dirname "$0")/../sync-server"
+check_flags "$@"
+require_tools cargo rustc
+
+cd sync-server
 
 # The binding check runs the export tests in an empty directory.
 cargo test --locked -- --skip export_bindings

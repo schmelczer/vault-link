@@ -9,6 +9,8 @@ if (( $# > 1 )) || [[ -n ${1:-} && $1 != --check ]]; then
     exit 2
 fi
 
+scripts/utils/prerequisites.sh cargo rustc
+
 bindings=frontend/sync-client/src/services/types
 generated=$(mktemp -d)
 trap 'rm -rf "$generated"' EXIT

@@ -12,6 +12,8 @@ bump=$1
 cd "$(dirname "$0")/../.."
 source scripts/release/common.sh
 
+scripts/utils/prerequisites.sh node npm cargo git frontend
+
 changes=$(git status --porcelain)
 
 if [[ -n $changes ]]; then
@@ -19,7 +21,6 @@ if [[ -n $changes ]]; then
     exit 1
 fi
 
-scripts/utils/check-node.sh
 command -v cargo-set-version >/dev/null || cargo install cargo-edit --locked
 
 echo "Bumping sync-server versions"
@@ -30,14 +31,6 @@ version_files
 
 echo "Bumping frontend versions to $tag"
 (cd frontend && npm version "$tag" --no-git-tag-version "${workspace_args[@]}")
-
-# BRAT and webpack both use the root manifest.
-node -e '
-    const manifest = require("./manifest.json");
-    manifest.version = process.argv[1];
-
-    require("node:fs").writeFileSync("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
-' "$tag"
 
 manifests+=(frontend/package-lock.json)
 frontend/node_modules/.bin/prettier --write "${manifests[@]}"

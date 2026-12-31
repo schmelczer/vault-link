@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { globSync, readdirSync, readFileSync } from "node:fs";
+import { globSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
 import client from "../frontend/sync-client/package.json" with { type: "json" };
 import cli from "../frontend/local-client-cli/package.json" with { type: "json" };
@@ -18,13 +18,6 @@ const bundles = Object.values(client.exports)
 
 check("sync-client", [...declarations, ...bundles]);
 check("local-client-cli", [cli.bin.vaultlink.replace(/^\.\/dist\//, "")]);
-check("obsidian-plugin", ["main.js", "manifest.json", "styles.css"]);
-
-assert.deepEqual(
-  readFileSync(join(frontend, "obsidian-plugin/dist/manifest.json")),
-  readFileSync(join(frontend, "../manifest.json")),
-  "The packaged plugin must use the root BRAT manifest",
-);
 
 function check(workspace, expected) {
   const directory = join(frontend, workspace, "dist");

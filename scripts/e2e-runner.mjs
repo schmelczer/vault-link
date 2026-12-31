@@ -1,5 +1,5 @@
 import { randomInt } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   createWriteStream,
   mkdirSync,
@@ -176,6 +176,12 @@ async function main() {
   });
   const options = parseOptions();
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  execFileSync(
+    join(root, "scripts/utils/prerequisites.sh"),
+    ["node", "docker", ...(values.prebuilt ? [] : ["npm", "frontend"])],
+    { stdio: "inherit" },
+  );
+
   const artifacts = process.env.E2E_ARTIFACTS
     ? resolve(process.env.E2E_ARTIFACTS)
     : mkdtempSync(join(tmpdir(), "vault-link-e2e-"));

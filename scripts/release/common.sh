@@ -22,7 +22,7 @@ version_files() {
             .join("\n")
     ')
 
-    manifests=(manifest.json)
+    manifests=()
     workspace_args=()
 
     while IFS= read -r workspace; do
@@ -38,7 +38,7 @@ release_checksums() (
     shift
     shopt -s dotglob nullglob
 
-    files=(main.js manifest.json styles.css vault-link.zip vaultlink-web.zip vault-link-cli.tgz)
+    files=(vaultlink-web.zip vault-link-cli.tgz)
 
     for target in "$@"; do
         files+=("$(server_filename "$target")")

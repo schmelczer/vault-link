@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+scripts/utils/prerequisites.sh node npm cargo rustc frontend
 
 (cd sync-server && cargo build --locked)
 

@@ -4,6 +4,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 source scripts/release/common.sh
+scripts/utils/prerequisites.sh node
 
 # Only a stable version tag may move the latest downloads and registry tags.
 version=${GITHUB_REF_NAME#v}

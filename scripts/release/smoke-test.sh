@@ -4,9 +4,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 source scripts/release/common.sh
+scripts/utils/prerequisites.sh node npm unzip sha256sum curl jq qemu-arm qemu-aarch64
 
 release="$PWD/release"
 web_dist="$PWD/frontend/web-app/dist"
+version=$(server_version)
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -29,16 +31,11 @@ check_downloads() (
     cd "$release"
     verify_release "$release"
 
-    unzip -q vault-link.zip -d "$work/plugin"
-    for file in main.js manifest.json styles.css; do
-        cmp "$file" "$work/plugin/$file"
-    done
-
     unzip -q vaultlink-web.zip -d "$work/web"
     diff -qr "$web_dist" "$work/web"
 
     npm install --global --prefix "$work" --offline --no-audit --no-fund ./vault-link-cli.tgz
-    test "$("$work/bin/vaultlink" --version)" = "$(jq -r .version manifest.json)"
+    test "$("$work/bin/vaultlink" --version)" = "$version"
 )
 
 check_cli() {

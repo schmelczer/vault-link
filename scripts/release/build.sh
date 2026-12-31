@@ -19,10 +19,10 @@ build_servers() (
     done
 )
 
-scripts/utils/check-node.sh
+scripts/utils/prerequisites.sh node npm cargo rustup zip sha256sum frontend
 
 # The release server embeds the web app.
-npm --prefix frontend run build -w obsidian-plugin -w web-app
+npm --prefix frontend run build -w web-app
 
 mkdir -p release
 work=$(mktemp -d "$root/release/.build.XXXXXX")
@@ -31,8 +31,6 @@ trap 'rm -rf "$work"' EXIT
 assets="$work/assets"
 mkdir "$assets"
 
-cp frontend/obsidian-plugin/dist/{main.js,manifest.json,styles.css} "$assets/"
-(cd "$assets" && zip -q vault-link.zip main.js manifest.json styles.css)
 (cd frontend/web-app/dist && zip -qr "$assets/vaultlink-web.zip" .)
 
 npm --prefix frontend pack -w local-client-cli --pack-destination "$work"
