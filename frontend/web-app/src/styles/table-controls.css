@@ -1,0 +1,105 @@
+/* Table controls follow the selected cell, even while scrolling horizontally. */
+.md-table-tools {
+    position: sticky;
+    left: 0;
+    width: 100%;
+    display: flex;
+    gap: 2px;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 4px 6px;
+    background: var(--paper);
+    border-bottom: 1px solid var(--line);
+    cursor: default;
+}
+
+.md-table-tools button {
+    padding: 4px 7px;
+    font-size: 12px;
+    line-height: 1.5;
+    border-radius: 5px;
+    color: var(--dim);
+    font-weight: 550;
+}
+
+.md-table-tools button:disabled {
+    opacity: 0.4;
+}
+
+.md-table-tools button:is(:hover, [aria-pressed="true"]):enabled {
+    background: var(--light-coral);
+    color: var(--coral);
+}
+
+.md-table-tools .md-align {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 8px;
+}
+
+.md-align-group {
+    display: flex;
+    gap: 2px;
+    margin-left: auto;
+}
+
+@media (max-width: 520px) {
+    .md-table-tools {
+        padding-inline: 3px;
+        gap: 0;
+    }
+
+    .md-table-tools button {
+        padding: 6px 5px;
+    }
+
+    .md-table-tools .md-align {
+        padding-inline: 6px;
+    }
+}
+
+.md-align i {
+    width: 13px;
+    height: 1.5px;
+    background: currentColor;
+}
+
+.md-align i:nth-child(2) {
+    width: 9px;
+}
+
+.md-col-resize {
+    position: absolute;
+    right: 0;
+    top: 0;
+    width: 10px;
+    height: 100%;
+    touch-action: none;
+    cursor: col-resize;
+}
+
+.md-col-resize::before {
+    content: "";
+    position: absolute;
+    inset: 30% 3px;
+    border-inline: 1px solid var(--muted);
+    opacity: 0.6;
+}
+
+.md-col-resize:is(:hover, :focus-visible) {
+    background: var(--light-coral);
+}
+
+.md-table tr > :is(th, td) {
+    overflow-wrap: anywhere;
+}
+
+.md-table :is(th, td) > input {
+    z-index: 1;
+}
+
+.md-table table[style*="fixed"] :is(th, td) {
+    min-width: 0;
+    max-width: none;
+}

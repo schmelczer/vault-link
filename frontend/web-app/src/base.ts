@@ -23,7 +23,7 @@ export const operators = {
     empty: "is empty"
 };
 
-export interface Filter {
+interface Filter {
     key: string;
     op: keyof typeof operators;
     value: string;
@@ -104,41 +104,6 @@ const collator = new Intl.Collator(undefined, {
     sensitivity: "base"
 });
 
-function compare(a: Value, b: Value): number {
-    return typeof a === "number" && typeof b === "number"
-        ? a - b
-        : collator.compare(display(a), display(b));
-}
-
-function matches(row: Row, { key, op, value }: Filter): boolean {
-    const item = fieldValue(row, key);
-
-    if (op === "empty") {
-        return display(item) === "";
-    }
-
-    if (op === "contains") {
-        return Array.isArray(item)
-            ? item.includes(value)
-            : display(item).includes(value);
-    }
-
-    if (op === "==" || op === "!=") {
-        return (display(item) === value) === (op === "==");
-    }
-
-    if (item === null) {
-        return false;
-    }
-
-    const delta = compare(
-        item,
-        typeof item === "number" ? Number(value) : value
-    );
-
-    return op === ">" ? delta > 0 : delta < 0;
-}
-
 export function query(rows: Row[], view: TableView, search = ""): Row[] {
     const term = search.trim().toLowerCase();
 
@@ -164,36 +129,6 @@ export function query(rows: Row[], view: TableView, search = ""): Row[] {
                 a.entry.path.localeCompare(b.entry.path)
             );
         });
-}
-
-function property(key: string): string {
-    return key ? "note." + key : "file.name";
-}
-
-function expression(filter: Filter, columns: Column[]): string {
-    const { key, op, value } = filter;
-    const ref =
-        key && !/^[a-zA-Z_]\w*$/u.test(key)
-            ? "note[" + JSON.stringify(key) + "]"
-            : property(key);
-
-    if (op === "empty") {
-        return ref + ".isEmpty()";
-    }
-
-    if (op === "contains") {
-        return ref + ".contains(" + JSON.stringify(value) + ")";
-    }
-
-    const type = columns.find((c) => c.name === key)?.type;
-    const encoded =
-        type === "number" && value.trim() && Number.isFinite(Number(value))
-            ? String(Number(value))
-            : type === "checkbox" && ["true", "false"].includes(value)
-              ? value
-              : JSON.stringify(value);
-
-    return ref + " " + op + " " + encoded;
 }
 
 // Keep the folder relative when possible so a whole folder can be moved.
@@ -252,6 +187,142 @@ export function serializeBase(view: TableView, parent: string): string {
         },
         { lineWidth: 0 }
     );
+}
+
+// Parse declarative .base files. Never execute expressions from a vault.
+export function readBase(
+    text: string,
+    parent: string
+): [TableView, ...TableView[]] {
+    const data: unknown = parse(text, { maxAliasCount: 0, logLevel: "error" });
+    if (!object(data) || !Array.isArray(data.views)) {
+        throw new Error("Expected a .base file with table views.");
+    }
+
+    const views: TableView[] = [];
+
+    for (const item of data.views) {
+        if (!object(item) || item.type !== "table") {
+            continue;
+        }
+
+        const view = folderView(parent);
+        view.folder = undefined;
+
+        if (typeof item.name === "string") {
+            view.name = item.name;
+        }
+
+        if (item.limit !== undefined || item.groupBy !== undefined) {
+            throw new Error(
+                "This table uses grouping or a row limit, which is unsupported."
+            );
+        }
+
+        if (data.filters !== undefined) {
+            readFilter(data.filters, view, parent);
+        }
+
+        if (item.filters !== undefined) {
+            readFilter(item.filters, view, parent);
+        }
+
+        if (isOptions(item.order)) {
+            view.order = [...new Set(item.order.map(keyOf).filter(Boolean))];
+        }
+
+        if (Array.isArray(item.vaultlinkColumns)) {
+            view.columns = item.vaultlinkColumns.map(readColumn);
+        }
+
+        if (item.sort !== undefined) {
+            if (
+                !Array.isArray(item.sort) ||
+                item.sort.length !== 1 ||
+                !object(item.sort[0]) ||
+                typeof item.sort[0].property !== "string"
+            ) {
+                throw new Error("This table uses an unsupported sort.");
+            }
+
+            view.sort = keyOf(item.sort[0].property);
+            view.descending = item.sort[0].direction === "DESC";
+        }
+
+        views.push(view);
+    }
+
+    const [first, ...rest] = views;
+    if (!first) {
+        throw new Error("No supported table views in this file.");
+    }
+
+    return [first, ...rest];
+}
+
+function compare(a: Value, b: Value): number {
+    return typeof a === "number" && typeof b === "number"
+        ? a - b
+        : collator.compare(display(a), display(b));
+}
+
+function matches(row: Row, { key, op, value }: Filter): boolean {
+    const item = fieldValue(row, key);
+
+    if (op === "empty") {
+        return display(item) === "";
+    }
+
+    if (op === "contains") {
+        return Array.isArray(item)
+            ? item.includes(value)
+            : display(item).includes(value);
+    }
+
+    if (op === "==" || op === "!=") {
+        return (display(item) === value) === (op === "==");
+    }
+
+    if (item === null) {
+        return false;
+    }
+
+    const delta = compare(
+        item,
+        typeof item === "number" ? Number(value) : value
+    );
+
+    return op === ">" ? delta > 0 : delta < 0;
+}
+
+function property(key: string): string {
+    return key ? "note." + key : "file.name";
+}
+
+function expression(filter: Filter, columns: Column[]): string {
+    const { key, op, value } = filter;
+    const ref =
+        key && !/^[a-zA-Z_]\w*$/u.test(key)
+            ? "note[" + JSON.stringify(key) + "]"
+            : property(key);
+
+    if (op === "empty") {
+        return ref + ".isEmpty()";
+    }
+
+    if (op === "contains") {
+        return ref + ".contains(" + JSON.stringify(value) + ")";
+    }
+
+    const type = columns.find((c) => c.name === key)?.type;
+    const encoded =
+        type === "number" && value.trim() && Number.isFinite(Number(value))
+            ? String(Number(value))
+            : type === "checkbox" && ["true", "false"].includes(value)
+              ? value
+              : JSON.stringify(value);
+
+    return ref + " " + op + " " + encoded;
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -386,75 +457,4 @@ function readColumn(item: unknown): Column {
         type: item.type,
         options: item.options
     };
-}
-
-// Parse a small, declarative Bases subset. Never execute expressions from a vault.
-export function readBase(
-    text: string,
-    parent: string
-): [TableView, ...TableView[]] {
-    const data: unknown = parse(text, { maxAliasCount: 0, logLevel: "error" });
-    if (!object(data) || !Array.isArray(data.views)) {
-        throw new Error("Expected a .base file with table views.");
-    }
-
-    const views: TableView[] = [];
-
-    for (const item of data.views) {
-        if (!object(item) || item.type !== "table") {
-            continue;
-        }
-
-        const view = folderView(parent);
-        view.folder = undefined;
-
-        if (typeof item.name === "string") {
-            view.name = item.name;
-        }
-
-        if (item.limit !== undefined || item.groupBy !== undefined) {
-            throw new Error(
-                "This table uses grouping or a row limit, which is unsupported."
-            );
-        }
-
-        if (data.filters !== undefined) {
-            readFilter(data.filters, view, parent);
-        }
-
-        if (item.filters !== undefined) {
-            readFilter(item.filters, view, parent);
-        }
-
-        if (isOptions(item.order)) {
-            view.order = [...new Set(item.order.map(keyOf).filter(Boolean))];
-        }
-
-        if (Array.isArray(item.vaultlinkColumns)) {
-            view.columns = item.vaultlinkColumns.map(readColumn);
-        }
-
-        if (item.sort !== undefined) {
-            if (
-                !Array.isArray(item.sort) ||
-                item.sort.length !== 1 ||
-                !object(item.sort[0]) ||
-                typeof item.sort[0].property !== "string"
-            ) {
-                throw new Error("This table uses an unsupported sort.");
-            }
-
-            view.sort = keyOf(item.sort[0].property);
-            view.descending = item.sort[0].direction === "DESC";
-        }
-
-        views.push(view);
-    }
-
-    const [first, ...rest] = views;
-    if (!first) {
-        throw new Error("No supported table views in this file.");
-    }
-
-    return [first, ...rest];
 }

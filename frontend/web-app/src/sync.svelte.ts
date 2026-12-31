@@ -1,4 +1,5 @@
 import { tick } from "svelte";
+import { syncFailureMessage } from "sync-client/presentation";
 import { SvelteSet } from "svelte/reactivity";
 import {
     SyncClient,
@@ -6,7 +7,7 @@ import {
     DocumentSyncStatus,
     Logger,
     LogLevel,
-    type MaybeOutdatedClientCursors
+    type RemoteClientCursors
 } from "sync-client";
 import { serverURL } from "./endpoint";
 import { message } from "./forms.svelte";
@@ -15,7 +16,7 @@ import type { Workspace } from "./workspace.svelte";
 
 export class VaultSync {
     public client = $state.raw<SyncClient>();
-    public remoteCursors = $state.raw<MaybeOutdatedClientCursors[]>([]);
+    public remoteCursors = $state.raw<RemoteClientCursors[]>([]);
 
     public online = $state(navigator.onLine);
     public unavailable = $state("");
@@ -33,17 +34,18 @@ export class VaultSync {
 
         // The client publishes metadata at the end of each sync attempt.
         const queued = this.changedPaths.has(entry.path);
+        const status = this.client.getDocumentSyncingStatus(entry.path);
 
         return {
             attempt: this.attempt,
             queued,
+            status,
             synced:
                 !queued &&
                 !current.dirty &&
                 current.snapshot.entry.revision === entry.revision &&
                 current.snapshot.entry.path === entry.path &&
-                this.client.getDocumentSyncingStatus(entry.path) ===
-                    DocumentSyncStatus.UP_TO_DATE,
+                status === DocumentSyncStatus.UP_TO_DATE,
             document: this.client.getSyncedDocument(entry.path, entry.id)
         };
     });
@@ -81,6 +83,10 @@ export class VaultSync {
             return "Syncing…";
         }
 
+        if (this.file?.status === DocumentSyncStatus.AWAITING_CONFIRMATION) {
+            return "Awaiting server confirmation";
+        }
+
         return (this.workspace.current?.dirty ?? false) ||
             this.changedPaths.size
             ? "Sync pending"
@@ -92,6 +98,14 @@ export class VaultSync {
 
         if (!this.enabled || !this.file) {
             return local;
+        }
+
+        if (this.file.status === DocumentSyncStatus.EXCLUDED) {
+            return local + " · Excluded from sync";
+        }
+
+        if (this.file.status === DocumentSyncStatus.AWAITING_CONFIRMATION) {
+            return local + " · Awaiting server confirmation";
         }
 
         if (this.file.synced) {
@@ -136,13 +150,9 @@ export class VaultSync {
                 this.bound = client.isVaultBound;
                 this.enabled = client.settings.isSyncEnabled;
                 this.attempt = client.syncAttemptStatus;
+                const failure = client.lastFailure;
+                this.lastError = failure ? syncFailureMessage(failure) : "";
             };
-
-            client.logger.onLogEmitted.add((line) => {
-                if (line.level === LogLevel.ERROR) {
-                    this.lastError = line.message;
-                }
-            });
 
             client.onSettingsChanged.add(status);
             client.onSyncAttemptStatusChanged.add(status);
@@ -155,8 +165,8 @@ export class VaultSync {
             status();
 
             void client.start().catch((error: unknown) => {
-                this.lastError = message(error);
                 status();
+                this.lastError ||= message(error);
             });
         } catch (error) {
             this.unavailable =

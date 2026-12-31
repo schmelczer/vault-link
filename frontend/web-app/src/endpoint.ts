@@ -1,8 +1,8 @@
-import { SyncClient } from "sync-client";
+import { validateServerUrl } from "sync-client";
 
 export function serverURL(value: string): string {
     const address = value.trim();
-    SyncClient.validateServerUrl(address);
+    validateServerUrl(address);
 
     const uri = new URL(address);
     if (

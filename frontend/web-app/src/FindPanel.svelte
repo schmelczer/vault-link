@@ -1,9 +1,20 @@
 <script lang="ts">
     import { untrack } from "svelte";
-    import { runScopeHandlers, type EditorView, type ViewUpdate } from "@codemirror/view";
     import {
-        closeSearchPanel, findNext, findPrevious, getSearchQuery, replaceAll,
-        replaceNext, SearchQuery, selectMatches, setSearchQuery
+        runScopeHandlers,
+        type EditorView,
+        type ViewUpdate
+    } from "@codemirror/view";
+    import {
+        closeSearchPanel,
+        findNext,
+        findPrevious,
+        getSearchQuery,
+        replaceAll,
+        replaceNext,
+        SearchQuery,
+        selectMatches,
+        setSearchQuery
     } from "@codemirror/search";
     import ChevronDown from "@lucide/svelte/icons/chevron-down";
     import ChevronUp from "@lucide/svelte/icons/chevron-up";
@@ -32,13 +43,6 @@
         doc = state.doc;
     }
 
-    function commit(change: Partial<SearchQuery>) {
-        const { test, ...options } = { ...query, ...change };
-        const next = new SearchQuery({ ...options, ...(test && { test }) });
-
-        view.dispatch({ effects: setSearchQuery.of(next) });
-    }
-
     export function keydown(event: KeyboardEvent) {
         if (event.isComposing) {
             return;
@@ -46,13 +50,27 @@
 
         if (runScopeHandlers(view, event, "search-panel")) {
             event.preventDefault();
-        } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
+        } else if (
+            event.key === "Enter" &&
+            event.target instanceof HTMLInputElement
+        ) {
             event.preventDefault();
 
             if (query.valid) {
-                (event.target.name === "replace" ? replaceNext : event.shiftKey ? findPrevious : findNext)(view);
+                (event.target.name === "replace"
+                    ? replaceNext
+                    : event.shiftKey
+                      ? findPrevious
+                      : findNext)(view);
             }
         }
+    }
+
+    function commit(change: Partial<SearchQuery>) {
+        const { test, ...options } = { ...query, ...change };
+        const next = new SearchQuery({ ...options, ...(test && { test }) });
+
+        view.dispatch({ effects: setSearchQuery.of(next) });
     }
 
     // Bound counting in long notes. Navigation still searches the entire document.
@@ -62,7 +80,11 @@
         if (query.valid) {
             const cursor = query.getCursor(doc);
 
-            for (let match = cursor.next(); !match.done && result.length <= 1000; match = cursor.next()) {
+            for (
+                let match = cursor.next();
+                !match.done && result.length <= 1000;
+                match = cursor.next()
+            ) {
                 result.push(match.value);
             }
         }
@@ -70,48 +92,123 @@
         return result;
     });
 
-    let active = $derived(matches.findIndex(m => m.from === selection.from && m.to === selection.to));
+    let active = $derived(
+        matches.findIndex(
+            (m) => m.from === selection.from && m.to === selection.to
+        )
+    );
     let count = $derived(
-        !query.search ? "" : !query.valid ? "Invalid pattern" : !matches.length ? "No results" :
-        (active < 0 ? "" : (active + 1) + " of ") + (matches.length > 1000 ? "1,000+" : matches.length)
+        !query.search
+            ? ""
+            : !query.valid
+              ? "Invalid pattern"
+              : !matches.length
+                ? "No results"
+                : (active < 0 ? "" : active + 1 + " of ") +
+                  (matches.length > 1000 ? "1,000+" : matches.length)
     );
 </script>
 
 <div class="find" role="search" aria-label="Find in note">
     <div class="line">
-        <button class="icon" title="Toggle replace" aria-label="Toggle replace"
-            aria-expanded={replacing} onclick={() => (replacing = !replacing)}>
-            {#if replacing}<ChevronDown size={16} />{:else}<ChevronRight size={16} />{/if}
+        <button
+            class="icon"
+            title="Toggle replace"
+            aria-label="Toggle replace"
+            aria-expanded={replacing}
+            onclick={() => (replacing = !replacing)}
+        >
+            {#if replacing}<ChevronDown size={16} />{:else}<ChevronRight
+                    size={16}
+                />{/if}
         </button>
         <div class="field">
-            <input name="search" placeholder="Find" aria-label="Find"
-                spellcheck="false" value={query.search} aria-invalid={!!query.search && !query.valid}
-                oninput={e => commit({ search: e.currentTarget.value })} />
+            <input
+                name="search"
+                placeholder="Find"
+                aria-label="Find"
+                spellcheck="false"
+                value={query.search}
+                aria-invalid={!!query.search && !query.valid}
+                oninput={(e) => commit({ search: e.currentTarget.value })}
+            />
             <span class="count" role="status">{count}</span>
         </div>
         <div class="options">
-            {#each options as [key, label, Icon]}
-                <button class="icon" title={label} aria-label={label} aria-pressed={query[key]}
-                    onclick={() => commit({ [key]: !query[key] })}><Icon size={17} /></button>
+            {#each options as [key, label, Icon] (key)}
+                <button
+                    class="icon"
+                    title={label}
+                    aria-label={label}
+                    aria-pressed={query[key]}
+                    onclick={() => commit({ [key]: !query[key] })}
+                >
+                    <Icon size={17} />
+                </button>
             {/each}
-            <button class="all" disabled={!matches.length || matches.length > 1000}
-                onclick={() => { selectMatches(view); view.focus(); }}>Select all</button>
+            <button
+                class="all"
+                disabled={!matches.length || matches.length > 1000}
+                onclick={() => {
+                    selectMatches(view);
+                    view.focus();
+                }}
+            >
+                Select all
+            </button>
         </div>
-        <button class="icon" title="Previous match" aria-label="Previous match"
-            disabled={!matches.length} onclick={() => findPrevious(view)}><ChevronUp size={17} /></button>
-        <button class="icon" title="Next match" aria-label="Next match"
-            disabled={!matches.length} onclick={() => findNext(view)}><ChevronDown size={17} /></button>
-        <button class="icon" title="Close find" aria-label="Close find"
-            onclick={() => closeSearchPanel(view)}><X size={16} /></button>
+        <button
+            class="icon"
+            title="Previous match"
+            aria-label="Previous match"
+            disabled={!matches.length}
+            onclick={() => findPrevious(view)}
+        >
+            <ChevronUp size={17} />
+        </button>
+        <button
+            class="icon"
+            title="Next match"
+            aria-label="Next match"
+            disabled={!matches.length}
+            onclick={() => findNext(view)}
+        >
+            <ChevronDown size={17} />
+        </button>
+        <button
+            class="icon"
+            title="Close find"
+            aria-label="Close find"
+            onclick={() => closeSearchPanel(view)}
+        >
+            <X size={16} />
+        </button>
     </div>
     {#if replacing}
         <div class="line replace">
             <div class="field">
-                <input name="replace" placeholder="Replace" aria-label="Replace" value={query.replace}
-                    oninput={e => commit({ replace: e.currentTarget.value })} />
+                <input
+                    name="replace"
+                    placeholder="Replace"
+                    aria-label="Replace"
+                    value={query.replace}
+                    oninput={(e) => commit({ replace: e.currentTarget.value })}
+                />
             </div>
-            <button class="secondary" disabled={!matches.length} onclick={() => replaceNext(view)}>Replace</button>
-            <button class="secondary" disabled={!matches.length} onclick={() => replaceAll(view)}>Replace all</button>
+            <button
+                class="secondary"
+                disabled={!matches.length}
+                onclick={() => replaceNext(view)}
+            >
+                Replace
+            </button>
+            <button
+                class="secondary"
+                disabled={!matches.length}
+                onclick={() => replaceAll(view)}
+            >
+                Replace all
+            </button>
         </div>
     {/if}
 </div>
@@ -122,11 +219,15 @@
         background: var(--paper);
         padding: 9px 0;
         border-bottom: 1px solid var(--line);
-        font: 12px/1.4 "DM Sans", sans-serif;
+        font:
+            12px/1.4 "DM Sans",
+            sans-serif;
         cursor: default;
     }
 
-    .line, .options, .field {
+    .line,
+    .options,
+    .field {
         display: flex;
         align-items: center;
         gap: 3px;

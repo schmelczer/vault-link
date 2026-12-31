@@ -5,6 +5,7 @@
     import type { EditorView } from "@codemirror/view";
     import { moveLineUp, moveLineDown, undo, redo } from "@codemirror/commands";
     import { openSearchPanel } from "@codemirror/search";
+    import { formatBytes } from "sync-client/presentation";
     import { setRemoteCursors } from "./cursors";
     import Bold from "@lucide/svelte/icons/bold";
     import Italic from "@lucide/svelte/icons/italic";
@@ -23,8 +24,16 @@
     import Star from "@lucide/svelte/icons/star";
     import Trash2 from "@lucide/svelte/icons/trash-2";
     import Table from "@lucide/svelte/icons/table";
-    import { insertTable, createEditor, applyIncoming, format, type Format } from "./editor";
-    import { downloadFile, formatBytes, isMarkdown, isNote, titleOf, inFolder, folderOf } from "./files";
+    import { insertTable, format, type Format } from "./editor-commands";
+    import { createEditor, applyIncoming } from "./editor";
+    import {
+        downloadFile,
+        isMarkdown,
+        isNote,
+        titleOf,
+        inFolder,
+        folderOf
+    } from "./files";
     import SelectionToolbar from "./SelectionToolbar.svelte";
     import Backlinks from "./Backlinks.svelte";
     import X from "@lucide/svelte/icons/x";
@@ -36,7 +45,14 @@
     import type { Workspace } from "./workspace.svelte";
     import type { DocumentSession } from "./document-session.svelte";
 
-    let { session, workspace, ondelete, onattach, onhistory, report }: {
+    let {
+        session,
+        workspace,
+        ondelete,
+        onattach,
+        onhistory,
+        report
+    }: {
         session: DocumentSession;
         workspace: Workspace;
         ondelete: () => void;
@@ -47,7 +63,9 @@
 
     let { db: vault, currentFile, sync, wiki, openFile } = $derived(workspace);
     let entry = $derived(currentFile ?? session.snapshot.entry);
-    let client = $derived(currentFile && sync.enabled ? sync.client : undefined);
+    let client = $derived(
+        currentFile && sync.enabled ? sync.client : undefined
+    );
     let lastEditor = $derived(sync.file?.document?.userId);
     let queued = $derived(!!sync.file?.queued);
 
@@ -59,12 +77,25 @@
     // reparse the header or materialize the whole document.
     let savedProperties = $derived(readNote(markdown ? session.savedText : ""));
     let draftProperties = $state.raw<ReturnType<typeof readNote>>();
-    let properties = $derived(session.dirty && draftProperties ? draftProperties : savedProperties);
+    let properties = $derived(
+        session.dirty && draftProperties ? draftProperties : savedProperties
+    );
 
     let source = $derived(raw || !!properties.error);
     let editorVersion = $state(0);
     let prefix = $derived(source ? "" : properties.prefix);
     let offset = $derived(prefix.replaceAll("\r\n", "\n").length);
+
+    export function insertAttachment(path: string) {
+        if (!view) {
+            return;
+        }
+
+        view.dispatch(
+            view.state.replaceSelection(attachmentLink(entry.path, path))
+        );
+        view.focus();
+    }
 
     function setProperty(name: string, field?: Property) {
         const next = patchProperty(session.text, name, field);
@@ -82,7 +113,12 @@
             header += header.includes("\r\n") ? "\r\n" : "\n";
         }
 
-        if (source || (!header && markdown && view?.state.doc.line(1).text.trimEnd() === "---")) {
+        if (
+            source ||
+            (!header &&
+                markdown &&
+                view?.state.doc.line(1).text.trimEnd() === "---")
+        ) {
             raw = true;
         }
 
@@ -115,20 +151,24 @@
 
     let url = $state("");
     let previewReason = $derived(
-        isNote(entry.path) && !editable ? "This file contains binary data or invalid UTF-8." : ""
+        isNote(entry.path) && !editable
+            ? "This file contains binary data or invalid UTF-8."
+            : ""
     );
 
     let lightbox: HTMLDialogElement;
-    let enlarged = $state({url: "", alt: ""});
+    let enlarged = $state({ url: "", alt: "" });
 
     function enlarge(src: string, alt: string) {
-        enlarged = {url: src, alt};
+        enlarged = { url: src, alt };
         lightbox.showModal();
     }
 
     async function createLinked(href: string) {
         const filename = isMarkdown(href) ? href : href + ".md";
-        const destination = filename.includes("/") ? filename.replace(/^\//u, "") : inFolder(folderOf(entry.path), filename);
+        const destination = filename.includes("/")
+            ? filename.replace(/^\//u, "")
+            : inFolder(folderOf(entry.path), filename);
 
         await session.flush();
 
@@ -142,11 +182,15 @@
         }
 
         view.dispatch({
-            effects: noteLinks(workspace, { path: cursorPath, id: session.id }, {
-                open: openFile,
-                create: href => createLinked(href).catch(report),
-                enlarge
-            })
+            effects: noteLinks(
+                workspace,
+                { path: cursorPath, id: session.id },
+                {
+                    open: openFile,
+                    create: (href) => createLinked(href).catch(report),
+                    enlarge
+                }
+            )
         });
     });
 
@@ -154,15 +198,26 @@
         const text = session.savedText;
         const state = view?.state;
 
-        if (state && syntaxTreeAvailable(state, state.doc.length) && state.sliceDoc() === text) {
-            return linkedPaths(state.doc.toString(), entry.path, syntaxTree(state), wiki);
+        if (
+            state &&
+            syntaxTreeAvailable(state, state.doc.length) &&
+            state.sliceDoc() === text
+        ) {
+            return linkedPaths(
+                state.doc.toString(),
+                entry.path,
+                syntaxTree(state),
+                wiki
+            );
         }
 
         return linkedPaths(text, entry.path, undefined, wiki);
     });
 
     let linked = $derived(
-        Array.from(paths, (path) => vault.entryAtPath(path)).filter((file) => file !== undefined)
+        Array.from(paths, (path) => vault.entryAtPath(path)).filter(
+            (file) => file !== undefined
+        )
     );
 
     $effect(() => {
@@ -172,7 +227,12 @@
         }
 
         const editor = untrack(() =>
-            createEditor(host, session.text.slice(prefix.length), change, (next) => (selection = next))
+            createEditor(
+                host,
+                session.text.slice(prefix.length),
+                change,
+                (next) => (selection = next)
+            )
         );
         selection = editor.state.selection;
         view = editor;
@@ -228,7 +288,8 @@
                 }
 
                 const spans = selection.ranges.map(({ from, to }) => ({
-                    start: from + offset, end: to + offset
+                    start: from + offset,
+                    end: to + offset
                 }));
                 activeClient.updateLocalCursors({ [path]: spans });
             }, 60);
@@ -253,15 +314,6 @@
         }
     });
 
-    export function insertAttachment(path: string) {
-        if (!view) {
-            return;
-        }
-
-        view.dispatch(view.state.replaceSelection(attachmentLink(entry.path, path)));
-        view.focus();
-    }
-
     async function recover() {
         const copy = await session.saveCopy();
         if (copy) {
@@ -276,7 +328,10 @@
     }
 
     function download() {
-        downloadFile(entry.path, editable ? new Blob([session.text]) : session.snapshot.blob);
+        downloadFile(
+            entry.path,
+            editable ? new Blob([session.text]) : session.snapshot.blob
+        );
     }
 
     const formats = [
@@ -294,8 +349,11 @@
 </script>
 
 <svelte:document bind:visibilityState={visibility} />
-<article class="document document-column" class:attachment={!editable} class:media>
-
+<article
+    class="document document-column"
+    class:attachment={!editable}
+    class:media
+>
     <FileTitle path={entry.path} {session} {report} />
     <div class="doc-info">
         <span>
@@ -305,52 +363,80 @@
             {/if}
         </span>
         <div class="flex-space"></div>
-        <button class="icon" title="File history" aria-label="File history" onclick={onhistory}
-            ><History size={17} /></button
+        <button
+            class="icon"
+            title="File history"
+            aria-label="File history"
+            onclick={onhistory}
         >
+            <History size={17} />
+        </button>
         <button
             class:starred={entry.starred}
             class="icon"
             title={entry.starred ? "Remove star" : "Star file"}
             aria-label={entry.starred ? "Remove star" : "Star file"}
             onclick={() => vault.star(entry.path).catch(report)}
-            ><Star size={17} fill={entry.starred ? "currentColor" : "none"} /></button
         >
+            <Star size={17} fill={entry.starred ? "currentColor" : "none"} />
+        </button>
         {#if canDownloadFile}
             {@const label = media ? "Download file" : "Download"}
-            <button class="icon" title={label} aria-label={label} onclick={download}
-                ><Download size={17} /></button
+            <button
+                class="icon"
+                title={label}
+                aria-label={label}
+                onclick={download}
             >
+                <Download size={17} />
+            </button>
         {/if}
-        <button class="icon" title="Delete file" aria-label="Delete file" onclick={ondelete}
-            ><Trash2 size={16} /></button
+        <button
+            class="icon"
+            title="Delete file"
+            aria-label="Delete file"
+            onclick={ondelete}
         >
+            <Trash2 size={16} />
+        </button>
     </div>
     {#if session.problem}
         <div class="notice" role="alert">
-            {session.problem} <button onclick={() => session.flush().catch(report)}>Retry</button>
-            <button onclick={() => recover().catch(report)}>Save draft as new note</button>
+            {session.problem}
+            <button onclick={() => session.flush().catch(report)}>Retry</button>
+            <button onclick={() => recover().catch(report)}>
+                Save draft as new note
+            </button>
             <button onclick={download}>Download draft</button>
-            <button onclick={() => discard().catch(report)}>Discard draft</button>
+            <button onclick={() => discard().catch(report)}>
+                Discard draft
+            </button>
         </div>
     {/if}
 
     {#if editable}
         {#if markdown}
-            <Properties data={properties} save={setProperty} {source} {showProperties} {report} />
+            <Properties
+                data={properties}
+                save={setProperty}
+                {source}
+                {showProperties}
+                {report}
+            />
         {/if}
         <div class="formatbar" role="toolbar" aria-label="Formatting">
-            {#each formats as [command, label, Icon]}
+            {#each formats as [command, label, Icon] (command)}
                 <button
                     class="icon"
                     aria-label={label}
                     title={label}
                     onmousedown={(e) => e.preventDefault()}
                     onclick={() => view && format(view, command as Format)}
-                    ><Icon size={18} /></button
                 >
+                    <Icon size={18} />
+                </button>
             {/each}
-            {#each lineMoves as [move, label, Icon]}
+            {#each lineMoves as [move, label, Icon] (move)}
                 <button
                     class="icon"
                     aria-label={label}
@@ -361,62 +447,123 @@
                             move(view);
                             view.focus();
                         }
-                    }}><Icon size={18} /></button
+                    }}
                 >
+                    <Icon size={18} />
+                </button>
             {/each}
-            <button class="icon" title="Insert table" aria-label="Insert table" onmousedown={e => e.preventDefault()} onclick={() => view && insertTable(view)}><Table size={17} /></button>
+            <button
+                class="icon"
+                title="Insert table"
+                aria-label="Insert table"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => view && insertTable(view)}
+            >
+                <Table size={17} />
+            </button>
             <i></i><button
                 class="icon"
                 aria-label="Link a file"
                 title="Link a file"
-                onclick={onattach}><Paperclip size={17} /></button
+                onclick={onattach}
             >
+                <Paperclip size={17} />
+            </button>
             <div class="flex-space"></div>
-            <button class="icon" title="Undo" aria-label="Undo" onclick={() => view && undo(view)}
-                ><Undo2 size={16} /></button
+            <button
+                class="icon"
+                title="Undo"
+                aria-label="Undo"
+                onclick={() => view && undo(view)}
             >
-            <button class="icon" title="Redo" aria-label="Redo" onclick={() => view && redo(view)}
-                ><Redo2 size={16} /></button
+                <Undo2 size={16} />
+            </button>
+            <button
+                class="icon"
+                title="Redo"
+                aria-label="Redo"
+                onclick={() => view && redo(view)}
             >
+                <Redo2 size={16} />
+            </button>
             <button
                 class="icon"
                 title="Find in note"
                 aria-label="Find in note"
-                onclick={() => view && openSearchPanel(view)}><Search size={16} /></button
+                onclick={() => view && openSearchPanel(view)}
             >
+                <Search size={16} />
+            </button>
         </div>
 
-        {#key editorVersion}<div class="editor-host" bind:this={editorHost}></div>{/key}
+        {#key editorVersion}<div
+                class="editor-host"
+                bind:this={editorHost}
+            ></div>{/key}
         {#if view && selection}<SelectionToolbar {view} {selection} />{/if}
         {#if linked.length}
             <div class="linked">
-                <span class="eyeline">Linked files</span>{#each linked as file (file.id)}<button
+                <span class="eyeline">
+                    Linked files
+                </span>{#each linked as file (file.id)}<button
                         class="secondary"
                         onclick={() => openFile(file.id)}
-                        ><Paperclip size={14} />{titleOf(file.path)}</button
-                    >{/each}
+                    >
+                        <Paperclip size={14} />{titleOf(file.path)}
+                    </button>{/each}
             </div>
         {/if}
     {:else if url && pdf}
-        <iframe class="pdf-viewer" title={titleOf(entry.path)} src={url}></iframe>
+        <iframe class="pdf-viewer" title={titleOf(entry.path)} src={url}
+        ></iframe>
     {:else if url && image}
         <div class="preview">
-            <button class="zoom" aria-label="View full image" onclick={() => enlarge(url, titleOf(entry.path))}>
+            <button
+                class="zoom"
+                aria-label="View full image"
+                onclick={() => enlarge(url, titleOf(entry.path))}
+            >
                 <img src={url} alt={titleOf(entry.path)} />
             </button>
         </div>
     {:else if url}
         <div class="preview">
             <File size={40} />
-            <p>{previewReason || "Download this file to open it in another app."}</p>
+            <p>
+                {previewReason ||
+                    "Download this file to open it in another app."}
+            </p>
         </div>
-        <button class="secondary" onclick={download}><Download size={16} />Download file</button>
+        <button class="secondary" onclick={download}>
+            <Download size={16} />Download file
+        </button>
     {/if}
 
-    <Backlinks target={entry} files={workspace.files} {vault} {wiki} open={openFile} />
+    <Backlinks
+        target={entry}
+        files={workspace.files}
+        {vault}
+        {wiki}
+        open={openFile}
+    />
 </article>
 
-<dialog class="lightbox" bind:this={lightbox} aria-label="Image preview" onclose={() => enlarged = {url:"", alt:""}}>
-    <button class="icon" aria-label="Close image" onclick={() => lightbox.close()}><X size={19} /></button>
-    {#if enlarged.url}<img src={enlarged.url} alt={enlarged.alt} referrerpolicy="no-referrer" />{/if}
+<dialog
+    class="lightbox"
+    bind:this={lightbox}
+    aria-label="Image preview"
+    onclose={() => (enlarged = { url: "", alt: "" })}
+>
+    <button
+        class="icon"
+        aria-label="Close image"
+        onclick={() => lightbox.close()}
+    >
+        <X size={19} />
+    </button>
+    {#if enlarged.url}<img
+            src={enlarged.url}
+            alt={enlarged.alt}
+            referrerpolicy="no-referrer"
+        />{/if}
 </dialog>

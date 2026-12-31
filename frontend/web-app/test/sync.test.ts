@@ -1,4 +1,4 @@
-import {testId} from "../../sync-client/test/values";
+import { testId } from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -106,7 +106,10 @@ test("downloaded files, edits and renames clear pending transfers without a resc
             uploads: [],
             downloads: []
         });
-        assert.equal(store.state.docs[testId("a")]?.fingerprint, vault.files[0]?.revision);
+        assert.equal(
+            store.state.docs[testId("a")]?.fingerprint,
+            vault.files[0]?.revision
+        );
     }
 
     assert.deepEqual(uploads, []);
@@ -333,10 +336,16 @@ test("a save immediately after publication is still pending and gets scanned", a
     await applyFilePlan(context, journal, manifest);
 
     assert.deepEqual(pendingTransfers(store, vault.files).uploads, ["note.md"]);
-    assert.notEqual(store.state.docs[testId("a")]?.fingerprint, vault.files[0]?.revision);
+    assert.notEqual(
+        store.state.docs[testId("a")]?.fingerprint,
+        vault.files[0]?.revision
+    );
 
     const next = new SyncJournal(store);
     await scanLocal(vault, next);
 
-    assert.equal(next.state.docs[testId("a")]?.observedHash, await hash(bytes("local")));
+    assert.equal(
+        next.state.docs[testId("a")]?.observedHash,
+        await hash(bytes("local"))
+    );
 });

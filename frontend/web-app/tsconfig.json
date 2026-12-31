@@ -1,10 +1,13 @@
 {
     "extends": "../tsconfig.base.json",
-    "contentMappers": [{ "package": "@sveltejs/ts-content-mapper" }],
+    "contentMappers": [
+        {
+            "package": "@sveltejs/ts-content-mapper"
+        }
+    ],
     "compilerOptions": {
         "target": "ES2022",
         "paths": {
-            "sync-client": ["../sync-client/src/index.ts"],
             "@codemirror/state": [
                 "./node_modules/@codemirror/state",
                 "../node_modules/@codemirror/state"

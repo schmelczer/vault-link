@@ -44,27 +44,6 @@ interface Location {
 const marker = "# vaultlink: ";
 const isoDate = /^\d{4}-\d\d-\d\d$/u;
 
-export function infer(value: Value): Kind {
-    if (Array.isArray(value)) {
-        return "multi";
-    }
-
-    if (typeof value === "boolean") {
-        return "checkbox";
-    }
-
-    if (typeof value === "number") {
-        return "number";
-    }
-
-    return value !== null &&
-        isoDate.test(value) &&
-        Number.isFinite(Date.parse(value)) &&
-        new Date(value).toISOString().startsWith(value)
-        ? "date"
-        : "text";
-}
-
 export function isOptions(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((v) => typeof v === "string");
 }
@@ -91,173 +70,6 @@ export function display(value: Value): string {
 
 // Hints only disambiguate types YAML cannot express, such as a single
 // choice versus free text. Other Markdown clients can ignore the comment.
-function hint(line: string): Pick<Column, "type" | "options"> | undefined {
-    if (!line.startsWith(marker)) {
-        return;
-    }
-
-    try {
-        const data: unknown = JSON.parse(line.slice(marker.length));
-
-        if (
-            data !== null &&
-            typeof data === "object" &&
-            "type" in data &&
-            isKind(data.type) &&
-            "options" in data &&
-            isOptions(data.options)
-        ) {
-            return { type: data.type, options: data.options };
-        }
-    } catch {
-        // An unrelated or edited comment is ordinary user text.
-    }
-
-    return undefined;
-}
-
-function parseHeader(
-    header: string,
-    locations?: Map<string, Location>
-): Properties {
-    const fields: Property[] = [];
-    const unsupported: string[] = [];
-    const doc = parseDocument(header, {
-        prettyErrors: false,
-        logLevel: "error"
-    });
-
-    const problem = doc.errors[0] ?? doc.warnings[0];
-    if (problem) {
-        throw new Error(problem.message);
-    }
-
-    if (!doc.contents) {
-        return { fields, unsupported };
-    }
-
-    if (!isMap(doc.contents) || doc.contents.flow === true) {
-        throw new Error("Use a YAML mapping with one property per line.");
-    }
-
-    for (const { key, value } of doc.contents.items) {
-        if (
-            !isScalar(key) ||
-            typeof key.value !== "string" ||
-            !key.value.trim() ||
-            key.value.includes("\n")
-        ) {
-            throw new Error("Property names must be single-line text.");
-        }
-
-        const name = key.value;
-        const [keyStart, keyEnd] = key.range;
-        const previous = header
-            .slice(header.lastIndexOf("\n", keyStart - 2) + 1, keyStart)
-            .trimEnd();
-        const meta = hint(previous);
-        let data: unknown = undefined;
-
-        if (isScalar(value)) {
-            data = value.value;
-        } else if (isSeq(value)) {
-            data = value.items.map((item) =>
-                isScalar(item) ? item.value : null
-            );
-        }
-
-        if (
-            !(isScalar(value) || isSeq(value)) ||
-            (keyStart && header[keyStart - 1] !== "\n") ||
-            value.anchor !== undefined ||
-            !(
-                data === null ||
-                typeof data === "boolean" ||
-                (typeof data === "string" && !/[\r\n]/u.test(data)) ||
-                (typeof data === "number" && Number.isFinite(data)) ||
-                (isOptions(data) &&
-                    isSeq(value) &&
-                    value.commentBefore == null &&
-                    !value.items.some(
-                        (item) =>
-                            isScalar(item) &&
-                            (item.comment != null ||
-                                item.commentBefore != null ||
-                                item.anchor !== undefined)
-                    ))
-            )
-        ) {
-            unsupported.push(name);
-            continue;
-        }
-
-        const [from, rawEnd] = value.range;
-        const to = header.slice(0, rawEnd).trimEnd().length;
-        const end = header.indexOf("\n", Math.max(from, to));
-        const start = meta ? header.lastIndexOf(previous, keyStart) : keyStart;
-
-        locations?.set(name, {
-            start,
-            key: keyStart,
-            keyEnd,
-            from,
-            to: Math.max(to, from),
-            end: end < 0 ? header.length : end + 1
-        });
-
-        fields.push({
-            name,
-            value: data,
-            type: meta?.type ?? infer(data),
-            options: meta?.options ?? []
-        });
-    }
-
-    return { fields, unsupported };
-}
-
-function split(text: string): {
-    prefix: string;
-    header: string;
-    open: string;
-    close: string;
-    eol: string;
-} {
-    const open = /^\uFEFF?---[ \t]*(\r?\n)/u.exec(text);
-
-    if (open?.[1] === undefined) {
-        const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
-
-        return {
-            prefix: bom,
-            header: "",
-            open: "",
-            close: "",
-            eol: text.includes("\r\n") ? "\r\n" : "\n"
-        };
-    }
-
-    const rest = text.slice(open[0].length);
-    const close = /^---[ \t]*(?:\r?\n|$)/mu.exec(rest);
-
-    if (!close) {
-        throw new Error("Missing closing --- in frontmatter.");
-    }
-
-    const prefix = text.slice(
-        0,
-        open[0].length + close.index + close[0].length
-    );
-
-    return {
-        prefix,
-        header: rest.slice(0, close.index),
-        open: open[0],
-        close: close[0],
-        eol: open[1]
-    };
-}
-
 export function readNote(text: string): Properties & { prefix: string } {
     try {
         const { prefix, header } = split(text);
@@ -276,16 +88,6 @@ export function readNote(text: string): Properties & { prefix: string } {
     }
 }
 
-function encode(value: Value): string {
-    if (Array.isArray(value)) {
-        return JSON.stringify(value);
-    }
-
-    return stringify(value, { lineWidth: 0 }).trimEnd();
-}
-
-// Only replace the affected source ranges. In particular do not stringify
-// the entire document or normalize line endings on an unrelated cell edit.
 export function patchProperty(
     text: string,
     name: string,
@@ -381,3 +183,206 @@ export function patchProperty(
 
     return output;
 }
+
+function infer(value: Value): Kind {
+    if (Array.isArray(value)) {
+        return "multi";
+    }
+
+    if (typeof value === "boolean") {
+        return "checkbox";
+    }
+
+    if (typeof value === "number") {
+        return "number";
+    }
+
+    return value !== null &&
+        isoDate.test(value) &&
+        Number.isFinite(Date.parse(value)) &&
+        new Date(value).toISOString().startsWith(value)
+        ? "date"
+        : "text";
+}
+
+function hint(line: string): Pick<Column, "type" | "options"> | undefined {
+    if (!line.startsWith(marker)) {
+        return;
+    }
+
+    try {
+        const data: unknown = JSON.parse(line.slice(marker.length));
+
+        if (
+            data !== null &&
+            typeof data === "object" &&
+            "type" in data &&
+            isKind(data.type) &&
+            "options" in data &&
+            isOptions(data.options)
+        ) {
+            return { type: data.type, options: data.options };
+        }
+    } catch {
+        // An unrelated or edited comment is ordinary user text.
+    }
+
+    return undefined;
+}
+
+function supportedValue(data: unknown, value: unknown): data is Value {
+    return (
+        data === null ||
+        typeof data === "boolean" ||
+        (typeof data === "string" && !/[\r\n]/u.test(data)) ||
+        (typeof data === "number" && Number.isFinite(data)) ||
+        (isOptions(data) &&
+            isSeq(value) &&
+            value.commentBefore == null &&
+            !value.items.some(
+                (item) =>
+                    isScalar(item) &&
+                    (item.comment != null ||
+                        item.commentBefore != null ||
+                        item.anchor !== undefined)
+            ))
+    );
+}
+
+function parseHeader(
+    header: string,
+    locations?: Map<string, Location>
+): Properties {
+    const fields: Property[] = [];
+    const unsupported: string[] = [];
+    const doc = parseDocument(header, {
+        prettyErrors: false,
+        logLevel: "error"
+    });
+
+    const problem = doc.errors[0] ?? doc.warnings[0];
+    if (problem) {
+        throw new Error(problem.message);
+    }
+
+    if (!doc.contents) {
+        return { fields, unsupported };
+    }
+
+    if (!isMap(doc.contents) || doc.contents.flow === true) {
+        throw new Error("Use a YAML mapping with one property per line.");
+    }
+
+    for (const { key, value } of doc.contents.items) {
+        if (
+            !isScalar(key) ||
+            typeof key.value !== "string" ||
+            !key.value.trim() ||
+            key.value.includes("\n")
+        ) {
+            throw new Error("Property names must be single-line text.");
+        }
+
+        const name = key.value;
+        const [keyStart, keyEnd] = key.range;
+        const previous = header
+            .slice(header.lastIndexOf("\n", keyStart - 2) + 1, keyStart)
+            .trimEnd();
+        const meta = hint(previous);
+        let data: unknown = undefined;
+
+        if (isScalar(value)) {
+            data = value.value;
+        } else if (isSeq(value)) {
+            data = value.items.map((item) =>
+                isScalar(item) ? item.value : null
+            );
+        }
+
+        if (
+            !(isScalar(value) || isSeq(value)) ||
+            (keyStart && header[keyStart - 1] !== "\n") ||
+            value.anchor !== undefined ||
+            !supportedValue(data, value)
+        ) {
+            unsupported.push(name);
+            continue;
+        }
+
+        const [from, rawEnd] = value.range;
+        const to = header.slice(0, rawEnd).trimEnd().length;
+        const end = header.indexOf("\n", Math.max(from, to));
+        const start = meta ? header.lastIndexOf(previous, keyStart) : keyStart;
+
+        locations?.set(name, {
+            start,
+            key: keyStart,
+            keyEnd,
+            from,
+            to: Math.max(to, from),
+            end: end < 0 ? header.length : end + 1
+        });
+
+        fields.push({
+            name,
+            value: data,
+            type: meta?.type ?? infer(data),
+            options: meta?.options ?? []
+        });
+    }
+
+    return { fields, unsupported };
+}
+
+function split(text: string): {
+    prefix: string;
+    header: string;
+    open: string;
+    close: string;
+    eol: string;
+} {
+    const open = /^\uFEFF?---[ \t]*(\r?\n)/u.exec(text);
+
+    if (open?.[1] === undefined) {
+        const bom = text.startsWith("\uFEFF") ? "\uFEFF" : "";
+
+        return {
+            prefix: bom,
+            header: "",
+            open: "",
+            close: "",
+            eol: text.includes("\r\n") ? "\r\n" : "\n"
+        };
+    }
+
+    const rest = text.slice(open[0].length);
+    const close = /^---[ \t]*(?:\r?\n|$)/mu.exec(rest);
+
+    if (!close) {
+        throw new Error("Missing closing --- in frontmatter.");
+    }
+
+    const prefix = text.slice(
+        0,
+        open[0].length + close.index + close[0].length
+    );
+
+    return {
+        prefix,
+        header: rest.slice(0, close.index),
+        open: open[0],
+        close: close[0],
+        eol: open[1]
+    };
+}
+
+function encode(value: Value): string {
+    if (Array.isArray(value)) {
+        return JSON.stringify(value);
+    }
+
+    return stringify(value, { lineWidth: 0 }).trimEnd();
+}
+
+// Only replace the affected source ranges. In particular do not stringify
+// the entire document or normalize line endings on an unrelated cell edit.

@@ -1,14 +1,21 @@
-import {testId} from "../../sync-client/test/values";
+import { testId } from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
-import {type StoredClient, parseRelativePath, parseStateTag} from "sync-client";
+import {
+    type StoredClient,
+    parseRelativePath,
+    parseStateTag
+} from "sync-client";
 import { Vault, type Schema } from "../src/storage";
 
 const base: NonNullable<StoredClient["sync"]> = {
     vaultKey: "workspace",
-    docs: { [testId("a")]: { path: parseRelativePath("A.md") }, [testId("b")]: { path: parseRelativePath("B.md") } },
+    docs: {
+        [testId("a")]: { path: parseRelativePath("A.md") },
+        [testId("b")]: { path: parseRelativePath("B.md") }
+    },
     remoteDocs: {},
     inFlight: { [testId("b")]: { kind: "delete" } },
     pendingStateTag: parseStateTag("1:first")
@@ -25,7 +32,9 @@ test("the first save commits the header and all rows atomically", async (t) => {
     assert.equal((await persistence.load())?.sync, undefined);
 
     const invalid = structuredClone(sync);
-    Object.assign(invalid.docs[testId("b")] ?? {}, { uncloneable: () => undefined });
+    Object.assign(invalid.docs[testId("b")] ?? {}, {
+        uncloneable: () => undefined
+    });
 
     await assert.rejects(persistence.save({ sync: invalid }, ids), /clone/iu);
     assert.equal((await persistence.load())?.sync, undefined);
@@ -65,7 +74,7 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     const puts = t.mock.method(IDBObjectStore.prototype, "put");
     const clears = t.mock.method(IDBObjectStore.prototype, "clear");
     const deletes = t.mock.method(IDBObjectStore.prototype, "delete");
-    delete sync.docs[testId("a")];
+    Reflect.deleteProperty(sync.docs, testId("a"));
     delete sync.pendingStateTag;
     delete sync.inFlight;
     sync.docs[testId("b")] = { path: parseRelativePath("moved.md") };

@@ -1,0 +1,76 @@
+/* Inline image controls */
+.md-image {
+    position: relative;
+}
+
+.md-image img[width] {
+    max-height: none;
+    height: auto;
+}
+
+.md-image .image-zoom,
+.md-image .image-resize {
+    position: absolute;
+    z-index: 1;
+    right: 6px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: #1c1919c9;
+    color: white;
+    font-size: 20px;
+}
+
+.md-image .image-zoom {
+    top: 6px;
+    cursor: zoom-in;
+}
+
+.md-image .image-resize {
+    bottom: 6px;
+    touch-action: none;
+    cursor: nwse-resize;
+}
+
+.image-resize::before {
+    content: "";
+    width: 9px;
+    height: 9px;
+    border-right: 2px solid;
+    border-bottom: 2px solid;
+}
+
+@media (hover: hover) {
+    .md-image:not(:hover, :focus-within) button {
+        opacity: 0;
+    }
+}
+
+dialog.lightbox {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    background: #161416;
+    padding: 12px;
+}
+
+.lightbox .icon {
+    position: absolute;
+    right: 14px;
+    top: 14px;
+    background: #292728;
+    color: white;
+}
+
+.lightbox img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}

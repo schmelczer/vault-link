@@ -1,5 +1,6 @@
 import { createTwoFilesPatch, OMIT_HEADERS } from "diff";
-import { decodeNote, formatBytes } from "./files";
+import { tryDecodeText } from "sync-client";
+import { formatBytes } from "sync-client/presentation";
 
 // Tokenizing multi-megabyte files into lines can exhaust a mobile browser's memory.
 const maxPatchBytes = 4 * 1024 * 1024;
@@ -7,6 +8,36 @@ const maxPatchBytes = 4 * 1024 * 1024;
 interface CompactDiff {
     note: string;
     lines: string[];
+}
+
+export function compactDiff(
+    before: Uint8Array,
+    after: Uint8Array
+): CompactDiff {
+    if (before.length + after.length <= maxPatchBytes) {
+        const oldText = tryDecodeText(before);
+        const newText = tryDecodeText(after);
+
+        if (oldText === undefined || newText === undefined) {
+            return byteDiff(before, after, "Binary content");
+        }
+
+        const patch = createTwoFilesPatch("", "", oldText, newText, "", "", {
+            context: 1,
+            headerOptions: OMIT_HEADERS,
+            timeout: 150
+        });
+
+        if (patch !== undefined) {
+            const body = patch.slice(0, -1);
+
+            return body
+                ? { note: "", lines: body.replaceAll("\r", "␍").split("\n") }
+                : { note: "No content changes.", lines: [] };
+        }
+    }
+
+    return byteDiff(before, after, "Large edit · byte preview");
 }
 
 function byteDiff(
@@ -56,34 +87,4 @@ function byteDiff(
         note: `${label} · ${formatBytes(before.length)} → ${formatBytes(after.length)} · Offset ${start}`,
         lines
     };
-}
-
-export function compactDiff(
-    before: Uint8Array,
-    after: Uint8Array
-): CompactDiff {
-    if (before.length + after.length <= maxPatchBytes) {
-        const oldText = decodeNote(before);
-        const newText = decodeNote(after);
-
-        if (oldText === undefined || newText === undefined) {
-            return byteDiff(before, after, "Binary content");
-        }
-
-        const patch = createTwoFilesPatch("", "", oldText, newText, "", "", {
-            context: 1,
-            headerOptions: OMIT_HEADERS,
-            timeout: 150
-        });
-
-        if (patch !== undefined) {
-            const body = patch.slice(0, -1);
-
-            return body
-                ? { note: "", lines: body.replaceAll("\r", "␍").split("\n") }
-                : { note: "No content changes.", lines: [] };
-        }
-    }
-
-    return byteDiff(before, after, "Large edit · byte preview");
 }

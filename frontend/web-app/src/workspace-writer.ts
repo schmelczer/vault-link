@@ -2,10 +2,6 @@ const name = "vaultlink-web-writer";
 
 type Reason = "request" | "stop";
 
-function focused(): boolean {
-    return !document.hidden && document.hasFocus();
-}
-
 // A message only asks the current writer to finish. The Web Lock is the
 // authority, including when a tab closes without sending a final message.
 export function coordinateWriter({
@@ -146,4 +142,8 @@ export function coordinateWriter({
         channel?.close();
         handoff?.resolve("stop");
     };
+}
+
+function focused(): boolean {
+    return !document.hidden && document.hasFocus();
 }

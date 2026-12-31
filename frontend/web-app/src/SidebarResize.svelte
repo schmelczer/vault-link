@@ -9,15 +9,25 @@
 
     let { width = $bindable(248) }: { width?: number } = $props();
 
-    $effect(() => { width = Math.min(maximum, preferred ?? fallback); });
+    $effect(() => {
+        width = Math.min(maximum, preferred ?? fallback);
+    });
 
     let moving = $state(false);
     let offset = 0;
 
     onMount(() => {
         function resize() {
-            maximum = Math.max(min, Math.min(480, Math.floor(window.innerWidth * 0.45)));
-            fallback = window.innerWidth < 1001 ? 210 : window.innerWidth >= 1500 ? 270 : 248;
+            maximum = Math.max(
+                min,
+                Math.min(480, Math.floor(window.innerWidth * 0.45))
+            );
+            fallback =
+                window.innerWidth < 1001
+                    ? 210
+                    : window.innerWidth >= 1500
+                      ? 270
+                      : 248;
         }
 
         resize();
@@ -27,7 +37,9 @@
             if (saved >= min && saved <= 480) {
                 preferred = saved;
             }
-        } catch { /* Storage can be disabled. */ }
+        } catch {
+            /* Storage can be disabled. */
+        }
 
         window.addEventListener("resize", resize);
 
@@ -41,7 +53,9 @@
             } else {
                 localStorage.setItem(key, String(preferred));
             }
-        } catch { /* Resizing still works for this visit. */ }
+        } catch {
+            /* Resizing still works for this visit. */
+        }
     }
 
     function adjust(next: number) {
@@ -50,12 +64,23 @@
 
     function keydown(event: KeyboardEvent) {
         switch (event.key) {
-            case "ArrowLeft": adjust(width - 16); break;
-            case "ArrowRight": adjust(width + 16); break;
-            case "Home": adjust(min); break;
-            case "End": adjust(maximum); break;
-            case "Enter": preferred = undefined; break;
-            default: return;
+            case "ArrowLeft":
+                adjust(width - 16);
+                break;
+            case "ArrowRight":
+                adjust(width + 16);
+                break;
+            case "Home":
+                adjust(min);
+                break;
+            case "End":
+                adjust(maximum);
+                break;
+            case "Enter":
+                preferred = undefined;
+                break;
+            default:
+                return;
         }
 
         event.preventDefault();
@@ -90,8 +115,14 @@
             adjust(e.clientX - offset);
         }
     }}
-    onlostpointercapture={() => { moving = false; save(); }}
-    ondblclick={() => { preferred = undefined; save(); }}
+    onlostpointercapture={() => {
+        moving = false;
+        save();
+    }}
+    ondblclick={() => {
+        preferred = undefined;
+        save();
+    }}
     onkeydown={keydown}
 ></div>
 
@@ -117,6 +148,8 @@
     }
 
     @media (max-width: 760px) {
-        .divider { display: none; }
+        .divider {
+            display: none;
+        }
     }
 </style>

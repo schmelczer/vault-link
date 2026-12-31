@@ -20,7 +20,9 @@
         form: Submission;
     } = $props();
 
-    let path = $state(untrack(() => kind === "rename" ? withoutExtension(initial) : initial));
+    let path = $state(
+        untrack(() => (kind === "rename" ? withoutExtension(initial) : initial))
+    );
     let field = $state<HTMLInputElement>();
 
     onMount(() => {
@@ -39,8 +41,13 @@
                 name += ".md";
             }
 
-            await save(kind === "new" ? inFolder(folder, name)
-                : kind === "rename" ? pathForTitle(initial, name) : name);
+            await save(
+                kind === "new"
+                    ? inFolder(folder, name)
+                    : kind === "rename"
+                      ? pathForTitle(initial, name)
+                      : name
+            );
             close();
         });
     }
@@ -53,26 +60,40 @@
     }}
 >
     {#if kind === "delete"}<p>
-            Delete <strong>{withoutExtension(initial)}</strong> from this workspace? This deletion will sync to your connected
-            vault.
+            Delete <strong>{withoutExtension(initial)}</strong> from this workspace?
+            This deletion will sync to your connected vault.
         </p>
-    {:else}<label
-            >{kind === "rename" ? "File path" : "Note name"}<input
+    {:else}<label>
+            {kind === "rename" ? "File path" : "Note name"}<input
                 required
                 bind:this={field}
                 bind:value={path}
                 autocomplete="off"
-            /></label
-        >
+            />
+        </label>
         <p class="hint">
-            {kind === "rename" ? "The file extension stays the same." : folder ? "Create in " + folder : "Use a slash to organize files in folders."}
+            {kind === "rename"
+                ? "The file extension stays the same."
+                : folder
+                  ? "Create in " + folder
+                  : "Use a slash to organize files in folders."}
         </p>{/if}
     {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button
-        ><button class="primary" disabled={form.busy}
-            >{kind === "new" ? "Create note" : kind === "rename" ? "Save" : "Delete file"}</button
+        <button
+            type="button"
+            class="secondary"
+            disabled={form.busy}
+            onclick={close}
         >
+            Cancel
+        </button><button class="primary" disabled={form.busy}>
+            {kind === "new"
+                ? "Create note"
+                : kind === "rename"
+                  ? "Save"
+                  : "Delete file"}
+        </button>
     </div>
 </form>

@@ -2,24 +2,30 @@
 const scope = self.registration.scope;
 const prefix = "vaultlink-shell/" + scope + "/";
 const cacheName = prefix + "__BUILD__";
-const assets = __ASSETS__.map((name) => new URL(name, scope).href);
+const absolute = (name) => new URL(name, scope).href;
+const required = __REQUIRED__.map(absolute);
+const optional = __OPTIONAL__;
+const extras = optional
+    .filter((name) => !name.startsWith("syntax."))
+    .map(absolute);
+const syntax = new Set(
+    optional.filter((name) => name.startsWith("syntax.")).map(absolute)
+);
+const assets = new Set([...required, ...extras]);
 const shell = new URL("index.html", scope).href;
 
 self.addEventListener("install", (event) => {
     event.waitUntil(
         (async () => {
             const cache = await caches.open(cacheName);
-            const required = assets.filter((url) =>
-                /\.(?:js|css|html)$/u.test(new URL(url).pathname)
-            );
-            const request = (url) => new Request(url, { cache: "reload" });
+            const request = (url) => new Request(url, { cache: "no-cache" });
 
-            await cache.addAll(required.map(request));
+            await cache.addAll(
+                required.map((url) => (url === shell ? request(url) : url))
+            );
 
             await Promise.allSettled(
-                assets
-                    .filter((url) => !required.includes(url))
-                    .map((url) => cache.add(request(url)))
+                extras.map((url) => cache.add(request(url)))
             );
         })()
     );
@@ -52,14 +58,25 @@ self.addEventListener("fetch", (event) => {
         (url.origin + url.pathname === scope ||
             url.origin + url.pathname === shell);
 
-    if (!isHome && !assets.includes(url.href)) return;
+    if (!isHome && !assets.has(url.href) && !syntax.has(url.href)) return;
 
     event.respondWith(
-        caches
-            .open(cacheName)
-            .then(
-                async (cache) =>
-                    (await cache.match(isHome ? shell : url.href)) ?? fetch(req)
-            )
+        (async () => {
+            const cache = await caches.open(cacheName);
+            const cached = await cache.match(isHome ? shell : url.href);
+
+            if (cached) return cached;
+
+            const response = await fetch(req);
+
+            // A full cache must not prevent a highlighter from loading.
+            if (syntax.has(url.href) && response.ok) {
+                event.waitUntil(
+                    cache.put(req, response.clone()).catch(() => {})
+                );
+            }
+
+            return response;
+        })()
     );
 });

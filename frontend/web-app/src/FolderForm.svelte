@@ -22,13 +22,19 @@
         form: Submission;
     } = $props();
 
-    let parent = $state(untrack(() => (kind === "new-folder" ? source : folderOf(source))));
-    let name = $state(untrack(() => (kind === "new-folder" ? "" : basename(source))));
+    let parent = $state(
+        untrack(() => (kind === "new-folder" ? source : folderOf(source)))
+    );
+    let name = $state(
+        untrack(() => (kind === "new-folder" ? "" : basename(source)))
+    );
     let field = $state<HTMLInputElement>();
 
     let choices = $derived(
         folders.filter(
-            (p) => kind !== "edit-folder" || (p !== source && !p.startsWith(source + "/"))
+            (p) =>
+                kind !== "edit-folder" ||
+                (p !== source && !p.startsWith(source + "/"))
         )
     );
 
@@ -62,32 +68,43 @@
         <p>
             Delete <strong>{source}</strong> and all its contents?
             {#if fileCount}The deletion of {fileCount}
-                {fileCount === 1 ? "file" : "files"} will sync to your connected vault.{/if}
+                {fileCount === 1 ? "file" : "files"} will sync to your connected
+                vault.{/if}
         </p>
     {:else}
-        <label
-            >Folder name<input
+        <label>
+            Folder name<input
                 required
                 bind:this={field}
                 bind:value={name}
                 autocomplete="off"
-            /></label
-        >
-        <label
-            >Parent folder
+            />
+        </label>
+        <label>
+            Parent folder
             <select bind:value={parent}>
                 <option value="">Workspace root</option>
-                {#each choices as path (path)}<option value={path}>{path}</option>{/each}
+                {#each choices as path (path)}<option value={path}>
+                        {path}
+                    </option>{/each}
             </select>
         </label>
         {#if kind === "new-folder"}<p class="hint">
-                Empty folders stay on this device. Files in them sync to your vault.
+                Empty folders stay on this device. Files in them sync to your
+                vault.
             </p>{/if}
     {/if}
     {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
     <div class="actions">
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button>
+        <button
+            type="button"
+            class="secondary"
+            disabled={form.busy}
+            onclick={close}
+        >
+            Cancel
+        </button>
         <button class="primary" disabled={form.busy}>
             {kind === "new-folder"
                 ? "Create folder"

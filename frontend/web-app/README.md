@@ -7,13 +7,13 @@ A local-first Svelte workspace for Markdown notes, photos, PDFs, and other vault
 Install mkcert (`brew install mkcert` on macOS). From the repository root, using Node 26, start the app and local sync server together.
 
 ```sh
-npm ci --prefix frontend
+scripts/bootstrap.sh
 scripts/dev.sh
 ```
 
-Open `https://localhost:5173` on the dev computer. On another device on the same Wi-Fi, open the HTTPS **On Your Network** address printed by webpack. Restart the dev server if the computer's LAN address changes so the new address is included in the certificate.
+Open `https://localhost:5173` on the dev computer. On another device on the same Wi-Fi, open the HTTPS **On Your Network** address printed by webpack. Use `scripts/dev.sh --port 5174` to change the HTTPS port. Press Ctrl+C to stop both services. Restart the dev server if the computer's LAN address changes so the new address is included in the certificate.
 
-In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-e2e.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink server.
+In **Workspace settings**, the server URL defaults to the app's HTTPS address. Use vault `default` and a token from `sync-server/config-dev.yml`. Webpack forwards vault requests and WebSocket connections to the local sync server on port 3000. To run only the web app, use `npm run dev -w vaultlink-web` from `frontend/`. You can also enter the HTTPS URL of another VaultLink server.
 
 Connecting includes existing local files in that vault. Pause sync in settings to continue working locally. VaultLink keeps one vault identity and one active editing tab per browser storage partition.
 
@@ -27,9 +27,9 @@ On iPhone or iPad, AirDrop `rootCA.pem`, install the downloaded profile in Setti
 
 ## Install and use offline
 
-Open the [VaultLink server](../../docs/guide/server-setup.md) in your browser. It includes the web app, which caches the editor and other assets after the first online visit. [Connect your vault and work offline](../../docs/guide/web-app.md)
+Open the [VaultLink server](../../docs/guide/server-setup.md) in your browser. It includes the web app, which caches the editor and other assets after the first online visit. The production build limits the required offline files to 16 requests and 1.5 MiB before compression. Fonts and icons are optional. The app downloads syntax highlighters as you use each language and keeps them for offline use until the next app update. You can edit code blocks even when the highlighter is unavailable. [Connect your vault and work offline](../../docs/guide/web-app.md)
 
-To host the app separately, download the [latest web app ZIP](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vaultlink-web.zip) and serve the extracted files from the root of an HTTPS site. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. Include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
+To host the app separately, download `vaultlink-web.zip` from the [latest Forgejo release](https://git.schmelczer.dev/andras/vault-link/releases/latest) and serve the extracted files from the root of an HTTPS site. Serve `sw.js` and `index.html` with revalidation so updates reach installed clients. Include the app origin in the server's `cors_allowed_origins` list if an allowlist is configured.
 
 On iPhone or iPad, open the app in Safari and choose **Share → Add to Home Screen**. Connect the vault inside the installed app. Safari and the installed app can use separate storage partitions. The app targets modern browsers with IndexedDB, Web Locks, and the APIs used by sync-client, including `AbortSignal.any`.
 
@@ -53,7 +53,7 @@ On iPhone or iPad, open the app in Safari and choose **Share → Add to Home Scr
 - Select text for a floating formatting toolbar. Use the chevron alongside a heading to hide or reveal its section. Collapsing a section leaves its text in the note.
 - Insert a Markdown table with the table icon or `/Table`. You can also paste a rectangular spreadsheet selection onto an empty line. The first row becomes the header. Paste into a cell to fill several rows or columns, starting at that cell.
 - Click a table cell to edit its value. Tab and Shift-Tab move between cells. Enter finishes an edit and Escape restores the previous value. Use the controls above the table to insert or remove a row or column and change alignment. Drag the header dividers to resize columns. Double-click a divider to reset widths. Column widths are saved in this browser by note and table position.
-- Use `![description](photo.jpg)` or `![[photo.jpg]]` for vault images. Drag the bottom-right corner to resize an image, or use the arrow keys on the handle. Double-click the handle to reset it. The width is saved in Markdown using the Obsidian convention, for example `![[photo.jpg|320]]`. Use the expand button to see the full image. Remote HTTPS images load directly from their host without a referrer.
+- Use `![description](photo.jpg)` or `![[photo.jpg]]` for vault images. Drag the bottom-right corner to resize an image, or use the arrow keys on the handle. Double-click the handle to reset it. The editor saves the width in the Markdown link, for example `![[photo.jpg|320]]`. Use the expand button to see the full image. Remote HTTPS images load directly from their host without a referrer.
 - Link notes with `[[Untitled]]`, `[[Journal/Untitled]]`, or `[[Untitled|custom label]]`. Type `[[` to see file suggestions with their folders. Use the arrow keys and Enter to choose a file. Type `![[` for image suggestions. Use Cmd/Ctrl-F to find text in a note and expand the arrow beside the search box to replace text. Use Cmd/Ctrl-K to search filenames, folder paths (including empty folders), and note text.
 - **Backlinks** lists notes that link to the open file. Click an unresolved wikilink to create a new note in the same folder, or specify a folder in the link. If the title matches multiple files, add a folder to select the intended one.
 - Click the sync indicator to review pending uploads, downloads, errors and recent file activity. Use **Sync now** to request another sync.
@@ -71,7 +71,7 @@ Use **Add property** above a Markdown note to add text, numbers, checkboxes, dat
 3. Use **Columns** to add, hide, reorder or configure columns. Hiding a column keeps its values in the notes. Use **Filter** to combine conditions. The search box temporarily narrows the results.
 4. Choose **Save view** to create a `.base` file in the folder. Open it from the file list to return to the saved filters, sort and columns. Use **Save changes** to update the view or **Save as** to create another one. Cell edits save independently of the view.
 
-Properties use ordinary YAML values. When a value alone cannot express a type or its choices, a `# vaultlink:` comment immediately above the key records the hint. The web app supports a subset of [Obsidian Bases](https://obsidian.md/help/bases/syntax) for Markdown tables, including folder and extension filters, simple comparisons and one sort key. A saved view can include extra `vaultlinkColumns` settings for property types and choices. Imported definitions that cannot be reproduced exactly offer **Save as** to preserve the original. Formulas, grouping and other layouts are outside this subset.
+Properties use ordinary YAML values. When a value alone cannot express a type or its choices, a `# vaultlink:` comment immediately above the key records the hint. For Markdown tables, `.base` files support folder and extension filters, simple comparisons and one sort key. A saved view can include extra `vaultlinkColumns` settings for property types and choices. Imported definitions that cannot be reproduced exactly offer **Save as** to preserve the original. The web app does not support formulas, grouping or other layouts.
 
 The property index stays in memory. Notes and views sync as files, with the same conflict handling as other vault files. Concurrent edits to the same property can merge as text. Review unexpected values in file history.
 

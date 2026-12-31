@@ -1,18 +1,11 @@
-import { normalizePath } from "sync-client";
+import { normalizePath, tryDecodeText } from "sync-client";
 import {
     parser,
     GFM,
     type InlineContext,
     type MarkdownConfig
 } from "@lezer/markdown";
-import {
-    basename,
-    decodeNote,
-    folderOf,
-    isMarkdown,
-    mimeFor,
-    titleOf
-} from "./files";
+import { basename, folderOf, isMarkdown, mimeFor, titleOf } from "./files";
 import type { Entry, Vault } from "./storage";
 import { WikiIndex, wikiName } from "./wiki-index";
 
@@ -226,7 +219,7 @@ export class LinkIndex {
             }
 
             const original = await read(note);
-            const text = decodeNote(
+            const text = tryDecodeText(
                 new Uint8Array(await original.arrayBuffer())
             );
 

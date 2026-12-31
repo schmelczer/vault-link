@@ -56,6 +56,31 @@ export function cells(row: SyntaxNode, columns: number): Cell[] {
     return parts;
 }
 
+export function bindCell(
+    td: HTMLTableCellElement,
+    cell: Cell,
+    doc: Text,
+    view: EditorView
+): void {
+    td.tabIndex = 0;
+
+    td.onclick = (event): void => {
+        if (
+            event.target instanceof Element &&
+            !event.target.closest("a, input")
+        ) {
+            edit(view, td, cell, doc);
+        }
+    };
+
+    td.onkeydown = (event): void => {
+        if (event.target === td && ["Enter", " "].includes(event.key)) {
+            event.preventDefault();
+            edit(view, td, cell, doc);
+        }
+    };
+}
+
 function editableContent(cell: Cell): Cell {
     const single = cell.content?.firstChild;
     if (single?.from !== cell.from || single.to !== cell.to) {
@@ -192,29 +217,4 @@ function edit(
     td.append(input);
     input.focus({ preventScroll: true });
     input.select();
-}
-
-export function bindCell(
-    td: HTMLTableCellElement,
-    cell: Cell,
-    doc: Text,
-    view: EditorView
-): void {
-    td.tabIndex = 0;
-
-    td.onclick = (event): void => {
-        if (
-            event.target instanceof Element &&
-            !event.target.closest("a, input")
-        ) {
-            edit(view, td, cell, doc);
-        }
-    };
-
-    td.onkeydown = (event): void => {
-        if (event.target === td && ["Enter", " "].includes(event.key)) {
-            event.preventDefault();
-            edit(view, td, cell, doc);
-        }
-    };
 }

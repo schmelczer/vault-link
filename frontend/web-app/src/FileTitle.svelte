@@ -109,7 +109,9 @@
             bind:value={draft}
             aria-label={folder ? "Folder name" : "File name"}
             aria-invalid={!!form.error}
-            aria-describedby={form.error && !breadcrumb ? "title-error" : undefined}
+            aria-describedby={form.error && !breadcrumb
+                ? "title-error"
+                : undefined}
             readonly={form.busy}
             autocomplete="off"
             spellcheck="false"
@@ -124,7 +126,9 @@
             bind:this={title}
             class:edit-folder={!!folder}
             aria-label={folder ? "Edit " + name + " in file path" : undefined}
-            title={folder ? "Change this folder for the open file" : "Edit file name"}
+            title={folder
+                ? "Change this folder for the open file"
+                : "Edit file name"}
             onmousedown={(event) => event.preventDefault()}
             onclick={edit}
         >
@@ -139,5 +143,7 @@
     <strong aria-current="page">{@render editor()}</strong>
 {:else}
     <h1 class="doc-title">{@render editor()}</h1>
-    {#if form.error}<p id="title-error" class="notice" role="alert">{form.error}</p>{/if}
+    {#if form.error}<p id="title-error" class="notice" role="alert">
+            {form.error}
+        </p>{/if}
 {/if}

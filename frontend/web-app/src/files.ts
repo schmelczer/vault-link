@@ -2,7 +2,6 @@ import { normalizePath } from "sync-client";
 import { posix } from "path";
 
 export const encoder = new TextEncoder();
-export { tryDecodeText as decodeNote } from "sync-client";
 
 export const isMarkdown = (path: string): boolean =>
     /\.(md|markdown)$/iu.test(path);
@@ -86,18 +85,6 @@ export function folderChain(folder: string): string[] {
     }
 
     return chain.reverse();
-}
-
-export function formatBytes(size: number): string {
-    const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    let unit = 0;
-
-    while (size >= 1024 && unit < units.length - 1) {
-        size /= 1024;
-        unit++;
-    }
-
-    return `${+size.toFixed(1)} ${units[unit]}`;
 }
 
 const mimeTypes = new Map([

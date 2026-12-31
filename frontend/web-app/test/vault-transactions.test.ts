@@ -1,7 +1,12 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { contentHash, SyncError, type RecoveryEntry } from "sync-client";
+import {
+    contentHash,
+    parseRelativePath,
+    SyncError,
+    type RecoveryEntry
+} from "sync-client";
 import { Vault, type UndoAction } from "../src/storage";
 import { present } from "./vault-helpers";
 
@@ -56,7 +61,7 @@ test("recovery saves matching bytes and rejects stale entries without partial re
     const bytes = Uint8Array.of(0, 1, 255);
     const entry: RecoveryEntry = {
         id: crypto.randomUUID(),
-        path: "Original.bin",
+        path: parseRelativePath("Original.bin"),
         hash: await contentHash(bytes),
         reason: "replace",
         timestamp: Date.now()

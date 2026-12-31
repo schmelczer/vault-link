@@ -9,62 +9,84 @@
     import ChevronRight from "@lucide/svelte/icons/chevron-right";
     import Folder from "@lucide/svelte/icons/folder";
     import FolderOpen from "@lucide/svelte/icons/folder-open";
-    import { basename, folderChain, folderOf, titleOf, withoutExtension } from "./files";
+    import {
+        basename,
+        folderChain,
+        folderOf,
+        titleOf,
+        withoutExtension
+    } from "./files";
 
-    let { workspace, drag, showMenu }: {
+    let {
+        workspace,
+        drag,
+        showMenu
+    }: {
         workspace: Workspace;
         drag: FileDrag;
         showMenu: (event: MouseEvent, item: BrowserItem) => void;
     } = $props();
 
-    let { treeFiles: files, folders, folder, selectedPath, ready } = $derived(workspace);
+    let {
+        treeFiles: files,
+        folders,
+        folder,
+        selectedPath,
+        ready
+    } = $derived(workspace);
 
     const expanded = new SvelteSet<string>();
     let focusedPath = $state("");
     let tree: HTMLDivElement;
 
-    // Vault folders include the parents of every file, as well as empty folders.
-    let children = $derived.by(() => {
-        const byParent = new Map<string, BrowserItem[]>([["", []]]);
-
-        for (const path of folders) {
-            byParent.set(path, []);
-        }
-
-        for (const path of folders) {
-            byParent.get(folderOf(path))!.push({ path });
-        }
-
-        for (const file of files.toSorted((a, b) => a.path.localeCompare(b.path))) {
-            byParent.get(folderOf(file.path))!.push(file);
-        }
-
-        return byParent;
-    });
+    // Group folders before files, including folders without any files.
+    let children = $derived(
+        Map.groupBy<string, BrowserItem>(
+            [
+                ...folders.map((path) => ({ path })),
+                ...files.toSorted((a, b) => a.path.localeCompare(b.path))
+            ],
+            (item) => folderOf(item.path)
+        )
+    );
 
     let rows = $derived.by(() => {
-        const result: { item: BrowserItem; level: number; position: number; siblings: number }[] = [];
+        const result: {
+            item: BrowserItem;
+            level: number;
+            position: number;
+            siblings: number;
+        }[] = [];
 
         function visit(items: BrowserItem[], level: number) {
             for (const [index, item] of items.entries()) {
-                result.push({ item, level, position: index + 1, siblings: items.length });
+                result.push({
+                    item,
+                    level,
+                    position: index + 1,
+                    siblings: items.length
+                });
 
                 if (!item.id && expanded.has(item.path)) {
-                    visit(children.get(item.path)!, level + 1);
+                    visit(children.get(item.path) ?? [], level + 1);
                 }
             }
         }
 
-        visit(children.get("")!, 1);
+        visit(children.get("") ?? [], 1);
         return result;
     });
 
     const pageSize = 100;
     let limit = $state(pageSize);
-    let selectedIndex = $derived(rows.findIndex(({ item }) => item.path === selectedPath));
+    let selectedIndex = $derived(
+        rows.findIndex(({ item }) => item.path === selectedPath)
+    );
     let visible = $derived(rows.slice(0, Math.max(limit, selectedIndex + 1)));
     let tabPath = $derived(
-        visible.some(({ item }) => item.path === focusedPath) ? focusedPath : visible[0]?.item.path
+        visible.some(({ item }) => item.path === focusedPath)
+            ? focusedPath
+            : visible[0]?.item.path
     );
 
     $effect(() => {
@@ -108,7 +130,8 @@
             void workspace.openFile(item.id);
         } else if (
             children.get(item.path)?.length &&
-            ((event.target instanceof Element && event.target.closest(".disclosure")) ||
+            ((event.target instanceof Element &&
+                event.target.closest(".disclosure")) ||
                 selectedPath === item.path)
         ) {
             toggle(item.path);
@@ -168,10 +191,15 @@
                 break;
 
             case "ArrowLeft":
-                if (children.get(item.path)?.length && expanded.has(item.path)) {
+                if (
+                    children.get(item.path)?.length &&
+                    expanded.has(item.path)
+                ) {
                     expanded.delete(item.path);
                 } else if (level > 1) {
-                    next = rows.findIndex(({ item: node }) => node.path === folderOf(item.path));
+                    next = rows.findIndex(
+                        ({ item: node }) => node.path === folderOf(item.path)
+                    );
                 }
                 break;
 
@@ -191,10 +219,20 @@
     <div class="tree-heading">
         <p class="eyeline">Workspace</p>
         <div class="flex-space"></div>
-        <button class="icon" title="Expand all folders" aria-label="Expand all folders" onclick={expandAll}>
+        <button
+            class="icon"
+            title="Expand all folders"
+            aria-label="Expand all folders"
+            onclick={expandAll}
+        >
             <ChevronsUpDown size={15} />
         </button>
-        <button class="icon" title="Collapse all folders" aria-label="Collapse all folders" onclick={() => expanded.clear()}>
+        <button
+            class="icon"
+            title="Collapse all folders"
+            aria-label="Collapse all folders"
+            onclick={() => expanded.clear()}
+        >
             <ChevronsDownUp size={15} />
         </button>
     </div>
@@ -206,7 +244,7 @@
             {@const Icon = isOpen ? FolderOpen : Folder}
             <button
                 {...drag.item(item)}
-                {...(item.id ? {} : drag.folder(item.path))}
+                {...item.id ? {} : drag.folder(item.path)}
                 class="nav-item tree-row"
                 role="treeitem"
                 data-file-id={item.id}
@@ -224,14 +262,18 @@
                 disabled={!ready}
                 onfocus={() => (focusedPath = item.path)}
                 onkeydown={(event) => keydown(event, index)}
-                oncontextmenu={event => showMenu(event, item)}
+                oncontextmenu={(event) => showMenu(event, item)}
                 onclick={(event) => activate(event, item)}
             >
                 <span
                     class:disclosure={branch}
                     class:expanded={isOpen}
                     class="chevron"
-                    title={branch ? (isOpen ? "Collapse folder" : "Expand folder") : undefined}
+                    title={branch
+                        ? isOpen
+                            ? "Collapse folder"
+                            : "Expand folder"
+                        : undefined}
                 >
                     {#if branch}<ChevronRight size={13} />{/if}
                 </span>
@@ -245,7 +287,9 @@
         {/each}
     </div>
     {#if visible.length < rows.length}
-        <button class="nav-item" onclick={() => focusRow(visible.length)}>Show more in tree</button>
+        <button class="nav-item" onclick={() => focusRow(visible.length)}>
+            Show more in tree
+        </button>
     {/if}
 </nav>
 

@@ -32,7 +32,11 @@
 
     let term = $derived(normalizePath(query.trim()).toLowerCase());
     let directories = $derived(
-        term ? folders.filter((path) => path.toLowerCase().includes(term)).slice(0, limit) : []
+        term
+            ? folders
+                  .filter((path) => path.toLowerCase().includes(term))
+                  .slice(0, limit)
+            : []
     );
 
     let names = $derived.by(() => {
@@ -52,6 +56,8 @@
     });
 
     // Keep recently searched notes across keystrokes with a bounded character budget.
+    // Cache eviction must not retrigger the search effect.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
     const cache = new Map<string, string>();
     let cachedChars = 0;
 
@@ -68,10 +74,19 @@
             text.length <= 2_000_000 &&
             !cache.has(file.revision)
         ) {
-            while (cache.size && (cachedChars + text.length > 2_000_000 || cache.size >= 512)) {
-                const oldest = cache.keys().next().value!;
-                cachedChars -= cache.get(oldest)!.length;
-                cache.delete(oldest);
+            while (
+                cache.size &&
+                (cachedChars + text.length > 2_000_000 || cache.size >= 512)
+            ) {
+                const oldest = cache.entries().next();
+
+                if (oldest.done) {
+                    break;
+                }
+
+                const [revision, content] = oldest.value;
+                cachedChars -= content.length;
+                cache.delete(revision);
             }
 
             cache.set(file.revision, text);
@@ -107,7 +122,10 @@
                         break;
                     }
 
-                    if (!isNote(file.path) || file.path.toLowerCase().includes(needle)) {
+                    if (
+                        !isNote(file.path) ||
+                        file.path.toLowerCase().includes(needle)
+                    ) {
                         continue;
                     }
 
@@ -127,7 +145,10 @@
                         matches.push({
                             file,
                             snippet: text
-                                .slice(Math.max(0, at - 25), at + needle.length + 45)
+                                .slice(
+                                    Math.max(0, at - 25),
+                                    at + needle.length + 45
+                                )
                                 .replace(/\s+/gu, " ")
                         });
 
@@ -189,7 +210,11 @@
     {#each directories as path (path)}
         <button class="file-row" onclick={() => openFolder?.(path)}>
             <span class="tile small ochre"><Folder size={19} /></span>
-            <span class="row-copy"><strong>{basename(path)}</strong><small>Folder · {folderOf(path) || "Workspace"}</small></span>
+            <span class="row-copy">
+                <strong>{basename(path)}</strong><small>
+                    Folder · {folderOf(path) || "Workspace"}
+                </small>
+            </span>
         </button>
     {/each}
     {#each names as file (file.id)}
@@ -199,9 +224,15 @@
         {@render resultRow(result.file, result.snippet)}
     {/each}
     {#if directories.length + names.length + snippets.length === limit && folders.length + recent.length > limit}
-        <button class="secondary" onclick={() => (limit += 50)}>{openFolder ? "Show more results" : "Show more files"}</button>
+        <button class="secondary" onclick={() => (limit += 50)}>
+            {openFolder ? "Show more results" : "Show more files"}
+        </button>
     {/if}
     {#if scanning}<p class="muted" role="status">Searching note text…</p>
     {:else if error}<p class="notice" role="alert">{error}</p>
-    {:else if !directories.length && !names.length && !snippets.length}<p class="muted">No matching files.</p>{/if}
+    {:else if !directories.length && !names.length && !snippets.length}<p
+            class="muted"
+        >
+            No matching files.
+        </p>{/if}
 </div>

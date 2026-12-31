@@ -1,0 +1,156 @@
+@media (min-width: 761px) {
+    .app.collapsed {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .collapsed aside {
+        display: none;
+    }
+}
+
+@media (max-width: 1000px) and (min-width: 761px) {
+    aside {
+        padding-inline: 14px;
+    }
+
+    .canvas {
+        padding-inline: 27px;
+    }
+}
+
+@media (max-width: 760px) {
+    .app {
+        display: block;
+    }
+
+    .app main {
+        height: 100%;
+    }
+
+    aside {
+        display: none;
+        position: fixed;
+        inset: 0 auto 0 0;
+        width: min(80vw, 300px);
+        box-shadow: 8px 0 40px #332c2214;
+        padding-left: max(20px, env(safe-area-inset-left));
+    }
+
+    .drawer aside {
+        display: flex;
+        z-index: 4;
+    }
+
+    .brand {
+        margin-bottom: 24px;
+    }
+
+    .topbar {
+        height: calc(53px + env(safe-area-inset-top));
+        padding: env(safe-area-inset-top) max(13px, env(safe-area-inset-right))
+            0 max(13px, env(safe-area-inset-left));
+        gap: 8px;
+    }
+
+    .topbar .icon,
+    .doc-info .icon,
+    .modal-head .icon {
+        min-width: 40px;
+        min-height: 40px;
+    }
+
+    .canvas {
+        padding: 28px max(18px, env(safe-area-inset-right))
+            max(40px, env(safe-area-inset-bottom))
+            max(18px, env(safe-area-inset-left));
+    }
+
+    .page-heading {
+        margin-bottom: 19px;
+        gap: 11px;
+    }
+
+    .page-heading .secondary {
+        padding: 8px 10px;
+        font-size: 12px;
+    }
+
+    h1 {
+        font-size: 42px;
+    }
+
+    .tile {
+        width: 30px;
+        height: 30px;
+    }
+
+    .tile svg {
+        width: 17px;
+    }
+
+    .document-column {
+        --gutter: 16px;
+    }
+
+    .document {
+        padding-block: 24px max(35px, env(safe-area-inset-bottom));
+    }
+
+    .doc-info {
+        gap: 5px;
+        font-size: 11px;
+    }
+
+    .cm-editor .cm-panels.cm-panels-top {
+        top: 53px;
+    }
+
+    .formatbar {
+        gap: 0;
+    }
+
+    .formatbar .icon {
+        min-width: 28px;
+        flex: 1;
+        min-height: 39px;
+        padding: 5px;
+    }
+
+    .formatbar i,
+    .formatbar .flex-space {
+        margin: 0 1px;
+    }
+
+    .nav-item {
+        min-height: 43px;
+    }
+
+    dialog > .secondary + .inline-search {
+        margin-top: 12px;
+    }
+
+    .inline-search input {
+        font-size: 16px;
+    }
+
+    .editor-foot {
+        font-size: 10px;
+    }
+
+    .preview {
+        padding: 6px;
+    }
+
+    .searchbox,
+    .new-note {
+        min-height: 43px;
+    }
+
+    .breadcrumbs {
+        gap: 4px;
+    }
+
+    .breadcrumbs input {
+        font-size: 16px;
+    }
+}

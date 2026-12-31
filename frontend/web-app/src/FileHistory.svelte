@@ -1,6 +1,7 @@
 <script lang="ts">
-    import type { DocumentVersionWithoutContent, SyncClient } from "sync-client";
-    import { formatBytes } from "./files";
+    import type { HistoryVersion, SyncClient } from "sync-client";
+    import { message } from "./forms.svelte";
+    import { formatBytes } from "sync-client/presentation";
     import VersionDiff from "./VersionDiff.svelte";
 
     let {
@@ -20,18 +21,23 @@
     } = $props();
 
     const pageSize = 20;
-    const dates = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+    const dates = new Intl.DateTimeFormat(undefined, {
+        dateStyle: "medium",
+        timeStyle: "medium"
+    });
 
-    let versions = $state.raw<DocumentVersionWithoutContent[]>([]);
+    let versions = $state.raw<HistoryVersion[]>([]);
     let loading = $state(true);
-    let nextVersion = $state.raw<DocumentVersionWithoutContent>();
+    let nextVersion = $state.raw<HistoryVersion>();
     let expanded = $state<number>();
     let error = $state("");
 
     let restoreError = $state("");
     let restored = $state<number>();
     let restoring = $state<number>();
-    let readyToRestore = $derived(canRestore && versions[0]?.vaultUpdateId === contentVersion);
+    let readyToRestore = $derived(
+        canRestore && versions[0]?.vaultUpdateId === contentVersion
+    );
 
     async function loadPage(head: number, before?: number) {
         loading = true;
@@ -42,7 +48,11 @@
         }
 
         try {
-            const page = await client.getDocumentHistory(documentId, pageSize + 1, before);
+            const page = await client.getDocumentHistory(
+                documentId,
+                pageSize + 1,
+                before
+            );
 
             if (contentVersion !== head) {
                 return;
@@ -57,7 +67,7 @@
             }
         } catch (e) {
             if (contentVersion === head) {
-                error = e instanceof Error ? e.message : String(e);
+                error = message(e);
             }
         } finally {
             if (contentVersion === head) {
@@ -74,7 +84,7 @@
         return loadPage(contentVersion, versions.at(-1)?.vaultUpdateId);
     }
 
-    async function restore(version: DocumentVersionWithoutContent) {
+    async function restore(version: HistoryVersion) {
         if (busy || !readyToRestore) {
             return;
         }
@@ -88,7 +98,7 @@
             await client.restoreDocumentVersion(version, contentVersion);
             restored = version.vaultUpdateId;
         } catch (e) {
-            restoreError = e instanceof Error ? e.message : String(e);
+            restoreError = message(e);
         } finally {
             restoring = undefined;
             busy = false;
@@ -98,7 +108,9 @@
 
 <p class="history-path">{path}</p>
 {#if restoreError}<p class="notice" role="alert">{restoreError}</p>{/if}
-{#if restored !== undefined}<p role="status">Restored version {restored} as a new edit.</p>{/if}
+{#if restored !== undefined}<p role="status">
+        Restored version {restored} as a new edit.
+    </p>{/if}
 {#if versions.length}
     {#if versions.length > 1}
         <p class="hint">
@@ -112,14 +124,28 @@
             <li>
                 <div>
                     <strong>{version.userId}</strong>
-                    <time datetime={version.updatedDate}>{dates.format(new Date(version.updatedDate))}</time>
-                    <span>Version {version.vaultUpdateId} · {formatBytes(version.contentSize)}</span>
+                    <time datetime={version.updatedDate}>
+                        {dates.format(new Date(version.updatedDate))}
+                    </time>
+                    <span>
+                        Version {version.vaultUpdateId} · {formatBytes(
+                            version.contentSize
+                        )}
+                    </span>
                     <button
                         class="text-btn changes"
                         aria-expanded={expanded === version.vaultUpdateId}
                         aria-label={`${expanded === version.vaultUpdateId ? "Hide" : "Show"} changes for version ${version.vaultUpdateId}`}
-                        onclick={() => (expanded = expanded === version.vaultUpdateId ? undefined : version.vaultUpdateId)}
-                    >{expanded === version.vaultUpdateId ? "Hide changes" : "Show changes"}</button>
+                        onclick={() =>
+                            (expanded =
+                                expanded === version.vaultUpdateId
+                                    ? undefined
+                                    : version.vaultUpdateId)}
+                    >
+                        {expanded === version.vaultUpdateId
+                            ? "Hide changes"
+                            : "Show changes"}
+                    </button>
                 </div>
                 {#if index === 0}
                     <span class="current">Latest</span>
@@ -129,10 +155,18 @@
                         disabled={busy || !readyToRestore}
                         aria-label={`Restore version ${version.vaultUpdateId}`}
                         onclick={() => restore(version)}
-                    >{restoring === version.vaultUpdateId ? "Restoring…" : "Restore"}</button>
+                    >
+                        {restoring === version.vaultUpdateId
+                            ? "Restoring…"
+                            : "Restore"}
+                    </button>
                 {/if}
                 {#if expanded === version.vaultUpdateId}
-                    <VersionDiff {client} {version} previous={versions[index + 1] ?? nextVersion} />
+                    <VersionDiff
+                        {client}
+                        {version}
+                        previous={versions[index + 1] ?? nextVersion}
+                    />
                 {/if}
             </li>
         {/each}
@@ -177,8 +211,18 @@
         overflow-wrap: anywhere;
     }
 
-    li strong { font-size: 14px; }
-    li time, li span { color: var(--dim); font-size: 12px; }
-    .current { font-weight: 600; }
-    .changes { justify-self: start; }
+    li strong {
+        font-size: 14px;
+    }
+    li time,
+    li span {
+        color: var(--dim);
+        font-size: 12px;
+    }
+    .current {
+        font-weight: 600;
+    }
+    .changes {
+        justify-self: start;
+    }
 </style>

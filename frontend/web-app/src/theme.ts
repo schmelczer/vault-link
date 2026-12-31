@@ -1,28 +1,15 @@
 const system = matchMedia("(prefers-color-scheme: dark)");
 const key = "vaultlink-theme";
 
-function readTheme(): string {
-    try {
-        const value = localStorage.getItem(key);
-        if (value === "light" || value === "dark") {
-            return value;
-        }
-    } catch {
-        // Storage may be unavailable in a private browser session.
-    }
-
-    return "system";
-}
-
 export let theme = readTheme();
 
-function apply(): void {
-    const dark = theme === "system" ? system.matches : theme === "dark";
-    document.documentElement.dataset.theme = dark ? "dark" : "light";
-    document
-        .querySelector('meta[name="theme-color"]')
-        ?.setAttribute("content", dark ? "#201e20" : "#fffefb");
-}
+export const minWidth = 40;
+export const maxWidth = 140;
+export const defaults = { size: 16, leading: 1.7, width: 80 };
+
+const preference = "vaultlink-reading";
+
+export const reading = { ...defaults };
 
 export function setTheme(value: string): void {
     theme = value;
@@ -34,17 +21,6 @@ export function setTheme(value: string): void {
         // Keep the choice until the tab closes.
     }
 }
-
-apply();
-system.addEventListener("change", apply);
-
-export const minWidth = 40;
-export const maxWidth = 140;
-export const defaults = { size: 16, leading: 1.7, width: 80 };
-
-const preference = "vaultlink-reading";
-
-export const reading = { ...defaults };
 
 export function applyReading(value: typeof defaults): void {
     Object.assign(reading, value);
@@ -59,6 +35,30 @@ export function applyReading(value: typeof defaults): void {
         /* Session only. */
     }
 }
+
+function readTheme(): string {
+    try {
+        const value = localStorage.getItem(key);
+        if (value === "light" || value === "dark") {
+            return value;
+        }
+    } catch {
+        // Storage may be unavailable in a private browser session.
+    }
+
+    return "system";
+}
+
+function apply(): void {
+    const dark = theme === "system" ? system.matches : theme === "dark";
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", dark ? "#201e20" : "#fffefb");
+}
+
+apply();
+system.addEventListener("change", apply);
 
 try {
     const saved: unknown = JSON.parse(
@@ -77,17 +77,16 @@ try {
         typeof saved.leading === "number" &&
         saved.leading >= 1.2 &&
         saved.leading <= 2.2 &&
-        typeof saved.width === "number"
+        typeof saved.width === "number" &&
+        Number.isInteger(saved.width) &&
+        saved.width >= minWidth &&
+        saved.width <= maxWidth
     ) {
-        // Keep the same number of slider steps from the old 930px default.
-        const width =
-            saved.width >= 560 && saved.width <= 1500
-                ? defaults.width + Math.round((saved.width - 930) / 10)
-                : saved.width;
-
-        if (Number.isInteger(width) && width >= minWidth && width <= maxWidth) {
-            applyReading({ size: saved.size, leading: saved.leading, width });
-        }
+        applyReading({
+            size: saved.size,
+            leading: saved.leading,
+            width: saved.width
+        });
     }
 } catch {
     /* Ignore malformed or unavailable browser preferences. */

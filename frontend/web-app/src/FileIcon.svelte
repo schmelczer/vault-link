@@ -6,7 +6,12 @@
     import { isBase, isNote, mimeFor } from "./files";
     import type { Workspace } from "./workspace.svelte";
 
-    let { workspace, id, path, size = 16 }: {
+    let {
+        workspace,
+        id,
+        path,
+        size = 16
+    }: {
         workspace: Workspace;
         id: string;
         path: string;
@@ -19,9 +24,12 @@
     let url = $state("");
 
     function observe(node: HTMLElement) {
-        const observer = new IntersectionObserver(([entry]) => {
-            visible = entry?.isIntersecting ?? false;
-        }, { rootMargin: "100px" });
+        const observer = new IntersectionObserver(
+            ([entry]) => {
+                visible = entry?.isIntersecting ?? false;
+            },
+            { rootMargin: "100px" }
+        );
 
         observer.observe(node);
         return () => observer.disconnect();
@@ -36,12 +44,17 @@
         let cancelled = false;
         let objectURL: string | undefined;
 
-        void workspace.db.snapshot(id).then((snapshot) => {
-            if (!cancelled && snapshot?.entry.revision === expected) {
-                objectURL = URL.createObjectURL(snapshot.blob);
-                url = objectURL;
-            }
-        }).catch(() => { /* Keep the icon if a preview isn't available. */ });
+        void workspace.db
+            .snapshot(id)
+            .then((snapshot) => {
+                if (!cancelled && snapshot?.entry.revision === expected) {
+                    objectURL = URL.createObjectURL(snapshot.blob);
+                    url = objectURL;
+                }
+            })
+            .catch(() => {
+                /* Keep the icon if a preview isn't available. */
+            });
 
         return () => {
             cancelled = true;
@@ -57,7 +70,13 @@
 {#if mime.startsWith("image/")}
     <span class="thumbnail" {@attach observe}>
         {#if url}
-            <img src={url} alt="" draggable="false" decoding="async" onerror={() => (url = "")} />
+            <img
+                src={url}
+                alt=""
+                draggable="false"
+                decoding="async"
+                onerror={() => (url = "")}
+            />
         {:else}
             <ImageIcon {size} />
         {/if}

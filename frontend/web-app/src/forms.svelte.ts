@@ -1,4 +1,11 @@
+import { SyncError } from "sync-client";
+import { syncFailureMessage } from "sync-client/presentation";
+
 export function message(error: unknown): string {
+    if (error instanceof SyncError) {
+        return syncFailureMessage(error.failure);
+    }
+
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
         return "Device storage is full. Free space and retry.";
     }

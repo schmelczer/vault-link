@@ -1,15 +1,23 @@
 <script lang="ts">
     import type { Submission } from "./forms.svelte";
-    import { untrack } from "svelte";
+    import { onDestroy, untrack } from "svelte";
     import Cloud from "@lucide/svelte/icons/cloud";
     import Monitor from "@lucide/svelte/icons/monitor";
     import Moon from "@lucide/svelte/icons/moon";
     import Sun from "@lucide/svelte/icons/sun";
-    import { isValidVaultName, type SyncClient } from "sync-client";
+    import {
+        isValidVaultName,
+        type FirstSyncPreview,
+        type SyncClient
+    } from "sync-client";
+    import {
+        formatBytes,
+        previewGroups,
+        previewNote
+    } from "sync-client/presentation";
     import { serverURL } from "./endpoint";
     import ReadingSettings from "./ReadingSettings.svelte";
     import { theme, setTheme } from "./theme";
-    import { formatBytes } from "./files";
 
     let {
         client,
@@ -48,6 +56,66 @@
         bound && client ? client.settings : { remoteUri: endpoint, vaultName }
     );
 
+    let preview = $state.raw<FirstSyncPreview>();
+    let request = $state.raw<AbortController>();
+
+    function clearPreview() {
+        request?.abort();
+        request = undefined;
+        preview = undefined;
+    }
+
+    onDestroy(clearPreview);
+
+    function credentials() {
+        const name = connection.vaultName.trim();
+
+        if (!isValidVaultName(name)) {
+            throw new Error(
+                "Enter a vault name without path separators or control characters."
+            );
+        }
+
+        if (!token.trim()) {
+            throw new Error("Enter an access token.");
+        }
+
+        return {
+            remoteUri: serverURL(connection.remoteUri),
+            vaultName: name,
+            token: token.trim()
+        };
+    }
+
+    function compare() {
+        return form.run(async () => {
+            if (!client) {
+                return;
+            }
+
+            const controller = new AbortController();
+            request = controller;
+            preview = undefined;
+
+            try {
+                const result = await client.previewFirstSync(
+                    credentials(),
+                    controller.signal
+                );
+
+                if (!controller.signal.aborted) {
+                    preview = result;
+                }
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    throw error;
+                }
+            } finally {
+                request = undefined;
+            }
+        });
+    }
+
     function save(pause = false) {
         return form.run(async () => {
             if (!client) {
@@ -57,23 +125,9 @@
             if (pause) {
                 await client.setSettings({ isSyncEnabled: false });
             } else {
-                const name = connection.vaultName.trim();
-
-                if (!isValidVaultName(name)) {
-                    throw new Error(
-                        "Enter a vault name without path separators or control characters."
-                    );
-                }
-
-                if (!token.trim()) {
-                    throw new Error("Enter an access token.");
-                }
-
                 await client.setSettings(
                     {
-                        remoteUri: serverURL(connection.remoteUri),
-                        vaultName: name,
-                        token: token.trim(),
+                        ...credentials(),
                         isSyncEnabled: true,
                         syncIntervalMs: 60000,
                         networkRetryIntervalMs: 10000
@@ -92,7 +146,7 @@
 <div class="appearance">
     <span id="appearance-label">Appearance</span>
     <div class="themes" role="radiogroup" aria-labelledby="appearance-label">
-        {#each themes as [value, label, Icon]}
+        {#each themes as [value, label, Icon] (value)}
             <label>
                 <input
                     type="radio"
@@ -109,13 +163,16 @@
 
 <ReadingSettings />
 <form
+    oninput={clearPreview}
     onsubmit={(e) => {
         e.preventDefault();
         void save();
     }}
 >
     <div class="settings-status">
-        <span class="tile sage"><Cloud size={19} /></span><strong>{stateLabel}</strong>
+        <span class="tile sage"><Cloud size={19} /></span><strong>
+            {stateLabel}
+        </strong>
     </div>
     {#if lastError}<p class="notice" role="alert">{lastError}</p>{/if}
     {#if client}
@@ -126,35 +183,75 @@
                 <dt>Vault name</dt>
                 <dd>{connection.vaultName}</dd>
             </dl>
-            <p class="hint">The server and vault are fixed after the first sync.</p>
+            <p class="hint">
+                The server and vault are fixed after the first sync.
+            </p>
         {:else}
             <label>
                 Server URL
-                <input type="url" required bind:value={endpoint} autocomplete="url" />
+                <input
+                    type="url"
+                    required
+                    bind:value={endpoint}
+                    autocomplete="url"
+                />
             </label>
             <label>
                 Vault name
                 <input required bind:value={vaultName} autocomplete="off" />
             </label>
         {/if}
-        <label
-            >Access token<input
+        <label>
+            Access token<input
                 type="password"
                 required
                 bind:value={token}
                 autocomplete="off"
                 spellcheck="false"
-            /></label
-        >
+            />
+        </label>
         <p class="hint">
-            Connecting syncs this workspace’s files. The token is stored on this device.
+            Connecting syncs this workspace’s files. The token is stored on this
+            device.
         </p>
+        {#if !bound && !prefs?.isSyncEnabled}
+            <button
+                type="button"
+                class="text-btn compare"
+                disabled={form.busy && !request}
+                onclick={() => (request ? clearPreview() : compare())}
+            >
+                {request ? "Cancel preview" : "Preview first sync"}
+            </button>
+            {#if preview}
+                <section aria-label="First-sync preview">
+                    <p class="hint" role="status">{previewNote}</p>
+                    {#each previewGroups(preview) as [label, paths] (label)}
+                        <details>
+                            <summary>{label} ({paths.length})</summary>
+                            {#if paths.length}
+                                <ul>
+                                    {#each paths as path, index (index)}<li>
+                                            {path}
+                                        </li>{/each}
+                                </ul>
+                            {:else}
+                                <p>None</p>
+                            {/if}
+                        </details>
+                    {/each}
+                </section>
+            {/if}
+        {/if}
     {/if}
     <details>
         <summary>Browser storage</summary>
         <p>
-            {#if storage}{formatBytes(Math.max(0, storage.quota - storage.usage))} available for this
-                site (estimated).{:else}{formatBytes(used)} in workspace files.{/if}
+            {#if storage}{formatBytes(
+                    Math.max(0, storage.quota - storage.usage)
+                )} available for this site (estimated).{:else}{formatBytes(
+                    used
+                )} in workspace files.{/if}
         </p>
     </details>
     {#if form.error}<p class="notice" role="alert">{form.error}</p>{/if}
@@ -163,17 +260,44 @@
                 type="button"
                 class="text-btn"
                 disabled={form.busy}
-                onclick={() => save(true)}>Pause sync</button
-            >{/if}
+                onclick={() => save(true)}
+            >
+                Pause sync
+            </button>{/if}
         <div class="flex-space"></div>
-        <button type="button" class="secondary" disabled={form.busy} onclick={close}>Cancel</button>
-        {#if client}<button class="primary" disabled={form.busy}
-                >{prefs?.isSyncEnabled ? "Save settings" : "Connect vault"}</button
-            >{/if}
+        <button
+            type="button"
+            class="secondary"
+            disabled={form.busy}
+            onclick={close}
+        >
+            Cancel
+        </button>
+        {#if client}<button class="primary" disabled={form.busy}>
+                {prefs?.isSyncEnabled ? "Save settings" : "Connect vault"}
+            </button>{/if}
     </div>
 </form>
 
 <style>
+    .compare {
+        margin-bottom: 12px;
+    }
+    section {
+        border-block: 1px solid var(--line);
+        padding: 8px 0;
+        margin-bottom: 12px;
+    }
+    section details {
+        margin: 0;
+    }
+    section ul {
+        max-height: 10rem;
+        overflow: auto;
+        overflow-wrap: anywhere;
+        padding-left: 20px;
+    }
+
     .appearance {
         display: flex;
         flex-wrap: wrap;
