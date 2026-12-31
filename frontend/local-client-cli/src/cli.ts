@@ -35,31 +35,6 @@ import packageJson from "../package.json";
 
 const checkpointPath = `${METADATA_DIRECTORY}/${CHECKPOINT_FILENAME}`;
 
-// V8 reads heap limits at process startup. Replace the current process so
-// direct Node invocations, the npm bin and containers use the same defaults.
-const heapDefaults = [
-    "--max-old-space-size=16",
-    "--max-semi-space-size=1"
-].filter(
-    (flag) =>
-        !process.execArgv.some(
-            (arg) => arg.split("=")[0] === flag.split("=")[0]
-        )
-);
-
-if (heapDefaults.length && process.execve) {
-    process.execve(
-        process.execPath,
-        [
-            process.execPath,
-            ...heapDefaults,
-            ...process.execArgv,
-            ...process.argv.slice(1)
-        ],
-        process.env
-    );
-}
-
 async function metadataPath(
     root: string,
     file: string | undefined
@@ -115,11 +90,25 @@ async function run(): Promise<void> {
         await mkdir(root, { recursive: true });
     }
 
+    const nestedVaults = new Set<string>();
     const disk =
         args.mode === "sync" || lstatSync(root, { throwIfNoEntry: false })
             ? new StreamingFiles(root, {
                   unsupported: (name): void => {
                       logger.warn(`Skipping unsupported file: ${name}`);
+                  },
+                  skipped: (name): void => {
+                      if (!/\/\.vault(?:link|-link-sync)$/iu.test(name)) {
+                          return;
+                      }
+
+                      const parent = path.posix.dirname(name);
+                      if (!nestedVaults.has(parent)) {
+                          nestedVaults.add(parent);
+                          logger.warn(
+                              `Nested vault metadata in ${parent}. Its ordinary files can sync to both vaults.`
+                          );
+                      }
                   }
               })
             : undefined;
@@ -136,16 +125,21 @@ async function run(): Promise<void> {
         ignorePatterns: [
             ...args.ignorePattern,
             "**/.[gG][iI][tT]/**",
-            "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**"
+            "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**",
+            "**/.[vV][aA][uU][lL][tT]-[lL][iI][nN][kK]-[sS][yY][nN][cC]/**"
         ]
     };
 
     const vaultConfig = disk
         ? await metadataPath(root, args.configPath)
         : undefined;
+    const { VaultState } = await import("./vault-state");
 
     if (args.mode === "preview") {
-        if (await disk?.stat(checkpointPath)) {
+        if (
+            (await disk?.stat(checkpointPath)) &&
+            !VaultState.isEmpty(path.join(root, checkpointPath))
+        ) {
             throw new Error(
                 "First-sync preview requires a folder without an existing VaultLink checkpoint."
             );
@@ -175,8 +169,6 @@ async function run(): Promise<void> {
     if (!disk) {
         throw new Error("The local folder is missing.");
     }
-
-    const { VaultState } = await import("./vault-state");
 
     await disk.createDirectory(METADATA_DIRECTORY);
 
@@ -240,6 +232,15 @@ async function run(): Promise<void> {
 
     let watching = false;
     let lastSuccess: number | undefined = undefined;
+    let lastProgress: number | undefined = undefined;
+
+    cleanup.defer(
+        client.onTransferProgress.add((progress) => {
+            if (progress && progress.transferredBytes > 0) {
+                lastProgress = performance.now();
+            }
+        })
+    );
 
     const status = (): string => {
         if (!watching) {
@@ -256,12 +257,16 @@ async function run(): Promise<void> {
             return "vault unavailable";
         }
 
+        if (client.lastFailure?.action === "reviewConflict") {
+            return "sync blocked by a path conflict";
+        }
+
         if (lastSuccess === undefined) {
             return "awaiting successful reconciliation";
         }
 
         if (
-            performance.now() - lastSuccess >
+            performance.now() - Math.max(lastSuccess, lastProgress ?? 0) >
             2 * settings.syncIntervalMs + settings.requestTimeoutMs
         ) {
             return "last successful reconciliation is overdue";
@@ -278,12 +283,15 @@ async function run(): Promise<void> {
             return;
         }
 
-        // A transient config failure can defer the first handshake to a retry.
-        retryingStartup = !client.isWebSocketConnected;
+        // The first successful reconciliation can span several attempts.
+        retryingStartup = true;
     };
 
     client.onSyncAttemptStatusChanged.add((current) => {
+        lastProgress = undefined;
+
         if (current === SyncAttemptStatus.IDLE) {
+            retryingStartup = false;
             lastSuccess = performance.now();
         }
 
@@ -306,12 +314,8 @@ async function run(): Promise<void> {
         logger.debug(`Sync status: ${current}`);
     });
 
-    client.onWebSocketStatusChanged.add((connected) => {
+    client.onWebSocketStatusChanged.add(() => {
         lastSuccess = undefined;
-
-        if (connected) {
-            retryingStartup = false;
-        }
     });
 
     if (port !== undefined) {

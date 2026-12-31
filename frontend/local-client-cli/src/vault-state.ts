@@ -7,6 +7,7 @@ import {
     checkpointRows,
     validateCheckpointHeader,
     validateCheckpointId,
+    type DocumentId,
     type MetadataPersistenceProvider,
     type StoredClient,
     type SyncSettings
@@ -18,27 +19,17 @@ type State = NonNullable<StoredClient["sync"]>;
 
 type Region = "docs" | "remoteDocs" | "inFlight";
 
-// Rows are written by save() and contain the same JSON representation as the file store.
-function restoreRow<T>(
-    rows: Record<string, T>,
-    id: string,
-    value: string
-): void {
-    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- SQLite stores each typed checkpoint row as JSON text.
-    rows[id] = JSON.parse(value) as T;
-}
+type Counts = Record<Region, number>;
 
-function emptyTable<T>(): Record<string, T> {
-    const rows: Record<string, T> = {};
-    Object.setPrototypeOf(rows, null);
-
-    return rows;
-}
+const vaultApplication = 0x564c4e4b;
 
 /** The exclusive SQLite connection is also the process-lifetime writer lock. */
 export class VaultState implements MetadataPersistenceProvider {
     public readonly vaultRelativePath?: string;
     private previous?: State;
+    private uncertainCommit = false;
+    private rewriteRemote = false;
+    private counts: Counts = { docs: 0, remoteDocs: 0, inFlight: 0 };
     private readonly write;
     private readonly remove;
 
@@ -59,6 +50,34 @@ export class VaultState implements MetadataPersistenceProvider {
         this.remove = db.prepare(
             "DELETE FROM state WHERE region = ? AND id = ?"
         );
+    }
+
+    // Preview must not create, migrate, recover or acquire a writer lock.
+    public static isEmpty(file: string): boolean {
+        try {
+            const verify = pinPath(file, false);
+            const db = new DatabaseSync(file, { readOnly: true });
+
+            try {
+                db.exec("BEGIN");
+                const empty =
+                    db.prepare("PRAGMA application_id").get()
+                        ?.application_id === vaultApplication &&
+                    db.prepare("PRAGMA user_version").get()?.user_version ===
+                        CHECKPOINT_SCHEMA_VERSION &&
+                    !db
+                        .prepare("SELECT region, id, value FROM state LIMIT 1")
+                        .get();
+
+                verify();
+                return empty;
+            } finally {
+                db.close();
+            }
+        } catch {
+            // A live writer or an unknown format cannot be previewed safely.
+            return false;
+        }
     }
 
     public static open(
@@ -105,7 +124,6 @@ export class VaultState implements MetadataPersistenceProvider {
             const format = db
                 .prepare("PRAGMA application_id")
                 .get()?.application_id;
-            const vaultApplication = 0x564c4e4b;
 
             if (
                 format === 0 &&
@@ -174,11 +192,13 @@ export class VaultState implements MetadataPersistenceProvider {
         }
 
         // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- The checkpoint header is written by checkpointHeader() in save().
-        const fields = JSON.parse(checkpoint.value) as ReturnType<
+        const header = JSON.parse(checkpoint.value) as ReturnType<
             typeof checkpointHeader
-        >;
-        validateCheckpointHeader(fields);
+        > & { counts?: Counts };
+        validateCheckpointHeader(header);
 
+        const { counts, ...fields } = header;
+        const actual: Counts = { docs: 0, remoteDocs: 0, inFlight: 0 };
         const sync: State = {
             ...fields,
             docs: emptyTable(),
@@ -196,6 +216,7 @@ export class VaultState implements MetadataPersistenceProvider {
             }
 
             validateCheckpointId(id);
+            actual[region]++;
 
             if (region === "inFlight") {
                 restoreRow((sync.inFlight ??= emptyTable()), id, value);
@@ -206,7 +227,36 @@ export class VaultState implements MetadataPersistenceProvider {
             }
         }
 
+        if (
+            counts &&
+            (counts.docs !== actual.docs || counts.inFlight !== actual.inFlight)
+        ) {
+            throw Error("Incomplete local document or operation checkpoint");
+        }
+
+        this.counts = actual;
         this.previous = sync;
+
+        // Old checkpoints lack counts and may predate server content hashes.
+        // Retain local bases and receipts, but never use a 304 for an
+        // unverified remote table. Persist the pending tag even if a local
+        // recovery commits before the fresh snapshot has been applied.
+        const legacy = Object.values(sync.remoteDocs).some(
+            (row) => typeof row.contentHash !== "string"
+        );
+        this.rewriteRemote = legacy;
+        if (legacy || counts?.remoteDocs !== actual.remoteDocs) {
+            return {
+                settings: this.settings,
+                sync: {
+                    ...sync,
+                    ...(legacy && { remoteDocs: {} }),
+                    ...(sync.stateTag && {
+                        pendingStateTag: sync.pendingStateTag ?? sync.stateTag
+                    })
+                }
+            };
+        }
 
         return { settings: this.settings, sync };
     }
@@ -223,30 +273,43 @@ export class VaultState implements MetadataPersistenceProvider {
         this.db.exec("BEGIN IMMEDIATE");
 
         try {
-            const checkpoint = checkpointHeader(sync);
-
-            if (
-                !this.previous ||
-                !isDeepStrictEqual(checkpoint, checkpointHeader(this.previous))
-            ) {
-                this.put("checkpoint", "", checkpoint);
+            // A failed COMMIT may have reached disk. Neither the old row
+            // cache nor the caller's next delta describes that outcome.
+            if (this.uncertainCommit) {
+                this.db.exec("DELETE FROM state");
+                delete this.previous;
+                this.counts = { docs: 0, remoteDocs: 0, inFlight: 0 };
+                changedIds = undefined;
             }
 
-            for (const row of checkpointRows(sync, changedIds, this.previous)) {
-                this.update("docs", row.id, row.doc);
+            const counts = { ...this.counts };
+
+            for (const row of checkpointRows(
+                sync,
+                this.rewriteRemote ? undefined : changedIds,
+                this.previous
+            )) {
+                validateCheckpointId(row.id);
+                this.update(counts, "docs", row.id, row.doc);
                 this.checkpointProbe?.("native:sqlite-doc");
-                this.update("remoteDocs", row.id, row.remote);
-                this.update("inFlight", row.id, row.operation);
+                this.update(counts, "remoteDocs", row.id, row.remote);
+                this.update(counts, "inFlight", row.id, row.operation);
             }
 
+            this.put("checkpoint", "", { ...checkpointHeader(sync), counts });
             this.verifyLocation();
             this.checkpointProbe?.("native:sqlite-before-commit");
             this.db.exec("COMMIT");
-            this.checkpointProbe?.("native:sqlite-after-commit");
             this.previous = sync;
+            this.counts = counts;
+            this.rewriteRemote = false;
+            this.checkpointProbe?.("native:sqlite-after-commit");
+            this.uncertainCommit = false;
         } catch (error) {
             if (this.db.isTransaction) {
                 this.db.exec("ROLLBACK");
+            } else {
+                this.uncertainCommit = true;
             }
 
             throw error;
@@ -257,15 +320,24 @@ export class VaultState implements MetadataPersistenceProvider {
         this.db.close();
     }
 
-    private update(region: Region, id: string, value?: object): void {
+    private update(
+        counts: Counts,
+        region: Region,
+        id: DocumentId,
+        value?: object
+    ): void {
         const previous = this.previous?.[region]?.[id];
 
         if (value === undefined) {
             if (previous !== undefined) {
                 this.remove.run(region, id);
+                counts[region]--;
             }
         } else if (!isDeepStrictEqual(value, previous)) {
             this.put(region, id, value);
+            if (previous === undefined) {
+                counts[region]++;
+            }
         }
     }
 
@@ -276,4 +348,21 @@ export class VaultState implements MetadataPersistenceProvider {
     ): void {
         this.write.run(region, id, JSON.stringify(value));
     }
+}
+
+// Rows are written by save() and contain the same JSON representation as the file store.
+function restoreRow<T>(
+    rows: Record<DocumentId, T>,
+    id: DocumentId,
+    value: string
+): void {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- SQLite stores each typed checkpoint row as JSON text.
+    rows[id] = JSON.parse(value) as T;
+}
+
+function emptyTable<T>(): Record<DocumentId, T> {
+    const rows: Record<DocumentId, T> = {};
+    Object.setPrototypeOf(rows, null);
+
+    return rows;
 }

@@ -1,5 +1,6 @@
 import { Command, Option } from "commander";
 import {
+    createIgnoreMatcher,
     DEFAULT_SETTINGS,
     LogLevel,
     validateServerUrl,
@@ -98,6 +99,12 @@ export function parseArgs(argv: string[]): Options {
         }
     >();
 
+    // Commander accepts an option name as the value of a preceding option.
+    // A standalone preview flag must never fall through to a live sync.
+    if (argv.slice(2).includes("--preview") && overrides.preview !== true) {
+        throw Error("Missing option value before --preview");
+    }
+
     if (
         overrides.ignorePattern === undefined &&
         process.env.VAULTLINK_IGNORE_PATTERNS !== undefined
@@ -154,14 +161,14 @@ export function parseArgs(argv: string[]): Options {
         localPath: required(options.localPath, "--local-path"),
         remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
         vaultName: vaultName(required(options.vaultName, "--vault-name")),
-        token: required(options.token, "--token"),
+        token: token(required(options.token, "--token")),
         maxFileSizeMb: options.maxFileSizeMb ?? DEFAULT_SETTINGS.maxFileSizeMB,
         websocketRetryIntervalMs:
             options.websocketRetryIntervalMs ??
             DEFAULT_SETTINGS.webSocketRetryIntervalMs,
         logLevel,
         quiet: options.quiet ?? false,
-        ignorePattern: options.ignorePattern ?? [],
+        ignorePattern: ignorePatterns(options.ignorePattern ?? []),
         healthPort: healthPort(options.healthPort)
     };
 }
@@ -179,13 +186,43 @@ function baseUrl(value: string): string {
 }
 
 function vaultName(value: string): string {
-    const name = value.trim().toLowerCase();
-
-    if (!isValidVaultName(name)) {
+    if (!isValidVaultName(value)) {
         throw Error("Invalid --vault-name");
     }
 
-    return name;
+    return value.trim().toLowerCase();
+}
+
+function token(value: string): string {
+    if (value.trim() !== value || /[^ -~]/u.test(value)) {
+        throw Error(
+            "--token requires printable ASCII without leading or trailing spaces"
+        );
+    }
+
+    return value;
+}
+
+function ignorePatterns(patterns: string[]): string[] {
+    if (!isIgnorePatternList(patterns)) {
+        throw Error("--ignore-pattern requires nonempty glob strings");
+    }
+
+    // Exclusions are combined with OR. A negated rule could exclude almost
+    // everything or silently change the scope of an existing configuration.
+    if (patterns.some((pattern) => pattern.startsWith("!"))) {
+        throw Error(
+            "Ignore patterns cannot start with !. Use \\! for a literal !."
+        );
+    }
+
+    try {
+        createIgnoreMatcher(patterns);
+    } catch {
+        throw Error("Invalid --ignore-pattern");
+    }
+
+    return patterns;
 }
 
 function required(value: string | undefined, flag: string): string {

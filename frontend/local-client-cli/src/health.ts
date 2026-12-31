@@ -1,5 +1,6 @@
-import { createServer } from "node:http";
+import { createServer, get, type IncomingMessage } from "node:http";
 import { once } from "node:events";
+import { text } from "node:stream/consumers";
 import { healthPort } from "./config";
 import { HEALTH_CHECK_TIMEOUT_MS, HEALTH_HOST, HEALTH_PATH } from "./consts";
 
@@ -44,12 +45,20 @@ export async function checkHealth(configPort?: number): Promise<void> {
         );
     }
 
-    const result = await fetch(`http://${HEALTH_HOST}:${port}${HEALTH_PATH}`, {
-        signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS)
+    const result = await new Promise<IncomingMessage>((resolve, reject) => {
+        get(
+            {
+                host: HEALTH_HOST,
+                port,
+                path: HEALTH_PATH,
+                signal: AbortSignal.timeout(HEALTH_CHECK_TIMEOUT_MS)
+            },
+            resolve
+        ).on("error", reject);
     });
-    const message = await result.text();
+    const message = await text(result);
 
-    if (!result.ok || message !== "healthy") {
+    if (result.statusCode !== 200 || message !== "healthy") {
         throw Error(`Unhealthy: ${message}`);
     }
 

@@ -277,21 +277,40 @@ test("a failed receipt transaction rolls back its document and can be retried", 
 
 test("a lost SQLite commit result cannot leave an abandoned row after retry", async (t) => {
     const { dir, settings, disk, open } = await fixture(t);
-    let interrupt = false;
-    const state = VaultState.open(dir, settings, disk.verifyRoot, undefined, (point) => {
-        if (interrupt && point === "native:sqlite-after-commit") {
-            throw Error("lost commit");
+    let interrupt: string | undefined = undefined;
+    const state = VaultState.open(
+        dir,
+        settings,
+        disk.verifyRoot,
+        undefined,
+        (point) => {
+            if (point === interrupt) {
+                throw Error(point);
+            }
         }
-    });
-    const empty = {vaultKey:"v",docs:{},remoteDocs:{}};
-    const draft = {...empty,docs:{[noteId]:{path:parseRelativePath("x")}}};
+    );
+    const empty = { vaultKey: "v", docs: {}, remoteDocs: {} };
+    const draft = {
+        ...empty,
+        docs: { [noteId]: { path: parseRelativePath("x") } }
+    };
 
     try {
-        await state.save({sync:empty});
-        interrupt=true;
-        await assert.rejects(state.save({sync:draft}), /lost commit/);
-        interrupt=false;
-        await state.save({sync:empty},new Set());
+        await state.save({ sync: empty });
+
+        interrupt = "native:sqlite-after-commit";
+        await assert.rejects(state.save({ sync: draft }), /after-commit/);
+
+        // The first rebuild also fails, so the next save must still rebuild
+        // the document table even though the caller has no changed IDs.
+        interrupt = "native:sqlite-before-commit";
+        await assert.rejects(
+            state.save({ sync: empty }, new Set()),
+            /before-commit/
+        );
+
+        interrupt = undefined;
+        await state.save({ sync: empty }, new Set());
     } finally {
         state.close();
     }
@@ -299,7 +318,10 @@ test("a lost SQLite commit result cannot leave an abandoned row after retry", as
     const restarted = open();
 
     try {
-        assert.deepEqual(Object.keys((await restarted.load()).sync!.docs),[]);
+        const { sync } = await restarted.load();
+
+        assert.ok(sync);
+        assert.deepEqual(Object.keys(sync.docs), []);
     } finally {
         restarted.close();
     }
@@ -377,7 +399,9 @@ for (const damage of ["missing remote", "legacy", "missing local"]) {
         const db = new DatabaseSync(checkpoint);
 
         if (damage === "legacy") {
-            db.exec("UPDATE state SET value=json_remove(value, '$.contentHash', '$.counts')");
+            db.exec(
+                "UPDATE state SET value=json_remove(value, '$.contentHash', '$.counts')"
+            );
         } else {
             db.prepare("DELETE FROM state WHERE region=?").run(
                 damage === "missing remote" ? "remoteDocs" : "docs"
@@ -409,7 +433,10 @@ for (const damage of ["missing remote", "legacy", "missing local"]) {
             const current = await restarted.load();
 
             assert.equal(current.sync?.pendingStateTag, undefined);
-            assert.deepEqual(current.sync?.remoteDocs[noteId], sync.remoteDocs[noteId]);
+            assert.deepEqual(
+                current.sync?.remoteDocs[noteId],
+                sync.remoteDocs[noteId]
+            );
         } finally {
             restarted.close();
         }

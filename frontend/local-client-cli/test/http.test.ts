@@ -112,3 +112,85 @@ for (const connection of ["keep-alive", "close"]) {
         assert.ok(received < size);
     });
 }
+
+for (const mode of ["refuse", "unsupported", "late", "abort"]) {
+    test(`large CLI uploads wait for 100 Continue (${mode})`, async () => {
+        const controller = new AbortController();
+        const content = Buffer.alloc(2 * 1024 * 1024);
+        let pumps = 0;
+        let attempts = 0;
+        let received = 0;
+
+        await using server = createServer((request, response) => {
+            attempts++;
+            request.on("data", (chunk: Buffer) => {
+                received += chunk.length;
+            });
+            request.on("end", () => {
+                response.end("accepted");
+            });
+        });
+
+        server.on("checkContinue", (request, response) => {
+            attempts++;
+            assert.equal(request.headers.expect, "100-continue");
+            assert.ok(
+                Number(request.headers["content-length"]) > content.length
+            );
+
+            if (mode === "abort") {
+                controller.abort();
+            } else if (mode === "late") {
+                // No interim response until the client starts its fallback.
+                request.once("data", () => {
+                    response.writeContinue();
+                });
+                request.on("data", (chunk: Buffer) => {
+                    received += chunk.length;
+                });
+                request.on("end", () => {
+                    response.end("accepted");
+                });
+            } else {
+                response
+                    .writeHead(mode === "refuse" ? 413 : 417)
+                    .end("refused");
+            }
+        });
+
+        server.listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const address = server.address();
+        assert.ok(address !== null && typeof address !== "string");
+
+        const reply = nodeTransport(`http://127.0.0.1:${address.port}`, {
+            headers: {},
+            signal: AbortSignal.any([
+                controller.signal,
+                AbortSignal.timeout(5000)
+            ]),
+            consume: undefined,
+            body: {
+                metadata: "{}",
+                file: {
+                    hash: await contentHash(content),
+                    size: content.length,
+                    pump: async (write) => {
+                        pumps++;
+                        await write(content);
+                    }
+                }
+            }
+        });
+
+        if (mode === "abort") {
+            await assert.rejects(reply, { name: "AbortError" });
+        } else {
+            assert.equal((await reply).status, mode === "refuse" ? 413 : 200);
+        }
+
+        assert.equal(attempts, mode === "unsupported" ? 2 : 1);
+        assert.equal(pumps, mode === "unsupported" || mode === "late" ? 1 : 0);
+        assert.equal(received > content.length, pumps === 1);
+    });
+}
