@@ -56,14 +56,19 @@ test("CI builds once, runs nightly campaigns and collects replay artifacts on fa
     // Guard the workflow/runner contract without requiring a CI service or
     // installing dependencies just to run the runner's own tests.
     const steps = workflow.split(/^      - /m);
-    const stepFor = (script) =>
-        steps.findIndex((step) => step.includes(`run: scripts/${script}`));
-    const replay = stepFor("e2e/replay.sh");
-    const sweep = stepFor("e2e/sweep.sh");
-    const e2e = stepFor("e2e.sh --prebuilt");
+    const stepFor = (command) => {
+        const matches = steps.filter((step) => step.includes(command));
 
-    for (const script of ["e2e/build-clients.sh", "e2e/build-server.sh"]) {
-        const build = stepFor(script);
+        assert.equal(matches.length, 1, `Expected one step for ${command}`);
+        return steps.indexOf(matches[0]);
+    };
+
+    const replay = stepFor("sync-fuzz/run.ts --corpus --races");
+    const sweep = stepFor("sync-fuzz/run.ts --sweep");
+    const e2e = stepFor("scripts/e2e-runner.mjs --prebuilt");
+
+    for (const command of ["npm --prefix frontend run build", "docker build "]) {
+        const build = stepFor(command);
 
         assert(build > 0 && build < replay && build < sweep && build < e2e);
     }

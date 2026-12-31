@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+source scripts/release/common.sh
 
 publish_cli() (
     registry="$GITHUB_SERVER_URL/api/packages/${GITHUB_REPOSITORY%/*}/npm/"
@@ -23,6 +24,8 @@ publish_cli() (
     curl -fsSL --retry 3 "$url" | cmp "$archive" -
 )
 
+verify_release release
+
 : "${PACKAGES_TOKEN:?Set PACKAGES_TOKEN to a Forgejo token with write:package access}"
 
 releases="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/releases"
@@ -35,6 +38,14 @@ draft=$(curl -fsS -H "$auth" "$releases?draft=true" |
 if [[ -z $draft ]]; then
     payload=$(jq -n --arg tag "$GITHUB_REF_NAME" '{tag_name: $tag, name: $tag, draft: true}')
     draft=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' --data "$payload" "$releases")
+fi
+
+# Reject stale assets from an earlier attempt before replacing any files.
+if ! jq -e --args '
+    all(.assets[]?; ("release/" + .name) as $path | $ARGS.positional | index($path) != null)
+' release/* <<< "$draft" >/dev/null; then
+    echo "Unexpected release draft assets" >&2
+    exit 1
 fi
 
 id=$(jq -er 'select(.draft) | .id' <<< "$draft")

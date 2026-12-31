@@ -13,11 +13,11 @@ cd "$(dirname "$0")/../sync-server"
 cargo test --locked -- --skip export_bindings
 
 if [[ ${1:-} == --fix ]]; then
-    cargo clippy --locked --all-targets --all-features --fix --allow-dirty --allow-staged
+    cargo clippy --locked --all-targets --all-features --fix --allow-dirty --allow-staged -- -D warnings
     cargo fmt --all
     ../scripts/update-api-types.sh
 else
-    cargo clippy --locked --all-targets --all-features
+    cargo clippy --locked --all-targets --all-features -- -D warnings
     cargo fmt --all -- --check
     ../scripts/update-api-types.sh --check
 fi

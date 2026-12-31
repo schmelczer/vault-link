@@ -7,6 +7,6 @@ cd "$(dirname "$0")/../docs"
 
 npm ci
 npm run format:check
-npm run spell:check
+npm run spell
 
 npm run build

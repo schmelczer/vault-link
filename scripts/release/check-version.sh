@@ -3,6 +3,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+source scripts/release/common.sh
 
 # Only a stable version tag may move the latest downloads and registry tags.
 version=${GITHUB_REF_NAME#v}
@@ -12,8 +13,8 @@ if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-for file in frontend/local-client-cli/package.json frontend/obsidian-plugin/manifest.json; do
-    if ! grep -Fq "\"version\": \"$version\"" "$file"; then
+for file in "${manifests[@]}"; do
+    if ! grep -Eq "^[[:space:]]*\"version\": \"${version//./[.]}\"(,)?$" "$file"; then
         echo "$file does not match $GITHUB_REF_NAME" >&2
         exit 1
     fi

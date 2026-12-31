@@ -9,25 +9,22 @@ fi
 
 cd "$(dirname "$0")/../frontend"
 
+../scripts/utils/check-node.sh
+
 lint_command=(npm run lint)
 format=--check
 
 if [[ ${1:-} == --fix ]]; then
-    ../scripts/utils/check-node.sh
-    npm install
-
     lint_command+=(-- --fix)
     format=--write
-else
-    ../scripts/install-frontend.sh
 fi
 
 npm run build
-npm run check --workspaces --if-present
-npm run check:fuzz
+npm run check
 
-npm test
-node --test ../scripts/e2e-runner.test.mjs sync-fuzz/*.test.ts
+# The standalone pretest hooks would rebuild the CLI and sync client.
+npm test --ignore-scripts
+node --test ../scripts/e2e-runner.test.mjs
 
 # Report both style checks even when one fails or still needs manual fixes.
 status=0
@@ -35,6 +32,6 @@ status=0
 
 cd ..
 frontend/node_modules/.bin/prettier "$format" --ignore-path .gitignore --ignore-path .prettierignore \
-    '**/*.{ts,js,json,md,yml,yaml}' || status=1
+    '**/*.{ts,js,json,md,yml,yaml}' '!docs/**' || status=1
 
 exit "$status"

@@ -9,8 +9,13 @@ cd "$(dirname "$0")/../.."
 cd frontend
 
 npm run test:unicode -w sync-client
+node --test sync-client/test/recovery.integration.mjs
 
-npm exec -- playwright install --with-deps chromium webkit
+if [[ ${CI:-} == true ]]; then
+    npm exec -- playwright install --with-deps chromium webkit
+else
+    npm exec -- playwright install chromium webkit
+fi
 
 VAULTLINK_TEST_BROWSER=chromium npm run test:browser -w vaultlink-web
 VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web

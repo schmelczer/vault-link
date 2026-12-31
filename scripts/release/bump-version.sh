@@ -10,6 +10,8 @@ fi
 bump=$1
 
 cd "$(dirname "$0")/../.."
+source scripts/release/common.sh
+
 changes=$(git status --porcelain)
 
 if [[ -n $changes ]]; then
@@ -17,21 +19,24 @@ if [[ -n $changes ]]; then
     exit 1
 fi
 
-cargo install cargo-edit --force
+scripts/utils/check-node.sh
+command -v cargo-set-version >/dev/null || cargo install cargo-edit --locked
 
 echo "Bumping sync-server versions"
 (cd sync-server && cargo set-version --bump "$bump")
 
 echo "Bumping frontend versions"
-(cd frontend && npm version "$bump" --workspaces)
+(cd frontend && npm version "$bump" "${workspace_args[@]}")
 
 # BRAT reads the manifest from the repository root.
 cp frontend/obsidian-plugin/manifest.json manifest.json
 
-npx -C frontend prettier --write "**/*.{ts,js,json,md,yml,yaml}"
+manifests+=(frontend/package-lock.json)
+frontend/node_modules/.bin/prettier --write "${manifests[@]}"
 
 tag=$(node -p "require('./frontend/obsidian-plugin/package.json').version")
-git add .
+GITHUB_REF_NAME="$tag" scripts/release/check-version.sh
+git add -- "${manifests[@]}" sync-server/Cargo.toml sync-server/Cargo.lock
 git commit -m "Bump versions to $tag"
 git push
 

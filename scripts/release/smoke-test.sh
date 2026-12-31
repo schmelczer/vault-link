@@ -3,8 +3,13 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+source scripts/release/common.sh
+
 release="$PWD/release"
 web_dist="$PWD/frontend/web-app/dist"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
 
 cleanup() {
     local result=$? pid
@@ -18,16 +23,11 @@ cleanup() {
     if (( result != 0 )) && [[ -f server.log ]]; then
         cat server.log >&2
     fi
-
-    rm -rf "$work"
 }
 
 check_downloads() (
-    work=$(mktemp -d)
-    trap 'rm -rf "$work"' EXIT
-
     cd "$release"
-    sha256sum -c SHA256SUMS
+    verify_release "$release"
 
     unzip -q vault-link.zip -d "$work/plugin"
     for file in main.js manifest.json styles.css; do
@@ -43,16 +43,12 @@ check_downloads() (
 
 check_cli() {
     local url=$1 attempt
-    shift
 
-    echo "Testing the packaged Linux ARM64 CLI"
-    tar -xzf "$release/local-client-cli-linux-aarch64.tar.gz"
-    "$@" ./node cli.js --version
-
+    echo "Testing the npm-installed CLI"
     mkdir vault
     echo "Pi release smoke test" > vault/pi-release.md
 
-    "$@" ./node cli.js --local-path vault --remote-uri "$url" --vault-name pi --token pi-check &
+    "$work/bin/vaultlink" --local-path vault --remote-uri "$url" --vault-name pi --token pi-check &
     cli_pid=$!
 
     for ((attempt = 0; attempt < 60; attempt++)); do
@@ -75,8 +71,9 @@ check_server() (
     shift
 
     echo "Testing sync-server-linux-$target"
-    work=$(mktemp -d)
-    cd "$work"
+    mkdir "$work/$target"
+    cd "$work/$target"
+
     cli_pid=
     server_pid=
     trap cleanup EXIT
@@ -104,9 +101,7 @@ check_server() (
     curl -fsS --max-time 10 "$url/" | cmp - "$web_dist/index.html"
     curl -fsS --max-time 10 "$url/sw.js" | cmp - "$web_dist/sw.js"
 
-    if [[ $target == aarch64 ]]; then
-        check_cli "$url" "$@"
-    fi
+    check_cli "$url"
 )
 
 check_downloads
