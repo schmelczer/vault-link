@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseStateTag } from "../../src/domain";
+import {parseDeviceId, parseRequestId,  parseStateTag } from "../../src/domain";
 import { DEFAULT_SETTINGS } from "../../src/persistence/settings";
 import { SyncService } from "../../src/services/sync-service";
 import { vaultDoc } from "../test-helpers";
@@ -14,15 +14,21 @@ const protocol = {
 };
 
 test("upload status requires an explicit nullable version and a history flag", async () => {
-    const requestId = crypto.randomUUID();
-    const read = (reply: unknown) => serviceFor(reply).getUploadStatus(id, requestId, tag);
+    const requestId = parseRequestId(crypto.randomUUID());
+    const read = async (
+        reply: unknown
+    ): ReturnType<SyncService["getUploadStatus"]> =>
+        serviceFor(reply).getUploadStatus(id, requestId, tag);
 
     for (const reply of [
         null,
         { hasHistory: true },
         { version: null },
         { version: null, hasHistory: 0 },
-        ...[-1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1].map((version) => ({ version, hasHistory: true }))
+        ...[-1, 1.5, "1", Number.MAX_SAFE_INTEGER + 1].map((version) => ({
+            version,
+            hasHistory: true
+        }))
     ]) {
         await assert.rejects(read(reply), protocol);
     }
@@ -41,12 +47,18 @@ test("snapshots must report history continuity for the supplied base tag", async
 
     assert.deepEqual(await serviceFor(snapshot).getVaultSnapshot(), snapshot);
     await assert.rejects(serviceFor(snapshot).getVaultSnapshot(tag), protocol);
-    await assert.rejects(serviceFor(snapshot).getVaultSnapshot(undefined, tag), protocol);
+    await assert.rejects(
+        serviceFor(snapshot).getVaultSnapshot(undefined, tag),
+        protocol
+    );
 
     for (const historyReset of [false, true]) {
         const reply = { ...snapshot, historyReset };
 
-        assert.deepEqual(await serviceFor(reply).getVaultSnapshot(undefined, tag), reply);
+        assert.deepEqual(
+            await serviceFor(reply).getVaultSnapshot(undefined, tag),
+            reply
+        );
     }
 
     for (const invalid of [
@@ -57,13 +69,16 @@ test("snapshots must report history continuity for the supplied base tag", async
         { documents: [{ ...document, documentId: "note" }] },
         { documents: [{ ...document, contentSize: 1.5 }] }
     ]) {
-        await assert.rejects(serviceFor({ ...snapshot, ...invalid }).getVaultSnapshot(), protocol);
+        await assert.rejects(
+            serviceFor({ ...snapshot, ...invalid }).getVaultSnapshot(),
+            protocol
+        );
     }
 });
 
 test("updates must acknowledge the requested document or report a valid conflict", async () => {
     const metadata = {
-        requestId: crypto.randomUUID(),
+        requestId: parseRequestId(crypto.randomUUID()),
         baseStateTag: tag,
         path: document.path,
         parentVersionId: null
@@ -71,32 +86,84 @@ test("updates must acknowledge the requested document or report a valid conflict
 
     for (const reply of [
         { type: "Accepted", document, stateTag: null },
-        { type: "Accepted", stateTag: tag, document: { ...document, documentId: testId("other") } },
-        { type: "Deleted", stateTag: tag, documentId: testId("other"), vaultUpdateId: 2 },
+        {
+            type: "Accepted",
+            stateTag: tag,
+            document: { ...document, documentId: testId("other") }
+        },
+        { type: "Deleted", stateTag: tag, documentId: id, vaultUpdateId: 2 },
         { type: "Conflict" },
         { type: "Renamed", stateTag: tag }
     ]) {
-        await assert.rejects(serviceFor(reply).putDocument(id, metadata), protocol);
+        await assert.rejects(
+            serviceFor(reply).putDocument(id, metadata),
+            protocol
+        );
+    }
+
+    const deletion = {
+        ...metadata,
+        path: null,
+        parentVersionId: document.version
+    };
+
+    for (const reply of [
+        { type: "Accepted", stateTag: tag, document },
+        {
+            type: "Deleted",
+            stateTag: tag,
+            documentId: testId("other"),
+            vaultUpdateId: 2
+        }
+    ]) {
+        await assert.rejects(
+            serviceFor(reply).putDocument(id, deletion),
+            protocol
+        );
     }
 });
 
 test("history and trash validate individual records and pagination fields", async () => {
     const version = { ...document, vaultUpdateId: 1, stateTag: tag };
-    const page = { documents: [], nextBefore: null, totalBytes: 0, totalCount: 0, retentionDays: 30 };
+    const page = {
+        documents: [],
+        nextBefore: null,
+        totalBytes: 0,
+        totalCount: 0,
+        retentionDays: 30
+    };
 
-    for (const row of [null, { ...version, documentId: testId("other") }, { ...version, updatedDate: "invalid" }]) {
-        await assert.rejects(serviceFor([row]).getDocumentHistory(id, 20), protocol);
+    for (const row of [
+        null,
+        { ...version, documentId: testId("other") },
+        { ...version, updatedDate: "invalid" }
+    ]) {
+        await assert.rejects(
+            serviceFor([row]).getDocumentHistory(id, 20),
+            protocol
+        );
     }
 
-    for (const invalid of [{ nextBefore: undefined }, { totalBytes: -1 }, { documents: [document] }]) {
-        await assert.rejects(serviceFor({ ...page, ...invalid }).getTrash(), protocol);
+    for (const invalid of [
+        { nextBefore: undefined },
+        { totalBytes: -1 },
+        { documents: [document] }
+    ]) {
+        await assert.rejects(
+            serviceFor({ ...page, ...invalid }).getTrash(),
+            protocol
+        );
     }
 });
 
 function serviceFor(reply: unknown): SyncService {
     const service = new SyncService(
-        "device",
-        () => ({ ...DEFAULT_SETTINGS, remoteUri: "http://test", vaultName: "test" }),
+        parseDeviceId("device"),
+        () => ({
+            ...DEFAULT_SETTINGS,
+            remoteUri: "http://test",
+            vaultName: "test"
+        }),
         async () => Response.json(reply)
     );
     service.session = new AbortController().signal;

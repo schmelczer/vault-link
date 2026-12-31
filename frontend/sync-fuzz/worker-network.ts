@@ -67,7 +67,7 @@ export function createNetwork(
             options.consume,
             state.chunkBytes,
             searchParams.get("baseStateTag") ?? undefined,
-            options.headers["If-None-Match"]?.replace(/^"|"$/gu,"")
+            options.headers["If-None-Match"]?.replace(/^"|"$/gu, "")
         );
         const label = "http " + (body ? "PUT" : "GET") + " " + path;
         let put: CapturedWrite | undefined;
@@ -141,6 +141,7 @@ export function createNetwork(
         }
 
         let replyType: string | undefined;
+        let acknowledged: string | undefined;
 
         async function observeRequest(duplicate = false) {
             if (upload) {
@@ -163,6 +164,10 @@ export function createNetwork(
 
                 if (!duplicate) {
                     replyType = ack?.type;
+
+                    if (ack && ack.type !== "Conflict") {
+                        acknowledged = ack.stateTag;
+                    }
                 }
 
                 if (ack && ack.type !== "Conflict") {
@@ -251,7 +256,15 @@ export function createNetwork(
                 return await receive(reply(after));
             }
 
-            return transfer.delivered(await receive(res));
+            const response = await receive(res);
+
+            // A committed but discarded reply gives the device no knowledge
+            // of the checkpoint. Only count the response past the last gate.
+            if (acknowledged) {
+                send({ deliveredTag: acknowledged });
+            }
+
+            return transfer.delivered(response);
         } finally {
             signal.removeEventListener("abort", aborted);
         }

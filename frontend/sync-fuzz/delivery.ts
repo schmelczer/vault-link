@@ -8,10 +8,19 @@ import { digest } from "./oracle.ts";
 type Reply = Awaited<ReturnType<HttpTransport>>;
 
 export function manifestDigest(documents: Iterable<VaultDocument>) {
-    const rows = Array.from(documents, doc => JSON.stringify([
-        doc.documentId,doc.path,doc.version,doc.contentVersion,doc.contentSize,
-        doc.contentHash,doc.userId,doc.deviceId,doc.updatedDate
-    ]));
+    const rows = Array.from(documents, (doc) =>
+        JSON.stringify([
+            doc.documentId,
+            doc.path,
+            doc.version,
+            doc.contentVersion,
+            doc.contentSize,
+            doc.contentHash,
+            doc.userId,
+            doc.deviceId,
+            doc.updatedDate
+        ])
+    );
 
     return digest(Buffer.from(JSON.stringify(rows.sort())));
 }
@@ -73,8 +82,14 @@ export class Downloads {
         const delivered = (reply: Reply): Reply => {
             if (path === "vault-snapshot" && reply.status === 304) {
                 const tag = cached ?? "";
-                this.report({ seenHead: Number(tag.split(":")[0]), reset: false, tag, floor,
-                    ...(base && {base}), ...(cached && {cached}) });
+                this.report({
+                    seenHead: Number(tag.split(":")[0]),
+                    reset: false,
+                    tag,
+                    floor,
+                    ...(base && { base }),
+                    ...(cached && { cached })
+                });
             }
 
             if (!reply.ok || (!match && path !== "vault-snapshot")) {
@@ -99,9 +114,13 @@ export class Downloads {
                     ) {
                         this.observed(value);
                         this.report({
-                            seenHead:value.headEventId, tag:value.stateTag, reset:!!value.historyReset,
-                            manifest:manifestDigest(value.documents), floor,
-                            ...(base && {base}), ...(cached && {cached})
+                            seenHead: value.headEventId,
+                            tag: value.stateTag,
+                            reset: !!value.historyReset,
+                            manifest: manifestDigest(value.documents),
+                            floor,
+                            ...(base && { base }),
+                            ...(cached && { cached })
                         });
                     }
 
@@ -131,6 +150,8 @@ export class Downloads {
             );
         }
 
-        this.head = snapshot.historyReset ? snapshot.headEventId : Math.max(this.head,snapshot.headEventId);
+        this.head = snapshot.historyReset
+            ? snapshot.headEventId
+            : Math.max(this.head, snapshot.headEventId);
     }
 }

@@ -1,4 +1,4 @@
-import {parseRelativePath} from "../../src/domain";
+import { parseRelativePath } from "../../src/domain";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { HISTORY_MERGE_INTERVAL_MS } from "../../src/consts";
@@ -30,7 +30,10 @@ test("history events identify both replaced and evicted entries", () => {
         history.addHistoryEntry({
             status: SyncStatus.SUCCESS,
             origin: "local",
-            details: { type: SyncType.UPDATE, relativePath: parseRelativePath(relativePath) }
+            details: {
+                type: SyncType.UPDATE,
+                relativePath: parseRelativePath(relativePath)
+            }
         });
 
         assert.deepEqual(rows, history.entries);
@@ -52,7 +55,10 @@ test("only consecutive edits merge at the exact history interval", () => {
             status: SyncStatus.SUCCESS,
             origin: "local",
             timestamp: new Date(time),
-            details: { type: SyncType.UPDATE, relativePath: parseRelativePath(relativePath) }
+            details: {
+                type: SyncType.UPDATE,
+                relativePath: parseRelativePath(relativePath)
+            }
         });
     }
 
@@ -85,7 +91,10 @@ test("a disabled history still counts operations without retaining rows", () => 
             action: "inspectLogs",
             retry: "automatic"
         },
-        details: { type: SyncType.CREATE, relativePath: parseRelativePath("a.md") }
+        details: {
+            type: SyncType.CREATE,
+            relativePath: parseRelativePath("a.md")
+        }
     });
 
     assert.deepEqual(events, [

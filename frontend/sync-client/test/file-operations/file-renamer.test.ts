@@ -1,5 +1,5 @@
-import {parseRelativePath, parseVaultUpdateId} from "../../src/domain";
-import {testId} from "../values";
+import { parseRelativePath, parseVaultUpdateId } from "../../src/domain";
+import { testId } from "../values";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -96,7 +96,10 @@ test("a case-only remote move retains its spelling when the source occupies the 
 
     initial.docs[testId("one")] = {
         path: parseRelativePath("note.md"),
-        baseContent: { version: parseVaultUpdateId(1), hash: await hash(bytes("original")) },
+        baseContent: {
+            version: parseVaultUpdateId(1),
+            hash: await hash(bytes("original"))
+        },
         observedHash: await hash(bytes("edited"))
     };
 
@@ -115,7 +118,10 @@ test("a case-only remote move retains its spelling when the source occupies the 
 
 test("a destination collision is checked only once before trying alternatives", async () => {
     const disk = new MemoryDisk();
-    const target = { [testId("a")]: parseRelativePath("a.md"), [testId("b")]: parseRelativePath(`a (conflict ${testId("a")}).md`) };
+    const target = {
+        [testId("a")]: parseRelativePath("a.md"),
+        [testId("b")]: parseRelativePath(`a (conflict ${testId("a")}).md`)
+    };
     await disk.userWrite("a.md", bytes("occupied"));
     const probes: string[] = [];
 
@@ -123,7 +129,12 @@ test("a destination collision is checked only once before trying alternatives", 
         probes.push(label);
     };
 
-    const { path } = await resolveDestination(disk, target, testId("a"), parseRelativePath("a.md"));
+    const { path } = await resolveDestination(
+        disk,
+        target,
+        testId("a"),
+        parseRelativePath("a.md")
+    );
 
     assert.equal(path, `a (conflict ${testId("a")}) (1).md`);
     assert.deepEqual(probes, ["read:stat:a.md", "read:stat:" + path]);
@@ -137,8 +148,18 @@ test("only the selected destination can change the casing of empty folders", asy
         renameIfUnchanged: async () => assert.fail("Unexpected rename")
     });
 
-    const incoming = await resolveDestination(disk, {}, testId("a"), parseRelativePath("notes/A.md"));
-    const blocked = await resolveDestination(disk, {}, testId("b"), parseRelativePath("notes/Empty"));
+    const incoming = await resolveDestination(
+        disk,
+        {},
+        testId("a"),
+        parseRelativePath("notes/A.md")
+    );
+    const blocked = await resolveDestination(
+        disk,
+        {},
+        testId("b"),
+        parseRelativePath("notes/Empty")
+    );
 
     const changes = { add: ["notes", "notes/Empty"], remove: folders };
     assert.deepEqual(incoming, { path: "notes/A.md", folders: changes });
@@ -149,7 +170,14 @@ test("only the selected destination can change the casing of empty folders", asy
 
     files.push("Notes/Other.md");
 
-    const occupied = await resolveDestination(disk, {}, testId("c"), parseRelativePath("notes/C.md"));
+    const occupied = await resolveDestination(
+        disk,
+        {},
+        testId("c"),
+        parseRelativePath("notes/C.md")
+    );
 
-    assert.deepEqual(occupied, { path: `notes (conflict ${testId("c")})/C.md` });
+    assert.deepEqual(occupied, {
+        path: `notes (conflict ${testId("c")})/C.md`
+    });
 });

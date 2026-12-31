@@ -30,7 +30,8 @@ interface Manifest {
 export function snapshotRuntime(
     artifacts: string,
     source = project,
-    variant?: (bundle: Buffer) => Buffer
+    variant?: (bundle: Buffer) => Buffer,
+    target = client
 ) {
     const file = join(source, "manifest.json");
     const manifest: Manifest | undefined = existsSync(file)
@@ -41,7 +42,6 @@ export function snapshotRuntime(
 
     if (manifest) {
         assert(archived, "Missing runtime manifest hashes");
-        assert(!variant, "cannot mutate a recorded replay");
         assert.equal(
             manifest.node,
             process.version,
@@ -53,19 +53,28 @@ export function snapshotRuntime(
     const hashes: Record<string, string> = {};
 
     function save(name: string, data: Buffer | Uint8Array | string) {
-        hashes[name] = createHash("sha256").update(data).digest("hex");
+        let hash = createHash("sha256").update(data).digest("hex");
 
         if (archived) {
             assert.equal(
-                hashes[name],
+                hash,
                 archived[name],
                 "runtime hash mismatch: " + name
             );
         }
 
-        const target = join(directory, name);
-        mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, data);
+        // Verify the control first. Apply the single change only in the
+        // new archive, so later variants cannot pick up a different build.
+        if (variant && name === target) {
+            data = variant(Buffer.from(data));
+            hash = createHash("sha256").update(data).digest("hex");
+        }
+
+        hashes[name] = hash;
+
+        const filePath = join(directory, name);
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeFileSync(filePath, data);
     }
 
     const copy = (name: string) => save(name, readFileSync(join(source, name)));
@@ -99,8 +108,7 @@ export function snapshotRuntime(
             copy(name);
         }
     } else {
-        const bundle = readFileSync(join(source, client));
-        save(client, variant ? variant(bundle) : bundle);
+        copy(client);
 
         for (const name of [
             adapters,
@@ -180,6 +188,8 @@ export function snapshotRuntime(
         assert(output, "esbuild produced no output");
         save(matcher, output.contents);
     }
+
+    assert(!variant || hashes[target], "unknown mutation target " + target);
 
     writeFileSync(
         join(directory, "manifest.json"),

@@ -1,5 +1,5 @@
 import { testId } from "../values";
-import {
+import {parseRequestId, 
     parseStateTag,
     parseVaultUpdateId,
     parseRelativePath
@@ -747,7 +747,7 @@ describe("Scheduling and status", () => {
                     [testId("a")]: {
                         kind: "upload",
                         baseStateTag: parseStateTag("2:h"),
-                        requestId: "r1",
+                        requestId: parseRequestId(crypto.randomUUID()),
                         parentVersion: parseVaultUpdateId(2),
                         path: parseRelativePath("a.md")
                     }

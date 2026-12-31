@@ -98,7 +98,13 @@ const localSettings = new Set([
 export function validate(trace: unknown): asserts trace is Scenario {
     assert(object(trace));
     assert.equal(trace.version, 1);
-    assert(trace.dispute===undefined ? trace.first===undefined : disputes.some(d=>d===trace.dispute) && ["A","B"].includes(String(trace.first)), "invalid contested history");
+    assert(
+        trace.dispute === undefined
+            ? trace.first === undefined
+            : disputes.some((d) => d === trace.dispute) &&
+                  ["A", "B"].includes(String(trace.first)),
+        "invalid contested history"
+    );
     assert(
         trace.referenceOrder === undefined ||
             (trace.reference &&

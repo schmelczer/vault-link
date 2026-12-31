@@ -86,6 +86,10 @@ export class ReplicaModel {
         );
     }
 
+    canOffer(path: string, size: number) {
+        return this.connected && !this.excludes(path, size);
+    }
+
     excludes(path: string, size: number) {
         if (size > (this.settings.maxFileSizeMB ?? Infinity) * 1024 * 1024) {
             return true;
@@ -205,7 +209,7 @@ export class Expectations {
         this.allowed.set(path, versions);
     }
 
-    checkUpload(path: string, hash: string, actor?: string) {
+    checkUpload(path: string, hash: string, actor?: string, createId?: string) {
         let unseen = false;
         const eligible = (source: string) => {
             const candidate = this.allowed.get(source)?.get(hash);
@@ -256,9 +260,23 @@ export class Expectations {
             });
         };
 
+        // A directory replacing a file can require a temporary parent name.
+        // The same writer must have removed the conflicting server path.
+        const stage = createId && stagedDestination(path, createId);
+
         assert(
             eligible(path) ||
                 eligible(conflictSource(path)) ||
+                (stage &&
+                    actor &&
+                    this.changes.some(
+                        (change) =>
+                            blocksReplacement(change.path, stage) &&
+                            change.owner === actor &&
+                            change.offered &&
+                            !change.value
+                    ) &&
+                    eligible(stage)) ||
                 [...this.displaced].some(
                     ([source, index]) =>
                         conflictSource(path, index) === source &&
@@ -383,14 +401,15 @@ export class Expectations {
 
         const change: Change = {
             sequence: ++this.sequence,
-            ...(options.local && !options.local.equals(value!) && { carried: true }),
+            ...(options.local &&
+                !options.local.equals(value!) && { carried: true }),
             since: this.head,
             owner,
             path,
             value,
             size,
             confirmed: !r,
-            offered: !r || (r.connected && !r.excludes(path, size))
+            offered: !r || r.canOffer(path, size)
         };
 
         if (
@@ -483,7 +502,9 @@ export class Expectations {
                       {
                           sequence: change.sequence,
                           owner: change.owner,
-                          ...(change.documentId && {documentId: change.documentId}),
+                          ...(change.documentId && {
+                              documentId: change.documentId
+                          }),
                           since: change.since,
                           path: change.path,
                           deleted: change.value === undefined,
@@ -735,7 +756,36 @@ export class Expectations {
     }
 }
 
-export function conflictSource(path: string, index?: number) {
+export function blocksReplacement(blocker: string, destination: string) {
+    return (
+        blocker === destination ||
+        blocker.startsWith(destination + "/") ||
+        destination.startsWith(blocker + "/")
+    );
+}
+
+export function stagedDestination(path: string, documentId: string) {
+    const parts = path.split("/");
+
+    for (const [index, part] of parts.entries()) {
+        if (!part.includes(" (conflict " + documentId + ")")) {
+            continue;
+        }
+
+        const source = conflictSource(path, index, documentId);
+        if (source !== path) {
+            return source;
+        }
+    }
+
+    return undefined;
+}
+
+export function conflictSource(
+    path: string,
+    index?: number,
+    documentId?: string
+) {
     const parts = path.split("/");
     const i = index ?? parts.length - 1;
     const part = parts[i];
@@ -748,8 +798,9 @@ export function conflictSource(path: string, index?: number) {
     const stem = ext ? part.slice(0, -ext.length) : part;
     parts[i] =
         stem.replace(
-            / \(conflict [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\)(?: \([0-9]+\))?$/iu,
-            ""
+            / \(conflict ([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\)(?: \([0-9]+\))?$/iu,
+            (suffix, id: string) =>
+                documentId === undefined || id === documentId ? "" : suffix
         ) + ext;
 
     return parts.join("/");

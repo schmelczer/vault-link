@@ -217,9 +217,11 @@ export type Delivery =
       };
 
 export type WorkerEvent =
+    | { mutation: boolean }
     | { audit: number; boundary: string }
     | Delivery
     | { sessionDevice: string }
+    | { deliveredTag: string }
     | { delay: Delay }
     | { sent: Attempt }
     | { statusRead: StatusRead }
@@ -241,7 +243,7 @@ export type WorkerReply =
     | { id: number; result?: Diagnostics | void; error?: string };
 
 export interface Ledger {
-    reads?: (Delivery & {actor: string})[];
+    reads?: (Delivery & { actor: string })[];
     names?: import("./namespace.ts").NameWindow[];
     acks: Map<string, AcceptedWrite>;
     attempts?: Map<string, Attempt[]>;

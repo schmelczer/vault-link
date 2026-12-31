@@ -1,5 +1,5 @@
-import {parseVaultUpdateId, parseRelativePath} from "../../src/domain";
-import {testId, testHash} from "../values";
+import { parseVaultUpdateId, parseRelativePath } from "../../src/domain";
+import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -57,13 +57,19 @@ describe("applyFilePlan", () => {
         persistence.boundary = (label): void => {
             if (label === "durable:save") {
                 savedPendingMerges.push(
-                    persistence.snapshot().sync?.inFlight?.[testId("a")]?.kind === "write"
+                    persistence.snapshot().sync?.inFlight?.[testId("a")]
+                        ?.kind === "write"
                 );
             }
         };
 
         const target = {
-            [testId("a")]: vaultDoc("a", "note.md", 2, "line1\nmiddle\nREMOTE\n")
+            [testId("a")]: vaultDoc(
+                "a",
+                "note.md",
+                2,
+                "line1\nmiddle\nREMOTE\n"
+            )
         };
 
         // The selection has moved since the local snapshot was planned.
@@ -148,7 +154,9 @@ describe("applyFilePlan", () => {
                 baseContent: {
                     version: parseVaultUpdateId(1),
                     hash:
-                        outcome === "preserved" ? testHash("different base") : local.hash
+                        outcome === "preserved"
+                            ? testHash("different base")
+                            : local.hash
                 }
             };
             const store = await ClientStore.load(
@@ -344,7 +352,9 @@ describe("applyFilePlan", () => {
             removeEmptyDirectory: disk.removeEmptyDirectory.bind(disk)
         };
 
-        const target = { [testId("a")]: vaultDoc("a", "note.md", 2, "hello\nremote\n") };
+        const target = {
+            [testId("a")]: vaultDoc("a", "note.md", 2, "hello\nremote\n")
+        };
 
         const apply = async (): ReturnType<typeof applyFilePlan> => {
             const { context, journal, manifest } = fileFixture(
@@ -430,7 +440,10 @@ describe("applyFilePlan", () => {
                 basePath: parseRelativePath("note.md"),
                 baseVersion: parseVaultUpdateId(1),
                 observedHash: oldNote.hash,
-                baseContent: { version: parseVaultUpdateId(1), hash: oldNote.hash }
+                baseContent: {
+                    version: parseVaultUpdateId(1),
+                    hash: oldNote.hash
+                }
             }
         };
 
@@ -443,7 +456,9 @@ describe("applyFilePlan", () => {
             }
         };
 
-        const target = { [testId("note")]: vaultDoc("note", "note.md", 2, "remote") };
+        const target = {
+            [testId("note")]: vaultDoc("note", "note.md", 2, "remote")
+        };
 
         const { context, journal, manifest } = fileFixture(
             disk,

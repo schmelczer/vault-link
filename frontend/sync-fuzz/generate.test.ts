@@ -228,6 +228,20 @@ test("generated saves overlap multiple outstanding requests and resume destructi
                     if (step[1].endsWith(".markdown")) {
                         const sequences = step[2];
 
+                        if (sequences.length === 2) {
+                            assert(
+                                sequences.every(
+                                    (sequence) =>
+                                        sequence.length === 3 &&
+                                        String(sequence[1]).includes(
+                                            "status: amber green"
+                                        )
+                                )
+                            );
+                            covered.add("overlapping replacements");
+                            break;
+                        }
+
                         assert.equal(sequences.length, 6);
                         assert.equal(
                             new Set(sequences.map((seq) => seq[0])).size,
@@ -253,6 +267,7 @@ test("generated saves overlap multiple outstanding requests and resume destructi
         covered,
         new Set([
             "two outstanding",
+            "overlapping replacements",
             "stream",
             "displaced",
             "validated-unlink",

@@ -4,6 +4,8 @@ import type { Scenario, Step } from "./types.ts";
 
 export interface Mutation {
     label: string;
+    target?: string;
+    layer?: "server response" | "persistence" | "filesystem";
     original: string;
     replacement: string;
     expected: RegExp;
@@ -62,6 +64,61 @@ const cursor: Scenario = {
 const publish = "async putDocument(id, metadata, file, onProgress) {";
 
 export const mutations: Mutation[] = [
+    {
+        label: "inconsistent-snapshot",
+        target: "frontend/sync-fuzz/delivery.ts",
+        layer: "server response",
+        original: "this.observed(value);",
+        replacement:
+            'if (value.documents.length) value.documents[0].updatedDate="2000-01-01T00:00:00Z"; this.observed(value);',
+        trace: { version: 1, steps: [...start, ["start", "Fresh"], ["quiet"]] },
+        expected: /incorrect delivered snapshot/
+    },
+    {
+        label: "lost-checkpoint-row",
+        target: "frontend/sync-fuzz/worker.ts",
+        layer: "persistence",
+        original: "const save = persistence.save.bind(persistence);",
+        replacement: `const persist = persistence.save.bind(persistence);
+        const save = (data,ids) => {
+            const copy=structuredClone(data);
+            const id=Object.keys(copy.sync?.docs ?? {})[0];
+            if(id) delete copy.sync.docs[id];
+            return persist(copy,ids);
+        };`,
+        trace: { version: 1, audit: true, steps: start },
+        expected: /checkpoint replay disagrees with save/
+    },
+    {
+        label: "partial-publication",
+        target: "frontend/sync-client/dist/node.js",
+        layer: "filesystem",
+        original:
+            "return this.write(relative, snapshot, { expected, recordPublication });",
+        replacement:
+            "return this.write(relative, { ...snapshot, content: snapshot.content.slice(1) }, { expected, recordPublication });",
+        trace: {
+            version: 1,
+            steps: [
+                ["write", "A", path, "hello"],
+                ["start", "A"],
+                ["settle"],
+                [
+                    "arm",
+                    "B",
+                    "published",
+                    "after fs writeIfUnchanged note.md",
+                    "hold"
+                ],
+                ["start", "B"],
+                ["hit", "published"],
+                ["disk", "B", { "note.md": "hello" }],
+                ["release", "published"],
+                ["quiet"]
+            ]
+        },
+        expected: /B: bytes of note.md/
+    },
     {
         label: "unseen-merge",
         original: "body: { metadata: JSON.stringify(upload), file }",
@@ -292,7 +349,8 @@ export const mutations: Mutation[] = [
     {
         label: "missing-receipt",
         original: "...(operation && { operation })",
-        replacement: "...{}",
+        replacement:
+            '...(operation && (operation.kind !== "upload" || operation.parentVersion === null) && { operation })',
         expected: /request was not durable before delivery/,
         trace: pending
     },
@@ -340,5 +398,52 @@ export function mutate(source: Buffer, defect: Mutation) {
         2,
         "expected one mutation site for " + defect.label
     );
-    return Buffer.from(parts.join(defect.replacement));
+    const guards: Record<string, string> = {
+        "wrong-parent": "receipt.parentVersion !== null",
+        "wrong-identity": "metadata.parentVersionId !== null",
+        "delete-as-rename": "metadata.path === null",
+        "rename-bounce": 'metadata.path === "new.md" && !file && !this.bounced',
+        "unseen-merge":
+            'file?.content && new TextDecoder().decode(file.content) === "hello world"',
+        "foreign-save":
+            'file?.content && new TextDecoder().decode(file.content) === "local"',
+        "truncated-upload": "file?.content?.length",
+        "ignored-upload": 'path === "ignored.md" && this.matches(path)',
+        "overwrite-binary": "!clean",
+        "missing-receipt":
+            'operation?.kind === "upload" && operation.parentVersion !== null',
+        "wrong-receipt-path": "operation",
+        "inconsistent-snapshot": "value.documents.length",
+        "partial-publication": "snapshot.content.length",
+        "lost-checkpoint-row": "id"
+    };
+    const signal =
+        "process.send({mutation:Boolean(" +
+        (guards[defect.label] ?? "true") +
+        ")})";
+    const replacement = defect.replacement;
+    let site = signal + "; " + replacement;
+
+    // The variants include complete statements, methods and object properties.
+    // Keep each marker inside its original evaluation context.
+    if (defect.label === "lost-checkpoint-row") {
+        site = replacement.replace("if(id)", signal + "; if(id)");
+    } else if (replacement.startsWith(publish)) {
+        site = replacement.replace(publish, publish + " " + signal + ";");
+    } else if (replacement.startsWith("...")) {
+        site = "...(" + signal + ", " + replacement.slice(3) + ")";
+    } else if (defect.original.startsWith("body:")) {
+        site = "body: (" + signal + ", " + replacement.slice(6) + ")";
+    } else if (defect.label === "cursor-offset") {
+        site = "end: (" + signal + ", Math.max(start, end) + 1) };";
+    } else if (
+        defect.label === "overwrite-binary" ||
+        defect.label === "wrong-parent"
+    ) {
+        site = replacement
+            .replace(": ", ": (" + signal + ", ")
+            .replace(/,$/u, "),");
+    }
+
+    return Buffer.from(parts.join(site));
 }

@@ -51,6 +51,16 @@ export async function replay(
     let stepIndex = 0;
     let ledger: Ledger = { acks: new Map() };
     let lastHead: number | undefined;
+    let diskQueue = Promise.resolve();
+
+    // A driver save and its model update are one user action. Auditing
+    // halfway through either would charge the new bytes to the previous save.
+    function orderedDisk(action: () => Promise<void>) {
+        const done = diskQueue.then(action);
+        diskQueue = done.catch(() => {});
+
+        return done;
+    }
 
     const {
         rules,
@@ -70,17 +80,20 @@ export async function replay(
         server,
         record,
         workerEntry,
-        audit: checkProtection,
+        audit: (name) => orderedDisk(() => checkProtection(name, true)),
         currentLedger: () => ledger
     });
 
-    async function checkProtection(target: string | undefined) {
+    async function checkProtection(
+        target: string | undefined,
+        audited = false
+    ) {
         for (const [actor, edits] of protectedEdits) {
             for (const [
                 path,
                 { hash, explicit, since, destinations, sequence }
             ] of edits) {
-                if (!explicit && actor !== target) {
+                if ((!explicit || audited) && actor !== target) {
                     continue;
                 }
 
@@ -240,8 +253,13 @@ export async function replay(
             case "mkdir":
             case "rmdir":
             case "disk":
-            case "discard-sibling":
             case "protect":
+                return orderedDisk(() =>
+                    applyDiskStep(replicas, command, step)
+                );
+
+            case "discard-sibling":
+                // This step delegates to "remove", which enters the queue.
                 return applyDiskStep(replicas, command, step);
 
             case "checkpoint":
@@ -441,7 +459,7 @@ export async function replay(
                         window.through ??= view.head;
                     }
 
-                    await checkHistory(server, fork);
+                    await checkHistory(server, fork, trace.audit);
                     record({
                         branch: view.snapshot.stateTag,
                         verifiedHead: view.head
@@ -578,10 +596,13 @@ export async function replay(
         assert.equal(tasks.size, 0, "unjoined background action");
         checkFinished();
 
-        const events = await checkHistory(server, ledger);
+        const events = await checkHistory(server, ledger, trace.audit);
         if (trace.dispute) {
-            checkDispute(trace.dispute,events,trace.first);
-            record({transition:"verified-"+trace.dispute,actor:"driver"});
+            checkDispute(trace.dispute, events, trace.first);
+            record({
+                transition: "verified-" + trace.dispute,
+                actor: "driver"
+            });
         }
 
         if (trace.reference) {

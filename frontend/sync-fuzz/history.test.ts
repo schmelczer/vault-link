@@ -76,6 +76,47 @@ test("history walks every page after deletion and checks lost replies against im
     await assert.rejects(checkHistory(server, ledger), /history at version 4/);
 });
 
+test("historical receipt probes catch a premature result even after successful deletion", async () => {
+    const { ledger, server } = history(2);
+    const probes: string[] = [];
+    let premature = false;
+    const observed = {
+        async get(path: string) {
+            const { pathname, searchParams } = new URL(
+                path,
+                "http://localhost"
+            );
+            const tag = searchParams.get("baseStateTag");
+
+            if (!pathname.endsWith("/upload-status") || tag === "final") {
+                return server.get(path);
+            }
+
+            const id = searchParams.get("requestId");
+            const head = Number(tag?.split(":")[0]);
+            const version = id === "delete" ? 3 : Number(id);
+            probes.push(id + "@" + head);
+
+            return Response.json({
+                hasHistory: head >= 1,
+                version:
+                    head >= version || (premature && id === "delete")
+                        ? version
+                        : null
+            });
+        }
+    };
+
+    await checkHistory(observed, ledger, true);
+
+    assert.deepEqual(probes.sort(), ["1@0", "1@1", "2@1", "2@2", "delete@2"]);
+    premature = true;
+    await assert.rejects(
+        checkHistory(observed, ledger, true),
+        /incorrect upload status for delete through 2/
+    );
+});
+
 test("one writer's history may coalesce saves but cannot reorder them or invent a revert", async () => {
     // The server committed 1, 2, 3, then deleted the file. No final disk
     // comparison, event count or explicit revisions command can help here.

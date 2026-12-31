@@ -367,7 +367,7 @@ export function checkRecoveryMetadata(
             continue;
         }
 
-        const doc = checkpointEntry(sync.docs,id);
+        const doc = checkpointEntry(sync.docs, id);
         assert(doc, where + ": missing recovery document " + id);
 
         const hash = digest(server.files.get(remote.path)!);

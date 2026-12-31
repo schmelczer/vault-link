@@ -20,8 +20,15 @@ import { documentEdits } from "./properties.ts";
 import { overlapPuts } from "./races.ts";
 import type { Scenario, Step, ClientAction } from "./types.ts";
 
-export const profiles=["mixed","standard","strict","native","recovery","combined"] as const;
-export type Profile = typeof profiles[number];
+export const profiles = [
+    "mixed",
+    "standard",
+    "strict",
+    "native",
+    "recovery",
+    "combined"
+] as const;
+export type Profile = (typeof profiles)[number];
 
 // Generate the concrete JSON program up front. The replay engine never calls
 // this PRNG. Distinct slots let the oracle compose edits made from stale copies.
@@ -32,11 +39,9 @@ export function generate(
     joinFiles?: number,
     fileBytes = 1024,
     batches = 1,
-    profile:Profile="mixed"
+    profile: Profile = "mixed"
 ): Scenario {
-    const mode=profile==="mixed"? (["combined","native","strict"] as const)[seed%12] ?? "standard" : profile;
-    const native=mode==="native" || mode==="combined";
-    const audit= mode==="strict" || mode==="combined" || mode==="recovery";
+    const { mode, native, audit } = resolveProfile(seed, profile);
     let state = seed >>> 0;
 
     function pick(n: number) {
@@ -128,8 +133,8 @@ export function generate(
     );
 
     const cli = seed % 4 === 0 ? [...names, "Fresh"] : [choose(names)];
-    const watcher=cli[0]!;
-    const other=names.find(name=>name!==watcher)!;
+    const watcher = cli[0]!;
+    const other = names.find((name) => name !== watcher)!;
     let powerProfile: Scenario["powerProfile"];
     let pending = 0;
 
@@ -546,7 +551,7 @@ export function generate(
                 return "settled";
 
             case 39:
-                steps.push(...recoveryChain(pick, a, b, root, pick(2)===1));
+                steps.push(...recoveryChain(pick, a, b, root, pick(2) === 1));
                 return "settled";
 
             case 38: {
@@ -633,8 +638,17 @@ export function generate(
 
     drainWrites();
 
-    if (native || mode==="recovery") {
-        steps.push(...recoveryChain(pick,other,watcher,"final-"+seed,true,native));
+    if (native || mode === "recovery") {
+        steps.push(
+            ...recoveryChain(
+                pick,
+                other,
+                watcher,
+                "final-" + seed,
+                true,
+                native
+            )
+        );
     }
 
     steps.push(
@@ -647,9 +661,22 @@ export function generate(
         version: 1,
         cli,
         idSeed: seed,
-        ...(audit && {audit}),
+        ...(audit && { audit }),
         latency: "wan",
         ...(powerProfile && { powerProfile }),
         steps
     };
+}
+
+function resolveProfile(seed: number, profile: Profile) {
+    const mode =
+        profile === "mixed"
+            ? ((["combined", "native", "strict"] as const)[seed % 12] ??
+              "standard")
+            : profile;
+    const native = mode === "native" || mode === "combined";
+    const audit =
+        mode === "strict" || mode === "combined" || mode === "recovery";
+
+    return { mode, native, audit };
 }

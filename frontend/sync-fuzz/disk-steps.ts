@@ -71,8 +71,12 @@ export async function applyDiskStep(
 
         edits.set(path, {
             hash: digest(data),
-            sequence: explicit ? (edits.get(path)?.sequence ?? 0) : model.authoredThrough,
-            since: explicit ? (edits.get(path)?.since ?? model.settledHead) : model.settledHead,
+            sequence: explicit
+                ? (edits.get(path)?.sequence ?? 0)
+                : model.authoredThrough,
+            since: explicit
+                ? (edits.get(path)?.since ?? model.settledHead)
+                : model.settledHead,
             destinations: new Set<string>(),
             explicit: explicit || edits.get(path)?.explicit === true
         });
@@ -122,7 +126,9 @@ export async function applyDiskStep(
             const stored = await checkpoint(a);
 
             assert(
-                value && id && checkpointEntry(stored.sync?.docs,id)?.path === b,
+                value &&
+                    id &&
+                    checkpointEntry(stored.sync?.docs, id)?.path === b,
                 "competing rename must share a settled source identity"
             );
             assert(

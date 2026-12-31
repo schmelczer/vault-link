@@ -1,5 +1,5 @@
-import {parseRelativePath} from "../../src/domain";
-import {testId} from "../values";
+import { parseRelativePath } from "../../src/domain";
+import { testId } from "../values";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { transferDetails } from "../../src/presentation";
@@ -17,15 +17,25 @@ test("progress counts file payload bytes, throttles samples and closes every fil
     tracker.changed.add((value) => samples.push(value));
     tracker.plan(2);
 
-    await tracker.track("upload", parseRelativePath("one"), 1000, async (report) => {
-        report(10);
-        time = 250;
-        report(500);
-        report(40);
-        time = 500;
-        report(1000);
-    });
-    await tracker.track("upload", parseRelativePath("empty"), 0, async () => undefined);
+    await tracker.track(
+        "upload",
+        parseRelativePath("one"),
+        1000,
+        async (report) => {
+            report(10);
+            time = 250;
+            report(500);
+            report(40);
+            time = 500;
+            report(1000);
+        }
+    );
+    await tracker.track(
+        "upload",
+        parseRelativePath("empty"),
+        0,
+        async () => undefined
+    );
 
     assert.deepEqual(
         samples.map((value) => value?.transferredBytes),
@@ -50,10 +60,15 @@ test("failure clears progress and ignores late transport callbacks", async () =>
     let late: ReportProgress = () => assert.fail("missing callback");
 
     await assert.rejects(
-        tracker.track("download", parseRelativePath("note"), 20, async (report) => {
-            late = report;
-            throw new DOMException("Paused", "AbortError");
-        }),
+        tracker.track(
+            "download",
+            parseRelativePath("note"),
+            20,
+            async (report) => {
+                late = report;
+                throw new DOMException("Paused", "AbortError");
+            }
+        ),
         { name: "AbortError" }
     );
     late(20);

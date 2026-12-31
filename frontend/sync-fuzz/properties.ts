@@ -25,6 +25,12 @@ export function documentEdits(
         value: ["編集", "e\u0301", "🍋", "revised"][pick(4)] + "-" + i
     }));
     const repeat = ["same line", "重複 🌿", "x x x"][pick(3)]!;
+    // A single save can span a peer's edit. Assign a second disjoint
+    // field to each writer without exposing a half-finished revision.
+    const paired = pick(2) === 1;
+    const second = paired
+        ? writers.map(() => chosen.splice(pick(chosen.length), 1)[0]!)
+        : [];
 
     function render(mask: number) {
         const values = new Map(keys.map((key) => [key, "base-" + key]));
@@ -32,6 +38,11 @@ export function documentEdits(
         for (const [i, { key, value }] of fields.entries()) {
             if (mask & (1 << i)) {
                 values.set(key, value);
+
+                const other = second[i];
+                if (other) {
+                    values.set(other, "also-" + value);
+                }
             }
         }
 
@@ -55,13 +66,17 @@ export function documentEdits(
     }
 
     for (const [i, actor] of writers.entries()) {
-        steps.push([
-            "edit",
-            actor,
-            path,
-            "base-" + fields[i]!.key,
-            fields[i]!.value
-        ]);
+        if (paired) {
+            steps.push(["atomic", actor, path, render(1 << i)]);
+        } else {
+            steps.push([
+                "edit",
+                actor,
+                path,
+                "base-" + fields[i]!.key,
+                fields[i]!.value
+            ]);
+        }
     }
 
     const orders = interleavings(writers.map((_, i) => [1 << i]));

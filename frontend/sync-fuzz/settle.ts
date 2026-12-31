@@ -118,8 +118,13 @@ export async function settle(
                     name
                 );
 
-                await checkSettledCheckpoint(sync, ledger, name, client(name).root,
-                    path => replica.protects(path, shared.tree));
+                await checkSettledCheckpoint(
+                    sync,
+                    ledger,
+                    name,
+                    client(name).root,
+                    (path) => replica.protects(path, shared.tree)
+                );
 
                 const publications = new Map<string, string>();
 
@@ -136,9 +141,13 @@ export async function settle(
                 // A peer may have deleted the source before an offline
                 // rename was published. The surviving move is then a birth.
                 const prior = new Map(identities);
-                const deleted = new Set(view.writes.filter(w=>w.ack.type==="Deleted").map(w=>w.documentId));
+                const deleted = new Set(
+                    view.writes
+                        .filter((w) => w.ack.type === "Deleted")
+                        .map((w) => w.documentId)
+                );
 
-                for (const [path,id] of prior) {
+                for (const [path, id] of prior) {
                     if (deleted.has(id)) {
                         prior.delete(path);
                         retired.add(id);
@@ -152,7 +161,10 @@ export async function settle(
                     retired
                 );
                 identities.clear();
-                for (const [path,id] of prior) identities.set(path,id);
+
+                for (const [path, id] of prior) {
+                    identities.set(path, id);
+                }
 
                 shared.confirm(view.head, ledger);
 
@@ -171,6 +183,7 @@ export async function settle(
                             replica.identities.set(doc.path, doc.documentId);
                         }
                     }
+
                     replica.downloads.clear();
                     protectedEdits.delete(name);
                 }

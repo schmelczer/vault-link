@@ -88,7 +88,7 @@ test("only completed transfers count as observed inputs, including split streams
         .delivered(
             Response.json({
                 headEventId: 1,
-                stateTag:"1:first",
+                stateTag: "1:first",
                 documents: [
                     { documentId: "d", contentVersion: 1, path: "a.md" }
                 ]
@@ -104,8 +104,13 @@ test("only completed transfers count as observed inputs, including split streams
     stream.consume!(data);
 
     assert.deepEqual(chunks, [2, 2, 1]);
-    assert.equal(events.length,1);
-    assert(events[0] && "seenHead" in events[0] && events[0].tag === "1:first" && !events[0].reset);
+    assert.equal(events.length, 1);
+    assert(
+        events[0] &&
+            "seenHead" in events[0] &&
+            events[0].tag === "1:first" &&
+            !events[0].reset
+    );
     stream.delivered(new Response());
     assert.deepEqual(events.at(-1), { download });
 
@@ -123,7 +128,7 @@ test("only completed transfers count as observed inputs, including split streams
         .delivered(
             Response.json({
                 headEventId: 1,
-                stateTag:"1:second",
+                stateTag: "1:second",
                 historyReset: true,
                 documents: []
             })
@@ -131,8 +136,10 @@ test("only completed transfers count as observed inputs, including split streams
         .json();
     await buffered.delivered(new Response("hello")).arrayBuffer();
 
-    const reset=events.at(-2);
-    assert(reset && "seenHead" in reset && reset.reset && reset.tag === "1:second");
+    const reset = events.at(-2);
+    assert(
+        reset && "seenHead" in reset && reset.reset && reset.tag === "1:second"
+    );
     assert.deepEqual(events.at(-1), {
         download: { id: "d", version: 1, hash: digest(data) }
     });
@@ -179,6 +186,55 @@ test("coalesced moves are valid but an extra round trip and an unrequested delet
         () => checkNames(events("old", "old"), ledger),
         /redundant rename/
     );
+});
+
+test("a staged child requires the original writer, document ID and a real blocker", () => {
+    const id = "582e93d0-6b5b-40d5-b253-14b154233fb5";
+    const path = "old.md/child.txt";
+    const temporary = `old.md (conflict ${id})/child.txt`;
+    const hash = digest(bytes("replacement"));
+    const model = new Expectations();
+    model.replica("A").started = true;
+    model.change("A", "old.md", undefined);
+    model.change("A", path, bytes("replacement"));
+
+    model.checkUpload(temporary, hash, "A", id);
+
+    assert.throws(() => model.checkUpload(temporary, hash, "A", "wrong"));
+    assert.throws(() => model.checkUpload(temporary, hash, "B", id));
+    assert.throws(() => model.checkUpload(temporary, "wrong", "A", id));
+
+    const ledger: Ledger = { acks: new Map() };
+    model.recordWindow(ledger, 4);
+    const original = events("old.md", null);
+    const replacement = events(temporary, path);
+    const upload = replacement.get(1)!;
+    const rename = replacement.get(2)!;
+
+    for (const attempt of [upload, rename]) {
+        attempt.documentId = id;
+        attempt.actor = "A";
+        attempt.authoredThrough = model.authoredThrough;
+    }
+
+    const commits = new Map([
+        [1, original.get(1)!],
+        [2, upload],
+        [3, original.get(2)!],
+        [4, rename]
+    ]);
+    checkNames(commits, ledger);
+
+    const premature = new Map(commits);
+    premature.delete(3);
+    assert.throws(() => checkNames(premature, ledger), /unexplained rename/);
+
+    rename.actor = "B";
+    assert.throws(() => checkNames(commits, ledger), /unexplained rename/);
+
+    rename.actor = "A";
+    upload.authoredThrough = 1;
+    assert.throws(() => checkNames(commits, ledger), /unexplained rename/);
 });
 
 test("a future edit cannot explain an earlier dispatch with a late commit", () => {
@@ -347,6 +403,20 @@ test("structured edits enumerate all independent orders and agree on one final r
         assert.equal(order.length, 3);
         assert.equal(order.at(-1), final[2]);
     }
+
+    const paired = documentEdits((n) => n - 1, ["A", "B", "C"], "notes");
+    const saves = paired.filter((step) => step[0] === "atomic");
+    const finished = paired.find((step) => step[0] === "expect")!;
+
+    assert.equal(saves.length, 3);
+
+    for (const [i, save] of saves.entries()) {
+        const marker = "revised-" + i;
+        assert.equal(String(save[3]).split(marker).length, 3);
+        assert.equal(String(finished[2]).split(marker).length, 3);
+    }
+
+    assert(!String(finished[2]).includes("base-"));
 
     const long = lifecycle(42, 1024);
     validate(long);

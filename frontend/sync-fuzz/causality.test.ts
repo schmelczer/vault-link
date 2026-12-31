@@ -22,7 +22,10 @@ test("a different writer's offline deletion cannot justify a server deletion", (
     model.recordWindow(ledger, 2);
 
     const removal = put(null, "A");
-    const events = new Map([[1, put(path, "A")], [2, removal]]);
+    const events = new Map([
+        [1, put(path, "A")],
+        [2, removal]
+    ]);
 
     assert.throws(() => checkNames(events, ledger), /unexplained deletion/);
     removal.actor = "B";
@@ -40,7 +43,8 @@ test("a mover cannot publish another writer's unpublished bytes", () => {
     model.change("B", path, undefined);
     model.moveObligations(path, dest);
 
-    const submit = (actor: string) => model.checkUpload(dest, digest(offline), actor);
+    const submit = (actor: string) =>
+        model.checkUpload(dest, digest(offline), actor);
     assert.throws(() => submit("B"), /unseen|unauthored/);
 
     model.replica("A").started = true;
@@ -52,15 +56,21 @@ test("a mover cannot publish another writer's unpublished bytes", () => {
 test("audit runs even when a mutation changes disk and then fails", async () => {
     const observed: string[] = [];
     let disk = "saved";
-    const faults = createFaults(() => {}, async () => {
-        observed.push(disk);
-    });
-    const fs = faults.instrument({
-        async write() {
-            disk = "partial";
-            throw Error("EIO");
+    const faults = createFaults(
+        () => {},
+        async () => {
+            observed.push(disk);
         }
-    }, "fs");
+    );
+    const fs = faults.instrument(
+        {
+            async write() {
+                disk = "partial";
+                throw Error("EIO");
+            }
+        },
+        "fs"
+    );
 
     await assert.rejects(fs.write(), /EIO/);
 
@@ -70,24 +80,61 @@ test("audit runs even when a mutation changes disk and then fails", async () => 
 test("a revision dispatched before a revert cannot discharge the new save", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "save-generation-"));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const attempt = put(path,"A");
+    const attempt = put(path, "A");
     attempt.authoredThrough = 1;
-    const ledger: Ledger = {acks: new Map(),attempts:new Map([["id",[attempt]]])};
-    const server = { async get(url: string) {
-        if (url === "/vault-snapshot") return Response.json({stateTag:"1:tag"});
-        if (url.includes("upload-status")) return Response.json({version:1});
-        return new Response("first");
-    }};
-    const verify = () => locateEdit(root,path,hash,async () => ({}),ledger,server,0,new Set(),undefined,3);
+    const ledger: Ledger = {
+        acks: new Map(),
+        attempts: new Map([["id", [attempt]]])
+    };
+
+    const server = {
+        async get(url: string) {
+            if (url === "/vault-snapshot") {
+                return Response.json({
+                    headEventId: 1,
+                    stateTag: "1:tag",
+                    documents: []
+                });
+            }
+
+            if (url.includes("upload-status")) {
+                return Response.json({ version: 1, hasHistory: true });
+            }
+
+            return new Response("first");
+        }
+    };
+
+    const verify = () =>
+        locateEdit(
+            root,
+            path,
+            hash,
+            async () => ({}),
+            ledger,
+            server,
+            0,
+            new Set(),
+            undefined,
+            3
+        );
 
     await assert.rejects(verify(), /no recoverable copy/);
     attempt.authoredThrough = 3;
-    assert.equal(await verify(),"server");
+    assert.equal(await verify(), "server");
 });
 
-function put(name: string | null, actor:string): Attempt {
+function put(name: string | null, actor: string): Attempt {
     return {
-        actor, documentId:"doc",
-        request:{deviceId:actor,requestId:"id",baseStateTag:"0:empty",parentVersionId:name ? null : 1,path:name,...(name && {hash})}
+        actor,
+        documentId: "doc",
+        request: {
+            deviceId: actor,
+            requestId: "id",
+            baseStateTag: "0:empty",
+            parentVersionId: name ? null : 1,
+            path: name,
+            ...(name && { hash })
+        }
     };
 }

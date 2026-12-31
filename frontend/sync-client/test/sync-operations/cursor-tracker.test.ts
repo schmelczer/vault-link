@@ -1,5 +1,5 @@
-import {parseRelativePath, parseVaultUpdateId} from "../../src/domain";
-import {testId, testHash} from "../values";
+import { parseRelativePath, parseVaultUpdateId } from "../../src/domain";
+import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { it } from "node:test";
 import { SyncJournal } from "../../src/persistence/journal";
@@ -201,7 +201,11 @@ it("shows fresh and stale selections independently and skips future and unknown 
                         relativePath: "third.md",
                         vaultUpdateId: 999
                     },
-                    { ...first, documentId: testId("unknown"), vaultUpdateId: null },
+                    {
+                        ...first,
+                        documentId: testId("unknown"),
+                        vaultUpdateId: null
+                    },
                     second,
                     first
                 ]
@@ -302,7 +306,10 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
     const journal = new SyncJournal(store);
     journal.setDoc(testId("document"), {
         ...store.state.docs[testId("document")],
-        baseContent: { version: parseVaultUpdateId(3), hash: testHash("hash-v1") }
+        baseContent: {
+            version: parseVaultUpdateId(3),
+            hash: testHash("hash-v1")
+        }
     });
     await journal.commit();
 
@@ -451,7 +458,10 @@ it("marks remote cursors outdated when the local document diverges or advances",
     journal.setDoc(testId("document"), {
         ...store.state.docs[testId("document")],
         path: parseRelativePath("note.md"),
-        baseContent: { version: parseVaultUpdateId(2), hash: testHash("hash-v2") },
+        baseContent: {
+            version: parseVaultUpdateId(2),
+            hash: testHash("hash-v2")
+        },
         observedHash: testHash("hash-v2")
     });
     await journal.commit();

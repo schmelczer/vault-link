@@ -37,19 +37,37 @@ export function verdict(defect: Mutation, failure?: Error): Verdict {
 
 // Only run variants after the same unmodified control passed. A timeout
 // or a different assertion never counts as killing a seeded defect.
-export function mutationMatrix(root: string, image: string, budget: number) {
+export function mutationMatrix(
+    root: string,
+    image: string,
+    budget: number,
+    control: string
+) {
     const variants = new Map<string, ReturnType<typeof createExecutor>>();
     const report: Record<
         string,
-        Record<string, { verdict: Verdict; artifact: string }>
+        Record<
+            string,
+            {
+                verdict: Verdict;
+                artifact: string;
+                layer: string;
+                reached: boolean;
+                executed: boolean;
+                propagation: "observed" | "unknown" | "not executed";
+            }
+        >
     > = {};
 
     return async (trace: Scenario, label: string, defect: Mutation) => {
         let experiment = variants.get(defect.label);
 
         if (!experiment) {
-            const runtime = snapshotRuntime(root, undefined, (bundle) =>
-                mutate(bundle, defect)
+            const runtime = snapshotRuntime(
+                root,
+                control,
+                (bundle) => mutate(bundle, defect),
+                defect.target
             );
             experiment = createExecutor({
                 root,
@@ -61,14 +79,35 @@ export function mutationMatrix(root: string, image: string, budget: number) {
             variants.set(defect.label, experiment);
         }
 
+        let reached = false;
+        let executed = false;
+
         const result = await experiment.run(
             trace,
-            label + "-mutant-" + defect.label
+            label + "-mutant-" + defect.label,
+            (event) => {
+                if ("transition" in event) {
+                    reached ||=
+                        event.transition === "defect-reached" ||
+                        event.transition === "defect-executed";
+                    executed ||= event.transition === "defect-executed";
+                }
+            }
         );
-        const outcome = verdict(defect, result.failure);
+        const match = verdict(defect, result.failure);
+        const outcome =
+            match === "detected" && !executed ? "unexpected failure" : match;
         const row = (report[label] ??= {});
         row[defect.label] = {
             verdict: outcome,
+            layer: defect.layer ?? "client",
+            reached,
+            executed,
+            propagation: !executed
+                ? "not executed"
+                : outcome === "detected"
+                  ? "observed"
+                  : "unknown",
             artifact: relative(root, result.dir)
         };
 

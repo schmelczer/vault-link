@@ -188,6 +188,8 @@ export function concurrentEdits(
     const overlap = kind === 4;
 
     if (overlap) {
+        // Competing single replacements have no interior shared scalars.
+        fields[0] = "old";
         replacements[0] = "amber";
         replacements[1] = "green";
     }
@@ -274,7 +276,13 @@ export function concurrentEdits(
             }
         }
 
-        const orders = interleavings(writers.map((_, i) => [1 << i]));
+        const orders =
+            overlap && writers.length === 3
+                ? [
+                      [1, 2, 4],
+                      [2, 1, 4]
+                  ]
+                : interleavings(writers.map((_, i) => [1 << i]));
         const sequences = Array.from(orders, (order) => {
             let mask = 0;
 
@@ -290,10 +298,26 @@ export function concurrentEdits(
         );
     }
 
-    steps.push([
-        "parallel",
-        writers.map((actor): ClientAction => ["start", actor])
-    ]);
+    if (overlap && writers.length === 3) {
+        // Keep the third author on the initial base while the two competing
+        // replacements resolve. An already merged pair is a single range.
+        steps.push(
+            [
+                "parallel",
+                writers
+                    .slice(0, 2)
+                    .map((actor): ClientAction => ["start", actor])
+            ],
+            ["idle", writers[0]!],
+            ["idle", writers[1]!],
+            ["start", writers[2]!]
+        );
+    } else {
+        steps.push([
+            "parallel",
+            writers.map((actor): ClientAction => ["start", actor])
+        ]);
+    }
 
     return steps;
 }

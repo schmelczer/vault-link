@@ -1,5 +1,10 @@
-import {parseRelativePath, parseStateTag, parseVaultUpdateId, parseDocumentId} from "../src/domain";
-import {testId, testHash} from "./values";
+import {parseDeviceId, 
+    parseRelativePath,
+    parseStateTag,
+    parseVaultUpdateId,
+    parseDocumentId
+} from "../src/domain";
+import { testId, testHash } from "./values";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { SyncError } from "../src/errors/errors";
@@ -211,12 +216,21 @@ export class MemoryDisk {
         await this.rename(from, to, expected);
     }
 
-    public async rename(from: string, to: string, expected?: Pick<FileStat, "fingerprint">): Promise<void> {
+    public async rename(
+        from: string,
+        to: string,
+        expected?: Pick<FileStat, "fingerprint">
+    ): Promise<void> {
         await this.boundary(`before:rename:${from}->${to}`);
 
         const source = this.entries.get(from);
 
-        if (!source || (expected?.fingerprint !== undefined && expected.fingerprint !== `${source.content.length}:${this.revs.get(from) ?? 0}`)) {
+        if (
+            !source ||
+            (expected?.fingerprint !== undefined &&
+                expected.fingerprint !==
+                    `${source.content.length}:${this.revs.get(from) ?? 0}`)
+        ) {
             throw SyncError.localChange(from);
         }
 
@@ -425,10 +439,9 @@ export function fileFixture(
     remoteDocs: Manifest["remoteDocs"] = {},
     versions: Record<number, Uint8Array> = {}
 ): { context: DownloadContext; journal: SyncJournal; manifest: Manifest } {
-    const headEventId = parseVaultUpdateId(Math.max(
-        0,
-        ...Object.values(remoteDocs).map((doc) => doc.version)
-    ));
+    const headEventId = parseVaultUpdateId(
+        Math.max(0, ...Object.values(remoteDocs).map((doc) => doc.version))
+    );
 
     const manifest: Manifest = {
         remoteDocs,
@@ -478,7 +491,7 @@ export function vaultDoc(
         contentHash: testHash(text),
         updatedDate: "2026-09-19T00:00:00Z",
         userId: "u",
-        deviceId: "peer"
+        deviceId: parseDeviceId("peer")
     };
 }
 
@@ -512,7 +525,10 @@ export async function createClientFixture(
 
     for (const [path, file] of Object.entries(initialFiles)) {
         const text = typeof file === "string" ? file : file.text;
-        const id = typeof file === "string" ? parseDocumentId(crypto.randomUUID()) : testId(file.id);
+        const id =
+            typeof file === "string"
+                ? parseDocumentId(crypto.randomUUID())
+                : testId(file.id);
 
         assert(
             !Object.hasOwn(initial.docs, id),

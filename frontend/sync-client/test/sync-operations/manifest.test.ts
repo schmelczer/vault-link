@@ -1,5 +1,10 @@
-import {parseStateTag, parseVaultUpdateId, parseRelativePath, type RelativePath} from "../../src/domain";
-import {testId, testHash} from "../values";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath,
+    type RelativePath
+} from "../../src/domain";
+import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { SyncJournal } from "../../src/persistence/journal";
@@ -23,7 +28,10 @@ describe("manifest reconciliation", () => {
                 baseVersion: parseVaultUpdateId(1),
                 path: parseRelativePath("local-rename.md"),
                 observedHash: testHash("h1"),
-                baseContent: { version: parseVaultUpdateId(1), hash: testHash("h1") }
+                baseContent: {
+                    version: parseVaultUpdateId(1),
+                    hash: testHash("h1")
+                }
             },
             [testId("localOnly")]: {
                 path: parseRelativePath("clash.md"),
@@ -34,7 +42,12 @@ describe("manifest reconciliation", () => {
         const next = reconcileManifest(state, {
             remoteDocs: {
                 [testId("shared")]: vaultDoc("shared", "shared.md", 1, "hello"),
-                [testId("remoteNew")]: vaultDoc("remoteNew", "clash.md", 2, "hello")
+                [testId("remoteNew")]: vaultDoc(
+                    "remoteNew",
+                    "clash.md",
+                    2,
+                    "hello"
+                )
             },
             headEventId: parseVaultUpdateId(2),
             stateTag: parseStateTag("2:h"),
@@ -44,14 +57,22 @@ describe("manifest reconciliation", () => {
 
         assert.equal(next[testId("shared")], "local-rename.md");
         assert.equal(next[testId("remoteNew")], "clash.md");
-        assert.equal(next[testId("localOnly")], `clash (conflict ${testId("localOnly")}).md`);
+        assert.equal(
+            next[testId("localOnly")],
+            `clash (conflict ${testId("localOnly")}).md`
+        );
     });
 
     it("preserves excluded server entries via frozen basePath and baseVersion", async () => {
         const state = createEmptySyncState(getVaultKey(undefined));
 
         state.remoteDocs = {
-            [testId("secret")]: vaultDoc("secret", "private/secret.md", 1, "hello"),
+            [testId("secret")]: vaultDoc(
+                "secret",
+                "private/secret.md",
+                1,
+                "hello"
+            ),
             [testId("note")]: vaultDoc("note", "note.md", 2, "world")
         };
 
@@ -61,14 +82,20 @@ describe("manifest reconciliation", () => {
                 baseVersion: parseVaultUpdateId(1),
                 path: parseRelativePath("private/secret.md"),
                 observedHash: testHash("h-secret"),
-                baseContent: { version: parseVaultUpdateId(1), hash: testHash("h-secret") }
+                baseContent: {
+                    version: parseVaultUpdateId(1),
+                    hash: testHash("h-secret")
+                }
             },
             [testId("note")]: {
                 basePath: parseRelativePath("note.md"),
                 baseVersion: parseVaultUpdateId(2),
                 path: parseRelativePath("renamed.md"),
                 observedHash: testHash("h-note"),
-                baseContent: { version: parseVaultUpdateId(2), hash: testHash("h-note") }
+                baseContent: {
+                    version: parseVaultUpdateId(2),
+                    hash: testHash("h-note")
+                }
             }
         };
 
@@ -110,15 +137,29 @@ describe("manifest reconciliation", () => {
 
         assert.equal(paths[testId("secret")], "private/secret.md");
         assert.equal(journal.state.remoteDocs[testId("secret")]?.version, 3);
-        assert.equal(journal.state.docs[testId("secret")], store.state.docs[testId("secret")]);
-        assert.equal(journal.state.docs[testId("secret")]?.basePath, "private/secret.md");
+        assert.equal(
+            journal.state.docs[testId("secret")],
+            store.state.docs[testId("secret")]
+        );
+        assert.equal(
+            journal.state.docs[testId("secret")]?.basePath,
+            "private/secret.md"
+        );
         assert.equal(journal.state.docs[testId("secret")]?.baseVersion, 1);
     });
 
     it("allows a rename out of an ignored folder only when the old name is free", () => {
         const state = createEmptySyncState("test");
-        state.docs[testId("a")] = { basePath: parseRelativePath("private/a"), path: parseRelativePath("a"), observedHash: testHash("a") };
-        state.docs[testId("b")] = { basePath: parseRelativePath("private/b"), path: parseRelativePath("b"), observedHash: testHash("b") };
+        state.docs[testId("a")] = {
+            basePath: parseRelativePath("private/a"),
+            path: parseRelativePath("a"),
+            observedHash: testHash("a")
+        };
+        state.docs[testId("b")] = {
+            basePath: parseRelativePath("private/b"),
+            path: parseRelativePath("b"),
+            observedHash: testHash("b")
+        };
 
         const { documents: excluded } = documentExclusions(
             state,
@@ -138,7 +179,10 @@ describe("manifest reconciliation", () => {
 
     it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {
         const state = createEmptySyncState("test");
-        state.docs[testId("local")] = { path: parseRelativePath("large/x"), observedHash: testHash("local") };
+        state.docs[testId("local")] = {
+            path: parseRelativePath("large/x"),
+            observedHash: testHash("local")
+        };
 
         const remote = {
             [testId("small")]: vaultDoc("small", "N.bin", 1, "tiny"),
@@ -153,7 +197,10 @@ describe("manifest reconciliation", () => {
             ignored
         );
 
-        assert.deepEqual(excluded, new Set(["small", "large", "local"].map(testId)));
+        assert.deepEqual(
+            excluded,
+            new Set(["small", "large", "local"].map(testId))
+        );
 
         const next = reconcileManifest(state, {
             remoteDocs: remote,
@@ -171,9 +218,18 @@ describe("manifest reconciliation", () => {
 
     it("reserves ignored paths and breaks local ties by ID regardless of scan order", () => {
         const state = createEmptySyncState("test");
-        state.docs[testId("z")] = { path: parseRelativePath("Note.md"), observedHash: testHash("z") };
-        state.docs[testId("a")] = { path: parseRelativePath("note.md"), observedHash: testHash("a") };
-        state.docs[testId("b")] = { path: parseRelativePath("ignored.md"), observedHash: testHash("b") };
+        state.docs[testId("z")] = {
+            path: parseRelativePath("Note.md"),
+            observedHash: testHash("z")
+        };
+        state.docs[testId("a")] = {
+            path: parseRelativePath("note.md"),
+            observedHash: testHash("a")
+        };
+        state.docs[testId("b")] = {
+            path: parseRelativePath("ignored.md"),
+            observedHash: testHash("b")
+        };
 
         const resolved = reconcileManifest(state, {
             remoteDocs: {},
@@ -184,7 +240,13 @@ describe("manifest reconciliation", () => {
         });
 
         assert.equal(resolved[testId("a")], "note.md");
-        assert.equal(resolved[testId("z")], `Note (conflict ${testId("z")}).md`);
-        assert.equal(resolved[testId("b")], `ignored (conflict ${testId("b")}).md`);
+        assert.equal(
+            resolved[testId("z")],
+            `Note (conflict ${testId("z")}).md`
+        );
+        assert.equal(
+            resolved[testId("b")],
+            `ignored (conflict ${testId("b")}).md`
+        );
     });
 });

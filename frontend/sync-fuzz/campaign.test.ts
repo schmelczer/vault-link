@@ -22,9 +22,12 @@ test("each sync defect changes exactly one site in a copy of the current bundle"
         validate(defect.trace);
         labels.add(defect.label);
 
-        const changed = mutate(source, defect);
+        const input = defect.target
+            ? readFileSync(new URL("../../" + defect.target, import.meta.url))
+            : source;
+        const changed = mutate(input, defect);
 
-        assert(!source.equals(changed), defect.label);
+        assert(!input.equals(changed), defect.label);
         assert.throws(
             () => mutate(Buffer.from(defect.original.repeat(2)), defect),
             /one mutation site/

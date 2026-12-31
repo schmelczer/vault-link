@@ -32,7 +32,8 @@ export function recordAttempt(ledger: Ledger, attempt: Attempt) {
 // walk the public history, including deleted documents and superseded uploads.
 export async function checkHistory(
     server: Pick<Sandbox, "get">,
-    ledger: Ledger
+    ledger: Ledger,
+    probeReceipts = false
 ) {
     const { snapshot, attempts, acks } = ledger;
     assert(snapshot, "history needs a settled snapshot");
@@ -47,6 +48,7 @@ export async function checkHistory(
     const committed = new Map<string, number>();
     const firstContent = new Map<string, number>();
     const versions = new Set<number>();
+    const queries = new Map<string, URLSearchParams>();
 
     async function resolveAttempts() {
         for (const [id, sends] of attempts ?? []) {
@@ -71,6 +73,10 @@ export async function checkHistory(
                 if (request.path !== null) {
                     query.set("renamePath", request.path);
                 }
+            }
+
+            if (probeReceipts) {
+                queries.set(id, query);
             }
 
             const status: UploadStatus = await (
@@ -276,6 +282,58 @@ export async function checkHistory(
         [],
         "missing content history versions"
     );
+
+    if (probeReceipts) {
+        // A final positive lookup cannot distinguish a receipt that appeared
+        // too early. Probe both sides of each known commit boundary, including
+        // metadata-only events and requests whose response never arrived.
+        const tags = new Map<number, string>([
+            [0, "0:empty"],
+            [headEventId, stateTag]
+        ]);
+
+        for (const [version, row] of content) {
+            tags.set(version, row.stateTag);
+        }
+
+        for (const write of acks.values()) {
+            tags.set(eventId(write), write.ack.stateTag);
+        }
+
+        for (const read of ledger.reads ?? []) {
+            if ("seenHead" in read) {
+                tags.set(read.seenHead, read.tag);
+            }
+        }
+
+        for (const [requestId, version] of committed) {
+            const { documentId, request } = attempts!.get(requestId)![0]!;
+            const query = queries.get(requestId)!;
+            const before = tags.get(version - 1) ?? request.baseStateTag;
+            const at = tags.get(version);
+
+            for (const tag of new Set([before, at])) {
+                if (!tag || tag === stateTag) {
+                    continue;
+                }
+
+                query.set("baseStateTag", tag);
+
+                const result: UploadStatus = await (
+                    await server.get(
+                        `/documents/${documentId}/upload-status?${query}`
+                    )
+                ).json();
+
+                statusReads.push({
+                    documentId,
+                    requestId,
+                    through: Number(tag.split(":")[0]),
+                    result
+                });
+            }
+        }
+    }
 
     for (const { documentId, requestId, through, result } of statusReads) {
         assert(

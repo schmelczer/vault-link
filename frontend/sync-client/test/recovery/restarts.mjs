@@ -250,9 +250,10 @@ test("an incomplete receipt keeps the interrupted upload recoverable", async (t)
     const writes = v.writes.length;
     assert.ok(inFlight);
 
-    v.intercept = (url) => url.includes("/upload-status")
-        ? Response.json({ hasHistory: true })
-        : undefined;
+    v.intercept = (url) =>
+        url.includes("/upload-status")
+            ? Response.json({ hasHistory: true })
+            : undefined;
 
     await assert.rejects(v.sync(), /Invalid upload status/u);
 

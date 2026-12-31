@@ -1,4 +1,4 @@
-import {parseStateTag, parseVaultUpdateId} from "../src/domain";
+import { parseStateTag, parseVaultUpdateId } from "../src/domain";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import type { SyncSnapshot } from "../src/persistence/state";

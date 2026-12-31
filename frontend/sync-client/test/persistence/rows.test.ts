@@ -1,5 +1,5 @@
-import {parseRelativePath} from "../../src/domain";
-import {testId} from "../values";
+import { parseRelativePath } from "../../src/domain";
+import { testId } from "../values";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -17,7 +17,9 @@ test("full replacement emits removals while a delta visits only changed IDs", ()
     next.docs[testId("added")] = { path: parseRelativePath("new.md") };
 
     const rows = [...checkpointRows(next, undefined, previous)];
-    const delta = [...checkpointRows(next, new Set([testId("removed")]), previous)];
+    const delta = [
+        ...checkpointRows(next, new Set([testId("removed")]), previous)
+    ];
 
     assert.deepEqual(delta, [{ id: testId("removed") }]);
     assert.deepEqual(

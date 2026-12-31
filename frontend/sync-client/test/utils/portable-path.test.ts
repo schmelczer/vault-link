@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import collisions from "../../../../sync-server/src/utils/portable_path/collisions.json" with { type: "json" };
+import { testId } from "../values";
 import { SyncError } from "../../src/errors/errors";
 import {
     PathIndex,
@@ -14,6 +15,8 @@ import {
     isInternalPath,
     normalizePath
 } from "../../src/utils/portable-path";
+
+const conflictId = testId("collision");
 
 test("the live file index finds server collisions and releases empty prefixes", () => {
     const paths = new PortablePathIndex("file");
@@ -37,7 +40,10 @@ test("validation and allocation agree with server PUTs in both orders", () => {
         ] as const) {
             assert.equal(pathsConflict(first, second), conflict);
 
-            const allocated = new PathIndex([first]).allocate(second, "id");
+            const allocated = new PathIndex([first]).allocate(
+                second,
+                conflictId
+            );
             assert.equal(allocated !== second, conflict);
 
             validatePortablePaths([first, allocated]);
@@ -109,41 +115,41 @@ test("conflict allocation renames the first colliding component deterministicall
         {
             wanted: "Notes/a.md",
             occupied: ["notes/b.md"],
-            expected: "Notes (conflict new)/a.md"
+            expected: `Notes (conflict ${conflictId})/a.md`
         },
         {
             wanted: "Notes/a.md",
             occupied: ["Notes"],
-            expected: "Notes (conflict new)/a.md"
+            expected: `Notes (conflict ${conflictId})/a.md`
         },
         {
             wanted: "Notes",
             occupied: ["Notes/a.md"],
-            expected: "Notes (conflict new)"
+            expected: `Notes (conflict ${conflictId})`
         },
         {
             wanted: "note.md",
-            occupied: ["note.md", "note (conflict new).md"],
-            expected: "note (conflict new) (1).md"
+            occupied: ["note.md", `note (conflict ${conflictId}).md`],
+            expected: `note (conflict ${conflictId}) (1).md`
         },
         {
             wanted: "Straße/a.md",
             occupied: ["STRASSE/b.md"],
-            expected: "Straße (conflict new)/a.md"
+            expected: `Straße (conflict ${conflictId})/a.md`
         },
         {
             wanted: "Maẞe.md",
             occupied: ["Maße.md"],
-            expected: "Maẞe (conflict new).md"
+            expected: `Maẞe (conflict ${conflictId}).md`
         }
     ];
 
     for (const { wanted, occupied, expected } of cases) {
-        const actual = new PathIndex(occupied).allocate(wanted, "new");
+        const actual = new PathIndex(occupied).allocate(wanted, conflictId);
 
         assert.equal(actual, expected);
         assert.equal(
-            new PathIndex(occupied.toReversed()).allocate(wanted, "new"),
+            new PathIndex(occupied.toReversed()).allocate(wanted, conflictId),
             actual
         );
 
@@ -153,8 +159,8 @@ test("conflict allocation renames the first colliding component deterministicall
 
 test("allocation accounts for canonically reordered disk spellings", () => {
     assert.equal(
-        new PathIndex(["α\u0345\u0301/b.md"]).allocate("ΆΙ/a.md", "new"),
-        "ΆΙ (conflict new)/a.md"
+        new PathIndex(["α\u0345\u0301/b.md"]).allocate("ΆΙ/a.md", conflictId),
+        `ΆΙ (conflict ${conflictId})/a.md`
     );
 });
 
@@ -203,7 +209,7 @@ test("only the top-level internal directory is reserved, including aliases", () 
             validatePortablePaths([path]);
         }, /Invalid portable path/u);
 
-        const allocated = new PathIndex().allocate(path, "id");
+        const allocated = new PathIndex().allocate(path, conflictId);
         assert.equal(allocated, "_" + path);
 
         validatePortablePaths([allocated]);
@@ -239,27 +245,33 @@ test("invalid components are rejected and sanitized", () => {
         assert.throws(() => {
             validatePortablePaths([wanted]);
         }, /Invalid portable path/u);
-        assert.equal(new PathIndex().allocate(wanted, "id"), expected);
+        assert.equal(new PathIndex().allocate(wanted, conflictId), expected);
 
         validatePortablePaths([expected]);
     }
 });
 
 test("allocation resolves both ancestor and leaf collisions without changing siblings", () => {
-    const occupied = ["notes/other.md", "Notes (conflict id)/FILE.md"];
-    const path = new PathIndex(occupied).allocate("Notes/file.md", "id");
+    const occupied = [
+        "notes/other.md",
+        `Notes (conflict ${conflictId})/FILE.md`
+    ];
+    const path = new PathIndex(occupied).allocate("Notes/file.md", conflictId);
 
-    assert.equal(path, "Notes (conflict id)/file (conflict id) (1).md");
+    assert.equal(
+        path,
+        `Notes (conflict ${conflictId})/file (conflict ${conflictId}) (1).md`
+    );
 
     validatePortablePaths([...occupied, path]);
 
     assert.equal(
-        new PathIndex(["note"]).allocate("notebook.md", "id"),
+        new PathIndex(["note"]).allocate("notebook.md", conflictId),
         "notebook.md"
     );
     assert.equal(
-        new PathIndex([".hidden"]).allocate(".hidden", "id"),
-        ".hidden (conflict id)"
+        new PathIndex([".hidden"]).allocate(".hidden", conflictId),
+        `.hidden (conflict ${conflictId})`
     );
 });
 

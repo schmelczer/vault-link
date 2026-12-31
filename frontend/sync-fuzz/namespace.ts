@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { conflictSource } from "./expectations.ts";
+import {
+    blocksReplacement,
+    conflictSource,
+    stagedDestination
+} from "./expectations.ts";
 import type { Attempt, Ledger } from "./types.ts";
 
 export interface NameChange {
@@ -18,6 +22,12 @@ export interface NameWindow {
     changes: NameChange[];
 }
 
+interface StagedUpload {
+    blockers: string[];
+    destination: string;
+    upload: Attempt;
+}
+
 // Match user actions to committed events, even when their acknowledgements
 // were lost. A move may collapse several edges. Each edge can be used once.
 export function checkNames(
@@ -29,6 +39,7 @@ export function checkNames(
     }
 
     const live = new Map<string, string>();
+    const staged = new Map<string, StagedUpload>();
     let index = 0;
     const consumed = new Set<NameChange>();
     const removed = new Set<NameChange>();
@@ -43,6 +54,30 @@ export function checkNames(
             (previous === path && request.hash !== undefined)
         ) {
             assert(path !== null, "deletion without prior name");
+
+            if (
+                previous === undefined &&
+                request.hash !== undefined &&
+                request.parentVersionId === null
+            ) {
+                const destination = stagedDestination(path, documentId);
+                if (destination) {
+                    const blockers = [...live]
+                        .filter(([, name]) =>
+                            blocksReplacement(name, destination)
+                        )
+                        .map(([id]) => id);
+
+                    if (blockers.length) {
+                        staged.set(documentId, {
+                            blockers,
+                            destination,
+                            upload: attempt
+                        });
+                    }
+                }
+            }
+
             live.set(documentId, path);
             continue;
         }
@@ -55,8 +90,12 @@ export function checkNames(
             ledger.names[index]?.changes ?? []
         ).filter((change) => {
             if (
-                (change.owner && attempt.actor && change.owner !== attempt.actor) ||
-                (change.documentId && change.documentId !== documentId && !change.replace) ||
+                (change.owner &&
+                    attempt.actor &&
+                    change.owner !== attempt.actor) ||
+                (change.documentId &&
+                    change.documentId !== documentId &&
+                    !change.replace) ||
                 change.since >= version ||
                 (authoredThrough !== undefined &&
                     change.sequence > authoredThrough)
@@ -85,11 +124,41 @@ export function checkNames(
             );
 
             removed.add(removal);
+            staged.delete(documentId);
             live.delete(documentId);
             continue;
         }
 
         assert(previous !== path, "redundant rename at " + version);
+
+        // Only the creator may finish a staged write. The blocker must
+        // have existed during its upload and been removed in the meantime.
+        const stage = staged.get(documentId);
+        staged.delete(documentId);
+
+        if (
+            stage &&
+            stage.upload.actor === attempt.actor &&
+            stage.upload.request.path === previous &&
+            stage.destination === path &&
+            request.hash === undefined &&
+            stage.blockers.every((id) => !live.has(id))
+        ) {
+            const creation = available.find(
+                (change) =>
+                    !change.deleted &&
+                    change.path === path &&
+                    change.from === undefined &&
+                    change.sequence <= (stage.upload.authoredThrough ?? 0)
+            );
+
+            if (creation) {
+                consumed.add(creation);
+                live.set(documentId, path);
+                continue;
+            }
+        }
+
         const edges = moves(available, previous, path);
         assert(
             edges,

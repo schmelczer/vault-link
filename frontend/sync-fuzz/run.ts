@@ -1,5 +1,5 @@
 import { endurance, interruptedUpgrade, watchedVault } from "./campaigns.ts";
-import { contested,disputes } from "./contested.ts";
+import { contested, disputes } from "./contested.ts";
 import { choices, commitOrders, referenceScenario } from "./reference.ts";
 import { lifecycle } from "./properties.ts";
 import { metamorphic, variants, comparable } from "./metamorphic.ts";
@@ -48,7 +48,8 @@ const { values, positionals } = parseArgs({
         "join-files": { type: "string" },
         seed: { type: "string" },
         cases: { type: "string" },
-        profile: {type:"string"},
+        profile: { type: "string" },
+        paired: { type: "boolean" },
         "duration-seconds": { type: "string" },
         rounds: { type: "string" },
         batches: { type: "string" },
@@ -90,8 +91,8 @@ const seed = integer(
     0xffffffff
 );
 
-const profile=profiles.find(mode=>mode===(values.profile ?? "mixed"));
-assert(profile,"unknown generated profile");
+const profile = profiles.find((mode) => mode === (values.profile ?? "mixed"));
+assert(profile, "unknown generated profile");
 const budget = integer(values.budget ?? 32_000_000, 1, Number.MAX_SAFE_INTEGER);
 const rounds = integer(values.rounds ?? 4, 1, 10000);
 const batches = integer(values.batches ?? 1, 1, Math.floor(10000 / rounds));
@@ -196,7 +197,7 @@ const control = createExecutor({
     shrink: values.shrink ?? false
 });
 
-const matrix = mutationMatrix(root, image, budget);
+const matrix = mutationMatrix(root, image, budget, runtime.directory);
 const selected =
     values["mutation-matrix"] === undefined
         ? []
@@ -226,9 +227,15 @@ if (values.endurance) {
 
 if (values.explore) {
     for (const kind of disputes) {
-        for (const first of ["A","B"] as const) {
-            for (const crash of [false,true]) {
-                assert(await execute(contested(kind,first,seed,crash),kind+"-"+first+"-"+crash),"incorrect contested history");
+        for (const first of ["A", "B"] as const) {
+            for (const crash of [false, true]) {
+                assert(
+                    await execute(
+                        contested(kind, first, seed, crash),
+                        kind + "-" + first + "-" + crash
+                    ),
+                    "incorrect contested history"
+                );
             }
         }
     }
@@ -360,6 +367,7 @@ async function crashSweep(
     events: number
 ) {
     let counts: Record<string, number> | undefined;
+    let uninterrupted: ReturnType<typeof lineage> | undefined;
     const baseline: Scenario = {
         version: 1,
         steps: [
@@ -376,6 +384,8 @@ async function crashSweep(
         !(await execute(baseline, label + "-baseline", (e) => {
             if ("counts" in e) {
                 counts = e.counts;
+            } else if ("lineage" in e) {
+                uninterrupted = e.lineage;
             }
         }))
     ) {
@@ -383,6 +393,7 @@ async function crashSweep(
     }
 
     assert(counts, "missing boundary counters");
+    assert(uninterrupted, "missing uninterrupted history");
 
     const occurrences = new Map<string, number>();
 
@@ -414,7 +425,8 @@ async function crashSweep(
 
     for (const [pattern, total] of occurrences) {
         for (let nth = 1; nth <= total; nth++) {
-            await execute(
+            let recovered: ReturnType<typeof lineage> | undefined;
+            const passed = await execute(
                 {
                     version: 1,
                     steps: [
@@ -437,8 +449,21 @@ async function crashSweep(
                         ["quiet"]
                     ]
                 },
-                label + "-cut-" + ++cut
+                label + "-cut-" + ++cut,
+                (event) => {
+                    if ("lineage" in event) {
+                        recovered = event.lineage;
+                    }
+                }
             );
+
+            if (passed) {
+                assert.deepEqual(
+                    recovered,
+                    uninterrupted,
+                    `restart changed ${label} history at ${pattern} #${nth}`
+                );
+            }
         }
     }
 
@@ -539,7 +564,7 @@ function program(s: number) {
 
     return values.differential
         ? differentialProgram(s, rounds)
-        : generate(s, rounds, clients, joinFiles, fileBytes, batches,profile);
+        : generate(s, rounds, clients, joinFiles, fileBytes, batches, profile);
 }
 
 async function generated(s: number) {
@@ -556,6 +581,19 @@ async function generated(s: number) {
     const label = (neighbor ? "neighbor-" : "seed-") + s;
 
     if (!values.differential && !values.metamorphic) {
+        if (values.paired) {
+            if (
+                !(await execute(
+                    { ...trace, audit: false },
+                    label + "-standard"
+                ))
+            ) {
+                return false;
+            }
+
+            return execute({ ...trace, audit: true }, label + "-strict");
+        }
+
         return execute(trace, label);
     }
 
@@ -591,6 +629,36 @@ async function generated(s: number) {
     const cli = await compare({ ...trace, cli: ["A", "B", "Fresh"] }, "cli");
 
     assert.deepEqual(cli, node, "adapter history differs for " + label);
+
+    if (values.paired) {
+        for (const [suffix, adapters] of [
+            ["node", []],
+            ["cli", ["A", "B", "Fresh"]]
+        ] as const) {
+            const steps: Step[] = [];
+
+            for (const step of trace.steps) {
+                steps.push(step);
+
+                if (
+                    step[0] === "delta" ||
+                    (step[0] === "settle" && step[1] === undefined)
+                ) {
+                    steps.push(["reload", "A"], ["reload", "B"], ["quiet"]);
+                }
+            }
+
+            const reopened = await compare(
+                { ...trace, cli: [...adapters], audit: true, steps },
+                suffix + "-restart"
+            );
+            assert.deepEqual(
+                reopened,
+                node,
+                "restart changed logical history for " + label
+            );
+        }
+    }
     return true;
 }
 

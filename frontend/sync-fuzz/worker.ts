@@ -6,6 +6,7 @@ import { createFaults } from "./faults.ts";
 import { isAsyncBoundary } from "./schedule.ts";
 import type {
     SyncClient as Client,
+    StoredClient,
     MetadataPersistenceProvider
 } from "sync-client";
 import {
@@ -16,13 +17,13 @@ import {
 } from "./types.ts";
 import { Latency } from "./latency.ts";
 import { LogicalClock } from "./clock.ts";
-import { verifySavedCheckpoint } from "./checkpoint.ts";
+import { CheckpointAudit } from "./checkpoint-audit.ts";
+import { readCheckpoint, verifySavedCheckpoint } from "./checkpoint.ts";
 import { checkCompatibility } from "./compatibility.ts";
 import { Discovery } from "./discovery.ts";
 import { createNetwork } from "./worker-network.ts";
 
 // Each actor runs the production bundle and CLI adapters in a killable Node process.
-
 let clock: LogicalClock | undefined;
 
 const req = createRequire(
@@ -295,15 +296,59 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 persistence = store;
             }
 
+            const monitor = new CheckpointAudit();
+
             if (auditing) {
+                let durable: StoredClient | undefined;
+                const load = persistence.load.bind(persistence);
                 const save = persistence.save.bind(persistence);
-                persistence.save = async (data, changed) => {
-                    await save(data,changed);
+
+                persistence.load = async () => {
+                    const data = await load();
+
+                    if (data?.sync) {
+                        durable = await readCheckpoint(metadata, cliWorker);
+                    }
+
+                    return data;
+                };
+
+                const inspectSave = async (
+                    data: StoredClient,
+                    succeeded: boolean
+                ) => {
+                    if (!succeeded && !durable) {
+                        return;
+                    }
 
                     try {
-                        await verifySavedCheckpoint(metadata,cliWorker,data);
+                        durable = await verifySavedCheckpoint(
+                            metadata,
+                            cliWorker,
+                            data,
+                            succeeded ? undefined : durable
+                        );
+
+                        if (succeeded) {
+                            monitor.saved(durable);
+                        }
                     } catch (error) {
-                        send({violation:"checkpoint replay disagrees with save: " + errorOf(error).message});
+                        send({
+                            violation:
+                                "checkpoint replay disagrees with save: " +
+                                errorOf(error).message
+                        });
+                    }
+                };
+
+                persistence.save = async (data, changed) => {
+                    let succeeded = false;
+
+                    try {
+                        await save(data, changed);
+                        succeeded = true;
+                    } finally {
+                        await inspectSave(data, succeeded);
                     }
                 };
             }
@@ -316,6 +361,16 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     webSocket: network.Socket,
                     ...(clock && { clock })
                 });
+
+                if (auditing) {
+                    client.onSyncStateChanged.add(() => {
+                        try {
+                            monitor.statuses(activeClient());
+                        } catch (error) {
+                            send({ violation: errorOf(error).message });
+                        }
+                    });
+                }
 
                 client.onRemoteCursorsUpdated.add((visible) => {
                     cursors = visible;

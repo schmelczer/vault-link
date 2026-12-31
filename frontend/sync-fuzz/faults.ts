@@ -115,19 +115,19 @@ export function createFaults(
                     try {
                         result = await method.apply(target, args);
                     } finally {
-                    if (
-                        audit &&
-                        (key === "save" ||
-                            (kind.startsWith("fs") &&
-                                ![
-                                    "read",
-                                    "stat",
-                                    "listFilesRecursively",
-                                    "listPortablePaths"
-                                ].includes(String(key))))
-                    ) {
-                        await audit(label);
-                    }
+                        if (
+                            audit &&
+                            (key === "save" ||
+                                (kind.startsWith("fs") &&
+                                    ![
+                                        "read",
+                                        "stat",
+                                        "listFilesRecursively",
+                                        "listPortablePaths"
+                                    ].includes(String(key))))
+                        ) {
+                            await audit(label);
+                        }
                     }
 
                     await point("after " + label);

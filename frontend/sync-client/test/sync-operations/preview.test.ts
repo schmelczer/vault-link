@@ -28,7 +28,10 @@ test("first-sync preview compares only small overlaps and leaves files and setti
                     vaultDoc(String(i), path, i + 1, text)
                 )
             }),
-            getDocumentVersionContent: async ({ vaultUpdateId, baseStateTag }) => {
+            getDocumentVersionContent: async ({
+                vaultUpdateId,
+                baseStateTag
+            }) => {
                 assert.equal(baseStateTag, "9:tag");
                 const entry = [...remote][vaultUpdateId - 1];
                 assert.ok(entry);
@@ -199,6 +202,6 @@ test("preview explains protected downloads and portable local renames without wr
     assert.deepEqual(preview.blocked, ["project/note.md"]);
     assert.deepEqual(preview.download, []);
     assert.deepEqual(preview.conflict, ["a:b.txt"]);
-    assert.deepEqual([...preview.renames ?? []], [["a:b.txt", "a_b.txt"]]);
+    assert.deepEqual([...(preview.renames ?? [])], [["a:b.txt", "a_b.txt"]]);
     assert.deepEqual(disk.userFiles().get("a:b.txt"), bytes("data"));
 });

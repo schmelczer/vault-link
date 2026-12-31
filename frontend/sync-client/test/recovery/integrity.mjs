@@ -420,13 +420,17 @@ test("retries verify and reuse a recovery copy before publishing a replacement",
     await v.client.start();
     await v.put(await v.id("a.bin"), "a.bin", "replacement");
     const write = v.fs.writeIfUnchanged.bind(v.fs);
-    const mock = t.mock.method(v.fs, "writeIfUnchanged", async (path, ...args) => {
-        if (path === "a.bin") {
-            throw Object.assign(new Error("Read-only"), { code: "EACCES" });
-        }
+    const mock = t.mock.method(
+        v.fs,
+        "writeIfUnchanged",
+        async (path, ...args) => {
+            if (path === "a.bin") {
+                throw Object.assign(new Error("Read-only"), { code: "EACCES" });
+            }
 
-        return write(path, ...args);
-    });
+            return write(path, ...args);
+        }
+    );
     v.edit("other.md", "independent");
 
     await assert.rejects(v.sync(), /permissions/);
@@ -436,7 +440,10 @@ test("retries verify and reuse a recovery copy before publishing a replacement",
     assert.deepEqual(await v.paths(), ["a.bin", "other.md"]);
     const entries = await v.client.recoveryEntries();
     assert.equal(entries.length, 1);
-    assert.equal(v.read(".vault-link-sync/recovery/" + entries[0].id + ".data"), "original");
+    assert.equal(
+        v.read(".vault-link-sync/recovery/" + entries[0].id + ".data"),
+        "original"
+    );
 
     mock.mock.restore();
     await v.sync();
@@ -464,5 +471,33 @@ test("a failed deletion archive protects dependent downloads and permits indepen
     await v.sync();
 
     assert.equal(v.read("note.md"), "new owner");
+    assert.equal((await v.client.recoveryEntries()).length, 1);
+});
+
+test("a read-only destination defers its dependent move before archiving", async (t) => {
+    const v = await vault(t, { "old.md": "original" });
+    await v.client.start();
+    const id = await v.id("old.md");
+    await v.put(id, "moved.md", "replacement");
+    await v.put(randomUUID(), "old.md", "new owner");
+    v.edit("independent.md", "local edit");
+    const denied = t.mock.method(v.fs, "checkWritable", async () => {
+        throw Object.assign(new Error("Read-only"), { code: "EACCES" });
+    });
+
+    await assert.rejects(v.sync(), /permissions/);
+    await assert.rejects(v.sync(), /permissions/);
+
+    assert.equal(v.read("old.md"), "original");
+    assert.equal(await v.fs.stat("moved.md"), undefined);
+    assert.deepEqual(await v.client.recoveryEntries(), []);
+    assert.ok((await v.paths()).includes("independent.md"));
+
+    denied.mock.restore();
+    await v.sync();
+
+    assert.equal(v.read("old.md"), "new owner");
+    assert.equal(v.read("moved.md"), "replacement");
+    assert.equal(await v.id("moved.md"), id);
     assert.equal((await v.client.recoveryEntries()).length, 1);
 });

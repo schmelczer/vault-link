@@ -1,10 +1,12 @@
 import { checkPrepared } from "./checkpoint.ts";
 import { Progress } from "./progress.ts";
+import { ObservedTags } from "./reads.ts";
 import { recordAttempt } from "./history.ts";
 import {
     errorOf,
     eventId,
     type Attempt,
+    type Delivery,
     type Ledger,
     type Fault,
     type Step,
@@ -55,6 +57,7 @@ export function createWorkers({
 
     const rules = new Map<string, Rule>();
     const progress = new Progress();
+    const tags = new ObservedTags();
     const devices = new Map<string, string>();
     const selections = new Map<string, Set<string>>();
 
@@ -108,6 +111,8 @@ export function createWorkers({
             authoredThrough: retry?.authoredThrough ?? model.authoredThrough
         });
 
+        tags.check(name, sent.request);
+
         if (retry) {
             record({
                 transition: "request-retried",
@@ -117,7 +122,14 @@ export function createWorkers({
 
         if (hash !== undefined) {
             assert(path, "content upload without path");
-            model.checkUpload(path, hash, name);
+            model.checkUpload(
+                path,
+                hash,
+                name,
+                sent.request.parentVersionId === null
+                    ? sent.documentId
+                    : undefined
+            );
 
             if (model.permitsMerge(path)) {
                 record({
@@ -128,6 +140,30 @@ export function createWorkers({
         } else if (path !== null) {
             model.checkRename(path, name);
         }
+    }
+
+    function observeDelivery(name: string, ledger: Ledger, msg: Delivery) {
+        (ledger.reads ??= []).push({ ...msg, actor: name });
+
+        if ("seenHead" in msg) {
+            if (msg.manifest !== undefined) {
+                tags.received(name, msg.tag);
+            }
+
+            if (msg.reset) {
+                model.replica(name).downloads.clear();
+                progress.restart(name);
+            }
+        } else {
+            const { id, path, version, hash } = msg.download;
+            progress.downloaded(name, id, version, path);
+
+            if (path) {
+                model.replica(name).received(path, hash);
+            }
+        }
+
+        record({ actor: name, ...msg });
     }
 
     function worker(name: string) {
@@ -168,6 +204,16 @@ export function createWorkers({
                         return;
                     }
 
+                    if ("mutation" in msg) {
+                        record({
+                            actor: name,
+                            transition: msg.mutation
+                                ? "defect-executed"
+                                : "defect-reached"
+                        });
+                        return;
+                    }
+
                     if ("violation" in msg) {
                         throw Error(name + ": " + msg.violation);
                     }
@@ -177,29 +223,13 @@ export function createWorkers({
                         return;
                     }
 
-                    if ("seenHead" in msg || "download" in msg) {
-                        (ledger.reads ??= []).push({ ...msg, actor:name });
-                    }
-
-                    if ("seenHead" in msg) {
-                        if (msg.reset) {
-                            model.replica(name).downloads.clear();
-                            progress.restart(name);
-                        }
-
-                        record({ actor: name, ...msg });
+                    if ("deliveredTag" in msg) {
+                        tags.received(name, msg.deliveredTag);
                         return;
                     }
 
-                    if ("download" in msg) {
-                        const { id, path, version, hash } = msg.download;
-                        progress.downloaded(name, id, version, path);
-
-                        if (path) {
-                            model.replica(name).received(path, hash);
-                        }
-
-                        record({ actor: name, ...msg });
+                    if ("seenHead" in msg || "download" in msg) {
+                        observeDelivery(name, ledger, msg);
                         return;
                     }
 

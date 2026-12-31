@@ -1,5 +1,10 @@
-import {testId} from "../values";
-import {parseStateTag, parseVaultUpdateId, parseRelativePath, parseContentHash} from "../../src/domain";
+import { testId } from "../values";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath,
+    parseContentHash
+} from "../../src/domain";
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -19,13 +24,19 @@ type State = NonNullable<StoredClient["sync"]>;
 
 const initial: State = {
     vaultKey: "notes",
-    docs: { [testId("a")]: { path: parseRelativePath("a.md") }, [testId("b")]: { path: parseRelativePath("b.md") } },
+    docs: {
+        [testId("a")]: { path: parseRelativePath("a.md") },
+        [testId("b")]: { path: parseRelativePath("b.md") }
+    },
     remoteDocs: {}
 };
 
 const edited: State = {
     ...initial,
-    docs: { [testId("a")]: { path: parseRelativePath("flügel.md") }, [testId("b")]: { path: parseRelativePath("b.md") } },
+    docs: {
+        [testId("a")]: { path: parseRelativePath("flügel.md") },
+        [testId("b")]: { path: parseRelativePath("b.md") }
+    },
     pendingStateTag: parseStateTag("1:pending"),
     inFlight: { [testId("a")]: { kind: "delete" } }
 };

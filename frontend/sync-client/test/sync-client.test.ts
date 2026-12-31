@@ -1,5 +1,9 @@
-import {testId, testHash} from "./values";
-import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../src/domain";
+import { testId, testHash } from "./values";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath
+} from "../src/domain";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
@@ -577,7 +581,7 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
         {},
         (state) => {
             const note = state.docs[testId("note")];
-                assert.ok(note);
+            assert.ok(note);
             note.localId = "local";
         }
     );

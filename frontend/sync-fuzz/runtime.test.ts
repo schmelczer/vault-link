@@ -68,6 +68,43 @@ test("a replay archive pins the driver, adapters, and corpus, and rejects change
     );
 });
 
+test("a mutation forks the exact control and only changes the selected file", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "vault-link-control-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const control = snapshotRuntime(root);
+    const target = "frontend/sync-fuzz/worker.ts";
+    const hashes = (directory: string): Record<string, string> =>
+        JSON.parse(readFileSync(join(directory, "manifest.json"), "utf8"))
+            .hashes;
+
+    const variant = snapshotRuntime(
+        root,
+        control.directory,
+        (source) => Buffer.concat([source, Buffer.from("\n// variant\n")]),
+        target
+    );
+    const original = hashes(control.directory);
+    const modified = hashes(variant.directory);
+
+    assert.deepEqual(
+        Object.keys(modified).filter(
+            (file) => modified[file] !== original[file]
+        ),
+        [target]
+    );
+    assert.deepEqual(
+        hashes(snapshotRuntime(root, variant.directory).directory),
+        modified
+    );
+
+    writeFileSync(join(control.directory, target), "changed");
+    assert.throws(
+        () =>
+            snapshotRuntime(root, control.directory, (input) => input, target),
+        /runtime hash mismatch/
+    );
+});
+
 test("a replay requires the current worker and adapter layout", (t) => {
     const root = mkdtempSync(join(tmpdir(), "vault-link-runtime-test-"));
     t.after(() => rmSync(root, { recursive: true, force: true }));

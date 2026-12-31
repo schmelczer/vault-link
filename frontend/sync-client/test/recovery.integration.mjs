@@ -6,4 +6,6 @@ import "./recovery/conflicts.mjs";
 import "./recovery/restarts.mjs";
 import "./recovery/integrity.mjs";
 import "./recovery/paths.mjs";
+import "./recovery/rejected-uploads.mjs";
+import "./recovery/move-dependencies.mjs";
 import "./recovery/settings.mjs";

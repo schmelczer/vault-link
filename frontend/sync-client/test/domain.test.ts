@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {parseContentHash, parseDocumentId, parseRelativePath, parseStateTag, parseVaultUpdateId, type ContentHash, type DocumentId, type RelativePath, type StateTag, type VaultUpdateId} from "../src/domain";
+import {
+    parseContentHash,
+    parseDocumentId,
+    parseRelativePath,
+    parseStateTag,
+    parseVaultUpdateId,
+    type ContentHash,
+    type DocumentId,
+    type RelativePath,
+    type StateTag,
+    type VaultUpdateId
+} from "../src/domain";
 import type { SyncJournal } from "../src/persistence/journal";
 import type { RemoteDocMeta } from "../src/persistence/state";
 import type { SyncService } from "../src/services/sync-service";
@@ -66,7 +77,11 @@ test("uploads require a digest and remote selections require document staleness"
 
 test("untrusted checkpoint fields are checked before entering a sync plan", () => {
     const doc = vaultDoc("d", "note.md", 2, "hello");
-    const snapshot = { headEventId: parseVaultUpdateId(2), stateTag: parseStateTag("2:head"), documents: [doc] };
+    const snapshot = {
+        headEventId: parseVaultUpdateId(2),
+        stateTag: parseStateTag("2:head"),
+        documents: [doc]
+    };
 
     assert.throws(
         () => indexSnapshot({ ...snapshot, documents: [doc, doc] }),
@@ -85,14 +100,22 @@ test("untrusted checkpoint fields are checked before entering a sync plan", () =
     assert.throws(() => parseStateTag("4:"), /state tag/u);
 });
 
-
 test("document IDs use lowercase hyphenated UUIDs on every transport", () => {
     const id = "ab123456-7890-1234-5678-0123456789ab";
 
     assert.equal(parseDocumentId(id), id);
-    assert.equal(parseDocumentId("00000000-0000-0000-0000-000000000000"), "00000000-0000-0000-0000-000000000000");
+    assert.equal(
+        parseDocumentId("00000000-0000-0000-0000-000000000000"),
+        "00000000-0000-0000-0000-000000000000"
+    );
 
-    for (const invalid of ["note", id.toUpperCase(), id.replaceAll("-", ""), "{" + id + "}", "urn:uuid:" + id]) {
+    for (const invalid of [
+        "note",
+        id.toUpperCase(),
+        id.replaceAll("-", ""),
+        "{" + id + "}",
+        "urn:uuid:" + id
+    ]) {
         assert.throws(() => parseDocumentId(invalid), /document ID/u);
     }
 });

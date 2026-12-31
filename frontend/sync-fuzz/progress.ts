@@ -98,6 +98,14 @@ export class Progress {
         this.count(
             actor,
             id,
+            "conflict cycle",
+            [],
+            request.path ?? undefined,
+            12
+        );
+        this.count(
+            actor,
+            id,
             "conflict",
             [request.parentVersionId, request.path, request.hash],
             request.path ?? undefined
@@ -109,7 +117,8 @@ export class Progress {
         id: string,
         kind: string,
         operation: unknown[],
-        path?: string
+        path?: string,
+        limit = 6
     ) {
         const key = JSON.stringify([actor, id, kind, ...operation]);
         const counter = this.repeats.get(key) ?? {
@@ -121,7 +130,7 @@ export class Progress {
 
         this.repeats.set(key, counter);
         assert(
-            ++counter.count <= 6,
+            ++counter.count <= limit,
             "repeated " + kind + " without progress " + key
         );
     }

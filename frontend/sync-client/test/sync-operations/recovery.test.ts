@@ -1,5 +1,9 @@
-import {testId} from "../values";
-import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../../src/domain";
+import { testId } from "../values";
+import {parseRequestId, 
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath
+} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -21,8 +25,20 @@ describe("Recovering interrupted syncs", () => {
                 state.stateTag = parseStateTag("5:h");
                 setSyncBase(state, vaultDoc("a", "a.md", 1, "A"));
                 setSyncBase(state, vaultDoc("b", "b.md", 2, "B"));
-                state.remoteDocs[testId("a")] = vaultDoc("a", "b.md", 4, "A", 1);
-                state.remoteDocs[testId("b")] = vaultDoc("b", "a.md", 5, "B", 2);
+                state.remoteDocs[testId("a")] = vaultDoc(
+                    "a",
+                    "b.md",
+                    4,
+                    "A",
+                    1
+                );
+                state.remoteDocs[testId("b")] = vaultDoc(
+                    "b",
+                    "a.md",
+                    5,
+                    "B",
+                    2
+                );
             }
         );
         context.after(async () => f.client.destroy());
@@ -207,7 +223,7 @@ describe("Recovering interrupted syncs", () => {
                 getUploadStatus: async (query) => {
                     assert.deepEqual(query, {
                         documentId: testId("a"),
-                        requestId: "req-v2",
+                        requestId: parseRequestId("00000000-0000-0000-0000-000000000002"),
                         baseStateTag: "2:h"
                     });
 
@@ -259,7 +275,7 @@ describe("Recovering interrupted syncs", () => {
                     [testId("a")]: {
                         kind: "upload",
                         baseStateTag: parseStateTag("1:h"),
-                        requestId: "req-v2",
+                        requestId: parseRequestId("00000000-0000-0000-0000-000000000002"),
                         parentVersion: parseVaultUpdateId(1),
                         path: parseRelativePath("a.md"),
                         hash: h2
@@ -517,10 +533,13 @@ describe("Recovering interrupted syncs", () => {
             SyncAttemptStatus.SYNCING,
             SyncAttemptStatus.IDLE
         ]);
-        assert.deepEqual(f.persistence.snapshot().sync?.docs[testId("a")]?.baseContent, {
-            version: 2,
-            hash: await hash(bytes("v2"))
-        });
+        assert.deepEqual(
+            f.persistence.snapshot().sync?.docs[testId("a")]?.baseContent,
+            {
+                version: 2,
+                hash: await hash(bytes("v2"))
+            }
+        );
         assert.equal(
             f.client.getDocumentSyncingStatus("a.md"),
             DocumentSyncStatus.UP_TO_DATE

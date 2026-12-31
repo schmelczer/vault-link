@@ -28,10 +28,24 @@ export function recoveryChain(
     ];
 
     if (sameDocument) {
-        steps.push(["settle",[peer]],["revisions",path,[Array.from({length:count},(_,i)=>"while recovering "+i)]]);
+        steps.push(
+            ["settle", [peer]],
+            [
+                "revisions",
+                path,
+                [
+                    Array.from(
+                        { length: count },
+                        (_, i) => "while recovering " + i
+                    )
+                ]
+            ]
+        );
     }
 
-    if (native) steps.push(["watch",peer,"native"],["idle",peer]);
+    if (native) {
+        steps.push(["watch", peer, "native"], ["idle", peer]);
+    }
 
     for (let i = 0; i < count; i++) {
         const gate = root + "-recovery-" + i;
@@ -42,15 +56,17 @@ export function recoveryChain(
             ["start", author],
             ["hit", gate],
             ["atomic", peer, file, "while recovering " + i],
-            native ? ["watched",peer,file] : ["notify", peer, file],
+            native ? ["watched", peer, file] : ["notify", peer, file],
             ["idle", peer],
             ["kill", author]
         );
     }
 
-    if (native) steps.push(["watch",peer,"manual"]);
+    if (native) {
+        steps.push(["watch", peer, "manual"]);
+    }
 
-    steps.push(["start", author], ["delta", sameDocument?count:1 + count]);
+    steps.push(["start", author], ["delta", sameDocument ? count : 1 + count]);
 
     return steps;
 }

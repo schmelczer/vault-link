@@ -1,4 +1,5 @@
-import {testId} from "../values";
+import { parseDeviceId } from "../../src/domain";
+import { testId } from "../values";
 import { it, type TestContext } from "node:test";
 import assert from "node:assert";
 import { once } from "node:events";
@@ -91,7 +92,7 @@ function mockConnection(
     };
 
     const manager = new WebSocketManager(
-        "device",
+        parseDeviceId("device"),
         logger,
         () => resolved,
         CapturedSocket
@@ -160,7 +161,7 @@ it(
             remoteUri: `http://127.0.0.1:${address.port}`,
             webSocketRetryIntervalMs: 10
         };
-        const manager = new WebSocketManager("test", logger, () => settings);
+        const manager = new WebSocketManager(parseDeviceId("test"), logger, () => settings);
         const statuses: boolean[] = [];
         manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
 
@@ -372,7 +373,7 @@ it("waits for an accepted handshake before announcing connectivity", async (cont
     assert.deepEqual(statuses, [true]);
 });
 
-it("requires an explicit version or null for each cursor document", async (context) => {
+it("requires a canonical document ID and explicit version or null for each cursor document", async (context) => {
     context.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     const connection = mockConnection();
     const { manager } = connection;
@@ -410,6 +411,12 @@ it("requires an explicit version or null for each cursor document", async (conte
     context.mock.timers.tick(0);
     send(document);
     send({ ...document, vaultUpdateId: "1" });
+    send({ ...document, vaultUpdateId: 1, documentId: "note" });
+    send({
+        ...document,
+        vaultUpdateId: 1,
+        documentId: document.documentId.toUpperCase()
+    });
     send({ ...document, vaultUpdateId: 1, cursors: [{ start: -1, end: 1 }] });
 
     assert.equal(manager.isWebSocketConnected, false);

@@ -1,5 +1,9 @@
-import {testId} from "../values";
-import {parseStateTag, parseVaultUpdateId, parseRelativePath} from "../../src/domain";
+import { testId } from "../values";
+import {
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath
+} from "../../src/domain";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -134,7 +138,10 @@ describe("Server history resets", () => {
                 f.disk.userFiles(),
                 new Map([["note.md", bytes(restored)]])
             );
-            assert.equal(f.persistence.snapshot().sync?.docs[testId("a")]?.baseVersion, 1);
+            assert.equal(
+                f.persistence.snapshot().sync?.docs[testId("a")]?.baseVersion,
+                1
+            );
         });
     }
 
@@ -321,7 +328,9 @@ describe("Server history resets", () => {
                 },
                 (state) => {
                     state.pendingStateTag = parseStateTag("2:discarded");
-                    state.docs[testId("peer")] = { path: parseRelativePath("note.md") };
+                    state.docs[testId("peer")] = {
+                        path: parseRelativePath("note.md")
+                    };
                     state.inFlight = {
                         [testId("peer")]: {
                             kind: "write",
@@ -329,7 +338,10 @@ describe("Server history resets", () => {
                             resultHash: digest,
                             basePath: parseRelativePath("note.md"),
                             baseVersion: parseVaultUpdateId(2),
-                            base: { version: parseVaultUpdateId(2), hash: digest }
+                            base: {
+                                version: parseVaultUpdateId(2),
+                                hash: digest
+                            }
                         }
                     };
                 }
@@ -395,10 +407,7 @@ describe("Server history resets", () => {
         context.after(async () => f.client.destroy());
         const before = f.persistence.snapshot();
 
-        await assert.rejects(
-            f.client.start(),
-            /Invalid vault snapshot/u
-        );
+        await assert.rejects(f.client.start(), /Invalid vault snapshot/u);
 
         assert.deepEqual(f.persistence.snapshot(), before);
     });
@@ -413,10 +422,7 @@ describe("Server history resets", () => {
         );
         context.after(async () => f.client.destroy());
 
-        await assert.rejects(
-            f.client.start(),
-            /HTTP 304/u
-        );
+        await assert.rejects(f.client.start(), /HTTP 304/u);
 
         assert.equal(
             f.persistence.snapshot().sync?.pendingStateTag,
@@ -511,7 +517,10 @@ describe("Server history resets", () => {
                         assert.fail("Stale bytes must never be uploaded")
                 },
                 (state) => {
-                    state.headEventId = saved === "complete snapshot" ? parseVaultUpdateId(2) : parseVaultUpdateId(1);
+                    state.headEventId =
+                        saved === "complete snapshot"
+                            ? parseVaultUpdateId(2)
+                            : parseVaultUpdateId(1);
                     state.stateTag =
                         saved === "complete snapshot"
                             ? parseStateTag("2:discarded")
@@ -537,7 +546,10 @@ describe("Server history resets", () => {
                     };
 
                     doc.baseVersion = parseVaultUpdateId(2);
-                    doc.baseContent = { version: parseVaultUpdateId(2), hash: doc.observedHash };
+                    doc.baseContent = {
+                        version: parseVaultUpdateId(2),
+                        hash: doc.observedHash
+                    };
                     doc.basePath = parseRelativePath("a.bin");
                 }
             );

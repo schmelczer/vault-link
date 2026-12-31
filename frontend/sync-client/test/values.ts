@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import {parseContentHash, parseDocumentId, type ContentHash, type DocumentId, isDocumentId} from "../src/domain";
+import {
+    parseContentHash,
+    parseDocumentId,
+    type ContentHash,
+    type DocumentId,
+    isDocumentId
+} from "../src/domain";
 
 // Stable UUIDs keep references to the same named fixture identical across restarts.
 export function testId(label: string): DocumentId {
@@ -12,7 +18,13 @@ export function testId(label: string): DocumentId {
     const hex = prefix + testHash(label).slice(prefix.length);
 
     return parseDocumentId(
-        [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join("-")
+        [
+            hex.slice(0, 8),
+            hex.slice(8, 12),
+            hex.slice(12, 16),
+            hex.slice(16, 20),
+            hex.slice(20, 32)
+        ].join("-")
     );
 }
 

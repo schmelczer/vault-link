@@ -314,35 +314,92 @@ test("an eligible first download blocked by a protected sibling is reported and 
     assert.deepEqual(v.writes, []);
 });
 
-for (const file of ["unrelated.bin", "possible-move.md"]) {
-    test("failed new upload " + file + " holds only plausible edited moves", async (t) => {
-        const v = await vault(t, { "old.md": "old" });
-        await v.client.start();
-        unlinkSync(join(v.root, "old.md"));
-        v.edit(file, "too large");
-        v.edit("safe.txt", "saved");
-        v.intercept = (_, options) =>
-            options.body && JSON.parse(options.body.get("metadata")).path === file
-                ? new Response("too large", { status: 413 })
-                : undefined;
+for (const file of ["unrelated.bin", "possible-move.md", "possible-move.bin"]) {
+    test(
+        "failed new upload " + file + " holds only plausible edited moves",
+        async (t) => {
+            const v = await vault(t, { "old.md": "old" });
+            await v.client.start();
+            v.edit(file, "too large");
+            v.intercept = (_, options) =>
+                options.body &&
+                JSON.parse(options.body.get("metadata")).path === file
+                    ? new Response("too large", { status: 413 })
+                    : undefined;
 
-        await assert.rejects(v.sync(), /413/);
-        await assert.rejects(v.restart(), /413/);
+            if (file === "unrelated.bin") {
+                // Only this upload was seen while old.md still existed.
+                await assert.rejects(v.sync(), /413/);
+                assert.deepEqual(await v.paths(), ["old.md"]);
+            }
 
-        if (file === "unrelated.bin") {
-            assert.deepEqual(await v.paths(), ["safe.txt"]);
-        } else {
-            assert.deepEqual(await v.paths(), ["old.md", "safe.txt"]);
-            assert.ok(v.client.history.entries.some((entry) =>
-                entry.error?.action === "awaitUpload" &&
-                entry.error.path === "old.md" &&
-                entry.error.upload === file
-            ));
+            v.edit("safe.md", "saved");
+            unlinkSync(join(v.root, "old.md"));
+
+            await assert.rejects(v.sync(), /413/);
+            await assert.rejects(v.restart(), /413/);
+
+            if (file === "unrelated.bin") {
+                assert.deepEqual(await v.paths(), ["safe.md"]);
+            } else {
+                assert.deepEqual(await v.paths(), ["old.md", "safe.md"]);
+                assert.ok(
+                    v.client.history.entries.some(
+                        (entry) =>
+                            entry.error?.action === "awaitUpload" &&
+                            entry.error.path === "old.md" &&
+                            entry.error.upload === file
+                    )
+                );
+            }
+
+            v.intercept = undefined;
+            await v.sync();
+
+            assert.deepEqual(await v.paths(), [file, "safe.md"].sort());
         }
-
-        v.intercept = undefined;
-        await v.sync();
-
-        assert.deepEqual(await v.paths(), [file, "safe.txt"].sort());
-    });
+    );
 }
+
+test("a missing child volume stops deletions across restart", async (t) => {
+    const v = await vault(t);
+    v.mkdir("mounted");
+    v.edit("mounted/note.md", "keep");
+    await v.client.start();
+    const id = await v.id("mounted/note.md");
+    const state = await v.persistence.load();
+    const file = state.sync.docs[id];
+    const original = file.publicationId;
+
+    // Simulate the device recorded while the child volume was mounted.
+    file.publicationId = original.replace(/^[^:]+/u, "99999999999999999999");
+    await v.persistence.save(state);
+    unlinkSync(join(v.root, "mounted/note.md"));
+
+    await assert.rejects(v.restart(), /Volume changed/);
+
+    assert.equal(v.client.lastFailure.action, "checkVolume");
+    assert.equal(await v.id("mounted/note.md"), id);
+    assert.deepEqual(v.writes, ["mounted/note.md"]);
+
+    file.publicationId = original;
+    await v.persistence.save(state);
+    await v.restart();
+
+    assert.deepEqual(await v.paths(), []);
+});
+
+test(
+    "a nonportable POSIX name is published at its previewed destination",
+    { skip: process.platform === "win32" },
+    async (t) => {
+        const v = await vault(t, { "a:b.txt": "original" });
+
+        await v.client.start();
+        await v.restart();
+
+        assert.equal(v.read("a_b.txt"), "original");
+        assert.deepEqual(await v.paths(), ["a_b.txt"]);
+        assert.deepEqual(v.writes, ["a_b.txt"]);
+    }
+);

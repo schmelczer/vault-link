@@ -420,7 +420,13 @@ test("settled recovery metadata is anchored to each live identity, path, version
     const sync = { vaultKey: "v", remoteDocs: { d: remote }, docs: { d: doc } };
 
     const check = (state: unknown) =>
-        checkRecoveryMetadata(state as NonNullable<StoredClient["sync"]>, tree, tree, () => false, "A");
+        checkRecoveryMetadata(
+            state as NonNullable<StoredClient["sync"]>,
+            tree,
+            tree,
+            () => false,
+            "A"
+        );
 
     check(sync);
 

@@ -67,11 +67,17 @@ export class Actor {
             }
         });
 
-        void this.exit.then(([code, signal]) => {
+        const rejectPending = (error: unknown) => {
             for (const call of this.pending.values()) {
-                call.reject(Error("worker exited: " + (signal ?? code)));
+                call.reject(error);
             }
-        });
+        };
+
+        void this.exit.then(
+            ([code, signal]) =>
+                rejectPending(Error("worker exited: " + (signal ?? code))),
+            rejectPending
+        );
     }
 
     call(...cmd: ["diagnose", path?: string]): Promise<Diagnostics>;
@@ -82,9 +88,18 @@ export class Actor {
         this.pending.set(id, call);
 
         try {
-            assert(this.child.connected, "worker disconnected");
+            assert(
+                !this.child.killed && this.child.connected,
+                "worker disconnected"
+            );
 
-            this.child.send({ id, cmd });
+            // An audit acknowledgement can race a deliberate crash. Keep
+            // a failed write on this call instead of rejecting the exit wait.
+            this.child.send({ id, cmd }, (error) => {
+                if (error) {
+                    call.reject(error);
+                }
+            });
 
             return await bounded(
                 call.promise,

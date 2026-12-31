@@ -8,8 +8,8 @@ import type { VaultState } from "../local-client-cli/src/vault-state.ts";
 import { readCheckpoint } from "./checkpoint.ts";
 
 // Probe copies of an interrupted upload. API v8 remote rows predate
-// contentHash. Both the incompatible checkpoint and an older server must
-// be rejected without consuming the pending operation.
+// contentHash. CLI refreshes that table and Node rejects the old format.
+// Neither migration nor server rejection may consume a pending operation.
 export async function checkCompatibility(
     metadata: string,
     settings: SyncSettings,
@@ -78,11 +78,18 @@ export async function checkCompatibility(
                 });
 
             if (legacy && cli) {
-                const {sync: migrated} = await persistence.load() ?? {};
+                const { sync: migrated } = (await persistence.load()) ?? {};
 
-                assert.deepEqual(migrated?.remoteDocs, Object.create(null));
-                assert.equal(migrated?.pendingStateTag,copy.pendingStateTag ?? copy.stateTag);
-                assert.deepEqual(JSON.stringify(migrated?.inFlight),JSON.stringify(copy.inFlight));
+                assert(migrated);
+                assert.deepEqual(Object.keys(migrated.remoteDocs), []);
+                assert.equal(
+                    migrated?.pendingStateTag,
+                    copy.pendingStateTag ?? copy.stateTag
+                );
+                assert.deepEqual(
+                    JSON.stringify(migrated?.inFlight),
+                    JSON.stringify(copy.inFlight)
+                );
             } else if (legacy) {
                 await assert.rejects(create, /content hash/u);
                 assert.deepEqual(requests, []);

@@ -1,4 +1,4 @@
-import {testId} from "./values";
+import { testId } from "./values";
 import assert from "node:assert/strict";
 import type { FileSystemOperations } from "../src/file-operations/filesystem-operations";
 import type { MetadataPersistenceProvider } from "../src/persistence/store";

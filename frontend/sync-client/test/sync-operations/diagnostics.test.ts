@@ -1,8 +1,32 @@
-import {testId} from "../values";
+import { testId } from "../values";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { SUPPORTED_API_VERSION } from "../../src/consts";
 import { createClientFixture } from "../test-helpers";
+
+test("an oversized observation never owns a path or creates duplicate diagnostics", async (t) => {
+    const { client, disk } = await createClientFixture({});
+    t.after(async () => client.destroy());
+    await client.setSettings({ maxFileSizeMB: 4 / (1024 * 1024) });
+    await disk.userWrite("large.bin", new Uint8Array(8));
+
+    await client.start();
+    const report = await client.checkIntegrity();
+
+    assert.equal(client.documentCount, 0);
+    assert.deepEqual(report.warnings, [{ code: "snapshotUnavailable" }]);
+    assert.deepEqual(
+        report.files.map((file) => file.reason),
+        [{ code: "sizeLimit", side: "local", sizeBytes: 8, limitBytes: 4 }]
+    );
+
+    await client.setSettings({ maxFileSizeMB: 1 });
+    const synced = await client.checkIntegrity();
+
+    assert.equal(client.documentCount, 1);
+    assert.equal(synced.files.length, 1);
+    assert.deepEqual(synced.warnings, [{ code: "snapshotUnavailable" }]);
+});
 
 test("diagnostics describe local size limits and interrupted writes as data", async (t) => {
     const { client, persistence } = await createClientFixture(

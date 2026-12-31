@@ -1,5 +1,10 @@
-import {parseStateTag, parseVaultUpdateId, parseRelativePath, parseContentHash} from "../../src/domain";
-import {testId} from "../values";
+import {parseDeviceId, parseRequestId, 
+    parseStateTag,
+    parseVaultUpdateId,
+    parseRelativePath,
+    parseContentHash
+} from "../../src/domain";
+import { testId } from "../values";
 import { createHash } from "node:crypto";
 import { SUPPORTED_API_VERSION } from "../../src/consts";
 import assert from "node:assert/strict";
@@ -46,7 +51,7 @@ test("history requires a digest and downloaded bytes must match it", async () =>
         stateTag: parseStateTag("1:head"),
         contentSize: 3
     };
-    const service = new SyncService("device", getSettings, async (url) =>
+    const service = new SyncService(parseDeviceId("device"), getSettings, async (url) =>
         url.includes("/history")
             ? Response.json([version])
             : new Response("abc")
@@ -69,7 +74,7 @@ test("history requires a digest and downloaded bytes must match it", async () =>
 test("bounded history reads use the normal deadline even on a streaming transport", async () => {
     const deadlines: number[] = [];
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         fetchTransport(async () => new Response("abc")),
         {
@@ -87,7 +92,9 @@ test("bounded history reads use the normal deadline even on a streaming transpor
             documentId: testId("note"),
             vaultUpdateId: parseVaultUpdateId(1),
             stateTag: parseStateTag("1:head"),
-            contentHash: parseContentHash(createHash("sha256").update("abc").digest("hex"))
+            contentHash: parseContentHash(
+                createHash("sha256").update("abc").digest("hex")
+            )
         },
         { limit: 1024 }
     );
@@ -98,13 +105,13 @@ test("bounded history reads use the normal deadline even on a streaming transpor
 
 test("only file uploads can defer a 413 until the next sync", async () => {
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         async () => new Response("too large", { status: 413 })
     );
     service.session = new AbortController().signal;
     const request = {
-        requestId: "id",
+        requestId: parseRequestId(crypto.randomUUID()),
         baseStateTag: parseStateTag("1:checkpoint"),
         parentVersionId: parseVaultUpdateId(1),
         path: parseRelativePath("note.md")
@@ -140,7 +147,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
     const bodies: unknown[] = [];
 
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         fetchTransport(async (_, options) => {
             assert.equal(options?.method, "PUT");
@@ -164,7 +171,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
     );
 
     const request = {
-        requestId: "id",
+        requestId: parseRequestId(crypto.randomUUID()),
         baseStateTag: parseStateTag("1:checkpoint"),
         parentVersionId: parseVaultUpdateId(1),
         path: parseRelativePath("new.bin")
@@ -193,7 +200,7 @@ test("uploads distinguish empty bytes from a rename without content", async () =
 test("paused sync sends no requests, while connection checks still work", async (): Promise<void> => {
     let requests = 0;
 
-    const service = new SyncService("device", getSettings, async () => {
+    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
         requests++;
         return Response.json(requests === 1 ? validConfig : emptySnapshot);
     });
@@ -212,7 +219,7 @@ test("paused sync sends no requests, while connection checks still work", async 
 test("configuration shares one validated request, retries failures, and fences reset", async () => {
     let calls = 0;
 
-    const service = new SyncService("device", getSettings, async () => {
+    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
         if (++calls === 1) {
             throw new Error("offline");
         }
@@ -237,7 +244,7 @@ test("configuration shares one validated request, retries failures, and fences r
 
 test("a fresh connection test leaves the failed session result available until retry", async () => {
     let requests = 0;
-    const service = new SyncService("device", getSettings, async () => {
+    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
         if (++requests === 1) {
             throw new Error("offline");
         }
@@ -275,7 +282,7 @@ test("malformed config fields report a protocol failure", async () => {
         { ...validConfig, mergeableFileExtensions: ["md", 1] },
         { ...validConfig, isAuthenticated: "true" }
     ]) {
-        const service = new SyncService("device", getSettings, async () =>
+        const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
             Response.json(config)
         );
 
@@ -292,7 +299,7 @@ test("malformed config fields report a protocol failure", async () => {
 
 test("connection checks are independent and validate authentication and version", async () => {
     let response = validConfig;
-    const service = new SyncService("device", getSettings, async () =>
+    const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
         Response.json(response)
     );
     service.session = new AbortController().signal;
@@ -342,7 +349,7 @@ for (const fail of [false, true]) {
     test(`resetConfig fences a late ${fail ? "failed" : "successful"} configuration request`, async () => {
         const first = Promise.withResolvers<Response>();
         let calls = 0;
-        const service = new SyncService("device", getSettings, async () =>
+        const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
             ++calls === 1 ? first.promise : Response.json(validConfig)
         );
 
@@ -376,7 +383,7 @@ test("pause aborts requests via AbortSignal and resumes cleanly", async (): Prom
     const signals: AbortSignal[] = [];
 
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         async (_input, { signal }) => {
             signals.push(signal);
@@ -422,7 +429,7 @@ test("getVaultSnapshot sends If-None-Match and returns undefined on 304 Not Modi
     const seenHeaders: (string | null)[] = [];
 
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         async (input, init) => {
             const headers = new Headers(init.headers);
@@ -474,10 +481,12 @@ test("content reads use the original checkpoint and retry after history reset", 
         documentId: testId("doc"),
         vaultUpdateId: parseVaultUpdateId(2),
         stateTag: parseStateTag("4:original"),
-        contentHash: parseContentHash(createHash("sha256").update("unavailable").digest("hex"))
+        contentHash: parseContentHash(
+            createHash("sha256").update("unavailable").digest("hex")
+        )
     };
 
-    const service = new SyncService("device", getSettings, async (input) => {
+    const service = new SyncService(parseDeviceId("device"), getSettings, async (input) => {
         const url = new URL(input);
 
         assert.equal(
@@ -512,7 +521,7 @@ test("HTTP failures identify the recovery action and retry policy", async () => 
 
     for (const [status, kind, action, retry] of cases) {
         const service = new SyncService(
-            "device",
+            parseDeviceId("device"),
             getSettings,
             async () => new Response("nope", { status })
         );
@@ -527,7 +536,7 @@ test("HTTP failures identify the recovery action and retry policy", async () => 
 
 test("connection checks use GET /config even when paused", async () => {
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         () => ({
             ...getSettings(),
             remoteUri: "https://example.com/sync/",
@@ -554,7 +563,7 @@ test("browser fetch uses its global receiver", async (t) => {
         return Promise.resolve(Response.json(validConfig));
     });
 
-    const service = new SyncService("device", getSettings);
+    const service = new SyncService(parseDeviceId("device"), getSettings);
     assert.equal((await service.checkConnection()).isSuccessful, true);
 });
 
@@ -610,7 +619,7 @@ test("headers, body, deadline and session pause resolve in every legal order", a
             );
 
             const service = new SyncService(
-                "device",
+                parseDeviceId("device"),
                 getSettings,
                 async () => headers.promise,
                 {
@@ -679,13 +688,13 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
     const bytes = new Uint8Array(65537).fill(255);
     const request = {
         path: parseRelativePath("été.md"),
-        requestId: "xyz",
+        requestId: parseRequestId(crypto.randomUUID()),
         baseStateTag: parseStateTag("0:empty"),
         parentVersionId: null
     };
 
     const client = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         fetchTransport(async (_, options) => {
             assert.ok(options?.body instanceof FormData);
@@ -723,7 +732,7 @@ test("a multipart upload preserves UTF-8 metadata, binary content and the digest
 test("stops a historical merge download at the byte limit without requiring Content-Length", async () => {
     let cancelled = false;
     const service = new SyncService(
-        "device",
+        parseDeviceId("device"),
         getSettings,
         fetchTransport(
             async () =>
@@ -749,9 +758,9 @@ test("stops a historical merge download at the byte limit without requiring Cont
                 documentId: testId("id"),
                 vaultUpdateId: parseVaultUpdateId(1),
                 stateTag: parseStateTag("1:test"),
-                contentHash: parseContentHash(createHash("sha256")
-                    .update("oversized")
-                    .digest("hex"))
+                contentHash: parseContentHash(
+                    createHash("sha256").update("oversized").digest("hex")
+                )
             },
             { limit: 65536 }
         ),
@@ -763,7 +772,7 @@ test("stops a historical merge download at the byte limit without requiring Cont
 test("fetch reports cumulative download bytes for both buffered and streaming reads", async () => {
     const snapshots: number[] = [];
     const service = new SyncService(
-        "test",
+        parseDeviceId("test"),
         getSettings,
         fetchTransport(
             async () =>
@@ -783,9 +792,11 @@ test("fetch reports cumulative download bytes for both buffered and streaming re
         documentId: testId("d"),
         vaultUpdateId: parseVaultUpdateId(3),
         stateTag: parseStateTag("3:head"),
-        contentHash: parseContentHash(createHash("sha256")
-            .update(Uint8Array.of(1, 2, 3))
-            .digest("hex"))
+        contentHash: parseContentHash(
+            createHash("sha256")
+                .update(Uint8Array.of(1, 2, 3))
+                .digest("hex")
+        )
     };
 
     const received = await service.getDocumentVersionContent(version, {
@@ -804,4 +815,65 @@ test("fetch reports cumulative download bytes for both buffered and streaming re
 
     assert.deepEqual(snapshots, [2, 3, 2, 3]);
     assert.deepEqual(received, Uint8Array.of(1, 2, 3));
+});
+
+test("only advancing stream progress renews the inactivity deadline", async () => {
+    const timers = new Set<() => void>();
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async (_url, { signal, onProgress }) => {
+            assert.ok(onProgress);
+            const [initial] = timers;
+            assert.ok(initial);
+
+            onProgress(10);
+
+            const [renewed] = timers;
+            assert.ok(renewed);
+            assert.notEqual(initial, renewed);
+            assert.equal(timers.size, 1);
+            assert.equal(signal.aborted, false);
+
+            onProgress(10);
+            onProgress(5);
+
+            assert.ok(timers.has(renewed));
+            renewed();
+            assert.ok(signal.aborted);
+            return new Response();
+        },
+        {
+            ...systemClock,
+            after: (ms, callback) => {
+                assert.equal(ms, 30 * 60_000);
+
+                const timer = (): void => {
+                    callback();
+                };
+
+                timers.add(timer);
+
+                return (): void => {
+                    timers.delete(timer);
+                };
+            }
+        }
+    );
+    service.session = new AbortController().signal;
+
+    await assert.rejects(
+        service.streamDocument(
+            {
+                documentId: testId("d"),
+                vaultUpdateId: parseVaultUpdateId(1),
+                stateTag: parseStateTag("1:head"),
+                contentHash: parseContentHash("a".repeat(64))
+            },
+            () => undefined
+        ),
+        { name: "TimeoutError" }
+    );
+
+    assert.equal(timers.size, 0);
 });

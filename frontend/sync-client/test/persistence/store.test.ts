@@ -1,5 +1,9 @@
-import {parseRelativePath, parseStateTag, parseVaultUpdateId} from "../../src/domain";
-import {testId, testHash} from "../values";
+import {parseRequestId, 
+    parseRelativePath,
+    parseStateTag,
+    parseVaultUpdateId
+} from "../../src/domain";
+import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { MemoryPersistence, vaultDoc } from "../test-helpers";
@@ -12,6 +16,68 @@ import {
 import { getVaultKey } from "../../src/persistence/settings";
 
 describe("ClientStore", () => {
+    it("rejects noncanonical IDs even when a row only exists in one table", async () => {
+        const remote = vaultDoc("note", "note.md", 1, "abc");
+
+        for (const rows of [
+            { docs: { note: { path: remote.path } } },
+            { remoteDocs: { note: remote } },
+            { inFlight: { note: { kind: "delete" } } }
+        ]) {
+            const sync = Object.assign(
+                createEmptySyncState(getVaultKey({})),
+                rows
+            );
+            const persistence = new MemoryPersistence({ sync });
+
+            await assert.rejects(ClientStore.load(persistence), /document ID/u);
+        }
+    });
+
+    it("rejects invalid pending operations before recovery can access files", async () => {
+        const sync = createEmptySyncState(getVaultKey({}));
+        sync.inFlight = {
+            [testId("note")]: {
+                kind: "move",
+                requestId: parseRequestId(crypto.randomUUID()),
+                from: parseRelativePath("before.md"),
+                path: parseRelativePath("after.md"),
+                expectedHash: testHash("text"),
+                recoverable: true
+            }
+        };
+        const operation = sync.inFlight[testId("note")];
+        assert.ok(operation);
+        Reflect.set(operation, "from", "../outside");
+
+        await assert.rejects(
+            ClientStore.load(new MemoryPersistence({ sync })),
+            /Invalid local filename/u
+        );
+    });
+
+    it("rejects invalid observations before they can release a deletion", async () => {
+        const sync = createEmptySyncState(getVaultKey({}));
+        const id = testId("pending");
+
+        for (const changeGeneration of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+            sync.docs[id] = { changeGeneration };
+
+            await assert.rejects(
+                ClientStore.load(new MemoryPersistence({ sync })),
+                /Invalid local change generation/u
+            );
+        }
+
+        sync.docs[id] = { oversized: { path: parseRelativePath("large.bin") } };
+        sync.remoteDocs[id] = vaultDoc(id, "tracked.md", 1, "bytes");
+
+        await assert.rejects(
+            ClientStore.load(new MemoryPersistence({ sync })),
+            /Invalid size exclusion/u
+        );
+    });
+
     it("rejects cached server metadata without a content hash", async () => {
         const sync = createEmptySyncState(getVaultKey({}));
         const remote = vaultDoc("note", "note.md", 1, "abc");
@@ -29,8 +95,16 @@ describe("ClientStore", () => {
         const store = await ClientStore.load(persistence);
         const journal = new SyncJournal(store);
 
-        journal.setDoc(testId("dead"), { baseContent: { version: parseVaultUpdateId(1), hash: testHash("h1") } });
-        journal.setDoc(testId("live"), { path: parseRelativePath("live.md"), observedHash: testHash("h2") });
+        journal.setDoc(testId("dead"), {
+            baseContent: {
+                version: parseVaultUpdateId(1),
+                hash: testHash("h1")
+            }
+        });
+        journal.setDoc(testId("live"), {
+            path: parseRelativePath("live.md"),
+            observedHash: testHash("h2")
+        });
         journal.setOperation(testId("dead"), { kind: "delete" });
         journal.setOperation(testId("dead"), undefined);
 
@@ -53,10 +127,12 @@ describe("ClientStore", () => {
         const initial = store.state;
         assert.equal(store.documentCount, 2);
 
+        const requestId = parseRequestId(crypto.randomUUID());
+
         journal.setOperation(testId("edit"), {
             kind: "upload",
             baseStateTag: parseStateTag("0:empty"),
-            requestId: "r",
+            requestId,
             path: parseRelativePath("edit.md"),
             parentVersion: null
         });
@@ -65,7 +141,10 @@ describe("ClientStore", () => {
 
         const pending = store.state;
 
-        assert.equal(pending.docs[testId("keep")], initial.docs[testId("keep")]);
+        assert.equal(
+            pending.docs[testId("keep")],
+            initial.docs[testId("keep")]
+        );
         assert.equal(initial.inFlight, undefined);
 
         journal.setOperation(testId("edit"), undefined);
@@ -76,7 +155,7 @@ describe("ClientStore", () => {
 
         const operation = pending.inFlight?.[testId("edit")];
         assert.equal(operation?.kind, "upload");
-        assert.equal(operation.requestId, "r");
+        assert.equal(operation.requestId, requestId);
         assert.equal(pending.docs[testId("edit")]?.path, "edit.md");
         assert.equal(store.state.docs[testId("edit")], undefined);
         assert.equal(store.documentCount, 1);
@@ -124,14 +203,21 @@ describe("ClientStore", () => {
 
         const expected = ids
             .filter((id) => id !== "note-31")
-            .concat("extra", "added").map(testId);
+            .concat("extra", "added")
+            .map(testId);
         assert.deepEqual(Object.keys(store.state.docs), expected);
         assert.equal(store.state.docs[testId("extra")]?.path, "two");
         assert.equal(store.state.docs[testId("note-31")], undefined);
-        assert.equal(store.state.docs[testId("note-42")], before.docs[testId("note-42")]);
+        assert.equal(
+            store.state.docs[testId("note-42")],
+            before.docs[testId("note-42")]
+        );
         assert.equal(before.docs[testId("extra")]?.path, "one");
         assert.equal(store.findDocumentId(parseRelativePath("one")), undefined);
-        assert.equal(store.findDocumentId(parseRelativePath("three")), testId("added"));
+        assert.equal(
+            store.findDocumentId(parseRelativePath("three")),
+            testId("added")
+        );
         assert.equal(
             JSON.stringify(store.state.docs),
             JSON.stringify({ ...store.state.docs })
@@ -152,9 +238,15 @@ describe("ClientStore", () => {
             }
         });
         const journal = new SyncJournal(store);
-        const baseContent = { version: parseVaultUpdateId(1), hash: testHash("original") };
+        const baseContent = {
+            version: parseVaultUpdateId(1),
+            hash: testHash("original")
+        };
 
-        journal.setDoc(testId("a"), { path: parseRelativePath("a.md"), baseContent });
+        journal.setDoc(testId("a"), {
+            path: parseRelativePath("a.md"),
+            baseContent
+        });
         journal.setOperation(testId("a"), { kind: "delete" });
         await journal.commit();
         const committed = store.state;
@@ -163,7 +255,10 @@ describe("ClientStore", () => {
         await journal.commit();
 
         assert.equal(store.state, committed);
-        assert.equal(committed.docs[testId("a")]?.baseContent?.hash, testHash("original"));
+        assert.equal(
+            committed.docs[testId("a")]?.baseContent?.hash,
+            testHash("original")
+        );
         assert.deepEqual(batches, [[testId("a")]]);
     });
 
@@ -195,8 +290,15 @@ describe("ClientStore", () => {
         retry.setDoc(testId("other"), { path: parseRelativePath("b.md") });
         await retry.commit();
 
-        assert.deepEqual(batches, [[testId("first")], undefined, [testId("other")]]);
-        assert.equal(store.findDocumentId(parseRelativePath("a.md")), testId("retry"));
+        assert.deepEqual(batches, [
+            [testId("first")],
+            undefined,
+            [testId("other")]
+        ]);
+        assert.equal(
+            store.findDocumentId(parseRelativePath("a.md")),
+            testId("retry")
+        );
     });
 
     it("replaces the checkpoint and path index on the first successful commit after reset", async (context) => {
@@ -215,13 +317,19 @@ describe("ClientStore", () => {
         journal.reset();
         await assert.rejects(journal.commit(), /storage full/u);
 
-        assert.equal(store.findDocumentId(parseRelativePath("old.md")), testId("old"));
+        assert.equal(
+            store.findDocumentId(parseRelativePath("old.md")),
+            testId("old")
+        );
 
         persistence.boundary = (): void => undefined;
         await journal.commit();
 
         assert.equal(store.documentCount, 0);
-        assert.equal(store.findDocumentId(parseRelativePath("old.md")), undefined);
+        assert.equal(
+            store.findDocumentId(parseRelativePath("old.md")),
+            undefined
+        );
         assert.deepEqual(persistence.snapshot().sync?.docs, {});
 
         journal.setDoc(testId("new"), { path: parseRelativePath("new.md") });
@@ -268,7 +376,10 @@ describe("ClientStore", () => {
         const store = await ClientStore.load(persistence);
         const journal = new SyncJournal(store);
 
-        journal.setDoc(testId("first"), { path: parseRelativePath("x"), observedHash: testHash("h") });
+        journal.setDoc(testId("first"), {
+            path: parseRelativePath("x"),
+            observedHash: testHash("h")
+        });
         await journal.commit();
 
         journal.setDoc(testId("second"), { path: parseRelativePath("x") });
@@ -280,9 +391,15 @@ describe("ClientStore", () => {
 
         await assert.rejects(journal.commit(), /Multiple documents/u);
 
-        assert.equal(store.findDocumentId(parseRelativePath("x")), testId("first"));
+        assert.equal(
+            store.findDocumentId(parseRelativePath("x")),
+            testId("first")
+        );
         assert.equal(store.documentCount, 1);
-        assert.equal(persistence.snapshot().sync?.docs[testId("second")], undefined);
+        assert.equal(
+            persistence.snapshot().sync?.docs[testId("second")],
+            undefined
+        );
     });
 
     it("persists settings and empty-store vaultKey binding atomically, and rejects switching once non-empty", async () => {
