@@ -1,7 +1,31 @@
 import eslint from "@eslint/js";
+import globals from "globals";
 import tseslint from "typescript-eslint";
+import svelte from "eslint-plugin-svelte";
 import svelteParser from "svelte-eslint-parser";
-import unusedImports from "eslint-plugin-unused-imports";
+import exportedFunctionsFirst from "./lint/exported-functions-first.mjs";
+
+const typed = {
+    parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname
+    }
+};
+
+const promises = {
+    "@typescript-eslint/no-floating-promises": [
+        "error",
+        {
+            allowForKnownSafeCalls: [
+                {
+                    from: "package",
+                    name: ["suite", "test"],
+                    package: "node:test"
+                }
+            ]
+        }
+    ]
+};
 
 export default [
     {
@@ -12,49 +36,110 @@ export default [
             "**/.vitepress/cache/",
             "**/target/",
             "logs/",
-            "release/",
-            "**/*.mjs",
-            "**/*.cjs",
-            "**/*.js"
+            "release/"
         ]
     },
 
     {
-        files: ["**/*.{ts,tsx,mts,cts,svelte}"],
+        files: ["**/*.{js,cjs,mjs}"],
+        languageOptions: { globals: globals.nodeBuiltin },
+        rules: eslint.configs.recommended.rules
+    },
+
+    {
+        files: ["**/*.cjs"],
+        languageOptions: { sourceType: "commonjs", globals: globals.node }
+    },
+
+    {
+        files: ["**/web-app/test/browser/*.mjs", "**/web-app/scripts/*.mjs"],
+        languageOptions: { globals: globals.browser }
+    },
+
+    {
+        files: ["**/web-app/worker.js"],
+        languageOptions: {
+            globals: {
+                ...globals.serviceworker,
+                __REQUIRED__: "readonly",
+                __OPTIONAL__: "readonly"
+            }
+        }
+    },
+
+    {
+        files: ["**/*.{ts,mts,svelte}"],
         languageOptions: { parser: tseslint.parser },
         rules: { curly: ["error", "all"] }
     },
 
     {
-        files: ["**/*.svelte"],
-        languageOptions: {
-            parser: svelteParser,
-            parserOptions: { parser: tseslint.parser }
+        files: ["**/*.{js,cjs,mjs,ts,mts,svelte}"],
+        rules: {
+            complexity: ["error", { max: 30, variant: "modified" }]
         }
+    },
+
+    {
+        basePath: import.meta.dirname,
+        files: ["**/*.{js,cjs,mjs,ts,mts,svelte}"],
+        plugins: {
+            local: {
+                rules: { "exported-functions-first": exportedFunctionsFirst }
+            }
+        },
+        rules: { "local/exported-functions-first": "error" }
     },
 
     ...tseslint.config({
         basePath: import.meta.dirname,
-        files: ["**/*.{ts,tsx,mts,cts}"],
-        ignores: ["sync-fuzz/**"],
-        plugins: {
-            "unused-imports": unusedImports
+        files: ["sync-fuzz/**/*.ts"],
+        extends: [eslint.configs.recommended, tseslint.configs.strict],
+        languageOptions: typed,
+        rules: {
+            ...promises,
+            "@typescript-eslint/await-thenable": "error",
+            "@typescript-eslint/no-misused-promises": "error",
+            "@typescript-eslint/no-unused-vars": [
+                "error",
+                { varsIgnorePattern: "^_" }
+            ],
+            // The driver uses void for commands with no reply and Promise.withResolvers<void>().
+            "@typescript-eslint/no-invalid-void-type": "off",
+            // The trace validator establishes indexed access invariants before replay.
+            "@typescript-eslint/no-non-null-assertion": "off"
+        }
+    }),
+
+    ...tseslint.config({
+        files: ["**/*.svelte"],
+        extends: [tseslint.configs.strict, ...svelte.configs.recommended],
+        rules: {
+            // Svelte 5 runes and props are reactive bindings declared with let.
+            "prefer-const": "off",
+            // The rule rejects the type argument in Promise.withResolvers<void>().
+            "@typescript-eslint/no-invalid-void-type": "off"
         },
+        languageOptions: {
+            parser: svelteParser,
+            parserOptions: { parser: tseslint.parser }
+        }
+    }),
+
+    ...tseslint.config({
+        basePath: import.meta.dirname,
+        files: ["**/*.{ts,mts}"],
+        ignores: ["sync-fuzz/**"],
         extends: [eslint.configs.recommended, tseslint.configs.all],
         rules: {
             "no-unused-vars": "off",
             "@typescript-eslint/restrict-template-expressions": "off",
-            "@typescript-eslint/no-unused-vars": "off",
             // Exported functions may call hoisted helpers declared later.
-            "@typescript-eslint/no-use-before-define": ["error", { functions: false }],
-            "@typescript-eslint/no-floating-promises": [
+            "@typescript-eslint/no-use-before-define": [
                 "error",
-                {
-                    allowForKnownSafeCalls: [
-                        { from: "package", name: ["suite", "test"], package: "node:test" },
-                    ],
-                },
+                { functions: false }
             ],
+            ...promises,
             "@typescript-eslint/parameter-properties": "off",
             "@typescript-eslint/require-await": "off",
             "@typescript-eslint/class-methods-use-this": "off",
@@ -65,31 +150,12 @@ export default [
             "@typescript-eslint/prefer-readonly-parameter-types": "off",
             "@typescript-eslint/naming-convention": "off",
 
-            "no-restricted-properties": [
-                "error",
-                {
-                    object: "String",
-                    property: "replace",
-                    message: "Use replaceAll instead of replace to replace all occurrences of a substring."
-                }
-            ],
-
-            "unused-imports/no-unused-vars": [
+            "@typescript-eslint/no-unused-vars": [
                 "warn",
-                {
-                    vars: "all",
-                    varsIgnorePattern: "^_",
-                    args: "after-used",
-                    argsIgnorePattern: "^_"
-                }
+                { varsIgnorePattern: "^_", argsIgnorePattern: "^_" }
             ]
         },
-        languageOptions: {
-            parserOptions: {
-                projectService: true,
-                tsconfigRootDir: import.meta.dirname
-            }
-        }
+        languageOptions: typed
     }),
 
     {

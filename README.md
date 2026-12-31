@@ -1,23 +1,21 @@
-# VaultLink self-hosted Obsidian plugin for file syncing
+# VaultLink — self-hosted file sync
+
+|     |                                                                                                                                                          |     |     |
+| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | --- | --- |
+|     | Incremental remote sync — Fetch only changes since the last checkpoint. Currently, one remote edit causes the server to return the entire document list. |     |     |
+|     | Skip redundant downloads — Compare local and server content hashes before downloading identical files.                                                   |     |     |
+|     | Resumable transfers — Resume interrupted large uploads and downloads from the last verified chunk.                                                       |     |     |
 
 [![Check](https://git.schmelczer.dev/andras/vault-link/badges/workflows/check.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=check.yml)
 [![E2E tests](https://git.schmelczer.dev/andras/vault-link/badges/workflows/e2e.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=e2e.yml)
 [![Docker images](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-docker.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-docker.yml)
-[![Release](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-plugin.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-plugin.yml)
+[![Release](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-release.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-release.yml)
 
 ## Install VaultLink
 
-[Run the server](./docs/guide/server-setup.md) with Docker or download a [native binary](./docs/guide/server-setup.md#run-a-native-binary) for Linux or Windows. Both include the [web app](./docs/guide/web-app.md).
+[Run the server with Docker Compose](./docs/guide/server-setup.md#start-with-docker) or download a [native binary](./docs/guide/server-setup.md#run-a-native-binary) for Linux or Windows. Both include the [web app](./docs/guide/web-app.md).
 
-```sh
-docker pull git.schmelczer.dev/andras/vault-link:latest
-docker run -d --name vaultlink --restart unless-stopped \
-  -p 127.0.0.1:3000:3000 -v vaultlink-data:/data \
-  git.schmelczer.dev/andras/vault-link:latest
-docker exec vaultlink cat /data/config.yml
-```
-
-Open `http://127.0.0.1:3000/` and use the token under `users`. To connect Obsidian, extract the [latest plugin ZIP](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/vault-link.zip) into `.obsidian/plugins/vault-link/` in your vault and [enable VaultLink](./docs/guide/obsidian-plugin.md).
+Open `http://127.0.0.1:3000/` and use the token under `users` in `config.yml` (`./data/config.yml` with Docker Compose).
 
 To [sync a folder with the CLI](./docs/guide/cli-client.md), install the latest release with Node.js 26 or later.
 
@@ -26,63 +24,46 @@ npm install --global --registry=https://git.schmelczer.dev/api/packages/andras/n
 vaultlink --help
 ```
 
-[All downloads and checksums on Forgejo](https://git.schmelczer.dev/andras/vault-link/releases/latest)
+[Server downloads and checksum instructions](./docs/guide/server-setup.md#run-a-native-binary)
 
 ## Develop
 
-### Set up Node.js 26 with [nvm](https://github.com/nvm-sh/nvm)
-
-- `curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash`
-- `nvm install 26`
-- `nvm use 26`
-- Optionally, set the system-wide default: `nvm alias default 26`
-
-### Set up Rust
-
-- Install [`rustup`](https://rustup.rs): `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`
-
-### Install Obsidian on Linux
+Install [rustup](https://rustup.rs), [Node.js 26](https://nodejs.org/) and [mkcert](https://github.com/FiloSottile/mkcert). From the repository root, install dependencies for the frontend, documentation and server, then start the web app and sync server.
 
 ```sh
-apt install flatpak
-flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install flathub md.obsidian.Obsidian
-flatpak run md.obsidian.Obsidian
-```
-
-#### Run in development mode
-
-Install mkcert (`brew install mkcert` on macOS). From the repository root, start the web app and sync server together.
-
-```sh
-npm ci --prefix frontend
+scripts/bootstrap.sh
 scripts/dev.sh
 ```
 
-Open `https://localhost:5173` on this computer or the HTTPS **On Your Network** address printed by webpack on another device on the same Wi-Fi. Each device needs to trust the development certificate authority once. [Device setup](./frontend/web-app/README.md#trust-the-development-certificate)
+Open `https://localhost:5173`. The [web development guide](./frontend/web-app/README.md#run-locally) covers certificates, development tokens and access from another device.
 
-In **Workspace settings**, use the app's HTTPS address as the server URL, vault `default`, and a development token from `sync-server/config-e2e.yml`. To choose a different HTTPS port, use `scripts/dev.sh --port 5174`. Press Ctrl+C to stop both services.
-
-To develop the Obsidian plugin, [start a server](./docs/guide/server-setup.md) and run the plugin watcher from the repository root.
-
-```sh
-npm ci --prefix frontend
-npm run dev --prefix frontend
-```
+To run just the web app, use `npm run dev --prefix frontend`.
 
 ### Scripts
 
-The frontend checks, docs build and release build share `scripts/utils/check-node.sh`. It checks that the Node.js major version matches `.nvmrc`.
+Run `scripts/bootstrap.sh` after checkout or when lockfiles change. It runs `npm ci` for the frontend and docs and `cargo fetch --locked` for the server. It replaces both dependency installations.
 
-Use `npm run check --workspaces --if-present` and `npm run check:fuzz` from `frontend` after building. The workspaces use TypeScript 7. The root TypeScript 6 package provides the compiler API for ESLint.
+The scripts share `scripts/utils/prerequisites.sh`. Each command checks the tools it uses before starting. With nvm, run `nvm install && nvm use` in the repository root to match `.nvmrc`. Development uses mkcert for HTTPS. Docker campaigns need a running Docker daemon.
+
+Run `npm run check` from `frontend` to type-check every workspace. The apps and their tests resolve the sync client from source. Only the integration tests and fault scenarios require its standalone bundles. The workspaces use TypeScript 7. The root TypeScript 6 package provides the compiler API for ESLint.
 
 #### Before pushing
 
-Run `scripts/check.sh` for all three suites. To run one suite, use `scripts/check-server.sh`, `scripts/check-frontend.sh` or `scripts/check-browser.sh`. The full, server and frontend checks accept `--fix` to apply lint and formatting fixes.
+Install [ShellCheck](https://www.shellcheck.net/) (`brew install shellcheck` on macOS). Run `scripts/check-fast.sh` for workflow and shell checks, lint, formatting, dependency checks and script tests. Packaging tests use `zip`, `unzip`, `tar` and `sha256sum` in a temporary directory. They run offline and never publish.
+
+Run `scripts/check.sh` for all three suites. To run one suite, use `scripts/check-server.sh`, `scripts/check-frontend.sh` or `scripts/check-browser.sh`. The fast, full, server and frontend checks accept `--fix` to apply lint and formatting fixes. Run `scripts/build-docs.sh` separately for [documentation checks](./docs/README.md).
 
 ```sh
 scripts/check.sh --fix
 ```
+
+The frontend check compares built packages with their declared entry points, checks workspace boundaries and runtime cycles with dependency-cruiser, and checks for unused files, dependencies and exports with Knip. Run `npm --prefix frontend run check:structure` for the dependency checks alone. Knip excludes the two fonts loaded by CSS and `concurrently`, which the browser test script runs.
+
+The frontend check also runs ShellCheck, actionlint for Forgejo workflows and jscpd for duplicate blocks of at least 16 lines and 120 tokens in production sources and scripts. ESLint enforces the exported-function order in `frontend` and limits modified cyclomatic complexity to 30.
+
+The browser suites run in parallel when at least two CPUs are available. Set `VAULTLINK_BROWSER_JOBS=1` to run them sequentially.
+
+The [Check workflow](.forgejo/workflows/check.yml) also runs the sync client and CLI tests on the Forgejo `windows-11` runner. The recovery tests start a Windows server built from the same commit. To rerun these checks, dispatch **Check** on the branch you want to test.
 
 #### Update HTTP API TS bindings
 
@@ -100,10 +81,14 @@ From a clean checkout, choose `patch`, `minor` or `major`. This command commits 
 scripts/release/bump-version.sh patch
 ```
 
-A version tag triggers two workflows.
+The bump script updates `sync-server/Cargo.toml`, then applies the new version to every workspace in `frontend/package.json` that declares a version.
+
+`scripts/release/targets.sh` lists the server downloads, cross-compilers and Docker platforms shared by both workflows.
+
+A manual release run in Forgejo builds the downloads and checks installation without publishing. A version tag triggers two workflows.
 
 - The [Docker workflow](./.forgejo/workflows/publish-docker.yml) publishes `vault-link` and `vault-link-cli` with the version tag and verifies that `latest` points to each new image.
-- The [release workflow](./.forgejo/workflows/publish-plugin.yml) checks the archives, installs the npm package and tests both Raspberry Pi servers under QEMU. It uploads the server binaries, plugin, web app, CLI packages and `SHA256SUMS`, publishes `vault-link-cli@latest` to Forgejo’s npm registry, then makes the release public. It downloads the files again to verify the public links.
+- The [release workflow](./.forgejo/workflows/publish-release.yml) checks the archives, installs the CLI with npm and tests uploads to both Raspberry Pi servers running under QEMU. It uploads the server binaries, `vaultlink-web.zip`, `vault-link-cli.tgz` and `SHA256SUMS`, publishes `vault-link-cli@latest` to Forgejo’s npm registry, then makes the release public. It downloads the files again to verify the public links.
 
 #### Measure CLI and server memory under load
 
@@ -135,24 +120,16 @@ The [E2E workflow](./.forgejo/workflows/e2e.yml) checks memory use, replays know
 With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run the generated scenarios locally. Set `E2E_SEED` to repeat a run, `E2E_ITERATIONS` to choose the number of rounds per case or `E2E_DURATION_SECONDS=28800` for the nightly duration. Each worker finishes its last case before exiting.
 
 ```sh
-scripts/install-frontend.sh --workspace sync-client --workspace local-client-cli
+npm ci --prefix frontend -w sync-client -w local-client-cli -w sync-fuzz
 export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
 docker pull "$SYNC_FUZZ_IMAGE"
-E2E_WORKERS=8 scripts/e2e.sh
+E2E_WORKERS=8 node scripts/e2e-runner.mjs
 ```
 
 ## Projects
 
-- [Web app for notes and attachments](./frontend/web-app/README.md)
+- [Web app](./frontend/web-app/README.md)
+- [CLI](./frontend/local-client-cli/README.md)
+- [Shared sync client](./frontend/sync-client/README.md)
 - [Sync server](./sync-server/README.md)
-
-## Backlog
-
-Docs
-
-- [ ] support auth through a middleware through a trusted auth header which tells you the username
-
-UI
-
-- [ ] the pause button takes a long time to actually succeed, what could we do to fix it?
-- [ ] do we need a custom merge algorithm for yaml files?
+- [Sync fault scenarios](./frontend/sync-fuzz/README.md)

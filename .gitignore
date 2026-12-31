@@ -1,26 +1,15 @@
-# npm
+# Dependencies and builds
 node_modules
-
-# Exclude macOS Finder (System Explorer) View States
-.DS_Store
-
-# Frontend build folders
 frontend/*/dist
+target
+
+# Local server state
+databases/
+sync-server/config.yml
+*.log
 
 # CI traces and release packages
 /logs/
 /release/
 
-# Rust build folders
-sync-server/target
-
-# build folders
-sync-server/db.sqlite3*
-**/databases
-
-*.log
-*.sqlx
-
-target
-
-.task
+.DS_Store

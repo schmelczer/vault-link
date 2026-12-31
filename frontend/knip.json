@@ -1,0 +1,18 @@
+{
+    "$schema": "./node_modules/knip/schema.json",
+    "workspaces": {
+        ".": {
+            "ignoreDependencies": ["concurrently"]
+        },
+        "sync-fuzz": {
+            "entry": ["run.ts", "worker.ts", "corpus/*.ts", "witnesses/*.ts"]
+        },
+        "web-app": {
+            "entry": ["worker.js", "scripts/screenshots.mjs"],
+            "ignoreDependencies": [
+                "@fontsource-variable/dm-sans",
+                "@fontsource/instrument-serif"
+            ]
+        }
+    }
+}

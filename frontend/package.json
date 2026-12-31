@@ -1,34 +1,37 @@
 {
-    "name": "my-workspace",
+    "name": "vault-link-frontend",
     "private": true,
     "workspaces": [
         "sync-client",
-        "obsidian-plugin",
         "local-client-cli",
-        "web-app"
+        "web-app",
+        "sync-fuzz"
     ],
-    "prettier": {
-        "trailingComma": "none",
-        "tabWidth": 4,
-        "useTabs": false,
-        "endOfLine": "lf"
-    },
     "scripts": {
-        "build": "npm run build --workspaces",
-        "dev": "concurrently --kill-others \"npm run dev -w sync-client\" \"npm run dev -w obsidian-plugin\"",
+        "build": "npm run build --workspaces --if-present",
+        "dev": "npm run dev -w vaultlink-web",
         "test": "npm run test --workspaces",
-        "lint": "cd .. && eslint .",
-        "update": "ncu -u -ws",
-        "check:fuzz": "npm run check -w sync-client -- --project ../sync-fuzz"
+        "lint": "cd .. && eslint . --max-warnings 0",
+        "check": "npm run check --workspaces",
+        "check:structure": "knip && depcruise --config .dependency-cruiser.cjs .",
+        "check:workflows": "cd .. && actionlint -config-file .forgejo/actionlint.yml .forgejo/workflows/*.yml",
+        "check:duplicates": "cd .. && jscpd --exit-code=1 --min-lines 16 --min-tokens 120 --ignore '**/node_modules/**,**/dist/**,**/target/**,**/services/types/**,**/package-lock.json,**/*.test.*,**/test/**,**/tests/**' frontend sync-server/src scripts",
+        "test:lint": "node --test lint/*.test.mjs"
     },
     "devDependencies": {
+        "@eslint/js": "9.38.0",
+        "@kjanat/actionlint": "^1.17.1",
         "concurrently": "^9.2.1",
+        "dependency-cruiser": "^18.9.1",
         "eslint": "9.38.0",
-        "eslint-plugin-unused-imports": "^4.1.4",
-        "npm-check-updates": "^19.1.1",
+        "eslint-plugin-svelte": "^3.25.0",
+        "globals": "^17.15.1",
+        "jscpd": "^5.5.0",
+        "knip": "^6.59.0",
         "prettier": "^3.6.2",
+        "prettier-plugin-svelte": "^4.2.0",
         "svelte-eslint-parser": "^1.13.0",
-        "typescript-eslint": "8.76.0",
-        "typescript": "npm:@typescript/typescript6@6.0.2"
+        "typescript": "npm:@typescript/typescript6@6.0.2",
+        "typescript-eslint": "8.76.0"
     }
 }
