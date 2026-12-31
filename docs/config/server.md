@@ -4,20 +4,24 @@ VaultLink reads `config.yml` at startup. The generated file contains the default
 
 ## Edit the Docker configuration
 
-For the container in [Run the server](../guide/server-setup), copy the configuration to a private directory on the host.
+With the [Docker Compose setup](../guide/server-setup#start-with-docker), edit `./data/config.yml` directly on the host. The server reads the same file at `/data/config.yml`. Save your changes, then run these commands from the directory containing `compose.yaml` to restart the server and check the logs.
 
 ```sh
-docker cp vaultlink:/data/config.yml ./config.yml
+docker compose restart vaultlink
+docker compose logs --tail 20 vaultlink
 ```
 
-After editing, install the file and restart the container. Check the logs if the server fails to start.
+To use an existing `config.yml` instead, place it next to `compose.yaml` and make sure the server user can read it. Replace the `volumes` section under `vaultlink` with the following block. This mounts the file read-only at `/config.yml` and keeps the vault databases in `./data`.
 
-```sh
-docker exec -i vaultlink sh \
-  -c 'umask 077 && cat > /data/config.new && mv /data/config.new /data/config.yml' < config.yml
-docker restart vaultlink
-docker logs --tail 20 vaultlink
+```yaml
+environment:
+    VAULT_LINK_CONFIG: /config.yml
+volumes:
+    - ./data:/data
+    - ./config.yml:/config.yml:ro
 ```
+
+Run `docker compose up -d --force-recreate vaultlink` to apply the new mount. Repeat this command after editing `./config.yml` so Docker picks up the new file even if your editor replaces it when saving.
 
 ## Give someone access
 
@@ -40,12 +44,19 @@ Omitting `allowed_vaults` grants access to every vault, including future vaults.
 | `server.mergeable_file_extensions`   | `[md, markdown, txt]` | Text file extensions eligible for automatic merging. Use lowercase names without a leading dot.          |
 | `server.max_body_size_mb`            | Unlimited             | Optional upload limit in MiB, excluding multipart framing. Set a positive integer or omit for no limit.  |
 | `server.max_concurrent_transfers`    | `1`                   | Total uploads and downloads allowed at once across all vaults.                                           |
+| `server.trash_retention_days`        | `30`                  | Days to offer deleted files for restoration. Set to `0` to disable the recycle bin.                      |
 | `server.cursor_timeout`              | `1m`                  | How long a device’s cursors stay visible without an update.                                              |
 | `server.cors_allowed_origins`        | `["*"]`               | Browser origins allowed to connect. If restricting access, include the origin each browser client sends. |
 | `database.max_connections_per_vault` | `2`                   | Maximum SQLite connections for each open vault.                                                          |
 | `database.databases_directory_path`  | `databases`           | Directory containing the per-vault SQLite databases, relative to the working directory by default.       |
 
 Run one server per database directory. The server takes an exclusive lock on `vaults/.server.lock` inside that directory so all connected clients share one notification hub per vault. Leave the file in place. The operating system releases the lock when the server exits.
+
+## Recycle bin
+
+The server records each file’s path and latest content version when a device deletes it. Anyone with access to that vault can restore the file under its original name or a different free name. A restored file starts a new document history. Files deleted before the server upgrade have no recorded deletion path and won’t appear in the recycle bin.
+
+The retention window applies to listing and restoring files. The server removes expired recycle bin entries on the next deletion in that vault. It keeps the underlying version history, including the file bytes. The total shown in the recycle bin counts the latest versions of recoverable files. The SQLite database can use more space.
 
 ## Back up the server
 

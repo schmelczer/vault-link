@@ -25,8 +25,8 @@ export default defineConfig({
                 text: "Setup",
                 items: [
                     { text: "Run the server", link: "/guide/server-setup" },
-                    { text: "Connect Obsidian", link: "/guide/obsidian-plugin" },
                     { text: "Use the web app", link: "/guide/web-app" },
+                    { text: "Connect Obsidian", link: "/guide/obsidian-plugin" },
                     { text: "Sync a folder with the CLI", link: "/guide/cli-client" }
                 ]
             },

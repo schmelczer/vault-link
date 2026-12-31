@@ -4,52 +4,68 @@ One server can host several vaults. Choose [Docker](#start-with-docker) or a [na
 
 ## Start with Docker
 
-Pull the latest server image from Forgejo. The `vaultlink-data` volume keeps your configuration and vaults between container upgrades.
+Create a directory for VaultLink. On Linux and macOS, run these commands as your regular user so Docker Compose can run the server with your user and group IDs.
 
 ```sh
-docker pull git.schmelczer.dev/andras/vault-link:latest
-docker run -d --name vaultlink --restart unless-stopped \
-  -p 127.0.0.1:3000:3000 -v vaultlink-data:/data \
-  git.schmelczer.dev/andras/vault-link:latest
+mkdir vaultlink && cd vaultlink
+mkdir -m 700 data
+printf 'VAULTLINK_USER=%s:%s\n' "$(id -u)" "$(id -g)" > .env
 ```
 
-Read the access token under `users` and [connect your devices](#connect-your-devices).
+Save this as `compose.yaml` next to `.env`. The bind mount keeps your configuration and vault databases in `./data` on the host across container upgrades.
+
+```yaml
+services:
+    vaultlink:
+        image: git.schmelczer.dev/andras/vault-link:latest
+        restart: unless-stopped
+        user: "${VAULTLINK_USER}"
+        ports:
+            - "127.0.0.1:3000:3000"
+        volumes:
+            - ./data:/data
+```
+
+If you're switching from the `vaultlink-data` Docker volume, stop the old server and copy the volume's contents into `./data` first. Make sure your user can read and write those files.
+
+Start the server from the directory containing `compose.yaml`.
 
 ```sh
-docker exec vaultlink cat /data/config.yml
+docker compose up -d
 ```
 
-To use a different config file, mount it and set `VAULT_LINK_CONFIG` to its container path. To update the server, pull the image again, stop and remove the old container, then repeat the `docker run` command with the same volume.
+Open `./data/config.yml` on the host and find the access token under `users`. You can now [connect your devices](#connect-your-devices) or [edit the server configuration](../config/server#edit-the-docker-configuration).
 
-Docker checks `http://localhost:3000/vaults/healthcheck/config` inside the container. To publish a different host port, use a mapping such as `-p 127.0.0.1:4000:3000`. If you change the server's listening address or port inside the container, use `docker run --health-cmd` to override the check.
+To update the server, run `docker compose pull` followed by `docker compose up -d`.
+
+Docker checks `http://localhost:3000/vaults/healthcheck/config` inside the container. To publish port 4000 on the host, change the mapping under `ports` to `"127.0.0.1:4000:3000"`. If you change the server's listening address or port inside the container, override `healthcheck.test` in `compose.yaml` to match.
 
 ## Run a native binary
 
-Download the file for your platform. These links always point to the [latest Forgejo release](https://git.schmelczer.dev/andras/vault-link/releases/latest).
+Download the latest server for your platform.
 
-| Platform                        | Download                                                                                                                               |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux x86-64                    | [sync-server-linux-x86_64](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/sync-server-linux-x86_64)             |
-| Linux x86-64 with musl (Alpine) | [sync-server-linux-x86_64-musl](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/sync-server-linux-x86_64-musl)   |
-| Linux ARM64                     | [sync-server-linux-aarch64](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/sync-server-linux-aarch64)           |
-| Linux ARMv7                     | [sync-server-linux-armv7](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/sync-server-linux-armv7)               |
-| Windows x86-64                  | [sync-server-windows-x86_64.exe](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/sync-server-windows-x86_64.exe) |
+| Platform                        | Download                                                                                                                           |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Linux x86-64                    | [sync-server-linux-x86_64](https://github.com/schmelczer/vault-link/releases/latest/download/sync-server-linux-x86_64)             |
+| Linux x86-64 with musl (Alpine) | [sync-server-linux-x86_64-musl](https://github.com/schmelczer/vault-link/releases/latest/download/sync-server-linux-x86_64-musl)   |
+| Linux ARM64                     | [sync-server-linux-aarch64](https://github.com/schmelczer/vault-link/releases/latest/download/sync-server-linux-aarch64)           |
+| Linux ARMv7                     | `sync-server-linux-armv7` on the [latest Forgejo release](https://git.schmelczer.dev/andras/vault-link/releases/latest)            |
+| Windows x86-64                  | [sync-server-windows-x86_64.exe](https://github.com/schmelczer/vault-link/releases/latest/download/sync-server-windows-x86_64.exe) |
 
-Save the binary in the directory where you want to keep `config.yml` and `databases/`. Download [SHA256SUMS](https://git.schmelczer.dev/andras/vault-link/releases/download/latest/SHA256SUMS) to the same directory to verify the file.
+Save the binary in the directory where you want to keep `config.yml` and `databases/`. Compare its SHA-256 hash with the value beside the filename under **Assets** on the [latest GitHub release](https://github.com/schmelczer/vault-link/releases/latest) or use `SHA256SUMS` from the same release as your binary.
 
-On Linux, open a terminal in that directory. Substitute the filename you downloaded in the last two commands.
+On Linux, check the hash with `sha256sum sync-server-linux-x86_64`. If it matches, run the following commands. Substitute the filename you downloaded throughout.
 
 ```sh
-sha256sum --check --ignore-missing SHA256SUMS
 chmod +x sync-server-linux-x86_64
 ./sync-server-linux-x86_64
 ```
 
-On Windows, compare the output of `Get-FileHash .\sync-server-windows-x86_64.exe` in PowerShell with the matching entry in `SHA256SUMS`. Run `.\sync-server-windows-x86_64.exe` from the same directory.
+On Windows, check the hash with `Get-FileHash .\sync-server-windows-x86_64.exe` in PowerShell. Run `.\sync-server-windows-x86_64.exe` from the same directory.
 
 Leave the server running and open `config.yml` to find the access token under `users`.
 
-### Raspberry Pi Zero 2 W
+### Raspberry Pi
 
 Choose Linux ARMv7 for 32-bit Raspberry Pi OS or Linux ARM64 for 64-bit. Docker selects the matching image automatically.
 
@@ -77,4 +93,4 @@ sync.example.com {
 
 If an upload fails with HTTP 413, check the proxy’s request size limit and any [upload limit configured on the server](../config/server). Allow a little extra room for the multipart form. The Caddy example above needs no extra settings.
 
-[Connect Obsidian](./obsidian-plugin), [use the web app](./web-app) or [sync a folder with the CLI](./cli-client).
+[Use the web app](./web-app), [connect Obsidian](./obsidian-plugin) or [sync a folder with the CLI](./cli-client).

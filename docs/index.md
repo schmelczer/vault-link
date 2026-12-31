@@ -13,11 +13,11 @@ hero:
           text: Run the server
           link: /guide/server-setup
         - theme: alt
-          text: Connect Obsidian
-          link: /guide/obsidian-plugin
-        - theme: alt
           text: Use the web app
           link: /guide/web-app
+        - theme: alt
+          text: Connect Obsidian
+          link: /guide/obsidian-plugin
         - theme: alt
           text: Sync a folder
           link: /guide/cli-client

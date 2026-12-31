@@ -1,6 +1,6 @@
 # Architecture
 
-Every device edits its own files. The Obsidian plugin and the CLI share a sync client that compares those files with a vault on the server. The server commits each accepted change to SQLite, then tells connected devices which vault version is available.
+Every device edits its own files. The Obsidian plugin, the CLI and the web app share a sync client that compares those files with a vault on the server. The server commits each accepted change to SQLite, then tells connected devices which vault version is available.
 
 ## Client and server {#what-travels-over-the-network}
 
@@ -8,8 +8,8 @@ Every device edits its own files. The Obsidian plugin and the CLI share a sync c
     <div class="arch-layer">
         <div class="arch-label">On each device</div>
         <div class="arch-pair">
-            <div class="arch-node"><strong>Obsidian plugin</strong><span>Open editor and vault files</span></div>
-            <div class="arch-node"><strong>CLI</strong><span>Watched folder on disk</span></div>
+            <div class="arch-node"><strong>Obsidian plugin or CLI</strong><span>Vault files on disk</span></div>
+            <div class="arch-node"><strong>Web app</strong><span>Workspace files in the browser</span></div>
         </div>
         <div class="arch-fork" aria-hidden="true"></div>
         <div class="arch-node arch-core"><strong>Shared sync client</strong><span>Scans local files, merges edits and remembers the last synced versions.</span></div>
@@ -29,7 +29,28 @@ Every device edits its own files. The Obsidian plugin and the CLI share a sync c
 
 A sync pass checks the server snapshot, scans local files, applies remote changes and uploads outstanding local edits. For new and edited files, clients send a multipart form with metadata, a SHA-256 digest and the file bytes. The CLI streams the file, and the server stores it in 64 KiB chunks. Renames and deletions send only metadata. The client saves its last vault snapshot and any pending request IDs so it can resume after a restart.
 
+The server saves the SHA-256 digest of new uploads with each content version. A download must match the advertised length and, when present, the digest. Older versions remain readable after the schema upgrade. When the client downloads a shared version to merge edits, it also checks the digest recorded at the last sync.
+
+The client considers its WebSocket connected after the server responds to the handshake. If the socket is unavailable and no periodic interval is configured, the client checks for changes every minute while sync is active.
+
+The client retries temporary failures after the configured retry interval. Permanent failures, such as invalid credentials or an incompatible API version, stop automatic retries. If the server rejects an oversized upload (HTTP 413), the client continues with independent transfers and retries the file on the normal sync schedule.
+
 Vault API routes sit under `/vaults/{vault}`. The client checks API compatibility and access with `GET /config`. It sends a bearer token on data requests and authenticates its WebSocket with a token and device ID. Use HTTPS across a network. The server can read the vault contents.
+
+## Before the first sync
+
+A preview compares local files with a server snapshot without changing files or starting sync. It applies the same ignore rules and size limits as sync. The results are an estimate because either copy can change before sync starts.
+
+| Preview group      | What to expect                                                                                                                                                       |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Uploads            | Files found only on this device will be sent to the server.                                                                                                          |
+| Downloads          | Files found only on the server will be copied to this device.                                                                                                        |
+| Unchanged          | The local and server copies match.                                                                                                                                   |
+| Text merges        | The client will combine the two notes using an empty starting document because there is no shared version yet. Rename one before syncing to keep the notes separate. |
+| Conflicts          | VaultLink keeps both items. If a local file or folder occupies an incoming file's path, the local name gains `(conflict …)`.                                         |
+| Possible conflicts | Both copies have the same size and exceed 16 KiB. The preview skips the byte comparison. Sync will keep separate copies only if the contents differ.                 |
+
+Review [how VaultLink merges text](#when-two-devices-edit-the-same-file) before connecting. Overlapping edits can put both values on the same line, including in note properties.
 
 ## How a rename reaches another device
 
@@ -48,6 +69,10 @@ The vault's latest event, **41**, saved `draft.md`. Both devices have that copy.
 </figure>
 
 The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket. If the acknowledgement gets lost, the request ID and a fingerprint of the write let the server recognise a retry.
+
+If a file disappears after a lost reply, the client can ask the server to verify the rename or deletion at a specific checkpoint with <code>GET /documents/{id}/upload-status</code>. The server checks the request ID, document, parent version and destination. Upgrade the server first so clients can resolve these interrupted operations. If you undo an edit after a timeout, the file may already match the server while the earlier request could still arrive. The client shows “Awaiting server confirmation” until it can resolve that request against a later version.
+
+The native JSON store saves changed rows in a checkpoint log between full snapshots. When moving or backing up client state, keep the JSON file and its <code>.log.0</code> and <code>.log.1</code> siblings together. The CLI stores its checkpoint in SQLite and the web app uses IndexedDB.
 
 ## What SQLite stores
 
@@ -71,6 +96,8 @@ A document ID follows a file across renames. An event ID counts changes across t
 </figure>
 
 Creating or editing a file adds a content row and sets both live version fields to the new event ID. Deleting it records an event and removes its live row. Earlier content versions remain available through the document history and content endpoints.
+
+With the [recycle bin](../config/server#recycle-bin) enabled, the deletion transaction also saves the path, content version, time and author in `deleted_documents`. Restoring creates a new document ID and content version that reuse the original file chunks. The server removes the recycle bin entry in the same transaction.
 
 ## Why the vault needs a state tag
 
@@ -97,6 +124,7 @@ After the rename, both devices have `plan.md` at version **42**. Its text, `Due 
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the edit</strong><span><code>Due Friday</code><br>Parent version 42</span></li>
         <li class="arch-hop arch-right"><span class="visually-hidden">Server to phone.</span><strong>Reject the upload</strong><span><code>Conflict</code> · head 43</span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Refresh the file list</strong><span><code>GET /vault-snapshot</code></span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Check whether the upload committed</strong><span><code>GET /documents/{id}/upload-status</code></span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Fetch both versions</strong><span>Latest text 43 · shared text 41</span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the merged text</strong><span><code>Due Friday Tuesday</code><br>Parent version 43</span></li>
         <li class="arch-commit"><strong>Server commits event 44</strong></li>
@@ -107,13 +135,18 @@ After the rename, both devices have `plan.md` at version **42**. Its text, `Due 
 
 The server returns `Conflict` without writing an event because the phone's parent version, 42, is out of date. If the phone sees version 43 in its first snapshot, it can merge the edits before uploading.
 
+The extra `upload-status` request keeps the client simple. A retry can also return `Conflict` if the server saved the original upload, the reply was lost and another device edited the file before the retry. The client checks the request ID in both cases to choose the right merge base. Here, the server confirms that the phone's upload never committed, so the phone still uses version **41**.
+
 | Concurrent change                                           | Outcome                                                                                                                                                  |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Both devices edit mergeable text                            | The client automatically merges both edits into one file, including overlapping replacements. It uses an empty base when no shared version is available. |
 | Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path.                 |
 | Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                        |
+| A local folder blocks an incoming file or rename            | VaultLink renames the folder to `Name (conflict …)`, including any ignored files inside. The incoming file keeps its server path.                        |
 
-By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. If the local, remote or common version exceeds 16 KiB, the client preserves concurrent edits in separate files. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
+When two edits change separate ranges inside one word, the client applies both changes to the original text once. For example, adding a prefix and a suffix to the same link target keeps the target intact.
+
+By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. If the local, remote or common version exceeds 16 KiB, the client preserves concurrent edits in separate files. The client also keeps separate copies if the merged result would exceed the configured file size limit or if repeated copies of the shared text make the order of two insertions ambiguous. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
 
 ## How a cursor reaches another device
 
@@ -132,6 +165,6 @@ You select `Friday` in `plan.md` on the phone. The `cursorPositions` message rea
 
 The client matches cursors by document ID, so they follow a rename. A cursor with no selection has equal start and end offsets. The sender puts the content version in `vaultUpdateId`, or `null` if it has unsynced edits. The receiver treats the position as approximate if either copy has unsynced edits or its own copy is newer.
 
-The server keeps cursors in memory and relays them to other devices in the same vault. Moving a cursor leaves the vault at event **44**. The phone refreshes active cursors every 15 seconds. The server clears them on disconnect or after a minute without an update. [Configure the cursor timeout](../config/server#common-settings)
+The server keeps cursors in memory and relays them to other devices in the same vault. Moving a cursor leaves the vault at event **44**. By default, the phone refreshes active cursors every 15 seconds and the server clears them on disconnect or after a minute without an update. For shorter timeouts, the server asks clients to refresh at half the timeout if that would be sooner. The receiver evaluates each document independently, so a new version of one note only delays the cursors in that note. [Configure the cursor timeout](../config/server#common-settings)
 
 <style src="./diagrams.css"></style>

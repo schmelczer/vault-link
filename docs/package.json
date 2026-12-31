@@ -1,25 +1,20 @@
 {
-    "name": "docs",
-    "version": "1.0.0",
-    "description": "",
-    "main": "index.js",
+    "name": "vault-link-docs",
+    "private": true,
     "scripts": {
         "dev": "vitepress dev --host",
+        "prebuild": "node --test docker-config.test.mts",
         "build": "vitepress build",
         "preview": "vitepress preview",
-        "format": "prettier --write \"**/*.md\" \"**/*.mts\"",
-        "format:check": "prettier --check \"**/*.md\" \"**/*.mts\"",
-        "spell": "cspell \"**/*.md\" \"**/*.mts\"",
-        "spell:check": "cspell \"**/*.md\" \"**/*.mts\""
+        "format": "prettier --write \"**/*.{md,mts,ts,json}\"",
+        "format:check": "prettier --check \"**/*.{md,mts,ts,json}\"",
+        "spell": "cspell \"**/*.md\" .vitepress/config.mts"
     },
-    "keywords": [],
-    "author": "",
     "license": "ISC",
     "devDependencies": {
-        "@cspell/dict-en-gb": "^5.0.19",
         "cspell": "^9.3.2",
         "prettier": "^3.6.2",
         "vitepress": "^1.6.4",
-        "vue": "^3.5.24"
+        "yaml": "^2.8.1"
     }
 }
