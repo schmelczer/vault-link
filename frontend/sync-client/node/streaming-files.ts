@@ -2,15 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { dirname, join } from "node:path";
 import { setImmediate } from "node:timers/promises";
+import { SyncError } from "sync-client";
 import {
-    SyncError,
     type FileSnapshot,
     type FileStreams,
     type StagedFile,
     type UploadSource,
     type Download,
     parseContentHash
-} from "sync-client";
+} from "sync-client/host";
 import { MERGE_LIMIT } from "../src/consts";
 import { NodeFileSystemOperations } from "./node-filesystem";
 import { publishDownload } from "./file-staging";
@@ -44,7 +44,7 @@ export class StreamingFiles extends NodeFileSystemOperations {
         },
         stage: async (download, size, currentPath) =>
             this.stage(download, size, currentPath),
-        delete: async (path, hash) => this.deleteFile(path, hash)
+        delete: async (path, hash) => this.deleteIfUnchanged(path, hash)
     };
 
     // The only in-memory reads are bounded text merges. Use the same

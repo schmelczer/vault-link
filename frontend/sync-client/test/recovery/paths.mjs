@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, unlinkSync } from "node:fs";
+import { existsSync, linkSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { vault, full } from "./fixtures.mjs";
 
@@ -24,69 +24,22 @@ test("an edited move rejected with 413 should leave a live server copy", async (
     assert.equal((await v.paths()).length, 1);
 });
 
-test("name sanitization must not silently move a file out of sync", async (t) => {
-    const v = await vault(
-        t,
-        { "AUX.md": "mine" },
-        { ignorePatterns: ["_AUX.md"] }
-    );
-
-    await assert.rejects(v.client.start(), /Ignore rules/);
-
-    assert.equal(v.read("AUX.md"), "mine");
-});
-
-test("ignoring one child should not silently freeze a peer edit on a sibling", async (t) => {
-    const v = await vault(t, {}, { ignorePatterns: ["**/.DS_Store"] });
-    v.mkdir("Test");
-    v.edit("Test/.DS_Store", "ignored");
-    v.edit("Test/my.md", "first");
-    await v.client.start();
-
-    await v.put(await v.id("Test/my.md"), "test/my.md", "second");
-    await assert.rejects(v.sync(), /protected local path/);
-
-    assert.equal(v.read("Test/my.md"), "first");
-});
-
-test("merge output above the local limit must not silently stall", async (t) => {
-    const v = await vault(
-        t,
-        { "a.md": "one two three" },
-        { maxFileSizeMB: 21 / 1024 / 1024 }
-    );
-    await v.client.start();
-
-    v.edit("a.md", "before one two three");
-    await v.put(await v.id("a.md"), "a.md", "one two three after");
-
-    await v.sync();
-
-    assert.deepEqual((await v.paths()).map(v.read).sort(), [
-        "before one two three",
-        "one two three after"
-    ]);
-});
-
-test("restoring a version above the local size limit must warn or keep both sides current", async (t) => {
+test("restoring a larger version updates the local file and the server", async (t) => {
     const v = await vault(t, { "a.md": "long original" });
     await v.client.start();
     const id = await v.id("a.md");
     v.edit("a.md", "short");
     await v.sync();
-    await v.client.setSettings({ maxFileSizeMB: 6 / 1024 / 1024 });
     const versions = await v.client.getDocumentHistory(id, 10);
 
-    await assert.rejects(
-        v.client.restoreDocumentVersion(
-            versions.at(-1),
-            versions[0].vaultUpdateId
-        ),
-        /size limit/
+    await v.client.restoreDocumentVersion(
+        versions.at(-1),
+        versions[0].vaultUpdateId
     );
+    await v.sync();
 
-    assert.equal(v.read("a.md"), "short");
-    assert.equal((await v.snapshot()).headEventId, 2);
+    assert.equal(v.read("a.md"), "long original");
+    assert.equal((await v.snapshot()).headEventId, 3);
 });
 
 test("a source edit during move staging must not publish an extra stale copy", async (t) => {
@@ -220,14 +173,9 @@ test("an empty local directory should not rename a remote document for every pee
     assert.equal((await v.snapshot()).headEventId, 1);
 });
 
-test("a peer rename displaces ignored children without publishing them", async (t) => {
-    const v = await vault(
-        t,
-        { "old.md": "remote" },
-        {
-            ignorePatterns: ["Notes/private.txt"]
-        }
-    );
+test("a peer rename displaces a folder and publishes its children", async (t) => {
+    const v = await vault(t, { "old.md": "remote" });
+
     await v.client.start();
     const id = await v.id("old.md");
     const folder = `Notes (conflict ${id})`;
@@ -244,7 +192,11 @@ test("a peer rename displaces ignored children without publishing them", async (
     assert.equal(v.read(folder), "occupied");
     assert.equal(v.read(folder + " (1)/private.txt"), "private");
     assert.equal((await v.fs.stat(folder + " (1)/Empty")).kind, "directory");
-    assert.deepEqual(await v.paths(), ["Notes", folder]);
+    assert.deepEqual(await v.paths(), [
+        "Notes",
+        folder,
+        folder + " (1)/private.txt"
+    ]);
     assert.equal(await v.id("Notes"), id);
 });
 
@@ -295,19 +247,21 @@ test("an empty case alias cannot rename an incoming parent on the next pass", as
     assert.deepEqual(v.writes, []);
 });
 
-test("an eligible first download blocked by a protected sibling is reported and retried", async (t) => {
-    const v = await vault(t, {}, { ignorePatterns: ["**/.DS_Store"] });
+test("a first download blocked by a hard-linked sibling is reported and retried", async (t) => {
+    const v = await vault(t);
     v.mkdir("Project");
-    v.edit("Project/.DS_Store", "local");
+    v.edit("Project/file", "local");
+    linkSync(join(v.root, "Project/file"), join(v.root, "Project/other"));
 
     await v.put(randomUUID(), "project/note.md", "remote");
     await assert.rejects(v.client.start(), /protected local path/);
 
     assert.equal(v.client.lastFailure.path, "project/note.md");
-    assert.equal(v.read("Project/.DS_Store"), "local");
+    assert.equal(v.read("Project/file"), "local");
     assert.ok(!existsSync(join(v.root, "project/note.md")));
 
-    unlinkSync(join(v.root, "Project/.DS_Store"));
+    unlinkSync(join(v.root, "Project/file"));
+    unlinkSync(join(v.root, "Project/other"));
     await v.sync();
 
     assert.equal(v.read("project/note.md"), "remote");
@@ -390,7 +344,7 @@ test("a missing child volume stops deletions across restart", async (t) => {
 });
 
 test(
-    "a nonportable POSIX name is published at its previewed destination",
+    "a nonportable POSIX name is published once at its sanitized path",
     { skip: process.platform === "win32" },
     async (t) => {
         const v = await vault(t, { "a:b.txt": "original" });
@@ -403,3 +357,113 @@ test(
         assert.deepEqual(v.writes, ["a_b.txt"]);
     }
 );
+
+test("first sync preserves local files that conflict with a server file or folder", async (t) => {
+    const v = await vault(t, { "local.bin": "mine", folder: "blocked" });
+    await v.put(randomUUID(), "local.bin", "theirs");
+    await v.put(randomUUID(), "folder/note.md", "server");
+
+    await v.client.start();
+
+    assert.equal(v.writes.length, 2);
+    const [folder, local] = v.writes.toSorted();
+    assert.match(folder, /^folder \(conflict [a-f0-9-]{36}\)$/u);
+    assert.match(local, /^local \(conflict [a-f0-9-]{36}\)\.bin$/u);
+    assert.equal(v.read(folder), "blocked");
+    assert.equal(v.read(local), "mine");
+    assert.equal(v.read("local.bin"), "theirs");
+    assert.equal(v.read("folder/note.md"), "server");
+});
+
+test("a folder move and an unrelated deletion should finish in the same attempt", async (t) => {
+    const v = await vault(t, { c: "old" });
+    await v.client.start();
+    await v.put(randomUUID(), "a", "peer");
+    unlinkSync(join(v.root, "c"));
+    v.mkdir("a");
+    v.edit("a/b", "draft");
+
+    await v.sync();
+
+    const files = await v.paths();
+    assert.ok(!files.includes("c"));
+    assert.ok(files.some((p) => p.endsWith("/b")));
+});
+
+test("a blocked download should keep automatic retry even with an unrelated 413", async (t) => {
+    const v = await vault(t);
+    await v.client.start();
+    v.mkdir("A");
+    v.edit("A/file", "local");
+    linkSync(join(v.root, "A/file"), join(v.root, "A/other"));
+    await v.put(randomUUID(), "a/b", "peer");
+    v.edit("z", "new");
+
+    v.intercept = (url, options) =>
+        options.method === "PUT"
+            ? new Response("", { status: 413 })
+            : undefined;
+
+    await assert.rejects(v.sync());
+
+    assert.equal(v.client.lastFailure?.retry, "automatic");
+});
+
+test("a hard link occupying the first download must surface a blocked path", async (t) => {
+    const v = await vault(t, { other: "ordinary" });
+    linkSync(join(v.root, "other"), join(v.root, "file.md"));
+    await v.put(randomUUID(), "file.md", "incoming");
+
+    await assert.rejects(v.client.start(), /protected local path/u);
+
+    assert.equal(v.client.lastFailure?.path, "file.md");
+});
+
+test("trash restore must refuse an unsynced local occupant", async (t) => {
+    const v = await vault(t, { "one.md": "old" });
+    await v.client.start();
+    await v.put(await v.id("one.md"), null);
+    await v.sync();
+    const [entry] = (await v.client.getTrash()).documents;
+    v.edit("one.md", "new");
+
+    await assert.rejects(v.client.restoreDeletedDocument(entry));
+
+    assert.equal(v.read("one.md"), "new");
+    assert.deepEqual(await v.paths(), []);
+    assert.equal(
+        (await v.client.getTrash()).documents[0].deletedVersion,
+        entry.deletedVersion
+    );
+});
+
+test("a restore cannot overwrite client metadata", async (t) => {
+    const v = await vault(t);
+    const id = randomUUID();
+    await v.put(id, "note.md", "large");
+    await v.put(id, null);
+    await v.client.start();
+    const [entry] = (await v.client.getTrash()).documents;
+
+    await assert.rejects(
+        v.client.restoreDeletedDocument(entry, ".vaultlink/state.sqlite"),
+        /reserved/u
+    );
+
+    assert.deepEqual(await v.paths(), []);
+    assert.equal(
+        (await v.client.getTrash()).documents[0].deletedVersion,
+        entry.deletedVersion
+    );
+});
+
+test("first sync uploads local text over empty server text", async (t) => {
+    const v = await vault(t, { "a.md": "local" });
+    await v.put(randomUUID(), "a.md", "");
+
+    await v.client.start();
+
+    assert.deepEqual(v.writes, ["a.md"]);
+    assert.equal(v.read("a.md"), "local");
+    assert.equal((await v.snapshot()).documents[0].contentSize, 5);
+});

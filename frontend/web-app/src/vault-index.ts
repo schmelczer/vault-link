@@ -1,14 +1,14 @@
 import type { FileStore, Entry, FileBatch } from "./vault-database";
 import {
     FileKind,
-    SyncError,
     PortablePathIndex,
     type FileListing,
     type FileListOptions,
     type FileStat,
     type FolderChanges,
     validatePath
-} from "sync-client";
+} from "sync-client/host";
+import { SyncError } from "sync-client";
 import { folderOf } from "./files";
 
 export type Origin = "local" | "engine";
@@ -75,17 +75,11 @@ export class VaultIndex {
         return this.entries.get(path);
     }
 
-    public listFilesRecursively({
-        root = "",
-        skip
-    }: FileListOptions = {}): FileListing {
+    public listFilesRecursively({ skip }: FileListOptions = {}): FileListing {
         const files: FileListing["files"] = [];
 
         for (const file of this.entries.values()) {
-            if (
-                (root.length > 0 && !file.path.startsWith(root + "/")) ||
-                (skip?.(file.path) ?? false)
-            ) {
+            if (skip?.(file.path) ?? false) {
                 continue;
             }
 
@@ -121,7 +115,9 @@ export class VaultIndex {
     public checkSelection(files: Entry[]): void {
         if (!files.length || files.some((file) => !this.matches(file))) {
             throw new Error(
-                "The selection changed. Review the files and try again."
+                files.length === 1
+                    ? "The file changed. Review it and try again."
+                    : "The selection changed. Review the files and try again."
             );
         }
     }

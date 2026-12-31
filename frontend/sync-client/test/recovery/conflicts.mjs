@@ -84,21 +84,6 @@ for (const extra of [true, false]) {
     );
 }
 
-test("an oversized local file does not rename a peer file", async (t) => {
-    const v = await vault(
-        t,
-        { "n.bin": "large file" },
-        { maxFileSizeMB: 5 / (1024 * 1024) }
-    );
-
-    await v.put(randomUUID(), "n.bin", "small");
-    await v.client.start();
-
-    assert.deepEqual(await v.paths(), ["n.bin"]);
-    assert.equal(v.read("n.bin"), "large file");
-    assert.deepEqual(v.writes, []);
-});
-
 test(
     "a reserved name does not block unrelated uploads",
     { skip: process.platform === "win32" },
@@ -179,7 +164,7 @@ for (const fail of [false, true]) {
     );
 }
 
-test("a history reset follows swapped document IDs through an interrupted download", async (t) => {
+test("a history reset follows swapped document IDs without fetching identical content", async (t) => {
     const v = await vault(t, { "a.md": "Alpha", "b.md": "Beta" });
     await v.client.start();
     await v.client.destroy();
@@ -195,11 +180,10 @@ test("a history reset follows swapped document IDs through an interrupted downlo
     await v.persistence.save(checkpoint);
 
     v.failReadOf = b;
-    await assert.rejects(v.restart(), /Injected read failure/);
 
-    v.failReadOf = undefined;
     await v.restart();
 
+    assert.deepEqual(v.contentRequests, []);
     assert.equal(v.read("a.md"), "Beta");
     assert.equal(v.read("b.md"), "Alpha");
     assert.equal(v.writes.length, 2);

@@ -17,16 +17,13 @@ test("restarted workers and their CLI adapters resolve the archived client after
         assert.equal(original.clientBundleSha256, replay.clientBundleSha256);
 
         writeFileSync(
-            join(
-                original.directory,
-                "frontend/sync-client/dist/sync-client.node.js"
-            ),
+            join(original.directory, "frontend/sync-client/dist/replay.cjs"),
             "exports.rebuilt = true;"
         );
 
         const load = (dir: string) =>
-            createRequire(join(dir, "frontend/sync-client/dist/node.js"))(
-                "sync-client"
+            createRequire(import.meta.url)(
+                join(dir, "frontend/sync-client/dist/replay.cjs")
             );
 
         assert.equal(load(original.directory).rebuilt, true);
@@ -136,18 +133,12 @@ test("an archived runner starts without workspace dependencies or build tools", 
             "--eval",
             `
                 import assert from "node:assert/strict";
-                import { writeFileSync } from "node:fs";
                 import "./execute.ts";
                 import "./worker.ts";
                 import "../../frontend/local-client-cli/adapters.cjs";
-                import { readCheckpoint } from "./checkpoint.ts";
+                import bundle from "../sync-client/dist/replay.cjs";
 
-                const snapshot = { settings: { vaultName: "test" } };
-                writeFileSync("client.json", JSON.stringify(snapshot));
-
-                const restored = await readCheckpoint("client.json", false);
-
-                assert.deepEqual(restored, snapshot);
+                assert.equal(typeof bundle.SqlitePersistence.open, "function");
             `
         ],
         {

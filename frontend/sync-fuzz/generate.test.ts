@@ -78,7 +78,6 @@ test("fixed seeds cover tree mutations, restorations, device failures and three-
                 case "cursor":
                 case "allow":
                 case "restore":
-                case "settings":
                     seen.add(op);
                     break;
             }
@@ -92,7 +91,6 @@ test("fixed seeds cover tree mutations, restorations, device failures and three-
             "replace",
             "device",
             "restore",
-            "settings",
             "cursor",
             "three text",
             "three binary",

@@ -21,16 +21,14 @@ export function* adapterCuts(): Generator<[string, Scenario]> {
     for (const point of [
         "sqlite-doc",
         "sqlite-before-commit",
-        "sqlite-after-commit",
-        "log-appended",
-        "log-synced"
+        "sqlite-after-commit"
     ]) {
         for (const nth of [1, 2]) {
             yield [
                 point + "-" + nth,
                 {
                     version: 1,
-                    cli: point.startsWith("sqlite") ? ["A"] : ["B"],
+                    cli: ["A"],
                     steps: [
                         ...setup,
                         ["arm", "A", "cut", "native:" + point, "hold", nth],
@@ -42,38 +40,6 @@ export function* adapterCuts(): Generator<[string, Scenario]> {
                 }
             ];
         }
-    }
-
-    // A settings update switches log generations without first filling 256 KiB.
-    for (const point of [
-        "log-renamed",
-        "log-ready",
-        "before-snapshot",
-        "after-snapshot"
-    ]) {
-        yield [
-            point,
-            {
-                version: 1,
-                steps: [
-                    ...setup,
-                    ["arm", "A", "cut", "native:" + point, "hold"],
-                    [
-                        "begin",
-                        "rotate",
-                        ["settings", "A", { networkRetryIntervalMs: 213 }]
-                    ],
-                    ["hit", "cut"],
-                    ["kill", "A"],
-                    ["end", "rotate", "worker exited"],
-                    ["write", "A", note, "after rotation"],
-                    ["start", "A"],
-                    ["start", "Fresh"],
-                    ["delta", 1],
-                    ["quiet"]
-                ]
-            }
-        ];
     }
 
     for (const phase of ["replace", "unlink"]) {
@@ -167,7 +133,6 @@ export function* adapterCuts(): Generator<[string, Scenario]> {
     // makes the new bytes visible before the write receipt is acknowledged.
     const downloadCuts: [string, Record<string, string>][] = [
         ["native:download-chunk", { [note]: "base" }],
-        ["native:archived:" + note, { [note]: "base" }],
         ["native:validated-replace:" + note, { [note]: "base" }],
         ["native:captured:" + note, {}],
         ["native:installed:" + note, { [note]: large }]
@@ -195,39 +160,6 @@ export function* adapterCuts(): Generator<[string, Scenario]> {
 
     for (const point of ["before metadata save", "after metadata save"]) {
         const arm: Step = ["arm", "A", "cut", point, "hold"];
-
-        yield [
-            "ignore-" + point.split(" ")[0],
-            {
-                version: 1,
-                cli: ["A"],
-                steps: [
-                    ...setup,
-                    ["settings", "A", { ignorePatterns: ["hidden"] }],
-                    ["write", "A", "hidden/x.md", "private draft"],
-                    ["notify", "A", "hidden/x.md"],
-                    ["quiet"],
-                    ["status", "A", "hidden/x.md", "EXCLUDED"],
-                    ["protect", "A", "hidden/x.md"],
-                    arm,
-                    [
-                        "begin",
-                        "rules",
-                        ["settings", "A", { ignorePatterns: [] }]
-                    ],
-                    ["hit", "cut"],
-                    ["kill", "A"],
-                    ["end", "rules", "worker exited"],
-                    ["start", "A"],
-                    ["idle", "A"],
-                    ["settings", "A", { ignorePatterns: [] }],
-                    ["notify", "A", "hidden/x.md"],
-                    ["start", "Fresh"],
-                    ["delta", 1],
-                    ["quiet"]
-                ]
-            }
-        ];
 
         yield [
             "restore-" + point.split(" ")[0],

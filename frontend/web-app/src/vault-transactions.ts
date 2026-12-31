@@ -1,10 +1,10 @@
+import { SyncError } from "sync-client";
 import {
-    SyncError,
     parsePublicationId,
     validatePath,
     type FolderChanges,
     type RecordPublication
-} from "sync-client";
+} from "sync-client/host";
 import {
     asBlob,
     asBytes,

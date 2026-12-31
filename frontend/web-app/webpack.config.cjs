@@ -23,7 +23,7 @@ module.exports = (env, argv) => ({
     resolve: {
         fallback: { path: require.resolve("path-browserify") },
         extensions: [".ts", ".js", ".svelte"],
-        conditionNames: ["vault-link-source", "svelte", "browser", "..."]
+        conditionNames: ["svelte", "browser", "..."]
     },
 
     module: {

@@ -1,5 +1,5 @@
 import { writable } from "svelte/store";
-import { normalizePath } from "sync-client";
+import { normalizePath } from "sync-client/host";
 import { inFolder } from "./files";
 import { message } from "./forms.svelte";
 import type { Entry } from "./storage";

@@ -82,11 +82,11 @@ With the former 12-connection SQLite pool, the kernel OOM-killed the server in b
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v9
+## API v10
 
 Clients require an exact API version match. Each snapshot document and history
 entry includes a SHA-256 `contentHash` and a byte count in `contentSize`.
-Downloads require a checkpoint, including previews, restores and merge bases.
+Downloads require a checkpoint, including restores and merge bases.
 
 All routes below are relative to `/vaults/:vault_id`. Data routes require bearer
 authentication. The public `GET /config` reports the server version, API version,
@@ -232,6 +232,10 @@ and content versions are the event IDs that created them.
 WebSocket server messages are `{type: "vaultChanged", headEventId}` hints,
 `{type: "pong"}` keepalive replies, and ephemeral `cursorPositions` updates;
 clients may send `{type: "ping"}` and `{type: "cursorPositions", ...}`.
+Each cursor entry contains `documentId`, `vaultUpdateId` and `cursors`.
+Receivers resolve the path locally. A null `vaultUpdateId` marks a selection
+whose offsets may be stale.
+
 Authenticated sockets for one vault share an in-memory hub that advances on
 every committed mutation. Each socket receives a cursor snapshot only when
 the visible set of other clients' cursors changes. Each connection receives an initial `vaultChanged`
@@ -346,8 +350,9 @@ checks browser origins too. When terminating TLS at a reverse proxy, include
 the public browser origin in the allowlist. Native clients can omit `Origin`.
 
 Incoming WebSocket messages are limited to 64 KiB. A cursor update may contain
-up to 128 documents, 1,024 cursor spans, 4 KiB per path, and 16 KiB of path bytes
-in total, and rapid cursor floods are rate-limited per connection.
+up to 128 documents and 1,024 cursor spans. The server rate-limits updates per
+connection. API v10 identifies documents by ID. Each receiver looks up the
+current local path. Upgrade the server and clients together.
 
 Logs are written to `stderr` (respecting `NO_COLOR` and terminal detection).
 Control verbosity via `RUST_LOG` (default `info`, e.g. `RUST_LOG=sync_server=debug`).

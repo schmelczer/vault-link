@@ -13,7 +13,6 @@ import {
 } from "./types.ts";
 
 const require = createRequire(import.meta.url);
-const { Minimatch } = require("minimatch") as typeof import("minimatch");
 const { reconcile } =
     require("reconcile-text") as typeof import("reconcile-text");
 
@@ -25,7 +24,6 @@ interface Change {
     owner: string | undefined;
     path: string;
     value: Buffer | undefined;
-    size: number;
     mergeBase?: Buffer;
     initialInput?: string;
     from?: string;
@@ -40,10 +38,7 @@ interface Retention {
     competing?: [Change, Change];
 }
 
-interface Candidate {
-    size: number;
-    sources: (Change | undefined)[];
-}
+type Candidate = (Change | undefined)[];
 
 export class ReplicaModel {
     local = new Tree();
@@ -53,7 +48,6 @@ export class ReplicaModel {
     online = true;
     started = false;
     settings: Settings = {};
-    private ignores: InstanceType<typeof Minimatch>[] = [];
 
     received(path: string, hash: string) {
         const versions = this.downloads.get(path) ?? new Set<string>();
@@ -70,74 +64,10 @@ export class ReplicaModel {
         );
     }
 
-    configure(settings: Settings) {
-        Object.assign(this.settings, settings);
-
-        if (settings.ignorePatterns) {
-            this.ignores = settings.ignorePatterns.map(
-                (glob) => new Minimatch(glob, { dot: true })
-            );
-        }
-    }
-
     get connected() {
         return (
             this.started && this.online && this.settings.isSyncEnabled !== false
         );
-    }
-
-    canOffer(path: string, size: number) {
-        return this.connected && !this.excludes(path, size);
-    }
-
-    excludes(path: string, size: number) {
-        if (size > (this.settings.maxFileSizeMB ?? Infinity) * 1024 * 1024) {
-            return true;
-        }
-
-        if (/^(?:\.vault-link-sync|\.vaultlink)(?:\/|$)/iu.test(path)) {
-            return true;
-        }
-
-        for (let part = path; part !== "."; part = posix.dirname(part)) {
-            if (
-                this.ignores.some(
-                    (glob) => glob.match(part) || glob.match(part + "/")
-                )
-            ) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    protects(path: string, shared: Tree) {
-        return this.excludes(
-            path,
-            Math.max(
-                this.local.files.get(path)?.length ?? 0,
-                shared.files.get(path)?.length ?? 0
-            )
-        );
-    }
-
-    project(shared: Tree) {
-        const disk = new Tree();
-
-        for (const [path, value] of shared.files) {
-            if (!this.protects(path, shared)) {
-                disk.write(path, value);
-            }
-        }
-
-        for (const [path, value] of this.local.files) {
-            if (this.protects(path, shared)) {
-                disk.write(path, value);
-            }
-        }
-
-        return disk;
     }
 }
 
@@ -166,10 +96,7 @@ export class Expectations {
     allow(path: string, value: Buffer, change?: Change, authors?: string[]) {
         const versions = this.allowed.get(path) ?? new Map<string, Candidate>();
         const hash = digest(value);
-        const candidate = versions.get(hash) ?? {
-            size: value.length,
-            sources: []
-        };
+        const candidate = versions.get(hash) ?? [];
 
         // A generated rendering is an allowed result, not evidence that
         // every worker has received its contributors. Track the last save
@@ -204,7 +131,7 @@ export class Expectations {
             }
         }
 
-        candidate.sources.push(change);
+        candidate.push(change);
         versions.set(hash, candidate);
         this.allowed.set(path, versions);
     }
@@ -214,15 +141,11 @@ export class Expectations {
         const eligible = (source: string) => {
             const candidate = this.allowed.get(source)?.get(hash);
 
-            const reader = actor && this.replica(actor);
-
-            if (
-                !candidate ||
-                (reader && reader.excludes(path, candidate.size))
-            ) {
+            if (!candidate) {
                 return false;
             }
 
+            const reader = actor && this.replica(actor);
             const merged = this.merges.get(source)?.get(hash);
 
             if (merged && reader && !reader.knows(source, hash)) {
@@ -236,7 +159,7 @@ export class Expectations {
                 }
             }
 
-            return candidate.sources.some((change) => {
+            return candidate.some((change) => {
                 // Explicit intermediate results are checked by revisions.
                 if (!change || change.owner === undefined) {
                     return true;
@@ -284,7 +207,7 @@ export class Expectations {
                 ),
             unseen
                 ? "unseen upload by " + actor + " at " + path
-                : "unauthored or excluded upload at " + path + " (" + hash + ")"
+                : "unauthored upload at " + path + " (" + hash + ")"
         );
     }
 
@@ -315,14 +238,11 @@ export class Expectations {
         );
     }
 
-    checkRename(path: string, actor: string) {
+    checkRename(path: string) {
         const known =
             this.allowed.has(path) || this.allowed.has(conflictSource(path));
 
-        assert(
-            known && !this.replica(actor).excludes(path, 0),
-            "unauthored or excluded rename to " + path
-        );
+        assert(known, "unauthored rename to " + path);
     }
 
     // Independent creations can collide at a directory component. Only that
@@ -370,7 +290,6 @@ export class Expectations {
             for (const change of this.changes) {
                 if (
                     change.owner === owner &&
-                    !r.excludes(change.path, change.size) &&
                     (!change.value ||
                         r.local.files.get(change.path)?.equals(change.value))
                 ) {
@@ -393,11 +312,6 @@ export class Expectations {
         const r = owner === undefined ? undefined : this.replica(owner);
         const previous = this.latest.get(path);
         const current = this.authored.files.get(path);
-        const size =
-            value?.length ??
-            r?.local.files.get(path)?.length ??
-            previous?.size ??
-            0;
 
         const change: Change = {
             sequence: ++this.sequence,
@@ -407,9 +321,8 @@ export class Expectations {
             owner,
             path,
             value,
-            size,
             confirmed: !r,
-            offered: !r || r.canOffer(path, size)
+            offered: !r || r.connected
         };
 
         if (
@@ -542,7 +455,7 @@ export class Expectations {
         const candidate = value && this.allowed.get(from)?.get(digest(value));
 
         if (candidate && value) {
-            for (const source of candidate.sources) {
+            for (const source of candidate) {
                 if (source && source.owner !== this.latest.get(to)?.owner) {
                     this.allow(to, value, source);
                 }
@@ -568,18 +481,18 @@ export class Expectations {
             const value =
                 c.value &&
                 expectedContent(c.value, tree.files.get(c.path), c.mergeBase);
-            const r = c.owner === undefined ? undefined : this.replica(c.owner);
 
-            if (!c.confirmed && r) {
-                const participating =
-                    selected.has(c.owner!) && !r.excludes(c.path, c.size);
-
+            if (
+                !c.confirmed &&
+                c.owner !== undefined &&
+                !selected.has(c.owner)
+            ) {
                 // An omitted worker may already have published its own allowed edit.
                 const visible = actual.files.get(c.path);
                 const published =
                     c.offered && (value ? visible?.equals(value) : !visible);
 
-                if (!participating && !published) {
+                if (!published) {
                     continue;
                 }
             }
@@ -892,14 +805,31 @@ function expectedContent(
     for (const before of sides) {
         for (const after of sides) {
             const cut = original.length - before.suffix;
-            if (
-                before === after ||
-                cut > after.prefix ||
-                (before.prefix === cut &&
-                    after.prefix === cut &&
-                    after.suffix === before.suffix)
-            ) {
+            if (before === after || cut > after.prefix) {
                 continue;
+            }
+
+            if (
+                before.prefix === cut &&
+                after.prefix === cut &&
+                after.suffix === before.suffix
+            ) {
+                // An empty base follows the first-sync merge policy.
+                if (original.length === 0) {
+                    continue;
+                }
+
+                const inserts = sides.map(({ chars, prefix, suffix }) =>
+                    chars.slice(prefix, chars.length - suffix).join("")
+                );
+
+                return Buffer.from(
+                    [
+                        ...original.slice(0, cut),
+                        ...inserts.sort(),
+                        ...original.slice(cut)
+                    ].join("")
+                );
             }
 
             return Buffer.from(

@@ -3,7 +3,10 @@ import { MAX_HISTORY_ENTRY_COUNT, HISTORY_MERGE_INTERVAL_MS } from "../consts";
 import type { SyncFailure } from "../errors/errors";
 import type { UserId } from "../services/types/UserId";
 import type { Logger } from "./logger";
-import { EventListeners } from "../utils/data-structures/event-listeners";
+import {
+    EventListeners,
+    type EventSource
+} from "../utils/data-structures/event-listeners";
 
 export enum SyncType {
     CREATE = "CREATE",
@@ -30,29 +33,34 @@ export type SyncDetails =
     | { type: SyncType.SKIPPED; relativePath: RelativePath };
 
 type HistoryEvent = {
-    details: SyncDetails;
+    details: Readonly<SyncDetails>;
     author?: UserId;
 } & (
     | { status: SyncStatus.SUCCESS; origin: "local" | "remote" }
     | { status: SyncStatus.ERROR; error: SyncFailure }
 );
 
-export type HistoryEntry = HistoryEvent & { timestamp: Date };
+export type HistoryEntry = Readonly<HistoryEvent & { timestamp: Date }>;
 
 export interface HistoryStats {
     success: number;
     error: number;
 }
 
-export class SyncHistory {
-    public readonly onHistoryUpdated = new EventListeners<
-        [
-            status: HistoryStats,
-            added: HistoryEntry | undefined,
-            removed: HistoryEntry | undefined
-        ]
-    >();
+type HistoryUpdate = [
+    status: Readonly<HistoryStats>,
+    added: HistoryEntry | undefined,
+    removed: HistoryEntry | undefined
+];
 
+export interface SyncHistoryView {
+    readonly onHistoryUpdated: EventSource<HistoryUpdate>;
+    readonly entries: readonly HistoryEntry[];
+    readonly stats: Readonly<HistoryStats>;
+}
+
+export class SyncHistory {
+    private readonly updated = new EventListeners<HistoryUpdate>();
     private readonly _entries: HistoryEntry[] = [];
     private readonly totals: HistoryStats = { success: 0, error: 0 };
 
@@ -61,12 +69,16 @@ export class SyncHistory {
         private readonly limit = MAX_HISTORY_ENTRY_COUNT
     ) {}
 
+    public get onHistoryUpdated(): EventSource<HistoryUpdate> {
+        return this.updated.source;
+    }
+
     public get stats(): Readonly<HistoryStats> {
-        return this.totals;
+        return { ...this.totals };
     }
 
     public get entries(): readonly HistoryEntry[] {
-        return this._entries;
+        return this._entries.slice();
     }
 
     public addHistoryEntry(entry: HistoryEvent & { timestamp?: Date }): void {
@@ -91,7 +103,21 @@ export class SyncHistory {
         }
 
         if (this.limit > 0) {
-            this._entries.unshift({ ...entry, timestamp });
+            // A Date is mutable even when its enclosing entry is frozen.
+            const time = timestamp.getTime();
+            this._entries.unshift(
+                Object.freeze({
+                    ...entry,
+                    details: Object.freeze({ ...details }),
+                    ...(entry.status === SyncStatus.ERROR && {
+                        error: Object.freeze({ ...entry.error })
+                    }),
+
+                    get timestamp(): Date {
+                        return new Date(time);
+                    }
+                })
+            );
 
             if (this._entries.length > this.limit) {
                 removed = this._entries.pop();
@@ -107,13 +133,27 @@ export class SyncHistory {
             this.totals.error++;
             this.logger.error(
                 entry.error.action === "awaitUpload"
-                    ? `Holding deletion of “${relativePath}” until the possible replacement “${entry.error.upload}” can sync. Check size limits and ignore rules.`
+                    ? `Holding deletion of “${relativePath}” until the possible replacement “${entry.error.upload}” can sync.`
                     : `Cannot sync file: ${label} - ${entry.error.kind} (${entry.error.action})`
             );
         }
 
-        this.onHistoryUpdated.trigger(this.stats, this._entries[0], removed);
+        this.updated.trigger(this.stats, this._entries[0], removed);
     }
+}
+
+export function historyView(history: SyncHistory): SyncHistoryView {
+    return Object.freeze({
+        onHistoryUpdated: history.onHistoryUpdated,
+
+        get stats() {
+            return history.stats;
+        },
+
+        get entries() {
+            return history.entries;
+        }
+    });
 }
 
 export function describeWrite(

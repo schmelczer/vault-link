@@ -45,8 +45,6 @@ export function createReplicas(directory: string, trace: Scenario) {
             clients.set(name, {
                 incarnation: 0,
                 root: join(directory, name),
-                // A power cut must restore the JSON header and all checkpoint
-                // logs together, just like the CLI database and its sidecars.
                 metadata: join(directory, name + ".state")
             });
         }
@@ -54,14 +52,8 @@ export function createReplicas(directory: string, trace: Scenario) {
         return clients.get(name)!;
     }
 
-    function storePath(name: string) {
-        const { metadata } = client(name);
-
-        return cli.has(name) ? metadata : join(metadata, "client.json");
-    }
-
     function checkpoint(name: string) {
-        return readCheckpoint(storePath(name), cli.has(name));
+        return readCheckpoint(client(name).metadata);
     }
 
     function running(name: string) {
@@ -87,7 +79,6 @@ export function createReplicas(directory: string, trace: Scenario) {
         identities,
         protectedEdits,
         client,
-        storePath,
         checkpoint,
         running,
         syncTimeout

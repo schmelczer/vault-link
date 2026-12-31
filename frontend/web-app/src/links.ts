@@ -1,4 +1,4 @@
-import { normalizePath, tryDecodeText } from "sync-client";
+import { normalizePath, tryDecodeText } from "sync-client/host";
 import {
     parser,
     GFM,

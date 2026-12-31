@@ -2,8 +2,13 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
-import type { DocumentBody, HttpTransport, UploadSource } from "sync-client";
-import { MAX_ERROR_RESPONSE_BYTES } from "./consts";
+import type {
+    DocumentBody,
+    HttpTransport,
+    UploadSource
+} from "sync-client/host";
+
+const MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
 
 type HttpReply = Awaited<ReturnType<HttpTransport>>;
 type RequestOptions = Parameters<HttpTransport>[1];

@@ -2,7 +2,12 @@ import assert from "node:assert/strict";
 import { renameSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createExecutor } from "./execute.ts";
-import { mutate, mutations, type Mutation } from "./mutations.ts";
+import {
+    adapterVariant,
+    mutate,
+    mutations,
+    type Mutation
+} from "./mutations.ts";
 import { snapshotRuntime } from "./runtime.ts";
 import type { Scenario } from "./types.ts";
 
@@ -67,7 +72,7 @@ export function mutationMatrix(
                 root,
                 control,
                 (bundle) => mutate(bundle, defect),
-                defect.target
+                defect.layer ? adapterVariant : undefined
             );
             experiment = createExecutor({
                 root,

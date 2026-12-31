@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { copyFile, lstat, mkdtemp, rm } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import type { StoredClient } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
 import type { Attempt, Ledger } from "./types.ts";
 
 // A request ID alone cannot recover a pending edit. Check the exact
@@ -32,20 +31,8 @@ export function checkPrepared(
     );
 }
 
-export async function readCheckpoint(
-    metadata: string,
-    cli: boolean
-): Promise<StoredClient> {
-    if (!cli) {
-        const { ClientPersistence }: typeof import("sync-client/node") =
-            createRequire(import.meta.url)("sync-client/node");
-        const stored = await new ClientPersistence(metadata).load();
-
-        assert(stored, "missing JSON checkpoint");
-        return stored;
-    }
-
-    // VaultState holds an exclusive lock and commits directly to the main
+export async function readCheckpoint(metadata: string): Promise<StoredClient> {
+    // SqlitePersistence holds an exclusive lock and commits directly to the main
     // database. Sample it at idle or a gated PUT, outside the writer process.
     // Never call the writer's load(), which would reset its change tracking.
     const directory = await mkdtemp(join(tmpdir(), "fuzz-checkpoint-"));
@@ -79,19 +66,19 @@ export async function readCheckpoint(
                 Object.assign(tables[region], { [id]: JSON.parse(value) });
             }
 
-            assert(header, "missing CLI checkpoint");
+            assert(header, "missing SQLite checkpoint");
 
-            if (header.counts) {
-                for (const [region, table] of Object.entries(tables)) {
-                    assert.equal(
-                        header.counts[region],
-                        Object.keys(table).length,
-                        "wrong durable row count for " + region
-                    );
-                }
+            assert(header.counts, "missing durable row counts");
 
-                delete header.counts;
+            for (const [region, table] of Object.entries(tables)) {
+                assert.equal(
+                    header.counts[region],
+                    Object.keys(table).length,
+                    "wrong durable row count for " + region
+                );
             }
+
+            delete header.counts;
 
             return { sync: { ...header, ...tables } };
         } finally {
@@ -113,8 +100,7 @@ export async function checkSettledCheckpoint(
     sync: NonNullable<StoredClient["sync"]>,
     ledger: Ledger,
     actor: string,
-    root: string,
-    excluded: (path: string) => boolean
+    root: string
 ) {
     assert.equal(
         sync.pendingStateTag,
@@ -157,7 +143,7 @@ export async function checkSettledCheckpoint(
             );
         }
 
-        if (!doc.path || excluded(doc.path)) {
+        if (!doc.path) {
             continue;
         }
 
@@ -187,11 +173,10 @@ export async function checkSettledCheckpoint(
 // entire old record at once, so a mix of old and new tables cannot pass.
 export async function verifySavedCheckpoint(
     metadata: string,
-    cli: boolean,
     expected: StoredClient,
     rollback?: StoredClient
 ) {
-    const actual = await readCheckpoint(metadata, cli);
+    const actual = await readCheckpoint(metadata);
 
     if (rollback && isDeepStrictEqual(actual, rollback)) {
         return actual;
@@ -205,14 +190,6 @@ export async function verifySavedCheckpoint(
         canonical(expected),
         "reloaded different checkpoint rows"
     );
-
-    if (!cli) {
-        assert.deepEqual(
-            actual.settings,
-            JSON.parse(JSON.stringify(expected.settings ?? {})),
-            "reloaded different settings"
-        );
-    }
 
     return actual;
 }

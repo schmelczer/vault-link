@@ -1,45 +1,44 @@
-import type { DocumentId, RelativePath } from "./domain";
+import {
+    parseRelativePath,
+    type DocumentId,
+    type PathInput,
+    type RelativePath
+} from "./domain";
 import { systemClock, type SyncClock } from "./services/clock";
 import type { ClientStore } from "./persistence/store";
 import {
     settingsEffects,
-    validateServerUrl,
+    supportedSettings,
+    validateSettings,
     type SyncSettings
 } from "./persistence/settings";
 import type { FileSystemOperations } from "./file-operations/filesystem-operations";
 import type { Logger } from "./tracing/logger";
 import { SyncHistory } from "./tracing/sync-history";
-import { SyncService, type HttpTransport } from "./services/sync-service";
-import {
-    WebSocketManager,
-    type WebSocketConstructor
-} from "./services/websocket-manager";
+import { SyncService } from "./services/sync-service";
+import { WebSocketManager } from "./services/websocket-manager";
+import type { SyncClientOptions } from "./sync-client";
 import { TransferTracker } from "./sync-operations/transfer-progress";
 import type { SyncContext } from "./sync-operations/reconcile";
-import type { ScanExclusions } from "./sync-operations/manifest";
+import type { Scan } from "./sync-operations/manifest";
 import { CursorTracker } from "./sync-operations/cursor-tracker";
 import { SyncScheduler, SyncAttemptStatus } from "./sync-operations/scheduler";
 import { EventListeners } from "./utils/data-structures/event-listeners";
 import { Lock } from "./utils/data-structures/locks";
 import { createClientId } from "./utils/create-client-id";
 
-export interface SessionOptions {
-    fs: FileSystemOperations;
-    transport?: HttpTransport;
-    webSocket?: WebSocketConstructor;
-    clock?: SyncClock;
-    historyLimit?: number;
-}
-
-enum ClientPhase {
-    CREATED = "created",
-    STARTED = "started",
-    DESTROYED = "destroyed"
+export enum DocumentSyncStatus {
+    UP_TO_DATE = "UP_TO_DATE",
+    SYNCING = "SYNCING",
+    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION",
+    BLOCKED = "BLOCKED",
+    SYNCING_IS_DISABLED = "SYNCING_IS_DISABLED"
 }
 
 // Own one client's transports and scheduler. Settings changes, reset and
 // shutdown serialize through the same lock, even while a sync is in flight.
 export class SyncSession {
+    public readonly fs: FileSystemOperations;
     public readonly service: SyncService;
     public readonly webSocketManager: WebSocketManager;
     public readonly scheduler: SyncScheduler;
@@ -51,20 +50,18 @@ export class SyncSession {
         [SyncSettings, SyncSettings]
     >();
 
-    private readonly fs: FileSystemOperations;
-
     private readonly lifecycle = new Lock();
     private destroying: Promise<void> | undefined;
-    private phase = ClientPhase.CREATED;
+    private phase: "created" | "started" | "destroyed" = "created";
 
-    private verifyFiles = true;
+    private verification: symbol | undefined = Symbol();
     private readonly clock: SyncClock;
-    private exclusions: ScanExclusions | undefined;
+    private lastScan: Scan | undefined;
 
     public constructor(
-        private readonly store: ClientStore,
+        public readonly store: ClientStore,
         private readonly logger: Logger,
-        { fs, transport, webSocket, clock, historyLimit }: SessionOptions
+        { fs, transport, webSocket, clock, historyLimit }: SyncClientOptions
     ) {
         this.fs = fs;
         this.history = new SyncHistory(logger, historyLimit);
@@ -104,11 +101,12 @@ export class SyncSession {
             clock
         );
 
+        // Cursors need a verified local path before they can be shared.
         this.cursorTracker = new CursorTracker(
             store,
             this.webSocketManager,
             (path) => this.scheduler.isPathDirty(path),
-            this.isDocumentExcluded.bind(this),
+            (id, path) => !this.lastScan || this.isDocumentBlocked(id, path),
             clock
         );
 
@@ -131,26 +129,23 @@ export class SyncSession {
         });
     }
 
-    public get running(): boolean {
-        return (
-            this.phase === ClientPhase.STARTED &&
-            this.store.settings.isSyncEnabled
-        );
+    public get scan(): Scan | undefined {
+        return this.lastScan;
     }
 
-    public get scan(): ScanExclusions | undefined {
-        return this.exclusions;
+    private get running(): boolean {
+        return this.phase === "started" && this.store.settings.isSyncEnabled;
     }
 
     public async start(): Promise<void> {
         await this.lifecycle.withLock(() => {
             this.assertNotDestroyed();
 
-            if (this.phase !== ClientPhase.CREATED) {
+            if (this.phase !== "created") {
                 throw new Error("SyncClient has already been started");
             }
 
-            this.phase = ClientPhase.STARTED;
+            this.phase = "started";
             this.resume();
         });
 
@@ -177,61 +172,56 @@ export class SyncSession {
         change: Partial<SyncSettings>,
         { waitForSync = true } = {}
     ): Promise<void> {
-        const update = structuredClone(change);
+        const update = supportedSettings(change);
 
-        const { current, previous, syncRequested } =
-            await this.lifecycle.withLock(async () => {
-                this.assertNotDestroyed();
+        const saved = await this.lifecycle.withLock(async () => {
+            this.assertNotDestroyed();
 
-                const before = this.store.settings;
-                const after = { ...before, ...update };
+            const before = this.store.settings;
+            const after = { ...before, ...update };
 
-                // Reject a bad edit before pausing an active connection.
-                if ("remoteUri" in update) {
-                    validateServerUrl(update.remoteUri);
-                }
+            // Reject a bad edit before pausing an active connection.
+            validateSettings(update.isSyncEnabled === true ? after : update);
 
-                const { reconnect, rescan, rescheduleSync, rescheduleSocket } =
-                    settingsEffects(before, after);
+            const { reconnect, rescheduleSync, rescheduleSocket } =
+                settingsEffects(before, after);
 
-                if (this.running && rescan) {
-                    // Stop transfers planned under the previous file rules.
-                    // Preserve the socket and validated config for a rescan.
-                    await this.pause({ reconnect });
-                }
+            if (this.running && reconnect) {
+                await this.pause();
+            }
 
-                const saved = await this.store
-                    .saveSettings(after)
-                    .finally(() => {
-                        // A failed save leaves the old settings in force.
-                        if (rescan) {
-                            this.resume();
-                        }
-                    });
+            const settings = await this.store
+                .saveSettings(after)
+                .finally(() => {
+                    // A failed save leaves the old settings in force.
+                    if (reconnect) {
+                        this.resume();
+                    }
+                });
 
-                if (rescheduleSync) {
-                    this.scheduler.reschedule();
-                }
+            if (rescheduleSync) {
+                this.scheduler.reschedule();
+            }
 
-                if (rescheduleSocket) {
-                    this.webSocketManager.rescheduleReconnect();
-                }
+            if (rescheduleSocket) {
+                this.webSocketManager.rescheduleReconnect();
+            }
 
-                return {
-                    ...saved,
-                    syncRequested: this.running && rescan
-                };
-            });
+            return { ...settings, syncRequested: this.running && reconnect };
+        });
 
-        await this.onSettingsChanged.triggerAsync(current, previous);
+        await this.onSettingsChanged.triggerAsync(
+            saved.current,
+            saved.previous
+        );
 
-        if (waitForSync && syncRequested) {
+        if (waitForSync && saved.syncRequested) {
             await this.scheduler.waitUntilFinished();
         }
     }
 
     public requestSync(): void {
-        this.verifyFiles = true;
+        this.verification = Symbol();
         this.scheduler.requestSync();
     }
 
@@ -240,7 +230,7 @@ export class SyncSession {
             return this.destroying;
         }
 
-        this.phase = ClientPhase.DESTROYED;
+        this.phase = "destroyed";
         const stopped = this.scheduler.pause();
 
         this.destroying = this.lifecycle.withLock(async () => {
@@ -255,36 +245,53 @@ export class SyncSession {
         return this.destroying;
     }
 
-    public isDocumentUpToDate(path: RelativePath): boolean {
-        const { state } = this.store;
+    public documentStatus(input: PathInput): DocumentSyncStatus {
+        this.assertNotDestroyed();
+
+        const { state, settings } = this.store;
+        if (!settings.isSyncEnabled) {
+            return DocumentSyncStatus.SYNCING_IS_DISABLED;
+        }
+
+        const path = parseRelativePath(input);
         const id = this.store.findDocumentId(path);
 
+        if (this.isDocumentBlocked(id, path)) {
+            return DocumentSyncStatus.BLOCKED;
+        }
+
         if (
+            !this.lastScan ||
             id === undefined ||
             state.headEventId === undefined ||
             state.pendingStateTag !== undefined ||
-            this.isDocumentExcluded(id, path) ||
+            state.inFlight?.[id] ||
             this.scheduler.isPathDirty(path)
         ) {
-            return false;
+            return DocumentSyncStatus.SYNCING;
         }
 
         const doc = state.docs[id];
         const remote = state.remoteDocs[id];
 
-        return (
-            doc?.path === path &&
-            remote?.path === path &&
-            doc.baseVersion === remote.version &&
-            doc.baseContent?.version === remote.contentVersion &&
-            doc.observedHash !== undefined &&
-            doc.observedHash === doc.baseContent.hash &&
-            state.inFlight?.[id] === undefined
-        );
+        if (
+            doc?.path !== path ||
+            remote?.path !== path ||
+            doc.baseVersion !== remote.version ||
+            doc.baseContent?.version !== remote.contentVersion ||
+            doc.observedHash !== doc.baseContent.hash
+        ) {
+            return DocumentSyncStatus.SYNCING;
+        }
+
+        // A reverted edit can match the snapshot while its upload is in transit.
+        return (doc.unconfirmed?.length ?? 0) > 0
+            ? DocumentSyncStatus.AWAITING_CONFIRMATION
+            : DocumentSyncStatus.UP_TO_DATE;
     }
 
     public assertNotDestroyed(): void {
-        if (this.phase === ClientPhase.DESTROYED) {
+        if (this.phase === "destroyed") {
             throw new Error("SyncClient has been destroyed");
         }
     }
@@ -299,12 +306,11 @@ export class SyncSession {
         await this.webSocketManager.start(signal);
         signal.throwIfAborted();
 
-        const verify = this.verifyFiles;
-        this.verifyFiles = false;
+        const { verification } = this;
 
         return {
-            verify,
-            ...(this.exclusions && { previousScan: this.exclusions }),
+            verify: verification !== undefined,
+            ...(this.lastScan && { previousScan: this.lastScan }),
             fs: this.fs,
             store: this.store,
             service: this.service,
@@ -312,69 +318,73 @@ export class SyncSession {
             transfers: this.transfers,
             signal,
             mergeableFileExtensions,
-            onScan: (exclusions): void => {
-                this.exclusions = exclusions;
+            onScan: (lastScan): void => {
+                this.lastScan = lastScan;
+
+                // Consume only the request covered by the committed scan.
+                if (this.verification === verification) {
+                    this.verification = undefined;
+                }
             },
             onHistoryReset: (): void => {
                 this.logger.warn(
                     "Server history changed (backup restored). Resetting sync metadata and reconciling against the latest snapshot."
                 );
-                this.exclusions = undefined;
+                this.lastScan = undefined;
                 this.cursorTracker.resetHistory();
             }
         };
     }
 
-    private isDocumentExcluded(id: DocumentId, path: RelativePath): boolean {
-        // Wait for the scan to check blocked paths and file sizes.
+    private isDocumentBlocked(
+        id: DocumentId | undefined,
+        path: RelativePath
+    ): boolean {
+        const scan = this.lastScan;
+        if (!scan) {
+            return this.store.isMetadata(path);
+        }
+
         return (
-            this.exclusions === undefined ||
-            this.exclusions.documents.has(id) ||
-            this.exclusions.excludesPath(path)
+            scan.isBlocked(path) ||
+            (id !== undefined && scan.blockedIds.has(id))
         );
     }
 
     private resume(): void {
-        this.exclusions = undefined;
+        this.lastScan = undefined;
 
-        // A settings rescan can keep the socket open. Withdraw selections
-        // from the old policy even if fetching the new snapshot stalls.
-        if (this.webSocketManager.isWebSocketConnected) {
-            this.cursorTracker.refresh();
+        if (!this.running) {
+            return;
         }
 
-        if (this.running) {
-            const session = new AbortController();
-            this.service.session = session.signal;
-            this.verifyFiles = true;
+        const session = new AbortController();
+        this.service.session = session.signal;
+        this.verification = Symbol();
 
-            // Catch missed watcher notifications even on an idle, connected
-            // device. Continuous edits must not postpone this verification.
-            const cancel = this.clock.every(
-                60 * 60_000,
-                () => {
-                    if (
-                        this.scheduler.syncAttemptStatus !==
-                        SyncAttemptStatus.FAILED
-                    ) {
-                        this.requestSync();
-                    }
-                },
-                true
-            );
-            session.signal.addEventListener("abort", cancel, { once: true });
+        // Catch missed watcher notifications even on an idle, connected
+        // device. Continuous edits must not postpone this verification.
+        const cancel = this.clock.every(
+            60 * 60_000,
+            () => {
+                if (
+                    this.scheduler.syncAttemptStatus !==
+                    SyncAttemptStatus.FAILED
+                ) {
+                    this.requestSync();
+                }
+            },
+            true
+        );
+        session.signal.addEventListener("abort", cancel, { once: true });
 
-            this.scheduler.resume(session);
-        }
+        this.scheduler.resume(session);
     }
 
-    private async pause({ reconnect = true } = {}): Promise<void> {
+    private async pause(): Promise<void> {
         const stopped = this.scheduler.pause();
-
-        if (reconnect) {
-            this.service.resetConfig();
-            this.webSocketManager.stop();
-        }
+        this.service.resetConfig();
+        this.webSocketManager.stop();
 
         await stopped;
     }

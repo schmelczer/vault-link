@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { Downloads } from "./delivery.ts";
 import type { createFaults } from "./faults.ts";
 import { digest } from "./oracle.ts";
-import type { HttpTransport } from "sync-client";
+import type { HttpTransport } from "sync-client/host";
 import type { DocumentUpdateResponse } from "../sync-client/src/services/types/DocumentUpdateResponse.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import {

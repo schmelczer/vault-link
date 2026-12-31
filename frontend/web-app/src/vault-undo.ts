@@ -1,4 +1,4 @@
-import { validatePath, type FolderChanges } from "sync-client";
+import { validatePath, type FolderChanges } from "sync-client/host";
 import { basename, folderOf } from "./files";
 import {
     asBlob,

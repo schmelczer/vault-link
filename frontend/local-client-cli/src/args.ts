@@ -1,27 +1,27 @@
 import { Command, Option } from "commander";
 import {
-    createIgnoreMatcher,
     DEFAULT_SETTINGS,
+    type SyncSettings,
     LogLevel,
     validateServerUrl,
     isValidVaultName
 } from "sync-client";
 import {
     loadClientConfig,
-    isIgnorePatternList,
-    parseFileSize,
     healthPort,
     parseRetryInterval,
     type ClientOptions
 } from "./config";
+import { SYNC_INTERVAL_MS } from "./consts";
 import packageJson from "../package.json";
 
-interface Options
-    extends Required<Omit<ClientOptions, "logLevel" | "healthPort">> {
+interface Options {
+    localPath: string;
+    settings: SyncSettings & { syncIntervalMs: number };
+    quiet: boolean;
     logLevel: LogLevel;
     healthPort: number | undefined;
     configPath?: string;
-    mode: "sync" | "preview";
 }
 
 export function parseArgs(argv: string[]): Options {
@@ -63,13 +63,6 @@ export function parseArgs(argv: string[]): Options {
     option("-t, --token <token>", "Authentication token", "TOKEN");
 
     option(
-        "--max-file-size-mb <size>",
-        "Maximum file size in MiB (default: unlimited)",
-        "MAX_FILE_SIZE_MB",
-        parseFileSize
-    );
-
-    option(
         "--websocket-retry-interval-ms <ms>",
         "WebSocket retry interval",
         "WEBSOCKET_RETRY_INTERVAL_MS",
@@ -77,54 +70,32 @@ export function parseArgs(argv: string[]): Options {
     );
     option("--log-level <level>", "Minimum log severity", "LOG_LEVEL");
 
-    program
-        .option(
-            "--preview",
-            "Preview the first sync and exit without changing files or connecting a folder"
-        )
-        .option(
-            "--ignore-pattern <glob...>",
-            "Exclude matching paths (VAULTLINK_IGNORE_PATTERNS accepts a JSON array)"
-        )
-        .option(
-            "-q, --quiet",
-            "Suppress startup banner and transfer progress (VAULTLINK_QUIET=true or false)"
+    program.option(
+        "-q, --quiet",
+        "Suppress startup banner and transfer progress (VAULTLINK_QUIET=true or false)"
+    );
+
+    // Commander can otherwise consume an unknown long option as a value.
+    for (let index = 2; index < argv.length; index++) {
+        const flag = argv[index];
+        const setting = program.options.find(
+            ({ long, short }) => flag === long || flag === short
         );
-    program.parse(argv);
-
-    const overrides = program.opts<
-        ClientOptions & {
-            config?: string;
-            preview?: boolean;
-        }
-    >();
-
-    // Commander accepts an option name as the value of a preceding option.
-    // A standalone preview flag must never fall through to a live sync.
-    if (argv.slice(2).includes("--preview") && overrides.preview !== true) {
-        throw Error("Missing option value before --preview");
-    }
-
-    if (
-        overrides.ignorePattern === undefined &&
-        process.env.VAULTLINK_IGNORE_PATTERNS !== undefined
-    ) {
-        let globs: unknown = undefined;
-
-        try {
-            globs = JSON.parse(process.env.VAULTLINK_IGNORE_PATTERNS);
-        } catch {
-            /* validated below */
+        if (setting?.required !== true) {
+            continue;
         }
 
-        if (!isIgnorePatternList(globs)) {
+        index++;
+        if (argv[index]?.startsWith("--") === true) {
             throw Error(
-                "VAULTLINK_IGNORE_PATTERNS requires a JSON array of glob strings"
+                `Missing value for ${flag}. Use ${setting.long}=<value> for values starting with --.`
             );
         }
-
-        overrides.ignorePattern = globs;
     }
+
+    program.parse(argv);
+
+    const overrides = program.opts<ClientOptions & { config?: string }>();
 
     if (
         overrides.quiet === undefined &&
@@ -156,33 +127,33 @@ export function parseArgs(argv: string[]): Options {
     }
 
     return {
-        mode: overrides.preview === true ? "preview" : "sync",
         ...((overrides.config ?? "") && { configPath: overrides.config }),
         localPath: required(options.localPath, "--local-path"),
-        remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
-        vaultName: vaultName(required(options.vaultName, "--vault-name")),
-        token: token(required(options.token, "--token")),
-        maxFileSizeMb: options.maxFileSizeMb ?? DEFAULT_SETTINGS.maxFileSizeMB,
-        websocketRetryIntervalMs:
-            options.websocketRetryIntervalMs ??
-            DEFAULT_SETTINGS.webSocketRetryIntervalMs,
+        settings: {
+            ...DEFAULT_SETTINGS,
+            isSyncEnabled: true,
+            remoteUri: baseUrl(required(options.remoteUri, "--remote-uri")),
+            vaultName: vaultName(required(options.vaultName, "--vault-name")),
+            token: token(required(options.token, "--token")),
+            webSocketRetryIntervalMs:
+                options.websocketRetryIntervalMs ??
+                DEFAULT_SETTINGS.webSocketRetryIntervalMs,
+            syncIntervalMs: SYNC_INTERVAL_MS
+        },
         logLevel,
         quiet: options.quiet ?? false,
-        ignorePattern: ignorePatterns(options.ignorePattern ?? []),
         healthPort: healthPort(options.healthPort)
     };
 }
 
 function baseUrl(value: string): string {
     try {
-        validateServerUrl(value);
+        return validateServerUrl(value).href.replace(/\/+$/u, "");
     } catch {
         throw Error(
             "--remote-uri requires an HTTP(S) base URL without credentials, query or fragment"
         );
     }
-
-    return new URL(value).href.replace(/\/+$/u, "");
 }
 
 function vaultName(value: string): string {
@@ -201,28 +172,6 @@ function token(value: string): string {
     }
 
     return value;
-}
-
-function ignorePatterns(patterns: string[]): string[] {
-    if (!isIgnorePatternList(patterns)) {
-        throw Error("--ignore-pattern requires nonempty glob strings");
-    }
-
-    // Exclusions are combined with OR. A negated rule could exclude almost
-    // everything or silently change the scope of an existing configuration.
-    if (patterns.some((pattern) => pattern.startsWith("!"))) {
-        throw Error(
-            "Ignore patterns cannot start with !. Use \\! for a literal !."
-        );
-    }
-
-    try {
-        createIgnoreMatcher(patterns);
-    } catch {
-        throw Error("Invalid --ignore-pattern");
-    }
-
-    return patterns;
 }
 
 function required(value: string | undefined, flag: string): string {

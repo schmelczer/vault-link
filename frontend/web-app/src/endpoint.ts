@@ -1,10 +1,8 @@
 import { validateServerUrl } from "sync-client";
 
 export function serverURL(value: string): string {
-    const address = value.trim();
-    validateServerUrl(address);
+    const uri = validateServerUrl(value.trim());
 
-    const uri = new URL(address);
     if (
         uri.protocol === "http:" &&
         !["localhost", "[::1]"].includes(uri.hostname) &&
@@ -13,5 +11,5 @@ export function serverURL(value: string): string {
         throw new Error("Use HTTPS for a remote sync server.");
     }
 
-    return uri.href.replace(/\/$/u, "");
+    return uri.href.replace(/\/+$/u, "");
 }

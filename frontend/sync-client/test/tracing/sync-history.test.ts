@@ -4,11 +4,37 @@ import { test } from "node:test";
 import { HISTORY_MERGE_INTERVAL_MS } from "../../src/consts";
 import { Logger } from "../../src/tracing/logger";
 import {
+    historyView,
     SyncHistory,
     SyncStatus,
     SyncType,
     type HistoryEntry
 } from "../../src/tracing/sync-history";
+
+test("history views stay live while readers cannot change recorded edits", () => {
+    const history = new SyncHistory(new Logger());
+    const view = historyView(history);
+    const relativePath = parseRelativePath("note.md");
+
+    history.addHistoryEntry({
+        status: SyncStatus.SUCCESS,
+        origin: "local",
+        timestamp: new Date(42),
+        details: { type: SyncType.UPDATE, relativePath }
+    });
+
+    const [entry] = view.entries;
+    assert(entry);
+    entry.timestamp.setTime(0);
+    Reflect.set(entry.details, "relativePath", "other.md");
+    Reflect.set(view.stats, "success", 0);
+    Reflect.set(view.entries, "length", 0);
+
+    assert.equal(view.stats.success, 1);
+    assert.equal(view.entries[0], entry);
+    assert.equal(entry.timestamp.getTime(), 42);
+    assert.equal(entry.details.relativePath, relativePath);
+});
 
 test("history events identify both replaced and evicted entries", () => {
     const history = new SyncHistory(new Logger(), 2);

@@ -1,13 +1,6 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-    contentHash,
-    parseRecoveryId,
-    parseRelativePath,
-    SyncError,
-    type RecoveryEntry
-} from "sync-client";
 import { Vault, type UndoAction } from "../src/storage";
 import { present } from "./vault-helpers";
 
@@ -54,34 +47,4 @@ test("undo checks folder contents after earlier queued writes", async () => {
     assert.deepEqual(vault.folders, ["Trips", "Trips/Plans"]);
 
     await vault.close();
-});
-
-test("recovery saves matching bytes and rejects stale entries without partial records", async () => {
-    const name = crypto.randomUUID();
-    const vault = await Vault.open(name);
-    const bytes = Uint8Array.of(0, 1, 255);
-    const entry: RecoveryEntry = {
-        id: parseRecoveryId(crypto.randomUUID()),
-        path: parseRelativePath("Original.bin"),
-        hash: await contentHash(bytes),
-        reason: "replace",
-        timestamp: Date.now()
-    };
-
-    await vault.create(entry.path, bytes);
-    await vault.recovery.save(entry);
-    await vault.write(entry.path, { content: Uint8Array.of(2) });
-
-    const stale = { ...entry, id: parseRecoveryId(crypto.randomUUID()) };
-
-    await assert.rejects(vault.recovery.save(stale), SyncError.isLocalChange);
-    await vault.close();
-
-    const reopened = await Vault.open(name);
-
-    assert.deepEqual(await reopened.recovery.list(), [entry]);
-    assert.deepEqual(await reopened.recovery.read(entry.id), bytes);
-    assert.equal(await reopened.recovery.read(stale.id), undefined);
-
-    await reopened.close();
 });

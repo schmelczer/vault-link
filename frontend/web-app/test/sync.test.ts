@@ -2,20 +2,13 @@ import { testId } from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { SyncError } from "sync-client";
+import { SyncClient, SyncError } from "sync-client";
+import { contentHash } from "sync-client/host";
 import { Vault } from "../src/storage";
-import { applyFilePlan } from "../../sync-client/src/file-operations/file-apply";
-import { ClientStore } from "../../sync-client/src/persistence/store";
-import { SyncJournal } from "../../sync-client/src/persistence/journal";
-import { createEmptySyncState } from "../../sync-client/src/persistence/state";
-import { SyncClient } from "../../sync-client/src/sync-client";
-import { scanLocal } from "../../sync-client/src/sync-operations/local-scan";
-import { pendingTransfers } from "../../sync-client/src/sync-operations/pending-transfers";
-import { hash } from "../../sync-client/src/utils/content-utils";
+import { AdapterFixture } from "../../sync-client/test/adapter-fixture";
 import { memoryServer } from "../../sync-client/test/memory-server";
 import {
     bytes,
-    fileFixture,
     MemoryWebSocket,
     vaultDoc
 } from "../../sync-client/test/test-helpers";
@@ -24,21 +17,12 @@ test("an edited download retains its merge base across a failed metadata save an
     const name = crypto.randomUUID();
     const vault = await Vault.open(name);
     const { persistence } = vault;
-    const store = await ClientStore.load(persistence);
-    const first = fileFixture(
-        vault,
-        store,
-        { [testId("note")]: vaultDoc("note", "a.md", 1, "Hello") },
-        { 1: bytes("Hello") }
-    );
-    await applyFilePlan(first.context, first.journal, first.manifest);
+    const sync = await AdapterFixture.open(vault, persistence);
 
-    const second = fileFixture(
-        vault,
-        store,
-        { [testId("note")]: vaultDoc("note", "a.md", 2, "Hello world") },
-        { 1: bytes("Hello"), 2: bytes("Hello world") }
-    );
+    await sync.apply(vaultDoc("note", "a.md", 1, "Hello"), {
+        1: bytes("Hello")
+    });
+
     const { save } = persistence;
     persistence.save = async (data): Promise<void> => {
         if (data.sync?.docs[testId("note")]?.baseContent?.version === 2) {
@@ -49,7 +33,10 @@ test("an edited download retains its merge base across a failed metadata save an
     };
 
     await assert.rejects(
-        applyFilePlan(second.context, second.journal, second.manifest),
+        sync.apply(vaultDoc("note", "a.md", 2, "Hello world"), {
+            1: bytes("Hello"),
+            2: bytes("Hello world")
+        }),
         /interrupted/u
     );
 
@@ -61,28 +48,26 @@ test("an edited download retains its merge base across a failed metadata save an
 
     const reopened = await Vault.open(name);
     t.after(async () => reopened.close());
-    const journal = new SyncJournal(
-        await ClientStore.load(reopened.persistence)
-    );
+    const restored = await AdapterFixture.open(reopened, reopened.persistence);
 
-    await scanLocal(reopened, journal);
+    const docs = await restored.scan();
 
-    assert.equal(journal.state.docs[testId("note")]?.baseContent?.version, 2);
+    assert.equal(docs[testId("note")]?.baseContent?.version, 2);
     assert.equal(
-        journal.state.docs[testId("note")]?.observedHash,
-        await hash(bytes("Hello world!"))
+        docs[testId("note")]?.observedHash,
+        await contentHash(bytes("Hello world!"))
     );
-    assert.deepEqual(Object.keys(journal.state.docs), [testId("note")]);
+    assert.deepEqual(Object.keys(docs), [testId("note")]);
 });
 
 test("downloaded files, edits and renames clear pending transfers without a rescan", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
     t.after(async () => vault.close());
-    const store = await ClientStore.load(vault.persistence);
+    const sync = await AdapterFixture.open(vault, vault.persistence);
 
     const uploads: string[] = [];
-    store.onSyncStateChanged.add(() => {
-        uploads.push(...pendingTransfers(store, vault.files).uploads);
+    sync.onCommit(() => {
+        uploads.push(...sync.pending(vault.files).uploads);
     });
 
     for (const remote of [
@@ -90,26 +75,16 @@ test("downloaded files, edits and renames clear pending transfers without a resc
         vaultDoc("a", "note.md", 2, "second"),
         vaultDoc("a", "renamed.md", 3, "second", 2)
     ]) {
-        const { context, journal, manifest } = fileFixture(
-            vault,
-            store,
-            { [remote.documentId]: remote },
-            {
-                1: bytes("first"),
-                2: bytes("second")
-            }
-        );
+        await sync.apply(remote, {
+            1: bytes("first"),
+            2: bytes("second")
+        });
 
-        await applyFilePlan(context, journal, manifest);
-
-        assert.deepEqual(pendingTransfers(store, vault.files), {
+        assert.deepEqual(sync.pending(vault.files), {
             uploads: [],
             downloads: []
         });
-        assert.equal(
-            store.state.docs[testId("a")]?.fingerprint,
-            vault.files[0]?.revision
-        );
+        assert.equal(sync.fingerprint(testId("a")), vault.files[0]?.revision);
     }
 
     assert.deepEqual(uploads, []);
@@ -119,7 +94,7 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
     const name = crypto.randomUUID();
     const vault = await Vault.open(name);
     t.after(async () => vault.close());
-    const store = await ClientStore.load(vault.persistence);
+    const sync = await AdapterFixture.open(vault, vault.persistence);
 
     await vault.createFolder("Notes/Trip/Empty");
     await vault.createFolder("Notes/Other");
@@ -129,23 +104,14 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
         /conflicts/u
     );
 
-    const initial = fileFixture(
-        vault,
-        store,
-        { [testId("a")]: vaultDoc("a", "Notes/Trip/A.md", 1, "one") },
-        { 1: bytes("one") }
-    );
-
-    await applyFilePlan(initial.context, initial.journal, initial.manifest);
+    await sync.apply(vaultDoc("a", "Notes/Trip/A.md", 1, "one"), {
+        1: bytes("one")
+    });
 
     const note = vault.entryAtPath("Notes/Trip/A.md");
     assert.ok(note);
 
-    const move = fileFixture(vault, store, {
-        [testId("a")]: vaultDoc("a", "notes/trip/A.md", 2, "one", 1)
-    });
-
-    await applyFilePlan(move.context, move.journal, move.manifest);
+    await sync.apply(vaultDoc("a", "notes/trip/A.md", 2, "one", 1));
 
     const reopened = await Vault.open(name);
 
@@ -159,14 +125,9 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
 
     await reopened.close();
 
-    const download = fileFixture(
-        vault,
-        store,
-        { [testId("b")]: vaultDoc("b", "NOTES/Other/B.md", 3, "two") },
-        { 3: bytes("two") }
-    );
-
-    await applyFilePlan(download.context, download.journal, download.manifest);
+    await sync.apply(vaultDoc("b", "NOTES/Other/B.md", 3, "two"), {
+        3: bytes("two")
+    });
 
     const after = await Vault.open(name);
     t.after(async () => after.close());
@@ -186,16 +147,12 @@ test("sync updates empty folders with incoming moves and downloads", async (t) =
 test("an incoming file displaces an entire explicit folder and keeps its parent spelling consistent", async (t) => {
     const name = crypto.randomUUID();
     const vault = await Vault.open(name);
-    const store = await ClientStore.load(vault.persistence);
+    const sync = await AdapterFixture.open(vault, vault.persistence);
     await vault.createFolder("Notes/Trip/Empty");
-    const { context, journal, manifest } = fileFixture(
-        vault,
-        store,
-        { [testId("a")]: vaultDoc("a", "notes/trip", 1, "peer") },
-        { 1: bytes("peer") }
-    );
 
-    await applyFilePlan(context, journal, manifest);
+    await sync.apply(vaultDoc("a", "notes/trip", 1, "peer"), {
+        1: bytes("peer")
+    });
     await vault.close();
 
     const reopened = await Vault.open(name);
@@ -215,22 +172,15 @@ test("an incoming file displaces an entire explicit folder and keeps its parent 
 test("a download cannot recreate a folder deleted after destination selection", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
     t.after(async () => vault.close());
-    const store = await ClientStore.load(vault.persistence);
+    const sync = await AdapterFixture.open(vault, vault.persistence);
     await vault.createFolder("Notes/Empty");
-
-    const { context, journal, manifest } = fileFixture(
-        vault,
-        store,
-        { [testId("a")]: vaultDoc("a", "notes/A.md", 1, "one") },
-        { 1: bytes("one") }
-    );
 
     t.mock.method(vault, "createDirectory", async () => {
         await vault.deleteFolder("Notes/Empty");
     });
 
     await assert.rejects(
-        applyFilePlan(context, journal, manifest),
+        sync.apply(vaultDoc("a", "notes/A.md", 1, "one"), { 1: bytes("one") }),
         SyncError.isLocalChange
     );
 
@@ -249,7 +199,7 @@ for (const change of ["delete", "edit"]) {
             stateTag: "1:base",
             documents: [vaultDoc("original", path, 1, "base")]
         };
-        const transport = memoryServer(createEmptySyncState("test"), {
+        const transport = memoryServer(undefined, {
             getVaultSnapshot: async () => snapshot,
             getDocumentVersionContent: async ({ vaultUpdateId }) =>
                 bytes(vaultUpdateId === 1 ? "base" : "peer"),
@@ -310,15 +260,7 @@ for (const change of ["delete", "edit"]) {
 test("a save immediately after publication is still pending and gets scanned", async (t) => {
     const vault = await Vault.open(crypto.randomUUID());
     t.after(async () => vault.close());
-    const store = await ClientStore.load(vault.persistence);
-    const { context, journal, manifest } = fileFixture(
-        vault,
-        store,
-        {
-            [testId("a")]: vaultDoc("a", "note.md", 1, "remote")
-        },
-        { 1: bytes("remote") }
-    );
+    const sync = await AdapterFixture.open(vault, vault.persistence);
 
     const write = vault.writeIfUnchanged.bind(vault);
     t.mock.method(
@@ -327,25 +269,25 @@ test("a save immediately after publication is still pending and gets scanned", a
         async (...args: Parameters<typeof write>) => {
             const committed = await write(...args);
 
-            await vault.write("note.md", { content: bytes("local") });
+            await write("note.md", args[2].content, {
+                content: bytes("local")
+            });
 
             return committed;
         }
     );
 
-    await applyFilePlan(context, journal, manifest);
+    await sync.apply(vaultDoc("a", "note.md", 1, "remote"), {
+        1: bytes("remote")
+    });
 
-    assert.deepEqual(pendingTransfers(store, vault.files).uploads, ["note.md"]);
-    assert.notEqual(
-        store.state.docs[testId("a")]?.fingerprint,
-        vault.files[0]?.revision
-    );
+    assert.deepEqual(sync.pending(vault.files).uploads, ["note.md"]);
+    assert.notEqual(sync.fingerprint(testId("a")), vault.files[0]?.revision);
 
-    const next = new SyncJournal(store);
-    await scanLocal(vault, next);
+    const docs = await sync.scan();
 
     assert.equal(
-        next.state.docs[testId("a")]?.observedHash,
-        await hash(bytes("local"))
+        docs[testId("a")]?.observedHash,
+        await contentHash(bytes("local"))
     );
 });

@@ -1,14 +1,5 @@
-import { contentHash, SyncError } from "sync-client";
 import { openDB, unwrap, type DBSchema, type IDBPDatabase } from "idb";
-import type {
-    CheckpointRow,
-    FileSnapshot,
-    RecoveryBin,
-    FolderChanges,
-    RecoveryEntry,
-    PublicationId
-} from "sync-client";
-import type { ClientRecord } from "./checkpoint";
+import type { FolderChanges, PublicationId } from "sync-client/host";
 
 export interface Entry {
     id: string;
@@ -21,12 +12,10 @@ export interface Entry {
 }
 
 export interface Schema extends DBSchema {
-    recovery: { key: string; value: RecoveryEntry };
-    recoveryBytes: { key: string; value: Uint8Array };
     entries: { key: string; value: Entry };
     bytes: { key: string; value: Blob | Uint8Array };
-    client: { key: string; value: ClientRecord };
-    syncRows: { key: string; value: CheckpointRow };
+    client: { key: string; value: unknown };
+    syncRows: { key: string; value: { id: string } };
     folders: { key: string; value: string };
 }
 
@@ -58,41 +47,8 @@ export async function openDatabase(
             database.createObjectStore("client");
             database.createObjectStore("folders");
             database.createObjectStore("syncRows", { keyPath: "id" });
-            database.createObjectStore("recovery");
-            database.createObjectStore("recoveryBytes");
         }
     });
-}
-
-export function recoveryBin(
-    db: IDBPDatabase<Schema>,
-    readFile: (path: string) => Promise<FileSnapshot | undefined>
-): RecoveryBin {
-    return {
-        save: async (entry): Promise<void> => {
-            const file = await readFile(entry.path);
-
-            if (!file || (await contentHash(file.content)) !== entry.hash) {
-                throw SyncError.localChange(entry.path);
-            }
-
-            const tx = db.transaction(
-                ["recovery", "recoveryBytes"],
-                "readwrite",
-                {
-                    durability: "strict"
-                }
-            );
-
-            await Promise.all([
-                tx.objectStore("recovery").add(entry, entry.id),
-                tx.objectStore("recoveryBytes").add(file.content, entry.id),
-                tx.done
-            ]);
-        },
-        list: async () => db.getAll("recovery"),
-        read: async (id) => db.get("recoveryBytes", id)
-    };
 }
 
 // WebKit can store byte arrays instead of blobs. Read those directly.

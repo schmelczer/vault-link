@@ -4,7 +4,7 @@ import type { ClientAction, Step } from "./types.ts";
 type PickIndex = (n: number) => number;
 
 // A receipt remains outstanding while the next rounds mutate a second
-// replica's private tree. Paths are chosen from the current tree, so the
+// replica's offline tree. Paths are chosen from the current tree, so the
 // next operation can undo, replace or move the result of an earlier round.
 export function pendingRounds(
     pick: PickIndex,
@@ -17,13 +17,11 @@ export function pendingRounds(
     const held = root + "-receipt";
     const path = root + "/journal.md";
     const original = "Opened " + root;
-    const privateDir = root + "/drafts";
     const delayedCommit = pick(3) === 0;
     const boundary = delayedCommit
         ? "deliver http PUT documents/*"
         : "after http PUT documents/* 200";
     const steps: Step[] = [
-        ["settings", b, { ignorePatterns: [privateDir] }],
         ["network", b, "offline"],
         ["arm", a, held, boundary, "defer"],
         ["write", a, path, original],
@@ -53,7 +51,7 @@ export function pendingRounds(
     }
 
     for (let i = 0; i < rounds; i++) {
-        const dir = pick(2) ? privateDir : root + "/public";
+        const dir = root + (pick(2) ? "/drafts" : "/public");
         const next = dir + "/day " + i + "/箋.md";
         const slot = paths.length ? pick(paths.length) : 0;
         const existing = paths[slot];
@@ -143,11 +141,7 @@ export function pendingRounds(
         }
     }
 
-    steps.push(
-        ...finish,
-        ["settings", b, { ignorePatterns: [] }],
-        ["notify", b, root]
-    );
+    steps.push(...finish, ["notify", b, root]);
 
     if (!collision) {
         // The worker cannot have observed any of the intervening saves.
@@ -458,7 +452,7 @@ export function editDuringApply(
             ["write", a, note, base],
             ["notify", a, note],
             ["settle"],
-            ["arm", a, tag, "native:text-read:" + note, "hold"],
+            ["arm", a, tag, "native:before-replace:" + note, "hold"],
             ["edit", b, note, base, remote],
             ["notify", b, note],
             ["hit", tag],

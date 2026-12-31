@@ -28,7 +28,7 @@
     import { offlineShell } from "./offline";
     import { estimateStorage, type Entry, type UndoAction } from "./storage";
     import { formatBytes } from "sync-client/presentation";
-    import { isBase, titleOf } from "./files";
+    import { titleOf } from "./files";
 
     let Document = $state.raw<typeof DocumentView>();
 
@@ -58,12 +58,7 @@
         $derived(workspace);
     let selectedPath = $derived(workspace.selectedPath);
     let origin = $derived(workspace.rowOrigin);
-    let table = $derived(
-        origin ??
-            (workspace.table || (currentFile && isBase(currentFile.path))
-                ? { folder, base: currentFile?.id }
-                : undefined)
-    );
+    let table = $derived(workspace.table);
 
     let paused: HTMLDialogElement;
     let menu: ItemMenu;
@@ -403,7 +398,7 @@
                         </button>
                         <button
                             class="secondary"
-                            onclick={() => (workspace.rowOrigin = undefined)}
+                            onclick={() => workspace.expandRow()}
                         >
                             Open full page
                         </button>

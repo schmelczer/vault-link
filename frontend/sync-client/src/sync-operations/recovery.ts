@@ -1,222 +1,186 @@
-import { type DocumentId, documentKeys, documentEntries } from "../domain";
+import {
+    type DocumentId,
+    type StateTag,
+    documentKeys,
+    documentEntries
+} from "../domain";
 import type { SyncJournal } from "../persistence/journal";
 import type { DocState, InFlightDoc } from "../persistence/state";
 import type { SyncService } from "../services/sync-service";
 import type { Manifest } from "./manifest";
 
-// Recover the merge base before deciding whether a remote deletion wins
-// or a local edit needs a new identity.
+type StatusService = Pick<SyncService, "getUploadStatus">;
+
+type Resolution =
+    | { kind: "retry"; absent?: InFlightDoc }
+    | { kind: "settled"; doc: DocState }
+    | { kind: "fork" };
+
+// Resolve interrupted uploads before comparing the local and remote edits.
 export async function recoverUploads(
     journal: SyncJournal,
-    { remoteDocs, stateTag, excluded }: Manifest,
-    service: Pick<SyncService, "getUploadStatus">
+    manifest: Manifest,
+    service: StatusService
 ): Promise<void> {
-    const { state } = journal;
-    const ids = new Set(documentKeys(state.inFlight ?? {}));
+    const { docs, inFlight } = journal.state;
+    const ids = new Set(documentKeys(inFlight ?? {}));
 
-    for (const [id, doc] of documentEntries(state.docs)) {
+    for (const [id, doc] of documentEntries(docs)) {
         if (doc.unconfirmed) {
             ids.add(id);
         }
     }
 
     for (const id of ids) {
-        if (excluded.has(id)) {
+        if (manifest.blockedIds.has(id)) {
             continue;
         }
 
-        const operation = state.inFlight?.[id];
+        const operation = inFlight?.[id];
         const active = operation?.kind === "upload" ? operation : undefined;
-        const doc = state.docs[id];
-        const earlier = doc?.unconfirmed ?? [];
-        const latest = active ?? earlier.at(-1);
-        if (!latest) {
+        const doc: DocState = docs[id] ?? {};
+        const earlier = doc.unconfirmed ?? [];
+        const receipts = active ? [...earlier, active] : earlier;
+
+        if (!receipts.length) {
             continue;
         }
 
-        const remote = remoteDocs[id];
-        let absent: InFlightDoc | undefined = undefined;
-        let parentCurrent = remote?.version === latest.parentVersion;
-        const next: DocState = { ...doc };
-        delete next.unconfirmed;
+        const result = await resolveReceipts(
+            id,
+            receipts,
+            doc,
+            manifest,
+            service
+        );
 
-        // Only one of the requests against this parent can have committed.
-        // A conflict on the newest request says nothing about the earlier ones.
-        if (doc && !parentCurrent) {
-            const receipts: readonly InFlightDoc[] = active
-                ? [...earlier, active]
-                : earlier;
-
-            const evidence = await resolveReceipts(
-                id,
-                receipts,
-                next,
-                remote !== undefined,
-                stateTag,
-                service
-            );
-
-            if (evidence === "fork") {
+        switch (result.kind) {
+            case "fork":
                 journal.fork(id);
-                continue;
-            }
-
-            parentCurrent = evidence.current;
-            ({ absent } = evidence);
-
-            if (
-                remote &&
-                receipts.some(
-                    (receipt) =>
-                        receipt.hash === undefined &&
-                        receipt.path === remote.path
-                )
-            ) {
-                // A late rename may be an intermediate stop on the way to
-                // the current local name, including moves that break a cycle.
-                next.basePath = remote.path;
-                if (next.baseContent?.version === remote.contentVersion) {
-                    next.baseVersion = remote.version;
-                }
-            }
+                break;
+            case "retry":
+                retainRetry(
+                    journal,
+                    id,
+                    doc,
+                    active,
+                    manifest.stateTag,
+                    result.absent
+                );
+                break;
+            case "settled":
+                journal.setDoc(id, result.doc);
+                journal.setOperation(id, undefined);
+                journal.setPendingStateTag(manifest.stateTag);
+                break;
         }
-
-        if (parentCurrent) {
-            if (doc) {
-                retainRetry(journal, id, doc, active, absent, stateTag);
-            }
-
-            continue;
-        }
-
-        if (doc) {
-            journal.setDoc(id, next);
-        }
-
-        if (active) {
-            journal.setOperation(id, undefined);
-        }
-
-        journal.setPendingStateTag(stateTag);
     }
 }
 
-// Resolve the first committed request in submission order. An absent create
-// can be retried against its original parent until the server state changes.
+// At most one request against this parent can have committed. Check earlier
+// attempts too, even if the most recent request returned a conflict.
 async function resolveReceipts(
     id: DocumentId,
     receipts: readonly InFlightDoc[],
-    next: DocState,
-    exists: boolean,
-    stateTag: Manifest["stateTag"],
-    service: Pick<SyncService, "getUploadStatus">
-): Promise<"fork" | { current: boolean; absent?: InFlightDoc }> {
+    doc: DocState,
+    { remoteDocs, stateTag }: Manifest,
+    service: StatusService
+): Promise<Resolution> {
+    const remote = remoteDocs[id];
+    if (remote && remote.version === receipts.at(-1)?.parentVersion) {
+        return { kind: "retry" };
+    }
+
+    const exists = remote !== undefined;
+    const { unconfirmed: _unconfirmed, ...next } = doc;
+
     for (const receipt of receipts) {
-        if (receipt.hash === undefined || receipt.path === null) {
-            if (
-                !exists &&
-                receipt.parentVersion !== null &&
-                (receipt.path !== null || next.observedHash !== undefined)
-            ) {
-                const { version } = await service.getUploadStatus(
-                    id,
-                    receipt.requestId,
-                    stateTag,
-                    {
-                        path: receipt.path,
-                        parent: receipt.parentVersion
-                    }
-                );
+        const { path, hash, parentVersion, requestId } = receipt;
 
-                if (version !== null) {
-                    // Preserve a deliberate undo only if our timed-out
-                    // deletion won. A later peer deletion still applies.
-                    if (receipt.path === null) {
-                        return "fork";
-                    }
-
-                    next.basePath = receipt.path;
-                    next.baseVersion = version;
-                    break;
-                }
-            }
-
+        // A delete receipt only matters when the user restored the file.
+        if (path === null && (exists || doc.observedHash === undefined)) {
             continue;
         }
 
-        if (
-            !exists &&
-            receipt.parentVersion === null &&
-            receipt.noHistoryAt === stateTag
-        ) {
-            return { current: true };
+        const missingCreate =
+            !exists && parentVersion === null && path !== null;
+        if (missingCreate && receipt.noHistoryAt === stateTag) {
+            return { kind: "retry" };
         }
 
+        const metadata =
+            hash === undefined && parentVersion !== null
+                ? { path, parent: parentVersion }
+                : undefined;
         const { version, hasHistory } = await service.getUploadStatus(
             id,
-            receipt.requestId,
-            stateTag
+            requestId,
+            stateTag,
+            metadata
         );
 
         if (version !== null) {
-            next.basePath = receipt.path;
+            if (path === null) {
+                return { kind: "fork" };
+            }
+
+            next.basePath = path;
             next.baseVersion = version;
-            next.baseContent = { version, hash: receipt.hash };
+            if (hash !== undefined) {
+                next.baseContent = { version, hash };
+            }
+
             break;
         }
 
-        if (!exists && receipt.parentVersion === null) {
+        if (missingCreate) {
             if (!hasHistory) {
-                return { current: true, absent: receipt };
+                return { kind: "retry", absent: receipt };
             }
 
             // Another create used this now-deleted ID.
-            next.basePath = receipt.path;
+            next.basePath = path;
         }
     }
 
-    return { current: false };
+    return { kind: "settled", doc: next };
 }
 
+// A matching request can be retried in place. A superseded request may
+// still arrive after a local edit or revert, so retain it on the document.
 function retainRetry(
     journal: SyncJournal,
     id: DocumentId,
     doc: DocState,
     active: InFlightDoc | undefined,
-    absent: InFlightDoc | undefined,
-    stateTag: Manifest["stateTag"]
+    stateTag: StateTag,
+    absent?: InFlightDoc
 ): void {
     const earlier = doc.unconfirmed ?? [];
 
-    // Keep an identical retry in flight. A superseded request must
-    // follow the document even when a revert leaves nothing to send.
-    if (absent && !active) {
-        journal.setDoc(id, {
-            ...doc,
-            unconfirmed: earlier.map((receipt) =>
-                receipt === absent
-                    ? { ...receipt, noHistoryAt: stateTag }
-                    : receipt
-            )
-        });
+    if (!active && !absent) {
+        return;
     }
 
-    if (
-        active &&
-        (active.path === null
-            ? doc.observedHash !== undefined
-            : active.path !== doc.path ||
-              (active.hash ?? doc.baseContent?.hash) !== doc.observedHash)
-    ) {
-        journal.setDoc(id, {
-            ...doc,
-            unconfirmed: [
-                ...earlier,
-                active === absent
-                    ? { ...active, noHistoryAt: stateTag }
-                    : active
-            ]
-        });
+    if (active) {
+        const unchanged =
+            active.path === null
+                ? doc.observedHash === undefined
+                : active.path === doc.path &&
+                  (active.hash ?? doc.baseContent?.hash) === doc.observedHash;
+
+        if (unchanged) {
+            return;
+        }
+
         journal.setOperation(id, undefined);
     }
+
+    const unconfirmed = active ? [...earlier, active] : earlier;
+    journal.setDoc(id, {
+        ...doc,
+        unconfirmed: unconfirmed.map((receipt) =>
+            receipt === absent ? { ...receipt, noHistoryAt: stateTag } : receipt
+        )
+    });
 }

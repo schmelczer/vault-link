@@ -1,25 +1,19 @@
 import {
-    parseDeviceId,
-    type DeviceId,
     type DocumentId,
     type RelativePath,
     type VaultUpdateId,
     parseRelativePath,
-    parseDocumentId,
-    parseVaultUpdateId,
     type PathInput
 } from "../domain";
 import { systemClock, type SyncClock } from "../services/clock";
 import type { ClientStore } from "../persistence/store";
-import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
-import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
 import {
+    type ClientCursors,
+    type DocumentWithCursors,
     isCursorSpan,
     MAX_DOCUMENTS,
     MAX_SPANS,
-    MAX_PATH_BYTES,
-    MAX_TOTAL_PATH_BYTES,
     MAX_MESSAGE_BYTES
 } from "../services/websocket-message";
 import type { WebSocketManager } from "../services/websocket-manager";
@@ -28,8 +22,10 @@ import { EventListeners } from "../utils/data-structures/event-listeners";
 const encoder = new TextEncoder();
 
 export interface RemoteClientCursors extends ClientCursors {
-    deviceId: DeviceId;
-    documentsWithCursors: (DocumentWithCursors & { isOutdated: boolean })[];
+    documentsWithCursors: (DocumentWithCursors & {
+        relativePath: RelativePath;
+        isOutdated: boolean;
+    })[];
 }
 
 /**
@@ -44,7 +40,11 @@ export class CursorTracker {
     private latestRemoteCursors: ClientCursors[] = [];
     private heartbeatMs: number | undefined;
     private lastCursorMessage = "[]";
-    private localCursors: [RelativePath, CursorSpan[]][] = [];
+    private localCursors: {
+        path: RelativePath;
+        cursors: CursorSpan[];
+        owner: DocumentId | undefined;
+    }[] = [];
     private cancelHeartbeat: (() => void) | undefined;
 
     public constructor(
@@ -58,7 +58,7 @@ export class CursorTracker {
         >,
         private readonly isPathDirty: (path: RelativePath) => boolean = () =>
             false,
-        private readonly isExcluded: (
+        private readonly isBlocked: (
             id: DocumentId,
             path: RelativePath
         ) => boolean = () => false,
@@ -90,10 +90,18 @@ export class CursorTracker {
         documentToCursors: Record<PathInput, CursorSpan[]>
     ): void {
         this.localCursors = Object.entries(documentToCursors).map(
-            ([path, spans]) => [
-                parseRelativePath(path),
-                spans.filter(isCursorSpan).slice(0, MAX_SPANS).map(orderedSpan)
-            ]
+            ([input, spans]) => {
+                const path = parseRelativePath(input);
+
+                return {
+                    path,
+                    owner: this.store.findDocumentId(path),
+                    cursors: spans
+                        .filter(isCursorSpan)
+                        .slice(0, MAX_SPANS)
+                        .map(orderedSpan)
+                };
+            }
         );
 
         if (this.webSocketManager.isWebSocketConnected) {
@@ -165,7 +173,6 @@ export class CursorTracker {
     private publishLocalCursors(force: boolean): void {
         const documentsWithCursors: DocumentWithCursors[] = [];
         let spansLeft = MAX_SPANS;
-        let pathBytesLeft = MAX_TOTAL_PATH_BYTES;
         let bytesLeft =
             MAX_MESSAGE_BYTES -
             encoder.encode(
@@ -175,37 +182,33 @@ export class CursorTracker {
                 })
             ).length;
 
-        for (const [path, cursors] of this.localCursors) {
+        for (const local of this.localCursors) {
             if (documentsWithCursors.length === MAX_DOCUMENTS || !spansLeft) {
                 break;
             }
 
+            const { path, cursors } = local;
             const id = this.store.findDocumentId(path);
-            if (id === undefined || this.isExcluded(id, path)) {
-                continue;
-            }
 
-            const doc = this.store.state.docs[id];
-            const relativePath = doc?.path;
-            const base = doc?.baseContent;
-
+            // Bind a newly created, untracked file once. Its selection
+            // must never be reused for a later occupant of the same path.
+            local.owner ??= id;
             if (
-                relativePath === undefined ||
-                relativePath.length === 0 ||
-                !base ||
-                /\p{Cc}/u.test(relativePath) ||
-                !cursors.length
+                id === undefined ||
+                id !== local.owner ||
+                this.isBlocked(id, path)
             ) {
                 continue;
             }
 
-            const size = encoder.encode(relativePath).length;
-            if (size > MAX_PATH_BYTES || size > pathBytesLeft) {
+            const doc = this.store.state.docs[id];
+            const base = doc?.baseContent;
+
+            if (!base || !cursors.length) {
                 continue;
             }
 
             const selection = {
-                relativePath,
                 documentId: id,
                 vaultUpdateId: this.isCleanAtVersion(id, base.version)
                     ? base.version
@@ -221,7 +224,6 @@ export class CursorTracker {
 
             documentsWithCursors.push(selection);
             bytesLeft -= cost;
-            pathBytesLeft -= size;
             spansLeft -= selection.cursors.length;
         }
 
@@ -252,11 +254,7 @@ export class CursorTracker {
                 [];
 
             for (const document of client.documentsWithCursors) {
-                const documentId = parseDocumentId(document.documentId);
-                const vaultUpdateId =
-                    document.vaultUpdateId === null
-                        ? null
-                        : parseVaultUpdateId(document.vaultUpdateId);
+                const { documentId, vaultUpdateId } = document;
                 const doc = this.store.state.docs[documentId];
                 const relativePath = doc?.path;
 
@@ -264,7 +262,7 @@ export class CursorTracker {
                     relativePath === undefined ||
                     doc?.observedHash === undefined ||
                     this.store.findDocumentId(relativePath) !== documentId ||
-                    this.isExcluded(documentId, relativePath)
+                    this.isBlocked(documentId, relativePath)
                 ) {
                     continue;
                 }
@@ -286,11 +284,8 @@ export class CursorTracker {
 
             if (documentsWithCursors.length) {
                 const { userName, deviceId } = client;
-                visible.push({
-                    userName,
-                    deviceId: parseDeviceId(deviceId),
-                    documentsWithCursors
-                });
+
+                visible.push({ userName, deviceId, documentsWithCursors });
             }
         }
 

@@ -4,9 +4,7 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    consts::{
-        MAX_CURSOR_DOCUMENTS, MAX_CURSOR_PATH_BYTES, MAX_CURSOR_SPANS, MAX_CURSOR_TOTAL_PATH_BYTES,
-    },
+    consts::{MAX_CURSOR_DOCUMENTS, MAX_CURSOR_SPANS},
     vault::ids::{DeviceId, DocumentId, UserId, VaultUpdateId},
 };
 
@@ -22,7 +20,6 @@ pub struct DocumentWithCursors {
 
     #[serde(deserialize_with = "crate::vault::ids::deserialize_uuid")]
     pub document_id: DocumentId,
-    pub relative_path: String,
     pub cursors: Vec<CursorSpan>,
 }
 
@@ -85,30 +82,7 @@ impl CursorPositionFromClient {
             "Cursor update exceeds the presence limit"
         );
 
-        let mut total_path_bytes = 0usize;
-
         for document in documents {
-            anyhow::ensure!(
-                !document.relative_path.contains('\\')
-                    && !matches!(
-                        document.relative_path.as_bytes(),
-                        [b'a'..=b'z' | b'A'..=b'Z', b':', ..]
-                    )
-                    && document
-                        .relative_path
-                        .split('/')
-                        .all(|p| !matches!(p, "" | "." | ".."))
-                    && document.relative_path.len() <= MAX_CURSOR_PATH_BYTES
-                    && !document.relative_path.chars().any(char::is_control),
-                "Cursor relativePath must be a nonempty path within the length limit"
-            );
-            total_path_bytes = total_path_bytes.saturating_add(document.relative_path.len());
-
-            anyhow::ensure!(
-                total_path_bytes <= MAX_CURSOR_TOTAL_PATH_BYTES,
-                "Cursor update exceeds the path size limit"
-            );
-
             anyhow::ensure!(
                 document
                     .vault_update_id
@@ -174,7 +148,7 @@ mod tests {
         ] {
             let update: CursorPositionFromClient = serde_json::from_value(serde_json::json!({
                 "documentsWithCursors": [{
-                    "documentId": uuid::Uuid::nil(), "relativePath": "test.md",
+                    "documentId": uuid::Uuid::nil(),
                     "vaultUpdateId": version, "cursors": [{"start": start, "end": end}]
                 }]
             }))
@@ -185,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_paths_unknown_fields_and_redacted_debug() {
+    fn unknown_fields_and_redacted_debug() {
         let handshake = WebSocketHandshake {
             token: "ws-secret-token".to_owned(),
             device_id: "desktop".to_owned(),
@@ -210,40 +184,6 @@ mod tests {
                 "accepted {invalid_message}"
             );
         }
-
-        let make_update = |paths: Vec<String>| CursorPositionFromClient {
-            documents_with_cursors: paths
-                .into_iter()
-                .map(|relative_path| DocumentWithCursors {
-                    vault_update_id: Some(1),
-                    document_id: uuid::Uuid::nil(),
-                    relative_path,
-                    cursors: vec![],
-                })
-                .collect(),
-        };
-
-        assert!(make_update(vec![String::new()]).validate().is_err());
-        assert!(
-            make_update(vec!["bad\npath.md".to_owned()])
-                .validate()
-                .is_err()
-        );
-        assert!(
-            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES + 1)])
-                .validate()
-                .is_err()
-        );
-        assert!(
-            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES); 5])
-                .validate()
-                .is_err()
-        );
-        assert!(
-            make_update(vec!["a".repeat(MAX_CURSOR_PATH_BYTES); 4])
-                .validate()
-                .is_ok()
-        );
     }
 
     #[test]
@@ -252,7 +192,6 @@ mod tests {
         let document = DocumentWithCursors {
             vault_update_id: Some(7),
             document_id,
-            relative_path: "note.md".to_owned(),
             cursors: vec![CursorSpan { start: 1, end: 3 }],
         };
 
@@ -263,7 +202,6 @@ mod tests {
             serde_json::json!({
                 "vaultUpdateId": 7,
                 "documentId": document_id,
-                "relativePath": "note.md",
                 "cursors": [{ "start": 1, "end": 3 }],
             })
         );
@@ -285,7 +223,6 @@ mod tests {
         let snake_case = serde_json::json!({
             "vault_update_id": 7,
             "document_id": document_id,
-            "relative_path": "note.md",
             "cursors": [],
         });
 
@@ -294,7 +231,6 @@ mod tests {
         let extra_doc_field = serde_json::json!({
             "vaultUpdateId": 7,
             "documentId": document_id,
-            "relativePath": "note.md",
             "cursors": [],
             "extra": true,
         });
@@ -304,7 +240,6 @@ mod tests {
         let extra_span_field = serde_json::json!({
             "vaultUpdateId": 7,
             "documentId": document_id,
-            "relativePath": "note.md",
             "cursors": [{ "start": 1, "end": 2, "extra": 3 }],
         });
 

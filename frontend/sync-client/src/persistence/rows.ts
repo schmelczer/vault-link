@@ -44,17 +44,24 @@ export function checkpointHeader(
 export function validateCheckpointHeader(
     header: unknown
 ): asserts header is Header {
+    validateCheckpointFields(header);
+
     if (
-        !isRecord(header) ||
-        "docs" in header ||
-        "remoteDocs" in header ||
-        "inFlight" in header
+        Object.keys(header).some(
+            (field) =>
+                ![
+                    "vaultKey",
+                    "stateTag",
+                    "headEventId",
+                    "pendingStateTag",
+                    "counts"
+                ].includes(field)
+        )
     ) {
         throw new Error("Invalid vault checkpoint header");
     }
 
-    validateCounts(header.counts);
-    validateCheckpointFields(header);
+    validateCounts("counts" in header ? header.counts : undefined);
 }
 
 export function validateCheckpointId(id: unknown): asserts id is DocumentId {
@@ -86,106 +93,12 @@ export function* checkpointRows(
     }
 }
 
-// Only replay into freshly loaded tables. Committed client snapshots are immutable.
-export function replayCheckpoint(
-    header: unknown,
-    rows: readonly unknown[],
-    previous?: SyncState,
-    index?: CheckpointIndex
-): SyncState {
-    validateCheckpointHeader(header);
-
-    const { counts, ...fields } = header;
-    const docs = previous?.docs ?? {};
-    const remoteDocs = previous?.remoteDocs ?? {};
-    const inFlight = previous?.inFlight ?? {};
-    const seen = new Set<DocumentId>();
-
-    for (const row of rows) {
-        validateRow(row);
-
-        const { id, doc, remote, operation } = row;
-        if (seen.has(id)) {
-            throw new Error("Duplicate checkpoint row");
-        }
-
-        seen.add(id);
-        replace(docs, id, doc);
-        replace(remoteDocs, id, remote);
-        replace(inFlight, id, operation);
-        index?.update(row);
-    }
-
-    const state = {
-        ...fields,
-        docs,
-        remoteDocs,
-        ...(Object.keys(inFlight).length > 0 && { inFlight })
-    };
-    checkCheckpointCounts(state, counts, index?.counts);
-
-    return state;
-}
-
-// Remember membership, not row references. A host can reuse the same table
-// across saves. Recounting all documents per receipt would be quadratic.
-export class CheckpointIndex {
-    private readonly membership = new Map<DocumentId, number>();
-    private readonly totals: CheckpointCounts = {
-        docs: 0,
-        remoteDocs: 0,
-        inFlight: 0
-    };
-
-    public constructor(state?: SyncState) {
-        if (state) {
-            for (const row of checkpointRows(state)) {
-                this.update(row);
-            }
-        }
-    }
-
-    public get counts(): CheckpointCounts {
-        return { ...this.totals };
-    }
-
-    public update({ id, doc, remote, operation }: CheckpointRow): void {
-        const before = this.membership.get(id) ?? 0;
-        const next = (doc ? 1 : 0) | (remote ? 2 : 0) | (operation ? 4 : 0);
-
-        if (before === next) {
-            return;
-        }
-
-        this.totals.docs += (next & 1) - (before & 1);
-        this.totals.remoteDocs += ((next >> 1) & 1) - ((before >> 1) & 1);
-        this.totals.inFlight += (next >> 2) - (before >> 2);
-
-        if (next === 0) {
-            this.membership.delete(id);
-        } else {
-            this.membership.set(id, next);
-        }
-    }
-}
-
-function validateCounts(value: unknown): asserts value is CheckpointCounts {
-    if (
-        !isRecord(value) ||
-        ![value.docs, value.remoteDocs, value.inFlight].every(
-            (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
-        )
-    ) {
-        throw new Error("Invalid or missing checkpoint row counts");
-    }
-}
-
 // A missing remote row can be fetched again. A missing local row or
 // receipt loses user intent, so never let sync overwrite that evidence.
-function checkCheckpointCounts(
+export function checkCheckpointCounts(
     state: SyncState,
     expected: CheckpointCounts,
-    actual: CheckpointCounts = checkpointHeader(state).counts
+    actual: CheckpointCounts
 ): void {
     if (
         actual.docs !== expected.docs ||
@@ -203,6 +116,91 @@ function checkCheckpointCounts(
         state.stateTag !== undefined
     ) {
         state.pendingStateTag ??= state.stateTag;
+    }
+}
+
+// A host can edit the same table between saves. Track membership separately
+// so updating a receipt never requires recounting the whole vault.
+export class CheckpointIndex {
+    private readonly docs = new Set<DocumentId>();
+    private readonly remoteDocs = new Set<DocumentId>();
+    private readonly inFlight = new Set<DocumentId>();
+
+    public get counts(): CheckpointCounts {
+        return {
+            docs: this.docs.size,
+            remoteDocs: this.remoteDocs.size,
+            inFlight: this.inFlight.size
+        };
+    }
+
+    public update({ id, doc, remote, operation }: CheckpointRow): void {
+        setMembership(this.docs, id, doc);
+        setMembership(this.remoteDocs, id, remote);
+        setMembership(this.inFlight, id, operation);
+    }
+}
+
+export function readCheckpoint(
+    header: unknown,
+    rows: readonly unknown[]
+): { sync: SyncState; index: CheckpointIndex } {
+    validateCheckpointHeader(header);
+
+    const { counts, ...fields } = header;
+    const sync: SyncState = { ...fields, docs: {}, remoteDocs: {} };
+    const index = new CheckpointIndex();
+    const seen = new Set<DocumentId>();
+
+    for (const row of rows) {
+        validateRow(row);
+
+        const { id, doc, remote, operation } = row;
+        if (seen.has(id)) {
+            throw new Error("Duplicate checkpoint row");
+        }
+
+        seen.add(id);
+        index.update(row);
+
+        if (doc) {
+            sync.docs[id] = doc;
+        }
+
+        if (remote) {
+            sync.remoteDocs[id] = remote;
+        }
+
+        if (operation) {
+            (sync.inFlight ??= {})[id] = operation;
+        }
+    }
+
+    checkCheckpointCounts(sync, counts, index.counts);
+
+    return { sync, index };
+}
+
+function setMembership(
+    ids: Set<DocumentId>,
+    id: DocumentId,
+    row: object | undefined
+): void {
+    if (row) {
+        ids.add(id);
+    } else {
+        ids.delete(id);
+    }
+}
+
+function validateCounts(value: unknown): asserts value is CheckpointCounts {
+    if (
+        !isRecord(value) ||
+        ![value.docs, value.remoteDocs, value.inFlight].every(
+            (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+        )
+    ) {
+        throw new Error("Invalid or missing checkpoint row counts");
     }
 }
 
@@ -231,37 +229,17 @@ function validateRow(row: unknown): asserts row is CheckpointRow {
     }
 }
 
-function allIds(state: SyncState, previous?: SyncState): Set<DocumentId> {
-    const ids = new Set<DocumentId>();
+function allIds(state: SyncState, previous?: SyncState): Set<DocumentIdInput> {
+    const ids = new Set<DocumentIdInput>();
 
-    for (const snapshot of [state, previous]) {
-        if (!snapshot) {
-            continue;
-        }
-
-        for (const table of [
-            snapshot.docs,
-            snapshot.remoteDocs,
-            snapshot.inFlight
-        ]) {
-            for (const id of Object.keys(table ?? {})) {
-                validateCheckpointId(id);
+    const snapshots = previous ? [state, previous] : [state];
+    for (const { docs, remoteDocs, inFlight } of snapshots) {
+        for (const table of [docs, remoteDocs, inFlight ?? {}]) {
+            for (const id of Object.keys(table)) {
                 ids.add(id);
             }
         }
     }
 
     return ids;
-}
-
-function replace<T>(
-    table: Record<DocumentId, T>,
-    id: DocumentId,
-    value?: T
-): void {
-    if (value === undefined) {
-        Reflect.deleteProperty(table, id);
-    } else {
-        table[id] = value;
-    }
 }

@@ -1,27 +1,26 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { MetadataPersistenceProvider, SyncSettings } from "sync-client";
-import type { VaultState } from "../local-client-cli/src/vault-state.ts";
+import type { SyncSettings } from "sync-client";
 import { readCheckpoint } from "./checkpoint.ts";
 
 // Probe copies of an interrupted upload. API v8 remote rows predate
-// contentHash. CLI refreshes that table and Node rejects the old format.
-// Neither migration nor server rejection may consume a pending operation.
+// contentHash. Neither a rejected checkpoint nor an incompatible server
+// may consume a pending operation.
 export async function checkCompatibility(
     metadata: string,
-    settings: SyncSettings,
-    cli?: typeof VaultState
+    settings: SyncSettings
 ) {
-    const require = createRequire(import.meta.url);
-    const { SyncClient }: typeof import("sync-client") = require("sync-client");
     const {
-        NodeFileSystemOperations,
-        ClientPersistence
-    }: typeof import("sync-client/node") = require("sync-client/node");
-    const original = await readCheckpoint(metadata, !!cli);
+        SyncClient,
+        SqlitePersistence,
+        NodeFileSystemOperations
+    }: typeof import("../sync-client/replay") = createRequire(import.meta.url)(
+        "../sync-client/dist/replay.cjs"
+    );
+    const original = await readCheckpoint(metadata);
     const sync = original.sync;
     assert(
         sync &&
@@ -40,24 +39,18 @@ export async function checkCompatibility(
         }
 
         const root = await mkdtemp(join(tmpdir(), "vault-upgrade-"));
-        let close: (() => void) | undefined;
+        const disk = new NodeFileSystemOperations(root);
+        const persistence = SqlitePersistence.open(join(root, "state.sqlite"), {
+            settings,
+            verifyRoot: disk.verifyRoot
+        });
 
         try {
-            const disk = new NodeFileSystemOperations(root);
-            let persistence: MetadataPersistenceProvider;
-
-            if (cli) {
-                const state = cli.open(root, settings, disk.verifyRoot);
-                persistence = state;
-                close = () => state.close();
-            } else {
-                persistence = new ClientPersistence(
-                    join(root, "metadata.json")
-                );
-            }
-
             await persistence.save({ settings, sync: copy });
-            const before = JSON.stringify(await persistence.load());
+
+            // Compare the durable files directly. Loading a legacy copy already
+            // runs validation and would fail before the create() assertion.
+            const before = await snapshot(root);
             const requests: string[] = [];
             const create = () =>
                 SyncClient.create({
@@ -69,7 +62,7 @@ export async function checkCompatibility(
 
                         return Response.json({
                             serverVersion: "previous",
-                            supportedApiVersion: 8,
+                            supportedApiVersion: 9,
                             isAuthenticated: true,
                             mergeableFileExtensions: ["md"],
                             cursorHeartbeatMs: 5000
@@ -77,20 +70,7 @@ export async function checkCompatibility(
                     }
                 });
 
-            if (legacy && cli) {
-                const { sync: migrated } = (await persistence.load()) ?? {};
-
-                assert(migrated);
-                assert.deepEqual(Object.keys(migrated.remoteDocs), []);
-                assert.equal(
-                    migrated?.pendingStateTag,
-                    copy.pendingStateTag ?? copy.stateTag
-                );
-                assert.deepEqual(
-                    JSON.stringify(migrated?.inFlight),
-                    JSON.stringify(copy.inFlight)
-                );
-            } else if (legacy) {
+            if (legacy) {
                 await assert.rejects(create, /content hash/u);
                 assert.deepEqual(requests, []);
             } else {
@@ -107,20 +87,28 @@ export async function checkCompatibility(
                 }
             }
 
-            assert.equal(
-                JSON.stringify(await persistence.load()),
+            assert.deepEqual(
+                await snapshot(root),
                 before,
                 "version mismatch altered checkpoint"
             );
         } finally {
-            close?.();
+            persistence.close();
             await rm(root, { recursive: true, force: true });
         }
     }
 
     assert.deepEqual(
-        await readCheckpoint(metadata, !!cli),
+        await readCheckpoint(metadata),
         original,
         "upgrade changed live checkpoint"
+    );
+}
+
+async function snapshot(root: string) {
+    const files = (await readdir(root)).sort();
+
+    return Promise.all(
+        files.map(async (file) => [file, await readFile(join(root, file))])
     );
 }

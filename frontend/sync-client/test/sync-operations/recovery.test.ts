@@ -17,7 +17,7 @@ import { hash } from "../../src/utils/content-utils";
 import { DocumentSyncStatus, SyncAttemptStatus } from "../../src/sync-client";
 
 describe("Recovering interrupted syncs", () => {
-    it("recovers a parked swap even when conflict names are ignored", async (context) => {
+    it("recovers a parked swap after an interrupted rename", async (context) => {
         const f = await fixture(
             { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },
             { observePut: () => assert.fail("A remote swap needs no upload") },
@@ -43,7 +43,6 @@ describe("Recovering interrupted syncs", () => {
             }
         );
         context.after(async () => f.client.destroy());
-        await f.client.setSettings({ ignorePatterns: ["**/*conflict*"] });
 
         f.disk.boundary = (label): void => {
             if (label.startsWith("durable:rename:")) {

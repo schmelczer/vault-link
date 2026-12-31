@@ -1,4 +1,4 @@
-import type { FileSystemOperations } from "../../src/index";
+import type { FileSystemOperations } from "sync-client/host";
 import type {
     NodeFileSystemOperations,
     StreamingFiles

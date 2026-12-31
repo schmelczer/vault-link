@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+    parseDeviceId,
+    parsePublicationId,
+    parseRequestId,
+    parseRecoveryId,
+    type DeviceId,
+    type RequestId,
+    type RecoveryId,
+    type PublicationId,
     parseContentHash,
     parseDocumentId,
     parseRelativePath,
@@ -17,7 +25,8 @@ import type { RemoteDocMeta } from "../src/persistence/state";
 import type { SyncService } from "../src/services/sync-service";
 import type { ClientCursors } from "../src/services/types/ClientCursors";
 import type { RemoteClientCursors } from "../src/sync-operations/cursor-tracker";
-import { indexSnapshot } from "../src/sync-operations/manifest";
+import { vaultSnapshot } from "../src/services/http-response";
+import { indexSnapshot } from "../src/sync-operations/remote-snapshot";
 import type { SyncClient } from "../src/sync-client";
 import type { FileSnapshot } from "../src/utils/content-utils";
 import { vaultDoc } from "./test-helpers";
@@ -59,6 +68,28 @@ test("domain values are distinct in the client API and serialize as primitives",
     );
 });
 
+test("operation, recovery, publication and device identifiers cannot be interchanged", () => {
+    const checks: [
+        NotAssignable<DocumentId, RequestId>,
+        NotAssignable<RequestId, RecoveryId>,
+        NotAssignable<RecoveryId, PublicationId>,
+        NotAssignable<PublicationId, DeviceId>,
+        NotAssignable<DeviceId, Parameters<typeof parseRequestId>[0]>
+    ] = [true, true, true, true, true];
+    const id = crypto.randomUUID();
+
+    assert.ok(checks.every(Boolean));
+    assert.equal(parseRequestId(id), id);
+    assert.equal(parseRecoveryId(id), id);
+    assert.equal(parsePublicationId("dev:inode"), "dev:inode");
+    assert.equal(parseDeviceId("desktop"), "desktop");
+
+    assert.throws(() => parseRequestId("request"), /request ID/u);
+    assert.throws(() => parseRecoveryId("recovery"), /recovery ID/u);
+    assert.throws(() => parsePublicationId("bad\0id"), /publication ID/u);
+    assert.throws(() => parseDeviceId("  "), /device ID/u);
+});
+
 test("uploads require a digest and remote selections require document staleness", () => {
     type Upload = Parameters<SyncService["putDocument"]>[2];
 
@@ -90,7 +121,7 @@ test("untrusted checkpoint fields are checked before entering a sync plan", () =
     assert.throws(() => parseContentHash("bad"), /content hash/u);
     Reflect.deleteProperty(doc, "contentHash");
 
-    assert.throws(() => indexSnapshot(snapshot), /content hash/u);
+    assert.throws(() => vaultSnapshot(snapshot, false), /content hash/u);
     assert.throws(() => parseDocumentId("__proto__"), /document ID/u);
     assert.throws(() => parseRelativePath("../note.md"), /relative path/u);
     assert.throws(

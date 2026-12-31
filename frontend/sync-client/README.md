@@ -1,8 +1,28 @@
-# Sync client (API v9)
+# Sync client (API v10)
 
 `SyncClient` owns the connection and reports document status. The
 [scheduler](src/sync-operations/scheduler.ts) combines local edits,
 WebSocket notifications and polling into one pass at a time.
+
+## Workspace imports
+
+The CLI and web app import TypeScript directly from this private workspace.
+`npm run build -w sync-client` creates `dist/replay.cjs` for recovery tests
+and archived fuzz runs. The applications build their own production bundles.
+
+| Entry point                | Responsibility                                                                                              |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `sync-client`              | Create and control a client, change settings, read document versions, observe progress and handle failures. |
+| `sync-client/node`         | Use Node filesystems, streaming HTTP and SQLite persistence.                                                |
+| `sync-client/host`         | Implement a filesystem, transport, WebSocket or clock. Validate external IDs, paths and file content.       |
+| `sync-client/persistence`  | Connect an object store or implement a custom metadata provider.                                            |
+| `sync-client/presentation` | Format status, history and failure messages in English.                                                     |
+
+Each event offers `add(listener)` and `remove(listener)`. The function returned
+by `add` unsubscribes the listener. Read `client.history.entries` and
+`client.history.stats` for snapshots or subscribe to
+`client.history.onHistoryUpdated`. Only the engine publishes sync events
+and writes history. Import `LogLine` as a type when handling logger events.
 
 ## Following an edit
 
@@ -34,8 +54,8 @@ If the same local path changes again or the server rejects the same path
 twice at an unchanged checkpoint, the attempt reports `FAILED`. The scheduler
 keeps the dirty paths and retries after `networkRetryIntervalMs`.
 
-When storage fills during a download or rename, the client defers the
-operation and any transfers waiting for it to free a path. Independent
+When storage fills or permissions prevent a download or rename, the client
+defers the operation and any transfers waiting for it to free a path. Independent
 transfers can still finish before the client reports the storage error.
 A failed metadata save stops the pass so the client can recover safely.
 
@@ -52,53 +72,47 @@ the next request’s save. An unchanged pass needs no save.
 
 The default HTTP transport uses global `fetch` and, when available,
 `XMLHttpRequest` for file uploads with progress. To supply a custom fetch
-implementation, pass `transport: fetchTransport(customFetch)` to
-`SyncClient.create`. A host can also provide an `HttpTransport` directly.
+implementation, import `fetchTransport` from `sync-client/host` and pass
+`transport: fetchTransport(customFetch)` to `SyncClient.create`. A host can
+also provide an `HttpTransport` directly.
 
-Node hosts import `NodeFileSystemOperations`, `StreamingFiles` and
-`ClientPersistence` from `sync-client/node`. Use `NodeFileSystemOperations`
-when the host reads whole files. The CLI pairs `StreamingFiles` with its
-HTTP transport to hash, transfer and stage content incrementally. The
-browser entry point stays independent of the Node APIs.
+Node hosts can use `NodeFileSystemOperations` to read whole files. Pair
+`StreamingFiles` with `nodeTransport` to hash, transfer and stage content
+incrementally. The browser entry point stays independent of the Node APIs.
 
 Each PUT uses `multipart/form-data` with the client's `deviceId` in the
 JSON `metadata` field. Creates and edits include the
 binary `file` and its `sha256` digest, even when the file is empty. Renames,
 deletions and restores from the recycle bin send only `metadata`.
 Concurrent text edits are merged only when each input fits in 16 KiB.
+When two writers insert distinct text at the same unambiguous position in
+a nonempty base, the client sorts the insertions in UTF-16 code unit order
+and includes each once. Both clients get the same result.
 An oversized local file, remote version or common ancestor causes the
 client to keep both conflicting edits under separate names.
 Hosts need Web Crypto with `crypto.randomUUID()` and either a global
 `WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 
-Filesystem adapters now take one options object in place of the positional
-`listFilesRecursively(root, skip, observe)` arguments. Return
-`{ files, blocked }` from `listFilesRecursively({ root, skip, unsupported })`.
+Filesystem adapters return `{ files, blocked }` from `listFilesRecursively`.
 Call `skip` before including a file or descending into a folder. Each file
-has a `path` and an optional `stat`. Omit `stat` to request a fresh lookup,
-for example when an editor has unsaved changes. Reject unsupported entries
-by default. With `unsupported: "report"`, collect their paths in `blocked`
-so sync can protect them without following them.
+has a `path` and an optional `stat`. Omit `stat` to request a fresh lookup.
+Report unsupported entries in `blocked` so sync protects those paths
+without following them.
 
-Before the first connection, call `client.previewFirstSync(connection, signal)`
-to estimate changes without saving settings or starting sync. Adapters must
-honor `readOnly: true` during a preview by skipping any staging cleanup or
-recovery writes. Equal-sized files larger than 16 KiB remain possible conflicts
-until the real sync compares their bytes.
-
-The preview groups paths by `upload`, `download`, `merge`, `conflict`,
-`possibleConflict` and `unchanged`. Use `previewGroups(preview)` and
-`previewNote` from `sync-client/presentation` for the English labels and
-explanation. Hosts can also map `PreviewOutcome` to their own labels.
+When checking a restore destination, the client may request a listing with
+`readOnly: true`. Skip staging cleanup and recovery writes for these listings.
 
 The client distinguishes `DocumentId`, `RelativePath`, `ContentHash`,
 `VaultUpdateId` and `StateTag` in TypeScript. Use the corresponding parsers,
-such as `parseDocumentId` and `parseStateTag`, when reading external values.
+such as `parseDocumentId` and `parseStateTag` from `sync-client/host`, when
+reading external values.
 The wire and checkpoint formats still use strings and numbers.
 
 `client.getTrash()` lists recoverable deletions. Pass a non-null `nextBefore`
 to fetch the next page. `client.restoreDeletedDocument(entry, path)` creates
-a new document, defaulting to the original path and refusing collisions.
+a new document, defaulting to the original path. Before sending the request
+the client checks the live filesystem for collisions, including edits the
+watcher has yet to report.
 
 Pass the version returned by `getDocumentHistory` to `getDocumentVersionContent`
 or `restoreDocumentVersion`. Its `stateTag` identifies the original history
@@ -110,7 +124,9 @@ queues it for sync and stops the restore.
 `SyncClient.create()` rejects invalid saved server URLs, even when sync is
 disabled. Before setup, omit `remoteUri` from stored settings. The client
 can save local preferences in this state. Setting an empty URL or enabling
-sync without a server fails before any settings are written.
+sync without a server fails before any settings are written. The client
+also validates the vault name and requires timer values to be whole
+milliseconds between 0 and 2,147,483,647 inclusive.
 
 `start()`, `reset()` and settings changes that request a sync wait for it to
 finish by default. Disabling sync can cancel that work while the caller waits.
@@ -119,9 +135,8 @@ cancellation between files, and the CLI also checks between hash chunks.
 Any file mutation already in progress finishes its journal commit before
 the pause completes. Resume rescans outstanding changes.
 Use `setSettings(change, { waitForSync: false })` to return after the settings
-are saved and listeners have run. Ignore patterns and size limits trigger a
-rescan while keeping the current connection. Timeout and interval changes
-apply without starting another pass.
+are saved and listeners have run. Timeout and interval changes apply
+without starting another pass.
 
 With sync enabled, the first pass waits for a valid WebSocket reply. If the
 connection fails or the handshake times out, startup rejects before
@@ -132,14 +147,14 @@ socket drops and requests a sync when it reconnects.
 Periodic polling is off by default. In a partial settings update, omit
 `syncIntervalMs` to keep the current interval or pass `undefined` to disable it.
 
-After applying credentials, `checkConnection({ useSession: true })` can
-report the session's configuration result, including an immediate failure.
 `checkConnection()` always makes a fresh request and also works while paused.
 
 Pass an array or set of paths to `syncLocallyUpdatedFiles`. Use
 `syncLocallyUpdatedFiles([path])` for one edit and
 `syncLocallyUpdatedFiles([oldPath, newPath])` for a rename.
-The client marks files dirty synchronously and skips internal paths individually.
+The client marks files dirty synchronously. It reserves Git and VaultLink
+metadata and staging paths. Hidden and temporary files outside these paths
+sync like any other files.
 Renaming across the `.vault-link-sync` boundary still syncs the visible side.
 
 After a successful pass, a watcher batch can update existing files directly
@@ -150,15 +165,16 @@ listing. Call `requestSync()` if the watcher loses events. Startup, resume,
 manual sync and hourly verification read the vault again while sync is active.
 
 Use `updateLocalCursors(cursors)` to report a selection change. The client
-shares and displays cursors only for eligible documents. It coalesces cursor
+sends only the document ID, content version and offsets for eligible documents.
+Recipients look up paths in their own vaults. The client groups cursor
 refreshes for file notifications in the same turn and refreshes again after
 each pass.
 
 Hosts with a live file index can listen to `onSyncStateChanged` and call
 `getPendingTransfers(files, dirtyPath)` with stable file IDs, paths and
 revisions. Revisions must match the fingerprints reported by the adapter.
-The activity view uses the same upload decisions and document exclusions as
-the sync pass, then checks the live index for changes since the last scan.
+The activity view uses the same transfer plan as the sync pass, then checks
+the live index for changes since the last scan.
 
 Read `client.transferProgress` for the active file and subscribe with
 `client.onTransferProgress.add(listener)`. The listener receives the path,
@@ -166,27 +182,19 @@ direction, transferred and total file bytes, recent bytes per second and
 the number of other files planned in this direction. It receives `undefined`
 when a transfer ends, including failure or cancellation. A completed byte
 count can precede server acknowledgement or local publication. Metadata
-operations, preview and history reads do not count as sync transfers.
+operations and history reads do not count as sync transfers.
 
 A custom HTTP transport can call `onProgress` with the cumulative file byte
 count for the request. Omit multipart framing. Transports without progress
 events still report file start and completion.
 
-Filesystem adapters now require `writeIfUnchanged` and `deleteIfUnchanged`.
-The sync engine no longer calls the unguarded `write` or `deleteFile` methods.
-Compare the expected bytes at the mutation boundary and throw
+The engine uses `writeIfUnchanged` and `deleteIfUnchanged` for buffered
+content. Compare the expected bytes at the mutation boundary and throw
 `SyncError.localChange(path)` if they changed. An undefined expectation
-requires an absent file. Adapters may also provide `atomicUpdateText` for
-live text edits and cursor preservation.
+requires an absent file. The web editor owns live selections and drafts.
 
-`FileSystemOperations` is a union of supported adapter configurations.
-For class-based adapters, remove `implements FileSystemOperations` and
-check the instance when passing it to `SyncClient.create`. TypeScript
-also checks an expression like `new Disk(root) satisfies FileSystemOperations`.
-
-The client uses `rename` by default. Adapters can provide either
-`renameIfUnchanged` to check the source revision or the pair
-`recoverableRename` and `finishRename` to resume interrupted copies.
+Adapters provide either `renameIfUnchanged` to check the source revision
+or the pair `recoverableRename` and `finishRename` to resume interrupted copies.
 The client persists the recovery ticket before the move and releases it
 after committing the file identity.
 
@@ -204,9 +212,9 @@ up a newer local edit and associate it with the wrong content hash.
 | Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                          | Dirty paths, sync status, polling and retries.                         |
 | Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                               | Snapshot, recovery, scan, file application and upload ordering.        |
 | Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)               | Serialize saves and publish committed snapshots and path ownership.    |
-| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts, file filters and settings effects.          |
+| Data and policy  | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)             | Document states, receipts and settings changes.                        |
 | Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)   | Protocol, deadlines, configuration and reconnection.                   |
-| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve paths, exclusions and three-way text merges.                   |
+| Decisions        | [Manifest](src/sync-operations/manifest.ts), [content](src/sync-operations/content.ts) | Resolve path conflicts and three-way text merges.                      |
 | Local scan       | [Scanner](src/sync-operations/local-scan.ts)                                           | Infer moves and verify pending writes against disk.                    |
 | Uploads          | [Upload](src/sync-operations/upload.ts)                                                | Confirm replacement bytes before deletes and resume interrupted moves. |
 | File application | [Executor](src/file-operations/file-apply.ts), [moves](src/file-operations/rename.ts)  | Update in place, delete, rename and create files.                      |
@@ -214,19 +222,22 @@ up a newer local edit and associate it with the wrong content hash.
 
 ## Recovery and path handling
 
-The client exposes the checkpoint as a flat JSON object. `SyncJournal` tracks
-the affected document IDs and copies each modified table once per commit.
-Unchanged rows and tables can be shared across committed snapshots. Hosts
-that store rows separately can use the ID set passed to `save`. A missing set
-requests a full replacement. The first commit of an initial sync and the
-first commit after `journal.reset()` both replace the checkpoint. A failed
-save keeps that requirement in place until the replacement succeeds.
+`SyncJournal` tracks the document IDs affected by each commit. It passes
+those IDs to `MetadataPersistenceProvider.save` for incremental writes.
+Omitting the set requests a full replacement, including after a reset or
+a failed save. Committed snapshots are immutable.
 
-The web app and the Node JSON store use [checkpoint rows](src/persistence/rows.ts).
-Each row contains the local, remote and pending entries for one document.
-Replacing that row also removes any fields cleared by the commit. The web app
-saves the header and changed rows in one IndexedDB transaction. The Node
-store appends them to a log between full snapshots.
+A checkpoint records the last committed sync state, including pending
+operations that must survive a restart. The client owns the format,
+validation, row counts and recovery.
+
+- The web app uses `objectStorePersistence` from `sync-client/persistence`.
+  The host reads the metadata and document records together and commits
+  changes in one IndexedDB transaction. Treat the records as opaque.
+- The CLI uses `SqlitePersistence.open(file, { settings, verifyRoot })` from
+  `sync-client/node`. The adapter owns the schema, writer lock and transactions.
+  The CLI supplies settings from its configuration file and passes the
+  filesystem's `verifyRoot` function. Close the adapter after destroying the client.
 
 Each pending disk mutation or upload has an entry in `SyncState.inFlight`.
 The journal records each completed change before the next operation.
@@ -234,8 +245,14 @@ After a restart, the scanner verifies pending disk writes by hash or by
 the replacement identity recorded by the filesystem adapter. The identity
 can confirm a write even after an in-place edit changes the bytes.
 
-The client keeps a content upload receipt on `Conflict` because a later
-change can supersede a committed upload before its retry arrives. When a
+Before downloading a version, the client compares the local and remote
+hashes with the last shared hash. Matching bytes can advance the checkpoint
+without a content request. For divergent binary files, the client preserves
+the local file first and fetches the remote version once for its final path.
+
+The client keeps a receipt on `Conflict`, including for a metadata-only
+rename. A peer may have changed or deleted the document after the original
+request committed and before its retry arrived. When a
 local edit supersedes a timed-out request, `unconfirmed` keeps its receipt
 until the server advances past the request's parent.
 [Upload recovery](src/sync-operations/recovery.ts) checks the saved request ID
@@ -249,10 +266,8 @@ restore retains the old branch's content hash until reconciliation.
 The scanner collects file observations before matching identities. It matches
 stable local IDs first, then existing paths. A unique non-empty hash can link
 a missing file to a new path when the adapter has no stable ID. On initial
-sync, remaining files can claim a matching server path. A path skipped by
-an ignore rule or size limit can match later if the same server document
-still owns it. In that case, identical files share one ID and different
-contents stay separate. Other new files get fresh IDs. This also keeps
+sync, remaining files can claim a matching server path. Other new files
+get fresh IDs. This also keeps
 unrelated notes separate if a file appears at a reserved download path
 after a crash.
 
@@ -261,8 +276,6 @@ one save. The scan records a generation for missing files and possible
 replacements in the same checkpoint. An unchanged upload first seen while
 the deleted file was still present can fail independently. A newer or
 ambiguous upload holds the deletion until its bytes reach the server.
-Files over the local size limit retain only a stat observation, without
-claiming a path or supplying a cached hash.
 
 When a server file blocks a replacement folder or vice versa, the client
 uploads new bytes under a free temporary name and writes tracked edits at
@@ -276,18 +289,16 @@ client recalculates paths once before moving any files.
 
 The same [move planner](src/sync-operations/moves.ts) orders local and remote
 renames. It temporarily moves a member of each blocked cycle outside all
-final destinations. Temporary names must remain visible to the next scan.
-The planner checks ignore patterns again after generating conflict names.
+final destinations.
 Reserved Windows device names get an underscore prefix on disk and on the server.
 For example, `AUX.md` becomes `_AUX.md` when that path is free.
 
 If a folder occupies an incoming file's path, the client first applies any
 pending moves and deletions of tracked children. It then calls the adapter's
 `renameDirectory(from, to)` to move the remaining subtree to a free sibling
-such as `Notes (conflict …)`. Preserve empty subfolders and ignored files,
-and reject an occupied destination. The incoming file keeps its server path.
-Sync scans the moved folder again before uploading its contents. Ignore
-patterns also apply to the original paths inside a conflict folder.
+such as `Notes (conflict …)`. Preserve the entire subtree, including
+empty subfolders, and reject an occupied destination. The incoming file keeps
+its server path. Sync scans the moved folder again before uploading its contents.
 
 Hosts can use the [local path helpers](src/file-operations/local-paths.ts)
 before writing, even when sync is offline. Use `normalizePath` for user input

@@ -8,13 +8,29 @@ import {
     toHashedSnapshot,
     type HashedSnapshot
 } from "../../src/utils/content-utils";
-import { planContentWrite } from "../../src/sync-operations/content";
+import { planContentWrite as planWrite } from "../../src/sync-operations/content";
 import { reconcile } from "reconcile-text";
 import { ContentLimitExceeded } from "../../src/services/sync-service";
 import { SyncError } from "../../src/errors/errors";
 
 const createSnapshot = async (text: string): Promise<HashedSnapshot> =>
     toHashedSnapshot({ content: new TextEncoder().encode(text) });
+
+async function planContentWrite(
+    local: HashedSnapshot | undefined,
+    remote: HashedSnapshot,
+    mergeable: boolean,
+    base?: ReturnType<typeof ancestor>,
+    discarded?: HashedSnapshot["hash"]
+): ReturnType<typeof planWrite> {
+    return planWrite(
+        local,
+        { hash: remote.hash, read: async () => remote },
+        mergeable,
+        base,
+        discarded
+    );
+}
 
 function ancestor(snapshot: HashedSnapshot): {
     hash: HashedSnapshot["hash"];
@@ -59,7 +75,7 @@ describe("content reconciliation without file timestamps", () => {
         ] as const) {
             const write = await planContentWrite(local, remote, true, base);
 
-            assert.equal(write?.kind, "text");
+            assert.equal(write?.kind, "replace");
             assert.equal(
                 new TextDecoder().decode(write.replacement.content),
                 "AabcB"
@@ -76,6 +92,8 @@ describe("content reconciliation without file timestamps", () => {
                 "title: AabcB XXX"
             ],
             ["[[123456]]", "[[12A3456]]", "[[1234B56]]", "[[12A34B56]]"],
+            ["abc", "aXbc", "aYbc", "aXYbc"],
+            ["abc", "aYbc", "aXbc", "aXYbc"],
             ["abc", "aBc", "abD", "aBD"]
         ] as const) {
             const shared = ancestor(await createSnapshot(base));
@@ -87,7 +105,7 @@ describe("content reconciliation without file timestamps", () => {
                 shared
             );
 
-            assert.equal(result?.kind, "text");
+            assert.equal(result?.kind, "replace");
             assert.equal(
                 new TextDecoder().decode(result.replacement.content),
                 expected
@@ -116,7 +134,7 @@ describe("content reconciliation without file timestamps", () => {
             ] as const) {
                 const write = await planContentWrite(local, remote, true, base);
 
-                assert.equal(write?.kind, "text");
+                assert.equal(write?.kind, "replace");
                 assert.equal(
                     new TextDecoder().decode(write.replacement.content),
                     expected
@@ -139,7 +157,7 @@ describe("content reconciliation without file timestamps", () => {
 
             assert.equal(write?.kind, "preserve");
             assert.equal(write.expected, local);
-            assert.equal(write.replacement, remote);
+            assert.equal(write.cached, remote);
         }
     });
 
@@ -152,7 +170,7 @@ describe("content reconciliation without file timestamps", () => {
 
         assert.equal(write?.kind, "preserve");
         assert.equal(write.expected, local);
-        assert.equal(write.replacement, remote);
+        assert.equal(write.cached, remote);
     });
 
     it("keeps local binary edits when the server content is unchanged", async () => {
@@ -180,7 +198,10 @@ describe("content reconciliation without file timestamps", () => {
             ancestor(base)
         );
 
-        assert.deepEqual(merged?.replacement.content, remote.content);
+        assert.deepEqual(
+            merged?.kind === "replace" ? merged.replacement.content : undefined,
+            remote.content
+        );
     });
 
     it("preserves both concurrent binary or unmergeable text edits", async () => {
@@ -202,7 +223,6 @@ describe("content reconciliation without file timestamps", () => {
 
             assert.equal(merged?.kind, "preserve", path);
             assert.deepEqual(merged.expected.content, local.content, path);
-            assert.deepEqual(merged.replacement.content, remote.content, path);
         }
     });
 
@@ -214,7 +234,6 @@ describe("content reconciliation without file timestamps", () => {
 
         assert.equal(merged?.kind, "preserve");
         assert.deepEqual(merged.expected.content, local.content);
-        assert.deepEqual(merged.replacement.content, remote.content);
     });
 
     it("replaces a discarded version but preserves subsequent binary edits", async () => {
@@ -313,7 +332,11 @@ describe("content reconciliation without file timestamps", () => {
         );
 
         assert.equal(
-            new TextDecoder().decode(merged?.replacement.content),
+            new TextDecoder().decode(
+                merged?.kind === "replace"
+                    ? merged.replacement.content
+                    : undefined
+            ),
             "Updated first paragraph.\n\nUpdated last paragraph.\n"
         );
     });
@@ -335,10 +358,14 @@ describe("content reconciliation without file timestamps", () => {
                 );
 
                 assert.equal(
-                    new TextDecoder().decode(result?.replacement.content),
+                    new TextDecoder().decode(
+                        result?.kind === "replace"
+                            ? result.replacement.content
+                            : undefined
+                    ),
                     "Due Friday Tuesday"
                 );
-                assert.equal(result?.kind, "text");
+                assert.equal(result?.kind, "replace");
             }
         }
     });
@@ -383,7 +410,7 @@ describe("content reconciliation without file timestamps", () => {
                             ancestor(base)
                         );
 
-                        assert.equal(result?.kind, "text");
+                        assert.equal(result?.kind, "replace");
                         assert.equal(
                             new TextDecoder().decode(
                                 result.replacement.content
@@ -441,7 +468,11 @@ describe("content reconciliation without file timestamps", () => {
                     ancestor(base)
                 );
 
-                const actual = result?.replacement.content ?? local.content;
+                const actual =
+                    result?.kind === "replace"
+                        ? (result.replacement.content ??
+                          assert.fail("Unexpected stream"))
+                        : local.content;
                 const label = JSON.stringify({ left, right });
 
                 const [first, last] =
@@ -459,6 +490,21 @@ describe("content reconciliation without file timestamps", () => {
                             edit.insert
                         );
                     }
+                }
+
+                if (
+                    left.start === left.end &&
+                    right.start === right.end &&
+                    left.start === right.start &&
+                    left.insert !== right.insert
+                ) {
+                    const inserted = [left.insert, right.insert]
+                        .sort()
+                        .join("");
+
+                    assert.equal(text(actual), replace(left, inserted), label);
+                    assert.notEqual(result?.kind, "preserve", label);
+                    continue;
                 }
 
                 const combined = disjoint
@@ -496,14 +542,14 @@ it("preserves concurrent edits if any text merge input exceeds the budget", asyn
         [noFetch, small, big],
         [oversized, small, other]
     ] as const) {
-        const plan = await planContentWrite(local, remote, true, base);
+        const result = await planContentWrite(local, remote, true, base);
 
-        assert.equal(plan?.kind, "preserve");
-        assert.equal(plan.expected.hash, local.hash);
+        assert.equal(result?.kind, "preserve");
+        assert.equal(result.expected.hash, local.hash);
     }
 
     const clean = await planContentWrite(small, big, true, ancestor(small));
 
-    assert.equal(clean?.replacement.hash, big.hash);
-    assert.equal(clean.kind, "replace");
+    assert.equal(clean?.kind, "replace");
+    assert.equal(clean.replacement.hash, big.hash);
 });

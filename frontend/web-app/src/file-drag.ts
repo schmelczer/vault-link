@@ -145,11 +145,6 @@ export class FileDrag {
             return;
         }
 
-        await this.workspace.db.rename(
-            source.path,
-            destination,
-            "local",
-            source.id
-        );
+        await this.workspace.db.rename(source.path, destination, source.id);
     }
 }

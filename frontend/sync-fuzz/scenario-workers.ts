@@ -51,8 +51,7 @@ export function createWorkers({
     audit,
     currentLedger
 }: WorkerOptions) {
-    const { client, model, storePath, running, syncTimeout, checkpoint, cli } =
-        replicas;
+    const { client, model, running, syncTimeout, checkpoint, cli } = replicas;
     let backgroundError: unknown;
 
     const rules = new Map<string, Rule>();
@@ -138,7 +137,7 @@ export function createWorkers({
                 });
             }
         } else if (path !== null) {
-            model.checkRename(path, name);
+            model.checkRename(path);
         }
     }
 
@@ -331,11 +330,11 @@ export function createWorkers({
         await worker(name).call(
             "start",
             c.root,
-            storePath(name),
+            c.metadata,
             server.base,
             server.token,
             trace.latency,
-            cli.has(name) ? replica.settings : undefined,
+            { streaming: cli.has(name), settings: replica.settings },
             trace.chunkBytes,
             trace.audit
         );

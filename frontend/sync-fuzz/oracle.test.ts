@@ -3,7 +3,7 @@ import type { VaultDocument } from "../sync-client/src/services/types/VaultDocum
 import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import type { StoredClient } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
 import { Expectations } from "./expectations.ts";
 import { test } from "node:test";
 import { inspect } from "./inspection.ts";
@@ -423,8 +423,6 @@ test("settled recovery metadata is anchored to each live identity, path, version
         checkRecoveryMetadata(
             state as NonNullable<StoredClient["sync"]>,
             tree,
-            tree,
-            () => false,
             "A"
         );
 
@@ -450,6 +448,27 @@ test("settled recovery metadata is anchored to each live identity, path, version
         () => check({ ...sync, docs: { d: doc, orphan: doc } }),
         /stale recovery/
     );
+});
+
+test("concurrent insertions at the same position preserve the surrounding word once", () => {
+    const path = "note.md";
+    const base = bytes("abc");
+
+    for (const [first, second] of [
+        ["aXbc", "aYbc"],
+        ["aYbc", "aXbc"]
+    ] as const) {
+        const model = new Expectations();
+        model.replica("A").started = true;
+        model.replica("B").started = true;
+        model.change("A", path, base);
+        model.shared(["A", "B"], model.authored).confirm();
+
+        model.change("A", path, bytes(first), { overwrite: true, seen: base });
+        model.change("B", path, bytes(second), { overwrite: true, seen: base });
+
+        assert.deepEqual(model.authored.files.get(path), bytes("aXYbc"));
+    }
 });
 
 test("concurrent deadline edits require the exact merged note when both writers join", () => {
@@ -822,8 +841,8 @@ test("moving a stale file retains the other author's pending upload at its new p
     model.offer("A");
 
     model.checkUpload("new", hash, "A");
-    model.checkRename("new", "B");
-    assert.throws(() => model.checkRename("elsewhere", "B"), /unauthored/);
+    model.checkRename("new");
+    assert.throws(() => model.checkRename("elsewhere"), /unauthored/);
 });
 
 test("replacing a file before moving it cannot withhold the moved bytes on reconnection", () => {

@@ -41,19 +41,31 @@ describe("scanLocal", () => {
             observedHash: testHash("old")
         });
 
-        const ignored = await scanLocal(disk, journal);
+        const blockedPaths = await scanLocal(disk, journal);
         await journal.commit();
 
         assert.deepEqual(
             lookups.mock.calls.map((call) => call.arguments[0]),
             ["open.md"]
         );
-        assert.deepEqual(ignored, new Set(["private", "PRIVATE/hidden.md"]));
+        assert.deepEqual(blockedPaths, new Set(["private"]));
         assert.equal(
             store.state.docs[testId("hidden")]?.observedHash,
             testHash("old")
         );
         assert.equal(store.documentCount, 3);
+    });
+
+    it("clears obsolete observations without a file or server document", async () => {
+        const disk = new MemoryDisk();
+        const id = testId("stale");
+        const store = await ClientStore.load(new MemoryPersistence());
+        const journal = new SyncJournal(store);
+        journal.setDoc(id, { changeGeneration: 1 });
+
+        await scanLocal(disk, journal);
+
+        assert.equal(journal.state.docs[id], undefined);
     });
 
     it("rejects conflicting claims to one local file identity", async (context) => {
@@ -276,51 +288,6 @@ describe("scanLocal", () => {
         );
     });
 
-    for (const growsDuringRead of [false, true]) {
-        it(`tracks a renamed file that exceeds the size limit ${growsDuringRead ? "during" : "before"} reading`, async (context) => {
-            const disk = new MemoryDisk();
-            const store = await ClientStore.load(new MemoryPersistence());
-            const journal = new SyncJournal(store);
-            journal.setDoc(testId("one"), {
-                path: parseRelativePath("small.md"),
-                observedHash: testHash("old"),
-                localId: "1"
-            });
-            await journal.commit();
-            await store.saveSettings({ ...store.settings, maxFileSizeMB: 0 });
-
-            await disk.userWrite("large.md", bytes("oversized"));
-            const stat = disk.stat.bind(disk);
-            context.mock.method(disk, "stat", async (path: string) => {
-                const info = await stat(path);
-                return (
-                    info && {
-                        ...info,
-                        localId: "1",
-                        size: growsDuringRead ? 0 : info.size
-                    }
-                );
-            });
-
-            const ignored = await scanLocal(disk, journal);
-            await journal.commit();
-
-            assert.ok(ignored.has(parseRelativePath("large.md")));
-            assert.equal(
-                store.findDocumentId(parseRelativePath("large.md")),
-                testId("one")
-            );
-            assert.equal(
-                store.state.docs[testId("one")]?.observedHash,
-                testHash("old")
-            );
-            assert.equal(
-                store.findDocumentId(parseRelativePath("small.md")),
-                undefined
-            );
-        });
-    }
-
     it("prefers unique moves to initial remote paths and never matches moves by empty content", async () => {
         const disk = new MemoryDisk();
         const store = await ClientStore.load(new MemoryPersistence());
@@ -383,18 +350,17 @@ describe("scanLocal", () => {
             baseVersion: parseVaultUpdateId(2)
         });
         await disk.userWrite("a.md", content);
-        await store.saveSettings({ ...store.settings, maxFileSizeMB: 0 });
+        const protectedPaths = new Set([parseRelativePath("a.md")]);
 
-        const ignored = await scanLocal(disk, journal);
+        const blockedPaths = await scanLocal(disk, journal, { protectedPaths });
 
-        assert.ok(ignored.has(parseRelativePath("a.md")));
+        assert.ok(blockedPaths.has(parseRelativePath("a.md")));
         assert.equal(journal.state.inFlight?.[testId("a")]?.kind, "write");
         assert.equal(
             journal.state.docs[testId("a")]?.observedHash,
             testHash("old")
         );
 
-        await store.saveSettings({ ...store.settings, maxFileSizeMB: 1 });
         await scanLocal(disk, journal);
         await journal.commit();
 

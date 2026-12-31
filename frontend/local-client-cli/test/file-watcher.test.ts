@@ -29,7 +29,6 @@ test("watcher recovery requests a fresh scan and shutdown cancels pending retrie
                 updates.push([...paths]);
             }
         },
-        [],
         (ready) => {
             status.push(ready);
         }

@@ -100,8 +100,8 @@ export class VaultSync {
             return local;
         }
 
-        if (this.file.status === DocumentSyncStatus.EXCLUDED) {
-            return local + " · Excluded from sync";
+        if (this.file.status === DocumentSyncStatus.BLOCKED) {
+            return local + " · Sync blocked";
         }
 
         if (this.file.status === DocumentSyncStatus.AWAITING_CONFIRMATION) {

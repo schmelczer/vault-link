@@ -16,17 +16,14 @@ import type { ReportProgress } from "../sync-operations/transfer-progress";
 import type { UploadSource } from "../file-operations/streams";
 import { systemClock, type SyncClock } from "./clock";
 import { MIN_STREAMING_TIMEOUT_MS } from "../consts";
-import {
-    type DeviceId,
-    type RequestId,
-    type ContentHash,
-    type DocumentId,
-    type RelativePath,
-    type StateTag,
-    type VaultUpdateId,
-    parseVaultUpdateId,
-    parseDocumentId,
-    parseStateTag
+import type {
+    DeviceId,
+    RequestId,
+    ContentHash,
+    DocumentId,
+    RelativePath,
+    StateTag,
+    VaultUpdateId
 } from "../domain";
 import { getVaultUrl, type SyncSettings } from "../persistence/settings";
 import type { PutDocument } from "./types/PutDocument";
@@ -39,6 +36,12 @@ import {
     isStorageFull,
     SyncResetError
 } from "../errors/errors";
+import {
+    fetchTransport,
+    type DocumentBody,
+    type HttpReply,
+    type HttpTransport
+} from "./http-transport";
 
 export type {
     HistoryVersion,
@@ -46,31 +49,9 @@ export type {
     TrashPage
 } from "./http-response";
 
-type HttpReply = Pick<
-    Response,
-    "status" | "ok" | "json" | "text" | "arrayBuffer"
->;
-
 export type ConnectionResult =
     | { isSuccessful: true; serverVersion: string }
     | { isSuccessful: false; error: SyncFailure };
-
-export interface DocumentBody {
-    metadata: string;
-    file: UploadSource | HashedSnapshot | undefined;
-}
-
-export type HttpTransport = (
-    url: string,
-    options: {
-        headers: Record<string, string>;
-        signal: AbortSignal;
-        body: DocumentBody | undefined;
-        consume: ((chunk: Uint8Array) => void) | undefined;
-        // Cumulative file bytes only, without multipart headers or framing.
-        onProgress?: ReportProgress;
-    }
-) => Promise<HttpReply>;
 
 export interface DocumentVersion {
     documentId: DocumentId;
@@ -100,7 +81,6 @@ export class SyncService {
 
     // The settings UI can report a failed attempt even after the cache is
     // cleared for the next retry. Standalone probes never overwrite it.
-    private lastSessionConfig: Promise<ServerConfigResponse> | undefined;
 
     public constructor(
         private readonly deviceId: DeviceId,
@@ -124,18 +104,14 @@ export class SyncService {
             });
 
             this.cachedConfig = pending;
-            this.lastSessionConfig = pending;
         }
 
         return this.cachedConfig;
     }
 
-    public async checkConnection({
-        useSession = false
-    } = {}): Promise<ConnectionResult> {
+    public async checkConnection(): Promise<ConnectionResult> {
         try {
-            const session = useSession ? this.lastSessionConfig : undefined;
-            const result = await (session ?? this.fetchConfig(false));
+            const result = await this.fetchConfig(false);
 
             return {
                 isSuccessful: true,
@@ -156,7 +132,7 @@ export class SyncService {
         const query =
             baseStateTag === undefined
                 ? ""
-                : `?baseStateTag=${encodeURIComponent(parseStateTag(baseStateTag))}`;
+                : `?baseStateTag=${encodeURIComponent(baseStateTag)}`;
 
         return this.request(
             `/vault-snapshot${query}`,
@@ -165,7 +141,7 @@ export class SyncService {
                     ifNoneMatch === undefined
                         ? {}
                         : {
-                              "If-None-Match": `"${parseStateTag(ifNoneMatch)}"`
+                              "If-None-Match": `"${ifNoneMatch}"`
                           },
                 allowNotModified: ifNoneMatch !== undefined
             },
@@ -183,7 +159,7 @@ export class SyncService {
     }
 
     public async putDocument(
-        id: DocumentId,
+        documentId: DocumentId,
         metadata: Omit<PutDocument, "deviceId" | "requestId"> & {
             requestId: RequestId;
             path: RelativePath | null;
@@ -195,8 +171,6 @@ export class SyncService {
         onProgress?: ReportProgress
     ): Promise<DocumentUpdateResponse> {
         const upload: PutDocument = { ...metadata, deviceId: this.deviceId };
-
-        const documentId = parseDocumentId(id);
 
         return this.json(
             `/documents/${documentId}`,
@@ -213,7 +187,7 @@ export class SyncService {
     public async getTrash(before?: VaultUpdateId): Promise<TrashPage> {
         const query = new URLSearchParams({ page_size: "20" });
         if (before !== undefined) {
-            query.set("before", String(parseVaultUpdateId(before)));
+            query.set("before", String(before));
         }
 
         return this.json(`/trash?${query.toString()}`, trashPage);
@@ -227,14 +201,12 @@ export class SyncService {
         const query = new URLSearchParams({ page_size: String(pageSize) });
 
         if (before !== undefined) {
-            query.set("before", String(parseVaultUpdateId(before)));
+            query.set("before", String(before));
         }
 
-        const id = parseDocumentId(documentId);
-
         return this.json(
-            `/documents/${id}/history?${query.toString()}`,
-            (value) => documentHistory(value, id)
+            `/documents/${documentId}/history?${query.toString()}`,
+            (value) => documentHistory(value, documentId)
         );
     }
 
@@ -258,7 +230,7 @@ export class SyncService {
         }
 
         return this.json(
-            `/documents/${parseDocumentId(documentId)}/upload-status?${query.toString()}`,
+            `/documents/${documentId}/upload-status?${query.toString()}`,
             uploadStatus
         );
     }
@@ -441,97 +413,6 @@ export class SyncService {
     }
 }
 
-export function fetchTransport(
-    customFetch?: typeof globalThis.fetch
-): HttpTransport {
-    const fetch = customFetch ?? globalThis.fetch.bind(globalThis);
-
-    // WebKit can drop the file bytes from a delayed PUT if the form is collected.
-    const pendingUploads = new Set<FormData>();
-
-    return async (url, { headers, signal, body, consume, onProgress }) => {
-        if (body) {
-            const form = documentForm(body);
-
-            // Fetch has no upload events. Preserve injected transports and
-            // use the browser's native multipart uploader for sync files.
-            if (
-                !customFetch &&
-                onProgress &&
-                body.file?.content &&
-                typeof XMLHttpRequest !== "undefined"
-            ) {
-                return browserUpload(
-                    url,
-                    headers,
-                    signal,
-                    form,
-                    body.file.content.length,
-                    onProgress
-                );
-            }
-
-            pendingUploads.add(form);
-
-            try {
-                return await fetch(url, {
-                    method: "PUT",
-                    body: form,
-                    signal,
-                    headers
-                });
-            } finally {
-                pendingUploads.delete(form);
-            }
-        }
-
-        const response = await fetch(url, { method: "GET", signal, headers });
-
-        let received = 0;
-        const report = (chunk: Uint8Array): void => {
-            received += chunk.byteLength;
-            onProgress?.(received);
-        };
-
-        if (response.ok && onProgress && !consume && response.body) {
-            const stream = response.body.pipeThrough(
-                new TransformStream<Uint8Array, Uint8Array>({
-                    transform(chunk, controller): void {
-                        report(chunk);
-                        controller.enqueue(chunk);
-                    }
-                })
-            );
-
-            return new Response(stream, {
-                status: response.status,
-                headers: response.headers
-            });
-        }
-
-        if (response.ok && consume && response.body) {
-            const reader = response.body.getReader();
-
-            try {
-                for (;;) {
-                    const { value, done } = await reader.read();
-
-                    if (done) {
-                        break;
-                    }
-
-                    consume(value);
-                    report(value);
-                }
-            } finally {
-                await reader.cancel().catch(() => undefined);
-            }
-        }
-
-        return response;
-    };
-}
-
 // A slow stream is still healthy while bytes are moving. Only cumulative
 // progress extends the deadline. Stalled headers and replies stay bounded.
 function transferDeadline(
@@ -566,68 +447,6 @@ function transferDeadline(
             cancel();
         }
     };
-}
-
-async function browserUpload(
-    url: string,
-    headers: Record<string, string>,
-    signal: AbortSignal,
-    form: FormData,
-    size: number,
-    report: ReportProgress
-): Promise<HttpReply> {
-    const request = new XMLHttpRequest();
-    const abort = (): void => {
-        request.abort();
-    };
-
-    try {
-        return await new Promise<Response>((resolve, reject) => {
-            signal.throwIfAborted();
-            signal.addEventListener("abort", abort, { once: true });
-
-            request.open("PUT", url);
-            for (const [name, value] of Object.entries(headers)) {
-                request.setRequestHeader(name, value);
-            }
-
-            request.upload.onprogress = (event): void => {
-                if (event.lengthComputable) {
-                    // Discount the entire multipart envelope up front.
-                    report(Math.max(0, size - (event.total - event.loaded)));
-                }
-            };
-
-            request.onerror = (): void => {
-                reject(new Error("Upload failed"));
-            };
-
-            request.onabort = (): void => {
-                reject(new DOMException("Upload cancelled", "AbortError"));
-            };
-
-            request.onload = (): void => {
-                try {
-                    const empty = [204, 205, 304].includes(request.status);
-                    resolve(
-                        new Response(empty ? null : request.responseText, {
-                            status: request.status
-                        })
-                    );
-                } catch (error) {
-                    reject(
-                        error instanceof Error
-                            ? error
-                            : new Error(String(error))
-                    );
-                }
-            };
-
-            request.send(form);
-        });
-    } finally {
-        signal.removeEventListener("abort", abort);
-    }
 }
 
 async function throwResponseError(
@@ -687,24 +506,6 @@ async function throwResponseError(
     });
 }
 
-function documentForm({ metadata, file }: DocumentBody): FormData {
-    const form = new FormData();
-    form.set("metadata", metadata);
-
-    if (file) {
-        if ("pump" in file) {
-            throw new Error(
-                "Streamed files require a streaming HTTP transport"
-            );
-        }
-
-        form.set("sha256", file.hash);
-        form.set("file", new Blob([file.content]), "file");
-    }
-
-    return form;
-}
-
 async function checkedContent(
     version: DocumentVersion,
     bytes: Uint8Array
@@ -734,5 +535,5 @@ function contentPath({
     vaultUpdateId,
     stateTag
 }: DocumentVersion): string {
-    return `/documents/${parseDocumentId(documentId)}/versions/${parseVaultUpdateId(vaultUpdateId)}/content?baseStateTag=${encodeURIComponent(parseStateTag(stateTag))}`;
+    return `/documents/${documentId}/versions/${vaultUpdateId}/content?baseStateTag=${encodeURIComponent(stateTag)}`;
 }

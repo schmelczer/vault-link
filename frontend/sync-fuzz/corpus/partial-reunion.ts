@@ -15,18 +15,11 @@ export default {
         ["start", "B"],
         ["delta", 1],
 
-        ["settings", "A", { ignorePatterns: ["local", "*.tmp"] }],
-        ["write", "A", "local/note.md", "private"],
-        ["notify", "A", "local/note.md"],
+        ["write", "A", ".local/note.md", "draft"],
+        ["notify", "A", ".local/note.md"],
         ["write", "B", "remote.tmp", "public"],
         ["notify", "B", "remote.tmp"],
-        ["delta", 1],
-
-        ["disk", "A", { "pending.md": "offline", "local/note.md": "private" }],
-        ["disk", "B", { "pending.md": "offline", "remote.tmp": "public" }],
-
-        ["settings", "A", { ignorePatterns: [] }],
-        ["delta", 1],
+        ["delta", 2],
         ["quiet"]
     ]
 } satisfies Scenario;

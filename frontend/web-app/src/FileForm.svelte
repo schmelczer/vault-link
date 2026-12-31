@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { normalizePath } from "sync-client";
+    import { normalizePath } from "sync-client/host";
     import type { Submission } from "./forms.svelte";
     import { onMount, untrack } from "svelte";
     import { inFolder, isNote, withoutExtension, pathForTitle } from "./files";

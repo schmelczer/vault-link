@@ -13,8 +13,6 @@ import {
     type FolderChanges
 } from "./filesystem-operations";
 import type { FileManifestEntries } from "../sync-operations/manifest";
-import { allocateParkingPath } from "../sync-operations/moves";
-import type { FilePolicy } from "../persistence/settings";
 import {
     PathIndex,
     arePathAliases,
@@ -60,28 +58,15 @@ export async function resolveIncoming(
         throw SyncError.localChange(wanted);
     }
 
-    const occupied = new PathIndex(Object.values(paths));
-    occupied.reserve(wanted);
+    const candidate = await directoryDestination(fs, paths, id, wanted, signal);
 
-    for (;;) {
-        signal?.throwIfAborted();
+    signal?.throwIfAborted();
+    const sibling = parseRelativePath(
+        posix.join(posix.dirname(from), posix.basename(candidate))
+    );
 
-        const candidate = occupied.allocate(wanted, id, "folder");
-        const result = await checkDestination(fs, candidate);
-        if ("collision" in result) {
-            occupied.reserve(result.collision);
-            continue;
-        }
-
-        signal?.throwIfAborted();
-        const sibling = posix.join(
-            posix.dirname(from),
-            posix.basename(candidate)
-        );
-        await fs.renameDirectory(from, sibling);
-        moved.set(parseRelativePath(from), candidate);
-        break;
-    }
+    await fs.renameDirectory(from, sibling);
+    moved.set(from, candidate);
 
     // Recompute folder spelling changes and reject a new occupant.
     const destination = await checkDestination(fs, wanted);
@@ -97,7 +82,7 @@ export async function resolveDestination(
     paths: Readonly<FileManifestEntries>,
     id: DocumentId,
     wanted: RelativePath,
-    parking?: Pick<FilePolicy, "isIgnored">
+    parking = false
 ): Promise<Destination> {
     // Parking must avoid every planned destination, even when the disk path is free.
     const first = parking ? undefined : await checkDestination(fs, wanted);
@@ -114,9 +99,7 @@ export async function resolveDestination(
     }
 
     for (;;) {
-        const candidate = parking
-            ? allocateParkingPath(occupied, wanted, id, parking)
-            : occupied.allocate(wanted, id);
+        const candidate = occupied.allocate(wanted, id);
         const result = await checkDestination(fs, candidate);
 
         if ("path" in result) {
@@ -149,6 +132,30 @@ export async function removeEmptyParents(
         }
 
         parent = posix.dirname(parent);
+    }
+}
+
+async function directoryDestination(
+    fs: FileSystemOperations,
+    paths: Readonly<FileManifestEntries>,
+    id: DocumentId,
+    wanted: RelativePath,
+    signal?: AbortSignal
+): Promise<RelativePath> {
+    const occupied = new PathIndex(Object.values(paths));
+    occupied.reserve(wanted);
+
+    for (;;) {
+        signal?.throwIfAborted();
+
+        const candidate = occupied.allocate(wanted, id, "folder");
+        const result = await checkDestination(fs, candidate);
+        if ("collision" in result) {
+            occupied.reserve(result.collision);
+            continue;
+        }
+
+        return candidate;
     }
 }
 

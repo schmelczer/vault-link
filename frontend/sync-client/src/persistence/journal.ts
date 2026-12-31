@@ -1,3 +1,7 @@
+import type {
+    FileRevision,
+    PublicationOutcome
+} from "../file-operations/filesystem-operations";
 import {
     type ContentHash,
     type PublicationId,
@@ -15,10 +19,8 @@ import {
     withoutFile,
     type LocalOperation,
     type DocState,
-    type FileRevision,
     type MaterializedFile,
     type PendingOperation,
-    type PublicationOutcome,
     type RemoteDocMeta,
     type SyncSnapshot,
     type SyncState
@@ -46,8 +48,8 @@ export class SyncJournal {
         return this.next;
     }
 
-    public get files(): ClientStore["files"] {
-        return this.store.files;
+    public isMetadata(path: RelativePath): boolean {
+        return this.store.isMetadata(path);
     }
 
     // The scan reads the committed path index before matching any moves.
@@ -90,6 +92,22 @@ export class SyncJournal {
             doc,
             localTables
         );
+    }
+
+    public pruneDocument(id: DocumentId): void {
+        const { docs, remoteDocs, inFlight } = this.next;
+        const doc = docs[id];
+
+        if (
+            doc &&
+            doc.path === undefined &&
+            doc.basePath === undefined &&
+            doc.unconfirmed === undefined &&
+            !remoteDocs[id] &&
+            !inFlight?.[id]
+        ) {
+            this.setDoc(id, undefined);
+        }
     }
 
     public setRemote(id: DocumentId, remote: RemoteDocMeta | undefined): void {
@@ -246,19 +264,7 @@ export class SyncJournal {
         }
 
         for (const id of this.ids) {
-            const doc = snapshot.docs[id];
-
-            if (
-                doc &&
-                doc.path === undefined &&
-                doc.oversized === undefined &&
-                doc.basePath === undefined &&
-                doc.unconfirmed === undefined &&
-                !snapshot.remoteDocs[id] &&
-                !snapshot.inFlight?.[id]
-            ) {
-                this.setDoc(id, undefined);
-            }
+            this.pruneDocument(id);
         }
 
         if (!hasPendingOperations(snapshot.inFlight)) {

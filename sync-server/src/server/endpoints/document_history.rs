@@ -129,33 +129,22 @@ pub async fn upload_status(
         .await?
         .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
 
-    let mut status = read
-        .get_upload_status(&document_id, query.request_id, through)
+    // Metadata-only receipts have no documents row, even after a later delete.
+    let fingerprint = match (query.rename_path, query.parent_version_id) {
+        (path, Some(parent)) => Some(request_fingerprint(
+            document_id,
+            Some(parent),
+            path.as_deref(),
+            None,
+            None,
+        )?),
+        (None, None) => None,
+        _ => return Err(ErrorKind::ClientError.error(anyhow!("A rename needs a parent."))),
+    };
+
+    let status = read
+        .get_upload_status(&document_id, query.request_id, through, fingerprint)
         .await?;
-
-    // Metadata-only events have no documents row. Verify the original
-    // operation against its receipt even if the live row was later deleted.
-    match (query.rename_path, query.parent_version_id) {
-        (path, Some(parent)) => {
-            status.version = None;
-
-            if let Some((event, fingerprint)) =
-                read.find_event_by_request_id(query.request_id).await?
-                && event.event_id <= through
-            {
-                let expected =
-                    request_fingerprint(document_id, Some(parent), path.as_deref(), None, None)?;
-
-                if fingerprint == expected {
-                    status.version = Some(event.event_id);
-                }
-            }
-        }
-        (None, None) => {}
-        _ => {
-            return Err(ErrorKind::ClientError.error(anyhow!("A rename needs a parent.")));
-        }
-    }
 
     Ok(Json(status))
 }

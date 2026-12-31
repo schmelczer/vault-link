@@ -1,8 +1,7 @@
+import type { FileRevision } from "../file-operations/filesystem-operations";
 import { SyncError } from "../errors/errors";
 import type { VaultDocument } from "../services/types/VaultDocument";
 import {
-    parseStateTag,
-    parseVaultUpdateId,
     type ContentHash,
     type RequestId,
     type PublicationId,
@@ -36,28 +35,14 @@ export interface DocumentBase {
     // Only pending changes need this evidence. Older checkpoints start at 0.
     changeGeneration?: number;
 
-    // A size exclusion has no verified hash. Remember its stat separately
-    // so it never claims a document path or a spot in the hash cache.
-    oversized?: FileRevision & { path: RelativePath };
-
     // Earlier requests can still commit against the same parent after a
     // timeout, even if a new edit (or a revert) superseded their payload.
     unconfirmed?: readonly InFlightDoc[];
 
     // A restore invalidates server versions. Keep the last shared digest and,
-    // for a skipped file, the possible result of an interrupted clean write.
+    // the possible result of an interrupted clean write.
     discardedBranchHash?: ContentHash;
     discardedWriteHash?: ContentHash;
-}
-
-export interface FileRevision {
-    // Stable adapter identity across edits and moves, unique within the vault.
-    localId?: string;
-
-    // A change token can be reused by a different file.
-    fingerprint?: string;
-    // Native replacement identity. It follows a move but can change on save.
-    publicationId?: PublicationId;
 }
 
 export interface MaterializedFile extends FileRevision {
@@ -77,10 +62,6 @@ interface MissingFile {
 export type DocState = DocumentBase & (MaterializedFile | MissingFile);
 
 export type PendingOperation = InFlightDoc | LocalOperation;
-
-// A native copy supplies its final file identity. A host that can only
-// verify bytes acknowledges the staged token without persisting a file ID.
-export type PublicationOutcome = "copied" | "restored" | "verified";
 
 // The same content metadata is used when a write completes immediately
 // and when a later scan verifies its result after a restart.
@@ -199,7 +180,6 @@ export function withoutFile(doc: DocState): DocState {
         observedHash: _hash,
         fingerprint: _fingerprint,
         publicationId: _publicationId,
-        oversized: _oversized,
         ...base
     } = doc;
 
@@ -213,21 +193,12 @@ export function documentIds(
     return new Set([...documentKeys(state.docs), ...documentKeys(remote)]);
 }
 
-export function requireCheckpoint(state: Partial<Checkpoint> | undefined): {
-    headEventId: VaultUpdateId;
-    stateTag: StateTag;
-} {
-    if (
-        typeof state?.headEventId !== "number" ||
-        typeof state.stateTag !== "string"
-    ) {
+export function requireCheckpoint({ headEventId, stateTag }: Partial<Checkpoint>): Checkpoint {
+    if (headEventId === undefined || stateTag === undefined) {
         throw SyncError.protocol("Missing vault snapshot checkpoint", "manual");
     }
 
-    return {
-        headEventId: parseVaultUpdateId(state.headEventId),
-        stateTag: parseStateTag(state.stateTag)
-    };
+    return { headEventId, stateTag };
 }
 
 export function createEmptySyncState(vaultKey: string): SyncState {

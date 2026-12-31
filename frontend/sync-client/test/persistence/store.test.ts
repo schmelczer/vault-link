@@ -69,14 +69,6 @@ describe("ClientStore", () => {
                 /Invalid local change generation/u
             );
         }
-
-        sync.docs[id] = { oversized: { path: parseRelativePath("large.bin") } };
-        sync.remoteDocs[id] = vaultDoc(id, "tracked.md", 1, "bytes");
-
-        await assert.rejects(
-            ClientStore.load(new MemoryPersistence({ sync })),
-            /Invalid size exclusion/u
-        );
     });
 
     it("rejects cached server metadata without a content hash", async () => {

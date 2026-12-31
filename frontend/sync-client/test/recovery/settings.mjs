@@ -6,7 +6,7 @@ import {
     vault,
     full,
     SyncClient,
-    ClientPersistence,
+    SqlitePersistence,
     NodeFileSystemOperations,
     scratch,
     PassiveSocket
@@ -76,61 +76,39 @@ test("restart syncs a large deletion while preserving a concurrent remote edit",
 });
 
 test("an explicit empty URL is invalid even when sync is disabled", async () => {
-    const file = join(scratch, "invalid-settings.json");
-    const persistence = new ClientPersistence(file);
-    await persistence.save({
-        settings: {
-            remoteUri: "",
-            isSyncEnabled: false,
-            ignorePatterns: ["private"]
-        }
-    });
-
     await assert.rejects(
         SyncClient.create({
             fs: new NodeFileSystemOperations(scratch),
-            persistence,
+            persistence: {
+                load: async () => ({
+                    settings: { remoteUri: "", isSyncEnabled: false }
+                })
+            },
             webSocket: PassiveSocket
         }),
         /HTTP or HTTPS server URL/u
     );
 });
 
-test("an ignored file should not appear to be transferring forever", async (t) => {
-    const v = await vault(
-        t,
-        { "private.md": "local" },
-        {
-            ignorePatterns: ["private.md"]
-        }
-    );
+test("a large hidden file syncs in both directions across restart", async (t) => {
+    const path = ".draft.tmp";
+    const local = "local".repeat(512 * 1024);
+    const remote = "peer".repeat(768 * 1024);
+    const v = await vault(t, { [path]: local });
 
     await v.client.start();
 
-    assert.equal(v.client.syncAttemptStatus, "idle");
-    assert.notEqual(v.client.getDocumentSyncingStatus("private.md"), "SYNCING");
-});
+    const { documents } = await v.snapshot();
+    assert.equal(documents.length, 1);
+    assert.equal(documents[0].path, path);
+    assert.equal(documents[0].contentSize, local.length);
 
-test("a rejected ignore rule must not leave the saved settings inconsistent with the live policy", async (t) => {
-    const v = await vault(t);
-    await v.client.start();
-    const rules = ["private/**", "x".repeat(65537)];
-
-    await v.client.setSettings({ ignorePatterns: ["private/**"] });
-    await assert.rejects(
-        v.client.setSettings({ ignorePatterns: rules }),
-        /pattern is too long/
-    );
-    await v.client.waitUntilFinished();
-
-    v.mkdir("private");
-    v.edit("private/a.md", "sample");
-    await v.sync();
-
-    const stored = await v.persistence.load();
-    assert.deepEqual(stored.settings.ignorePatterns, ["private/**"]);
-    assert.deepEqual(await v.paths(), []);
+    await v.put(documents[0].documentId, path, remote);
     await v.restart();
+
+    assert.equal(v.read(path), remote);
+    assert.equal(v.client.getDocumentSyncingStatus(path), "UP_TO_DATE");
+    assert.deepEqual(v.writes, [path]);
 });
 
 for (const [operation, point, destination, bytes] of [
@@ -171,3 +149,60 @@ for (const [operation, point, destination, bytes] of [
         }
     );
 }
+
+test("an invalid timeout must not be saved", async (t) => {
+    const v = await vault(t);
+    await v.client.start();
+
+    await assert.rejects(
+        v.client.setSettings({ requestTimeoutMs: -1 }),
+        /interval/u
+    );
+    await v.restart();
+
+    assert.ok(v.client.settings.requestTimeoutMs >= 0);
+});
+
+test("the first configuration should reject an invalid vault name before saving", async (t) => {
+    const v = await vault(t, {}, { isSyncEnabled: false });
+    await v.client.start();
+
+    await assert.rejects(
+        v.client.setSettings({ vaultName: "a/b", isSyncEnabled: true }),
+        /valid vault name/u
+    );
+
+    assert.notEqual(v.client.settings.vaultName, "a/b");
+});
+
+test("the private SQLite checkpoint stays out of the vault listing after restart", async (t) => {
+    const v = await vault(t, { "note.md": "hello" });
+    const directory = join(v.root, ".vault-link-sync");
+
+    await v.fs.createDirectory(".vault-link-sync");
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const persistence = SqlitePersistence.open(
+            join(directory, "state.sqlite"),
+            {
+                settings: v.client.settings,
+                verifyRoot: v.fs.verifyRoot
+            }
+        );
+        const client = await SyncClient.create({
+            fs: v.fs,
+            persistence,
+            webSocket: PassiveSocket
+        });
+
+        try {
+            await client.start();
+            await client.setSettings({ requestTimeoutMs: 5000 });
+
+            assert.deepEqual(await v.paths(), ["note.md"]);
+        } finally {
+            await client.destroy();
+            persistence.close();
+        }
+    }
+});

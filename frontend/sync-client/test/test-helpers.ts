@@ -9,7 +9,6 @@ import { testId, testHash } from "./values";
 import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { SyncError } from "../src/errors/errors";
-import type { TextWithCursors } from "reconcile-text";
 import {
     FileKind,
     type FileListing,
@@ -36,15 +35,13 @@ import type { WebSocketServerMessage } from "../src/services/types/WebSocketServ
 
 export type Boundary = (label: string) => void | Promise<void>;
 
-interface MemoryFile extends FileSnapshot {
-    cursors?: TextWithCursors["cursors"];
-}
-
 export const bytes = (text: string): Uint8Array =>
     new TextEncoder().encode(text);
 
 export class MemoryDisk {
-    private readonly entries = new Map<string, MemoryFile | null>([["", null]]);
+    private readonly entries = new Map<string, FileSnapshot | null>([
+        ["", null]
+    ]);
     private readonly revs = new Map<string, number>();
     private nextRev = 1;
 
@@ -69,7 +66,7 @@ export class MemoryDisk {
         };
     }
 
-    public async read(path: string): Promise<MemoryFile | undefined> {
+    public async read(path: string): Promise<FileSnapshot | undefined> {
         await this.boundary(`read:snapshot:${path}`);
 
         const entry = this.entries.get(path);
@@ -79,18 +76,13 @@ export class MemoryDisk {
     }
 
     public async listFilesRecursively({
-        root = "",
         skip
     }: FileListOptions = {}): Promise<FileListing> {
-        await this.boundary(`read:list:${root}`);
+        await this.boundary("read:list:");
 
         const files: string[] = [];
 
         for (const [path, entry] of this.entries) {
-            if (path === "" || (root !== "" && !path.startsWith(`${root}/`))) {
-                continue;
-            }
-
             if (entry !== null && !(skip?.(path) ?? false)) {
                 files.push(path);
             }
@@ -118,19 +110,9 @@ export class MemoryDisk {
         await this.boundary(`durable:mkdir:${path}`);
     }
 
-    public async write(path: string, snapshot: MemoryFile): Promise<void> {
-        await this.boundary(`before:write:${path}`);
-
-        assert(
-            this.entries.get(path) !== null,
-            `Cannot overwrite directory: ${path}`
-        );
-
-        this.entries.set(path, structuredClone(snapshot));
-        this.revs.set(path, this.nextRev++);
-
-        await this.boundary(`visible:write:${path}`);
-        await this.boundary(`durable:write:${path}`);
+    public async write(path: string, snapshot: FileSnapshot): Promise<void> {
+        await this.boundary("before:write:" + path);
+        await this.publish(path, snapshot);
     }
 
     public async writeIfUnchanged(
@@ -138,11 +120,13 @@ export class MemoryDisk {
         expected: Uint8Array | undefined,
         snapshot: FileSnapshot
     ): Promise<void> {
+        await this.boundary("before:write:" + path);
+
         if (!isDeepStrictEqual((await this.read(path))?.content, expected)) {
             throw SyncError.localChange(path);
         }
 
-        await this.write(path, snapshot);
+        await this.publish(path, snapshot);
     }
 
     public async deleteIfUnchanged(
@@ -154,39 +138,6 @@ export class MemoryDisk {
         }
 
         await this.deleteFile(path);
-    }
-
-    public async atomicUpdateText(
-        path: string,
-        updater: (current: TextWithCursors) => TextWithCursors
-    ): Promise<string> {
-        await this.boundary(`before:write:${path}`);
-
-        const existing = this.entries.get(path);
-
-        assert(
-            existing !== undefined && existing !== null,
-            `Missing file: ${path}`
-        );
-
-        const updated = updater({
-            text: new TextDecoder("utf-8", {
-                fatal: true,
-                ignoreBOM: true
-            }).decode(existing.content),
-            cursors: existing.cursors ?? []
-        });
-
-        this.entries.set(path, {
-            content: new TextEncoder().encode(updated.text),
-            cursors: updated.cursors
-        });
-        this.revs.set(path, this.nextRev++);
-
-        await this.boundary(`visible:write:${path}`);
-        await this.boundary(`durable:write:${path}`);
-
-        return updated.text;
     }
 
     public async renameDirectory(from: string, to: string): Promise<void> {
@@ -348,6 +299,19 @@ export class MemoryDisk {
 
         return result;
     }
+
+    private async publish(path: string, snapshot: FileSnapshot): Promise<void> {
+        assert(
+            this.entries.get(path) !== null,
+            `Cannot overwrite directory: ${path}`
+        );
+
+        this.entries.set(path, structuredClone(snapshot));
+        this.revs.set(path, this.nextRev++);
+
+        await this.boundary(`visible:write:${path}`);
+        await this.boundary(`durable:write:${path}`);
+    }
 }
 
 export class MemoryPersistence implements MetadataPersistenceProvider {
@@ -431,6 +395,7 @@ export interface ClientFixture {
     persistence: MemoryPersistence;
     client: SyncClient;
     emitServerMessage: (message: WebSocketServerMessage) => void;
+    disconnect: () => void;
     recreateClient: () => Promise<SyncClient>;
 }
 
@@ -448,8 +413,8 @@ export function fileFixture(
         remoteDocs,
         headEventId,
         stateTag: parseStateTag(headEventId + ":remote"),
-        ignoredFiles: new Set(),
-        excluded: new Set()
+        blockedPaths: new Set(),
+        blockedIds: new Set()
     };
 
     const context: DownloadContext = {
@@ -577,6 +542,11 @@ export async function createClientFixture(
         emitServerMessage: (message): void => {
             sockets.active?.emit(message);
         },
+
+        disconnect: (): void => {
+            sockets.active?.onerror?.(new Event("error"));
+        },
+
         recreateClient: async (): Promise<SyncClient> => {
             fixture.client = await create();
             return fixture.client;

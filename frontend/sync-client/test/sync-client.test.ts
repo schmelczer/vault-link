@@ -97,6 +97,39 @@ for (const notified of [true, false]) {
     });
 }
 
+test("a trash restore cannot cross a session reset during the destination check", async (context) => {
+    const uploads: string[] = [];
+    const { client, disk } = await createClientFixture(
+        {},
+        {
+            observePut(id) {
+                uploads.push(id);
+            }
+        }
+    );
+    context.after(async () => client.destroy());
+    await client.start();
+
+    const entry = {
+        ...vaultDoc("a", "removed.md", 1, "saved"),
+        deletedVersion: parseVaultUpdateId(2),
+        deletedDate: "2026-09-19T00:00:00Z",
+        stateTag: parseStateTag("2:h")
+    };
+    disk.boundary = async (label): Promise<void> => {
+        if (label === "read:list:") {
+            disk.boundary = (): void => undefined;
+            await client.reset();
+        }
+    };
+
+    await assert.rejects(client.restoreDeletedDocument(entry), {
+        name: "SyncResetError"
+    });
+
+    assert.deepEqual(uploads, []);
+});
+
 test("a single path cannot be mistaken for a batch of characters", async (context) => {
     const client = await SyncClient.create({
         fs: new MemoryDisk(),
@@ -370,7 +403,7 @@ for (const action of ["start", "reset", "enable"]) {
     });
 }
 
-test("local settings only rescan for eligibility changes and preserve the connection", async (context) => {
+test("timer changes preserve the connection without requesting another sync", async (context) => {
     let configs = 0;
     let snapshots = 0;
     let disconnects = 0;
@@ -406,18 +439,12 @@ test("local settings only rescan for eligibility changes and preserve the connec
 
     assert.equal(snapshots, 1);
 
-    await client.setSettings({ maxFileSizeMB: 3 });
-    await client.setSettings({ ignorePatterns: ["private/**"] });
-    await client.setSettings({ ignorePatterns: ["private/**"] });
-
-    assert.equal(snapshots, 3);
     assert.equal(configs, 1);
     assert.equal(disconnects, 0);
 
     await client.setSettings({ token: "new" }, { waitForSync: false });
-    const applied = await client.checkConnection({ useSession: true });
+    await client.waitUntilFinished();
 
-    assert.equal(applied.isSuccessful, true);
     assert.equal(configs, 2);
     assert.equal(disconnects, 1);
 
@@ -428,8 +455,9 @@ test("local settings only rescan for eligibility changes and preserve the connec
 });
 
 test("a reconnect refreshes the server policy even without an HTTP failure", async (context) => {
+    context.mock.timers.enable({ apis: ["setTimeout"] });
     let configs = 0;
-    const { client } = await createClientFixture(
+    const { client, disconnect } = await createClientFixture(
         {},
         {
             getConfig: async () => {
@@ -440,9 +468,16 @@ test("a reconnect refreshes the server policy even without an HTTP failure", asy
     );
     context.after(async () => client.destroy());
     await client.start();
+    const reconnected = Promise.withResolvers<undefined>();
+    client.onWebSocketStatusChanged.add((connected) => {
+        if (connected) {
+            reconnected.resolve(undefined);
+        }
+    });
 
-    client.onWebSocketStatusChanged.trigger(false);
-    client.onWebSocketStatusChanged.trigger(true);
+    disconnect();
+    context.mock.timers.tick(client.settings.webSocketRetryIntervalMs);
+    await reconnected.promise;
     await client.waitUntilFinished();
 
     assert.equal(configs, 2);
@@ -502,54 +537,9 @@ test("applying credentials reports an immediate network failure only once", asyn
 
     await client.setSettings({ token: "updated" }, { waitForSync: false });
     await assert.rejects(client.waitUntilFinished(), /offline/u);
-    const result = await client.checkConnection({ useSession: true });
 
-    assert.equal(result.isSuccessful, false);
-    assert.equal(result.error.action, "checkConnection");
+    assert.equal(client.lastFailure?.action, "checkConnection");
     assert.equal(requests, 2);
-});
-
-test("a stalled pass can be replaced under new file rules without reconnecting", async (context) => {
-    const entered = Promise.withResolvers<AbortSignal>();
-    let snapshots = 0;
-    let configs = 0;
-
-    const { client } = await createClientFixture(
-        { "private.md": "local" },
-        {
-            getConfig: async () => {
-                configs++;
-                return undefined;
-            },
-            getVaultSnapshot: async (_, __, signal) => {
-                if (++snapshots === 1) {
-                    entered.resolve(signal);
-                    return untilAborted(signal);
-                }
-
-                return undefined;
-            },
-            putDocument: async () =>
-                assert.fail("ignored files must remain local")
-        }
-    );
-    context.after(async () => client.destroy());
-
-    const starting = client.start();
-    const signal = await entered.promise;
-    await client.setSettings({ requestTimeoutMs: 6000 });
-
-    assert.equal(signal.aborted, false);
-
-    const filtering = client.setSettings({ ignorePatterns: ["private.md"] });
-    await setImmediate();
-
-    assert.equal(signal.aborted, true);
-
-    await Promise.all([starting, filtering]);
-
-    assert.equal(snapshots, 2);
-    assert.equal(configs, 1);
 });
 
 test("fixture documents have independent IDs for shared stems and nested paths", async (context) => {
@@ -610,7 +600,7 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
 
     assert.equal(
         client.getDocumentSyncingStatus(path),
-        DocumentSyncStatus.EXCLUDED
+        DocumentSyncStatus.BLOCKED
     );
     assert.deepEqual(client.getPendingTransfers(files, path), {
         uploads: [],
@@ -627,43 +617,27 @@ test("a blocked parent keeps its documents out of the up-to-date state until a f
     assert.deepEqual(client.getPendingTransfers(files).uploads, [path]);
 });
 
-test("pending transfers skip ignored drafts and new files until the rules change", async (context) => {
-    const { client, disk } = await createClientFixture({});
+test("pending transfers include hidden drafts and new files", async (context) => {
+    const { client } = await createClientFixture({});
     context.after(async () => client.destroy());
-    const path = "private/draft.md";
+    const path = ".notes/.draft.md";
     const files = [{ id: "new", path, revision: "1" }];
-    await disk.userWrite(path, bytes("private"));
-    await client.setSettings({ ignorePatterns: ["private/**"] });
-
-    assert.deepEqual(client.getPendingTransfers(files, path).uploads, []);
 
     await client.start();
 
-    assert.equal(client.documentCount, 0);
-    assert.deepEqual(
-        client.getPendingTransfers(files, "private/new.md").uploads,
-        []
-    );
-
-    await client.setSettings({ ignorePatterns: [] });
-
-    assert.equal(client.documentCount, 1);
+    assert.deepEqual(client.getPendingTransfers(files).uploads, [path]);
     assert.deepEqual(client.getPendingTransfers([], path).uploads, [path]);
 });
 
-test("pending transfers respect blocked parents and oversized files without document IDs", async (context) => {
+test("pending transfers respect blocked parents without document IDs", async (context) => {
     const { client, disk } = await createClientFixture({});
     context.after(async () => client.destroy());
-    await client.setSettings({ maxFileSizeMB: 0 });
-    await disk.userWrite("large.bin", bytes("large"));
     const files = [
         { id: "blocked", path: "private/file", revision: "1" },
-        { id: "large", path: "large.bin", revision: "1" },
-        { id: "empty", path: "empty", revision: "1", size: 0 },
-        { id: "new", path: "new", revision: "1", size: 1 }
+        { id: "new", path: "new", revision: "1" }
     ];
     context.mock.method(disk, "listFilesRecursively", async () => ({
-        files: [{ path: "large.bin" }],
+        files: [],
         blocked: ["PRIVATE"]
     }));
 
@@ -671,7 +645,7 @@ test("pending transfers respect blocked parents and oversized files without docu
 
     assert.deepEqual(
         client.getPendingTransfers(files, "private/draft").uploads,
-        ["empty"]
+        ["new"]
     );
 });
 

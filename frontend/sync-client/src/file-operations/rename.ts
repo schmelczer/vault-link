@@ -7,7 +7,8 @@ import {
 import type { FileSystemOperations } from "./filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
 import type { DocState, LocalOperation } from "../persistence/state";
-import { SyncError, rethrowUnlessStorageFull } from "../errors/errors";
+import { SyncError } from "../errors/errors";
+import { deferStorageError } from "./storage-errors";
 import { inspectFile } from "./streams";
 import {
     createParentDirectory,
@@ -17,12 +18,18 @@ import {
 
 type Move = Extract<LocalOperation, { kind: "move" }>;
 
+export interface PathRecovery {
+    moves: Map<DocumentId, Move>;
+    failure?: SyncError;
+}
+
 export async function moveFile(
     fs: FileSystemOperations,
     journal: SyncJournal,
     id: DocumentId,
     { path, folders }: Destination,
-    remotePath?: RelativePath
+    remotePath: RelativePath | undefined,
+    defer: (error: unknown) => void
 ): Promise<boolean> {
     // A previous step may have parked this file under a temporary name.
     const { path: from, observedHash, ...expected } = journal.requireFile(id);
@@ -39,7 +46,7 @@ export async function moveFile(
     try {
         await createParentDirectory(fs, path);
     } catch (error) {
-        rethrowUnlessStorageFull(error);
+        defer(error);
         return false;
     }
 
@@ -61,7 +68,7 @@ export async function moveFile(
         }
     } catch (error) {
         // The file may already have moved. Keep its receipt for recovery.
-        rethrowUnlessStorageFull(error);
+        defer(error);
         return false;
     }
 
@@ -81,8 +88,8 @@ export async function recoverPathChanges(
     fs: FileSystemOperations,
     journal: SyncJournal,
     signal: AbortSignal
-): Promise<Map<DocumentId, Move>> {
-    const deferred = new Map<DocumentId, Move>();
+): Promise<PathRecovery> {
+    const recovery: PathRecovery = { moves: new Map() };
 
     for (const [id, op] of documentEntries(journal.state.inFlight ?? {})) {
         signal.throwIfAborted();
@@ -100,8 +107,8 @@ export async function recoverPathChanges(
                     ? await publishMove(fs, op, true)
                     : await wasMoved(fs, op, doc);
             } catch (error) {
-                rethrowUnlessStorageFull(error);
-                deferred.set(id, op);
+                deferStorageError(recovery, error, op.path);
+                recovery.moves.set(id, op);
                 continue;
             }
 
@@ -109,7 +116,7 @@ export async function recoverPathChanges(
         }
     }
 
-    return deferred;
+    return recovery;
 }
 
 async function wasMoved(

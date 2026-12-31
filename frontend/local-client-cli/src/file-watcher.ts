@@ -1,6 +1,7 @@
 import Watcher from "watcher";
 import * as path from "node:path";
-import { createIgnoreMatcher, type SyncClient } from "sync-client";
+import { isReservedPath } from "sync-client/host";
+import type { SyncClient } from "sync-client";
 import { WATCHER_RETRY_INTERVAL_MS } from "./consts";
 
 export function watchVault(
@@ -9,11 +10,8 @@ export function watchVault(
         SyncClient,
         "logger" | "requestSync" | "syncLocallyUpdatedFiles"
     >,
-    patterns: string[],
     status: (ready: boolean) => void
 ): () => void {
-    const ignore = createIgnoreMatcher(patterns);
-
     const relative = (name: string): string =>
         path.relative(root, name).split(path.sep).join("/");
 
@@ -26,7 +24,7 @@ export function watchVault(
             depth: Infinity,
             renameDetection: false,
             ignoreInitial: true,
-            ignore: (name): boolean => ignore(relative(name))
+            ignore: (name): boolean => isReservedPath(relative(name))
         });
 
         watcher = active;

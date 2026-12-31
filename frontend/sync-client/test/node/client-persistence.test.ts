@@ -4,26 +4,20 @@ import * as fs from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_SETTINGS, type SyncSettings } from "sync-client";
 import {
-    DEFAULT_SETTINGS,
     parseContentHash,
+    parseRequestId,
     parseDocumentId,
     parseVaultUpdateId,
     parseRelativePath,
-    parseRequestId,
-    parseStateTag,
-    type SyncSettings,
-    type StoredClient
-} from "sync-client";
-import {
-    CHECKPOINT_FILENAME,
-    CHECKPOINT_SCHEMA_VERSION,
-    METADATA_DIRECTORY
-} from "../src/consts";
-import { VaultState } from "../src/vault-state";
+    parseStateTag
+} from "sync-client/host";
+import type { StoredClient } from "sync-client/persistence";
 import { createTestMount } from "./test-mount";
-import { NodeFileSystemOperations, ClientPersistence } from "sync-client/node";
+import { NodeFileSystemOperations, SqlitePersistence } from "sync-client/node";
 
+const requestId = parseRequestId("12345678-0000-0000-0000-000000000002");
 const noteId = parseDocumentId("12345678-0000-0000-0000-000000000001");
 
 interface StateFixture {
@@ -33,7 +27,7 @@ interface StateFixture {
     checkpoint: string;
     disk: NodeFileSystemOperations;
     settings: SyncSettings;
-    open: () => VaultState;
+    open: () => SqlitePersistence;
 }
 
 async function fixture(t: TestContext): Promise<StateFixture> {
@@ -41,16 +35,19 @@ async function fixture(t: TestContext): Promise<StateFixture> {
     t.after(async () => fs.rm(base, { recursive: true, force: true }));
 
     const { root, replace } = await createTestMount(base);
-    const dir = join(root, METADATA_DIRECTORY);
-    const checkpoint = join(dir, CHECKPOINT_FILENAME);
+    const dir = join(root, "metadata");
+    const checkpoint = join(dir, "state.sqlite");
 
     await fs.mkdir(dir);
 
     const disk = new NodeFileSystemOperations(root);
     const settings = { ...DEFAULT_SETTINGS, token: "private-test-credential" };
 
-    const open = (): VaultState =>
-        VaultState.open(dir, settings, disk.verifyRoot);
+    const open = (): SqlitePersistence =>
+        SqlitePersistence.open(checkpoint, {
+            settings,
+            verifyRoot: disk.verifyRoot
+        });
 
     return { root, replace, dir, checkpoint, disk, settings, open };
 }
@@ -66,7 +63,7 @@ test("one writer owns durable receipts and releases its lock on close", async (t
             [noteId]: {
                 kind: "upload",
                 baseStateTag: parseStateTag("0:empty"),
-                requestId: parseRequestId(crypto.randomUUID()),
+                requestId,
                 path: parseRelativePath("x"),
                 parentVersion: null
             }
@@ -113,12 +110,51 @@ test("one writer owns durable receipts and releases its lock on close", async (t
     }
 });
 
+test("acknowledging a receipt leaves unchanged SQLite documents alone", async (t) => {
+    const { checkpoint, open } = await fixture(t);
+    const initial = open();
+    const sync = {
+        vaultKey: "v",
+        docs: { [noteId]: { path: parseRelativePath("note.md") } },
+        remoteDocs: {}
+    };
+
+    try {
+        await initial.save({
+            sync: { ...sync, inFlight: { [noteId]: { kind: "delete" } } }
+        });
+    } finally {
+        initial.close();
+    }
+
+    const db = new DatabaseSync(checkpoint);
+    db.exec(
+        "CREATE TRIGGER protect_document BEFORE INSERT ON state WHEN NEW.region='docs' BEGIN SELECT RAISE(ABORT, 'unexpected rewrite'); END"
+    );
+    db.close();
+
+    const state = open();
+    t.after(() => {
+        state.close();
+    });
+    await state.load();
+
+    await state.save({ sync }, new Set([noteId]));
+
+    const saved = await state.load();
+
+    assert.deepEqual(saved.sync?.docs[noteId], sync.docs[noteId]);
+    assert.equal(saved.sync?.inFlight, undefined);
+});
+
 test("a newer checkpoint schema prevents startup", async (t) => {
     const { checkpoint, open } = await fixture(t);
     open().close();
 
     const db = new DatabaseSync(checkpoint);
-    db.exec(`PRAGMA user_version=${CHECKPOINT_SCHEMA_VERSION + 1}`);
+    const version = db.prepare("PRAGMA user_version").get()?.user_version;
+    assert.equal(typeof version, "number");
+    db.exec(`PRAGMA user_version=${Number(version) + 1}`);
     db.close();
 
     assert.throws(open, /Unsupported SQLite checkpoint format/u);
@@ -141,7 +177,7 @@ test("checkpoint loading rejects orphaned rows and malformed regions", async (t)
     }
 
     const corrupt = new DatabaseSync(checkpoint);
-    corrupt.exec(`INSERT INTO state VALUES ('checkpoint', '', '{"vaultKey":"v"}'),
+    corrupt.exec(`INSERT INTO state VALUES ('checkpoint', '', '{"vaultKey":"v","counts":{"docs":0,"remoteDocs":0,"inFlight":0}}'),
         ('checkpoint', 'unexpected', '{}')`);
     corrupt.close();
 
@@ -180,44 +216,6 @@ test("linked SQLite checkpoints stop startup", async (t) => {
     assert.throws(open, /Unsupported metadata/);
 });
 
-test("JSON host persistence validates the file and preserves the last complete save", async (t) => {
-    const { dir } = await fixture(t);
-    const file = join(dir, "client.json");
-    const store = new ClientPersistence(file);
-
-    assert.equal(await store.load(), undefined);
-
-    const data: StoredClient = {
-        settings: { token: "host-managed" },
-        sync: { vaultKey: "v", docs: {}, remoteDocs: {} }
-    };
-
-    await store.save(data);
-    const savedFiles = await fs.readdir(dir);
-
-    const invalid = {
-        ...data,
-
-        toJSON(): never {
-            throw Error("failed to serialize");
-        }
-    };
-
-    await assert.rejects(store.save(invalid), /failed to serialize/);
-
-    assert.deepEqual(await fs.readdir(dir), savedFiles);
-    assert.deepEqual(await store.load(), data);
-
-    await fs.writeFile(file, "{");
-    await assert.rejects(store.load(), /client\.json/);
-
-    await fs.unlink(file);
-    await fs.symlink(join(dir, "missing"), file, "junction");
-
-    await assert.rejects(store.load(), /metadata file/);
-    await assert.rejects(store.save(data), /metadata file/);
-});
-
 test("a failed receipt transaction rolls back its document and can be retried", async (t) => {
     const { checkpoint, open } = await fixture(t);
     open().close();
@@ -228,7 +226,6 @@ test("a failed receipt transaction rolls back its document and can be retried", 
     );
     db.close();
 
-    const requestId = parseRequestId(crypto.randomUUID());
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
         docs: { [noteId]: { path: parseRelativePath("note") } },
@@ -278,19 +275,17 @@ test("a failed receipt transaction rolls back its document and can be retried", 
 });
 
 test("a lost SQLite commit result cannot leave an abandoned row after retry", async (t) => {
-    const { dir, settings, disk, open } = await fixture(t);
+    const { checkpoint, settings, disk, open } = await fixture(t);
     let interrupt: string | undefined = undefined;
-    const state = VaultState.open(
-        dir,
+    const state = SqlitePersistence.open(checkpoint, {
         settings,
-        disk.verifyRoot,
-        undefined,
-        (point) => {
+        verifyRoot: disk.verifyRoot,
+        checkpoint: (point) => {
             if (point === interrupt) {
                 throw Error(point);
             }
         }
-    );
+    });
     const empty = { vaultKey: "v", docs: {}, remoteDocs: {} };
     const draft = {
         ...empty,
@@ -329,44 +324,14 @@ test("a lost SQLite commit result cannot leave an abandoned row after retry", as
     }
 });
 
-test("preview only accepts an idle, initialized, empty database", async (t) => {
-    const { checkpoint, open } = await fixture(t);
-    const writer = open();
-
-    try {
-        assert.equal(VaultState.isEmpty(checkpoint), false);
-    } finally {
-        writer.close();
-    }
-
-    const before = await fs.readFile(checkpoint);
-
-    assert.equal(VaultState.isEmpty(checkpoint), true);
-    assert.deepEqual(await fs.readFile(checkpoint), before);
-
-    const bound = open();
-    try {
-        await bound.save({ sync: { vaultKey: "v", docs: {}, remoteDocs: {} } });
-    } finally {
-        bound.close();
-    }
-
-    assert.equal(VaultState.isEmpty(checkpoint), false);
-
-    const db = new DatabaseSync(checkpoint);
-    db.exec("DELETE FROM state; PRAGMA application_id=0");
-    db.close();
-
-    assert.equal(VaultState.isEmpty(checkpoint), false);
-});
-
 for (const damage of [
     "missing remote",
-    "legacy",
+    "missing counts",
+    "missing hash",
     "missing local",
-    "missing counts"
+    "missing operation"
 ]) {
-    test("checkpoint recovery with " + damage, async (t) => {
+    test("checkpoint recovery with " + damage + " rows", async (t) => {
         const { checkpoint, open } = await fixture(t);
         const version = parseVaultUpdateId(1);
         const stateTag = parseStateTag("1:h");
@@ -405,13 +370,17 @@ for (const damage of [
 
         const db = new DatabaseSync(checkpoint);
 
-        if (damage === "legacy") {
-            db.exec(
-                "UPDATE state SET value=json_remove(value, '$.contentHash', '$.counts')"
-            );
-        } else if (damage === "missing counts") {
+        if (damage === "missing counts") {
             db.exec(
                 "UPDATE state SET value=json_remove(value, '$.counts') WHERE region='checkpoint'"
+            );
+        } else if (damage === "missing hash") {
+            db.exec(
+                "UPDATE state SET value=json_remove(value, '$.contentHash') WHERE region='remoteDocs'"
+            );
+        } else if (damage === "missing operation") {
+            db.exec(
+                "UPDATE state SET value=json_set(value, '$.counts.inFlight', 1) WHERE region='checkpoint'"
             );
         } else {
             db.prepare("DELETE FROM state WHERE region=?").run(
@@ -423,16 +392,16 @@ for (const damage of [
         const repair = open();
 
         try {
-            if (damage === "missing local") {
-                await assert.rejects(repair.load(), /Incomplete local/u);
-                return;
-            }
+            if (damage !== "missing remote") {
+                const error =
+                    damage === "missing counts"
+                        ? /row counts/u
+                        : damage === "missing hash"
+                          ? /content hash/u
+                          : /Incomplete local/u;
 
-            if (damage === "missing counts") {
-                await assert.rejects(
-                    repair.load(),
-                    /missing checkpoint row counts/u
-                );
+                await assert.rejects(repair.load(), error);
+                await assert.rejects(repair.save({ sync }), error);
                 return;
             }
 

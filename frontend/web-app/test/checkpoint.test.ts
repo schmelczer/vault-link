@@ -1,13 +1,14 @@
-import { testId } from "../../sync-client/test/values";
+import { testHash, testId } from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
+import type { StoredClient } from "sync-client/persistence";
 import {
-    type StoredClient,
+    parseVaultUpdateId,
     parseRelativePath,
     parseStateTag
-} from "sync-client";
+} from "sync-client/host";
 import { Vault, type Schema } from "../src/storage";
 
 const base: NonNullable<StoredClient["sync"]> = {
@@ -93,6 +94,113 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     await persistence.save({ sync: base });
 
     assert.deepEqual((await persistence.load())?.sync, base);
+});
+
+test("a retry after an aborted delta rebuilds the index and replaces all rows", async (t) => {
+    const vault = await Vault.open(crypto.randomUUID());
+    t.after(async () => vault.close());
+    const { persistence } = vault;
+    await persistence.save({ sync: base });
+
+    const a = testId("a");
+    const b = testId("b");
+    const invalid = structuredClone(base);
+    Reflect.deleteProperty(invalid.docs, a);
+    Object.assign(invalid.docs[b] ?? {}, { uncloneable: () => undefined });
+
+    await assert.rejects(
+        persistence.save({ sync: invalid }, new Set([a, b])),
+        /clone/iu
+    );
+
+    const retry = structuredClone(base);
+    retry.docs[a] = { path: parseRelativePath("renamed.md") };
+    delete retry.inFlight;
+
+    await persistence.save({ sync: retry }, new Set([b]));
+
+    assert.deepEqual((await persistence.load())?.sync, retry);
+});
+
+test("IndexedDB count mismatches preserve local evidence and refetch an incomplete remote cache", async (t) => {
+    const id = testId("b");
+    const version = parseVaultUpdateId(1);
+    const stateTag = parseStateTag("1:ready");
+    const sync = {
+        ...base,
+        stateTag,
+        headEventId: version,
+        remoteDocs: {
+            [id]: {
+                path: parseRelativePath("B.md"),
+                contentHash: testHash("text"),
+                contentSize: 4,
+                contentVersion: version,
+                version,
+                userId: "u"
+            }
+        }
+    };
+    delete sync.pendingStateTag;
+
+    for (const field of ["doc", "remote", "operation"]) {
+        const name = crypto.randomUUID();
+        const vault = await Vault.open(name);
+        t.after(async () => vault.close());
+        const db = await openDB<Schema>(name);
+        t.after(() => {
+            db.close();
+        });
+        const { persistence } = vault;
+        await persistence.save({ sync });
+        const row = await db.get("syncRows", id);
+        assert.ok(row);
+
+        Reflect.deleteProperty(row, field);
+        await db.put("syncRows", row);
+
+        if (field === "remote") {
+            assert.deepEqual((await persistence.load())?.sync, {
+                ...sync,
+                remoteDocs: {},
+                pendingStateTag: stateTag
+            });
+        } else {
+            await assert.rejects(persistence.load(), /Incomplete local/u);
+            await assert.rejects(
+                persistence.save({ sync: base }),
+                /Incomplete local/u
+            );
+            assert.deepEqual(await db.get("syncRows", id), row);
+        }
+    }
+});
+
+test("IndexedDB rejects invalid header fields and missing counts before saving", async (t) => {
+    const name = crypto.randomUUID();
+    const vault = await Vault.open(name);
+    t.after(async () => vault.close());
+    const db = await openDB(name);
+    t.after(() => {
+        db.close();
+    });
+    const { persistence } = vault;
+
+    for (const checkpoint of [
+        { vaultKey: "workspace" },
+        {
+            vaultKey: "workspace",
+            counts: { docs: 0, remoteDocs: 0, inFlight: 0 },
+            headEventId: 2,
+            stateTag: "1:other"
+        }
+    ]) {
+        await db.put("client", { checkpoint }, "metadata");
+
+        await assert.rejects(persistence.load(), /checkpoint/u);
+        await assert.rejects(persistence.save({ sync: base }), /checkpoint/u);
+        assert.deepEqual(await db.get("client", "metadata"), { checkpoint });
+    }
 });
 
 test("an unsupported checkpoint survives reads and attempted saves", async (t) => {

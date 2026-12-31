@@ -47,7 +47,7 @@ export type PowerProfile = "discard" | "sector-prefix";
 export type Status =
     | "pending"
     | "UP_TO_DATE"
-    | "EXCLUDED"
+    | "BLOCKED"
     | "SYNCING_IS_DISABLED";
 
 export type Presence = [number, number] | "absent" | "stale";
@@ -130,7 +130,7 @@ export type WorkerCommand =
           base: string,
           token: string,
           latency?: "wan" | undefined,
-          cli?: Settings | undefined,
+          adapter?: { streaming: boolean; settings: Settings },
           chunkBytes?: number | undefined,
           audit?: boolean | undefined
       ]

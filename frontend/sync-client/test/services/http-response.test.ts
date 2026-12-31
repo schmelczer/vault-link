@@ -65,6 +65,9 @@ test("snapshots must report history continuity for the supplied base tag", async
         { historyReset: "false" },
         { stateTag: "" },
         { headEventId: -1 },
+        { stateTag: "2:head" },
+        { documents: [{ ...document, contentVersion: 2 }] },
+        { documents: [{ ...document, version: 2 }] },
         { documents: [{ ...document, path: "../outside" }] },
         { documents: [{ ...document, documentId: "note" }] },
         { documents: [{ ...document, contentSize: 1.5 }] }
@@ -109,6 +112,7 @@ test("updates must acknowledge the requested document or report a valid conflict
 
     for (const reply of [
         { type: "Accepted", stateTag: tag, document },
+        { type: "Deleted", stateTag: tag, documentId: id, vaultUpdateId: 2 },
         {
             type: "Deleted",
             stateTag: tag,
@@ -123,8 +127,49 @@ test("updates must acknowledge the requested document or report a valid conflict
     }
 });
 
+test("an upload acknowledgement must identify the submitted path, bytes and event", async () => {
+    const metadata = {
+        requestId: parseRequestId(crypto.randomUUID()),
+        baseStateTag: parseStateTag("0:empty"),
+        path: document.path,
+        parentVersionId: null
+    };
+    const file = {
+        content: new TextEncoder().encode("text"),
+        hash: document.contentHash
+    };
+    const accepted = { type: "Accepted", stateTag: tag, document };
+
+    const reply = await serviceFor(accepted).putDocument(id, metadata, file);
+
+    assert.deepEqual(reply, accepted);
+
+    for (const change of [
+        { stateTag: "2:head" },
+        { document: { ...document, path: "wrong.md" } },
+        { document: { ...document, contentVersion: 0 } },
+        { document: { ...document, contentSize: file.content.length + 1 } },
+        { document: { ...document, contentHash: "0".repeat(64) } }
+    ]) {
+        await assert.rejects(
+            serviceFor({ ...accepted, ...change }).putDocument(
+                id,
+                metadata,
+                file
+            ),
+            protocol
+        );
+    }
+});
+
 test("history and trash validate individual records and pagination fields", async () => {
     const version = { ...document, vaultUpdateId: 1, stateTag: tag };
+    const deleted = {
+        ...document,
+        deletedDate: document.updatedDate,
+        deletedVersion: 2,
+        stateTag: "2:deleted"
+    };
     const page = {
         documents: [],
         nextBefore: null,
@@ -136,6 +181,7 @@ test("history and trash validate individual records and pagination fields", asyn
     for (const row of [
         null,
         { ...version, documentId: testId("other") },
+        { ...version, stateTag: "2:head" },
         { ...version, updatedDate: "invalid" }
     ]) {
         await assert.rejects(
@@ -147,6 +193,8 @@ test("history and trash validate individual records and pagination fields", asyn
     for (const invalid of [
         { nextBefore: undefined },
         { totalBytes: -1 },
+        { documents: [{ ...deleted, stateTag: tag }] },
+        { documents: [{ ...deleted, contentVersion: 3 }] },
         { documents: [document] }
     ]) {
         await assert.rejects(

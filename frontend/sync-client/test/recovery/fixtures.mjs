@@ -18,13 +18,17 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
 
-const load = createRequire(import.meta.url);
-const { SyncClient, fetchTransport } = load("sync-client");
-const { ClientPersistence, NodeFileSystemOperations, StreamingFiles } =
-    load("sync-client/node");
+const {
+    DEFAULT_SETTINGS,
+    SyncClient,
+    fetchTransport,
+    SqlitePersistence,
+    NodeFileSystemOperations,
+    StreamingFiles
+} = createRequire(import.meta.url)("../../dist/replay.cjs");
 
 export {
-    ClientPersistence,
+    SqlitePersistence,
     NodeFileSystemOperations,
     PassiveSocket,
     StreamingFiles,
@@ -139,21 +143,32 @@ export async function vault(t, files = {}, settings = {}, disk) {
     mkdirSync(root);
 
     const probes = {};
-    const fs = disk ?? new NodeFileSystemOperations(root, probes);
-    const persistence = new ClientPersistence(
-        join(scratch, vaultName + ".json")
-    );
-
-    await persistence.save({
-        settings: {
-            isSyncEnabled: true,
-            remoteUri,
-            vaultName,
-            token,
-            networkRetryIntervalMs: 0,
-            ...settings
-        }
+    const native = new NodeFileSystemOperations(root, probes);
+    const fs = disk ?? native;
+    const preferences = {
+        ...DEFAULT_SETTINGS,
+        isSyncEnabled: true,
+        remoteUri,
+        vaultName,
+        token,
+        networkRetryIntervalMs: 0,
+        ...settings
+    };
+    const state = SqlitePersistence.open(join(scratch, vaultName + ".sqlite"), {
+        settings: preferences,
+        verifyRoot: native.verifyRoot
     });
+
+    const persistence = {
+        // Tests edit loaded checkpoints to simulate interrupted syncs. Keep
+        // those edits separate from SQLite's last committed snapshot.
+        load: async () => structuredClone(await state.load()),
+
+        async save(data, changed) {
+            await state.save(data, changed);
+            Object.assign(preferences, data.settings);
+        }
+    };
 
     const peer = async (path, metadata, text) => {
         const form = new FormData();
@@ -290,8 +305,12 @@ export async function vault(t, files = {}, settings = {}, disk) {
 
     for (const [path, content] of Object.entries(files)) v.edit(path, content);
 
+    t.after(async () => {
+        await v.client?.destroy();
+        state.close();
+    });
+
     await create();
-    t.after(() => v.client.destroy());
 
     return v;
 }

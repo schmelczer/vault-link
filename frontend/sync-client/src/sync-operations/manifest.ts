@@ -1,257 +1,151 @@
 import {
     type DocumentId,
-    parseDocumentId,
     parseLocalPath,
     parseRelativePath,
-    parseContentHash,
-    parseVaultUpdateId,
     type RelativePath,
     documentKeys,
     documentEntries
 } from "../domain";
-import { SyncError } from "../errors/errors";
-import type { FilePolicy } from "../persistence/settings";
+import { resolvePath } from "./document-policy";
+import type { ClientStore } from "../persistence/store";
 import type { SyncJournal } from "../persistence/journal";
 import {
     documentIds,
     withoutFile,
     type Checkpoint,
-    type DocState,
     type RemoteDocMeta,
     type SyncSnapshot
 } from "../persistence/state";
-import type { VaultSnapshot } from "../services/http-response";
 import {
     PathIndex,
-    pathsConflict,
-    validatePortablePaths
+    pathsConflict
 } from "../utils/portable-path";
 
 export type FileManifestEntries = Record<DocumentId, RelativePath>;
 
 export interface Manifest extends Readonly<Checkpoint> {
+    readonly firstSync?: boolean;
     readonly remoteDocs: SyncSnapshot["remoteDocs"];
-    readonly ignoredFiles: ReadonlySet<RelativePath>;
+    readonly blockedPaths: ReadonlySet<RelativePath>;
     readonly displaced?: ReadonlyMap<RelativePath, RelativePath>;
-    readonly excluded: ReadonlySet<DocumentId>;
-    readonly blockedDownloads?: readonly RelativePath[];
+    readonly blockedIds: ReadonlySet<DocumentId>;
+    readonly blockedDownload?: RelativePath;
 }
 
-export interface ScanExclusions {
-    documents: ReadonlySet<DocumentId>;
-    displaced: ReadonlyMap<RelativePath, RelativePath>;
-    excludesPath: (path: RelativePath, size?: number) => boolean;
-    blockedDownloads?: readonly RelativePath[];
+export interface Scan {
+    blockedIds: ReadonlySet<DocumentId>;
+    isBlocked: (path: RelativePath) => boolean;
 }
 
-export function indexSnapshot(
-    snapshot: VaultSnapshot
-): SyncSnapshot["remoteDocs"] {
-    const remoteDocs: Record<DocumentId, RemoteDocMeta> = {};
-
-    for (const doc of snapshot.documents) {
-        const id = parseDocumentId(doc.documentId);
-        if (Object.hasOwn(remoteDocs, id)) {
-            throw SyncError.protocol(
-                "Duplicate document ID in the server snapshot.",
-                "automatic"
-            );
-        }
-
-        remoteDocs[id] = remoteDocMeta(doc);
-    }
-
-    validatePortablePaths(Object.values(remoteDocs).map((doc) => doc.path));
-
-    return remoteDocs;
-}
-
-export function remoteDocMeta({
-    path,
-    version,
-    contentVersion,
-    contentSize,
-    contentHash,
-    userId
-}: RemoteDocMeta): RemoteDocMeta {
-    return {
-        path: parseRelativePath(path),
-        version: parseVaultUpdateId(version),
-        contentVersion: parseVaultUpdateId(contentVersion),
-        contentSize,
-        userId,
-        contentHash: parseContentHash(contentHash)
-    };
-}
-
-// Excluded documents keep their contents. Children travelling with a folder
-// do not reserve the incoming filename or participate in individual transfers.
-export function documentExclusions(
+// Never treat an inaccessible file as a deletion. A blocked move also
+// keeps its source occupied until the filesystem is available again.
+export function planScan(
     state: SyncSnapshot,
-    remoteDocs: Readonly<Record<DocumentId, RemoteDocMeta>>,
-    policy: Pick<FilePolicy, "isIgnored" | "isOversized"> &
-        Partial<Pick<FilePolicy, "containsMetadata">>,
-    ignoredFiles: ReadonlySet<RelativePath> = new Set(),
+    remoteDocs: SyncSnapshot["remoteDocs"],
+    store: ClientStore,
+    blockedPaths: ReadonlySet<RelativePath>,
     recovering?: ReadonlySet<RelativePath>
-): ScanExclusions {
-    const excluded = new Set<DocumentId>();
-    const protectedPaths = new PathIndex();
+): Scan & Pick<Manifest, "displaced" | "blockedDownload"> {
+    const occupied = new PathIndex(blockedPaths);
+    const blockedIds = new Set<DocumentId>();
     const incoming = new Set<RelativePath>();
     const displaced = new Map<RelativePath, RelativePath>();
-    const blockedDownloads: RelativePath[] = [];
+    let blockedDownload: RelativePath | undefined = undefined;
+
+    const isBlocked = (path: RelativePath): boolean =>
+        store.isMetadata(path) ||
+        store.containsMetadata(path) ||
+        occupied.conflicts(path);
+
+    const ids = documentIds(state, remoteDocs);
+    for (const id of ids) {
+        const doc = state.docs[id];
+        const local = doc?.path ?? doc?.basePath;
+        const remote = remoteDocs[id];
+
+        if (
+            (local !== undefined && isBlocked(local)) ||
+            (remote && isBlocked(remote.path))
+        ) {
+            blockedIds.add(id);
+        }
+    }
+
+    if (blockedIds.size) {
+        blockDependentMoves(state, remoteDocs, ids, blockedIds);
+    }
 
     for (const [id, remote] of documentEntries(remoteDocs)) {
         const doc = state.docs[id];
         if (
-            policy.isOversized(remote.contentSize) ||
-            policy.containsMetadata?.(remote.path) === true
+            (doc?.observedHash !== undefined && doc.path === remote.path) ||
+            resolvePath(doc, remote).path !== remote.path
         ) {
-            protectedPaths.reserve(remote.path);
-        } else if (
-            (doc?.observedHash === undefined || doc.path !== remote.path) &&
-            preferredPath(doc, remote) === remote.path &&
-            !policy.isIgnored(remote.path)
-        ) {
+            continue;
+        }
+
+        if (!blockedIds.has(id)) {
             incoming.add(remote.path);
-        }
-    }
-
-    function displaceWithFolder(path: RelativePath): boolean {
-        if (!incoming.size || recovering?.has(path) === true) {
-            return false;
-        }
-
-        let parent = path;
-
-        for (;;) {
-            const slash = parent.lastIndexOf("/");
-            if (slash < 0) {
-                return false;
-            }
-
-            parent = parseLocalPath(parent.slice(0, slash), true);
-            if (incoming.has(parent)) {
-                displaced.set(path, parent);
-                return true;
-            }
-        }
-    }
-
-    // Skipped children travel with a displaced directory. An exact match,
-    // a blocked ancestor or a pending recovery still owns its path.
-    for (const path of ignoredFiles) {
-        if (!displaceWithFolder(path)) {
-            protectedPaths.reserve(path);
-        }
-    }
-
-    const excludesPath = (path: RelativePath, size?: number): boolean =>
-        (size !== undefined && policy.isOversized(size)) ||
-        policy.isIgnored(path) ||
-        displaced.has(path) ||
-        protectedPaths.conflicts(path);
-
-    function checkDocument(id: DocumentId): void {
-        const doc = state.docs[id];
-        const remote = remoteDocs[id];
-        const localPath = doc?.path ?? doc?.basePath;
-
-        if (doc?.oversized) {
-            excluded.add(id);
-            return;
-        }
-
-        // New files move as a group with the folder. Leave tracked renames
-        // and deletions to the file planner, which can free the name first.
-        if (localPath !== undefined && excludesPath(localPath)) {
-            if (doc?.path !== undefined) {
-                displaceWithFolder(doc.path);
-            }
-
-            excluded.add(id);
-            return;
-        }
-
-        if (
-            !remote &&
-            doc?.observedHash !== undefined &&
-            doc.basePath === undefined &&
-            !state.inFlight?.[id] &&
-            displaceWithFolder(doc.path)
+        } else if (
+            !store.isMetadata(remote.path) &&
+            recovering?.has(remote.path) !== true
         ) {
-            excluded.add(id);
-            return;
-        }
-
-        if (!remote) {
-            return;
-        }
-
-        // Allow a local rename out of an ignored folder if the old name is free.
-        const movedOut =
-            doc?.observedHash !== undefined && doc.basePath === remote.path;
-
-        const blocked = protectedPaths.conflicts(remote.path);
-        if (blocked || (!movedOut && policy.isIgnored(remote.path))) {
-            excluded.add(id);
+            blockedDownload ??= remote.path;
         }
     }
 
-    const ids = documentIds(state, remoteDocs);
+    // New children travel with the folder. Tracked children have their
+    // own moves or deletions, which run before the folder is moved.
+    if (incoming.size) {
+        for (const [id, doc] of documentEntries(state.docs)) {
+            if (
+                remoteDocs[id] ||
+                doc.observedHash === undefined ||
+                doc.basePath !== undefined ||
+                state.inFlight?.[id] ||
+                blockedIds.has(id)
+            ) {
+                continue;
+            }
 
-    for (const id of ids) {
-        checkDocument(id);
-    }
-
-    if (excluded.size) {
-        excludeDependentMoves(state, remoteDocs, ids, excluded, displaced);
-    }
-
-    // A policy exclusion for this file is intentional. Recovery already
-    // reports its storage failures. Surface other blocked incoming paths.
-    for (const id of excluded) {
-        const remote = remoteDocs[id];
-        if (
-            remote &&
-            incoming.has(remote.path) &&
-            recovering?.has(remote.path) !== true &&
-            (!ignoredFiles.has(remote.path) ||
-                state.docs[id]?.observedHash !== undefined) &&
-            protectedPaths.conflicts(remote.path)
-        ) {
-            blockedDownloads.push(remote.path);
+            const folder = displacedFolder(doc.path, incoming);
+            if (folder !== undefined) {
+                displaced.set(doc.path, folder);
+                blockedIds.add(id);
+            }
         }
     }
 
     return {
-        documents: excluded,
+        blockedIds,
+        isBlocked,
         displaced,
-        excludesPath,
-        ...(blockedDownloads.length && { blockedDownloads })
+        ...(blockedDownload !== undefined && { blockedDownload })
     };
 }
 
-export function reconcileManifest(
+export async function reconcileManifest(
     state: SyncSnapshot,
-    { remoteDocs, excluded, ignoredFiles, displaced }: Manifest
-): FileManifestEntries {
+    {
+        remoteDocs,
+        blockedIds,
+        blockedPaths,
+        displaced,
+        firstSync = false,
+        stateTag
+    }: Manifest
+): Promise<FileManifestEntries> {
     const paths: FileManifestEntries = {};
-    const occupied = new PathIndex();
+    const occupied = new PathIndex(blockedPaths);
     const retained: [DocumentId, RelativePath][] = [];
     const local: [DocumentId, RelativePath][] = [];
 
-    for (const path of ignoredFiles) {
-        if (displaced?.has(path) !== true) {
-            occupied.reserve(path);
-        }
-    }
-
-    // Break ties within each priority group by document ID.
+    // Established document IDs provide a stable order after the first scan.
     for (const id of [...documentIds(state, remoteDocs)].sort()) {
         const doc = state.docs[id];
         const remote = remoteDocs[id];
 
-        if (excluded.has(id)) {
+        if (blockedIds.has(id)) {
             // Reserve both names unless the parent directory is moving.
             if (doc?.path !== undefined) {
                 paths[id] = doc.path;
@@ -267,17 +161,28 @@ export function reconcileManifest(
             continue;
         }
 
-        const path = preferredPath(doc, remote);
+        const path = resolvePath(doc, remote).path;
         if (path !== undefined) {
             const group = path === remote?.path ? retained : local;
             group.push([id, path]);
         }
     }
 
+    if (firstSync) {
+        local.sort(([, left], [, right]) =>
+            left < right ? -1 : left > right ? 1 : 0
+        );
+    }
+
     // Keep server names ahead of local renames and new files.
     for (const group of [retained, local]) {
         for (const [id, path] of group) {
-            paths[id] = occupied.allocate(path, id);
+            const candidate =
+                firstSync && group === local
+                    ? occupied.allocateInitial(path, stateTag)
+                    : occupied.allocate(path, id);
+            paths[id] =
+                typeof candidate === "string" ? candidate : await candidate;
             occupied.reserve(paths[id]);
         }
     }
@@ -289,7 +194,7 @@ export function reconcileManifest(
 // Deferred downloads keep their previous content base.
 export function recordManifest(
     journal: SyncJournal,
-    { remoteDocs, excluded, displaced, headEventId, stateTag }: Manifest,
+    { remoteDocs, blockedIds, displaced, headEventId, stateTag }: Manifest,
     paths: Readonly<FileManifestEntries>,
     deferred: ReadonlyMap<DocumentId, RelativePath>,
     movedDirectories?: ReadonlyMap<RelativePath, RelativePath>
@@ -312,9 +217,8 @@ export function recordManifest(
 
     for (const id of documentIds(state, remoteDocs)) {
         const doc = state.docs[id];
-        if (excluded.has(id)) {
-            // Keep the identity and merge base. The next scan verifies the
-            // contents and reapplies ignore rules before any upload.
+        if (blockedIds.has(id)) {
+            // A child carried by a moved folder keeps its identity and merge base.
             if (doc?.path !== undefined) {
                 const from = displaced?.get(doc.path);
                 const to = from && movedDirectories?.get(from);
@@ -341,6 +245,24 @@ export function recordManifest(
     }
 
     journal.advance(headEventId, stateTag);
+}
+
+function displacedFolder(
+    path: RelativePath,
+    incoming: ReadonlySet<RelativePath>
+): RelativePath | undefined {
+    for (
+        let slash = path.lastIndexOf("/");
+        slash >= 0;
+        slash = path.lastIndexOf("/", slash - 1)
+    ) {
+        const parent = parseLocalPath(path.slice(0, slash), true);
+        if (incoming.has(parent)) {
+            return parent;
+        }
+    }
+
+    return undefined;
 }
 
 function recordDocument(
@@ -388,12 +310,11 @@ function recordDocument(
 
 // A frozen file occupies both names. Defer any move that needs one of
 // them, including moves waiting on another deferred move.
-function excludeDependentMoves(
+function blockDependentMoves(
     state: SyncSnapshot,
     remoteDocs: SyncSnapshot["remoteDocs"],
     ids: ReadonlySet<DocumentId>,
-    excluded: Set<DocumentId>,
-    displaced: ReadonlyMap<RelativePath, RelativePath>
+    blockedIds: Set<DocumentId>
 ): void {
     const destinations = new PathIndex<{
         id: DocumentId;
@@ -401,50 +322,31 @@ function excludeDependentMoves(
     }>();
 
     for (const id of ids) {
-        const path = preferredPath(state.docs[id], remoteDocs[id]);
-        if (path !== undefined && !excluded.has(id)) {
+        const path = resolvePath(state.docs[id], remoteDocs[id]).path;
+        if (path !== undefined && !blockedIds.has(id)) {
             destinations.reserve(path, { id, path });
         }
     }
 
-    function excludeAt(path: RelativePath): void {
+    function blockAt(path: RelativePath): void {
         for (const target of destinations.candidates(path)) {
             if (pathsConflict(path, target.path)) {
-                excluded.add(target.id);
+                blockedIds.add(target.id);
             }
         }
     }
 
-    // Set iteration also visits IDs added by excludeAt.
-    for (const id of excluded) {
+    // Set iteration also visits IDs added by blockAt.
+    for (const id of blockedIds) {
         const local = state.docs[id]?.path;
         const remote = remoteDocs[id]?.path;
 
-        if (local !== undefined && !displaced.has(local)) {
-            excludeAt(local);
+        if (local !== undefined) {
+            blockAt(local);
         }
 
         if (remote !== undefined && remote !== local) {
-            excludeAt(remote);
+            blockAt(remote);
         }
     }
-}
-
-function preferredPath(
-    doc: DocState | undefined,
-    remote: RemoteDocMeta | undefined
-): RelativePath | undefined {
-    if (remote?.path !== doc?.basePath) {
-        return remote?.path;
-    }
-
-    // A remote edit restores a local deletion but keeps a local rename.
-    if (
-        doc?.path === undefined &&
-        remote?.contentVersion !== doc?.baseContent?.version
-    ) {
-        return remote?.path;
-    }
-
-    return doc?.path;
 }

@@ -277,7 +277,7 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
                     "node", "--max-old-space-size=16", "--max-semi-space-size=1",
                     cli_path, "--log-level", "DEBUG",
                     "-l", work / folder, "-r", ready[1], "-v", "load-test",
-                    "-t", "load-test", "--max-file-size-mb", str(file_mib),
+                    "-t", "load-test",
                 ]
 
                 with running(command, directory, label, env, container) as (cli, cli_log):

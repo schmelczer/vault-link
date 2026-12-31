@@ -1,8 +1,11 @@
 import { parseStateTag, parseVaultUpdateId } from "../src/domain";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import type { SyncSnapshot } from "../src/persistence/state";
-import type { HttpTransport } from "../src/services/sync-service";
+import {
+    createEmptySyncState,
+    type SyncSnapshot
+} from "../src/persistence/state";
+import type { HttpTransport } from "../src/services/http-transport";
 import { SUPPORTED_API_VERSION } from "../src/consts";
 import { pathsConflict } from "../src/utils/portable-path";
 import type { DocumentUpdateResponse } from "../src/services/types/DocumentUpdateResponse";
@@ -45,7 +48,7 @@ export interface FakeServerHandlers {
 // Script exceptional responses directly. The ordinary path keeps a versioned
 // manifest and enforces the same parent-version checks as the real server.
 export function memoryServer(
-    initial: SyncSnapshot,
+    initial: SyncSnapshot = createEmptySyncState("test"),
     handlers: FakeServerHandlers = {}
 ): HttpTransport {
     let lastEventId: number = initial.headEventId ?? parseVaultUpdateId(0);

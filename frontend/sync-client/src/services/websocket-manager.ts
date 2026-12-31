@@ -1,17 +1,17 @@
-import type { DeviceId } from "../domain";
+import type { DeviceId, VaultUpdateId } from "../domain";
 import { systemClock, type SyncClock } from "./clock";
 import { SyncError, SyncResetError } from "../errors/errors";
 import type { Logger } from "../tracing/logger";
 import { getVaultUrl, type SyncSettings } from "../persistence/settings";
 import {
+    type ClientCursors,
+    type WebSocketServerMessage,
     isClientMessage,
     isServerMessage,
     MAX_MESSAGE_BYTES
 } from "./websocket-message";
-import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
-import type { ClientCursors } from "./types/ClientCursors";
 import {
     WEBSOCKET_PING_INTERVAL_MS,
     WEBSOCKET_RECEIVE_TIMEOUT_MS
@@ -43,7 +43,7 @@ export class WebSocketManager {
     >();
 
     public readonly onRemoteVaultUpdateReceived = new EventListeners<
-        [headEventId: number]
+        [headEventId: VaultUpdateId]
     >();
 
     public readonly onRemoteCursorsUpdateReceived = new EventListeners<

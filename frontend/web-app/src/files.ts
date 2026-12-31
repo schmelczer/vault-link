@@ -1,4 +1,4 @@
-import { normalizePath } from "sync-client";
+import { normalizePath } from "sync-client/host";
 import { posix } from "path";
 
 export const encoder = new TextEncoder();

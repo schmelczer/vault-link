@@ -2,10 +2,12 @@ import {
     type DocumentId,
     type PathInput,
     type RelativePath,
+    type StateTag,
     parseRelativePath
 } from "../domain";
+import { hash } from "./content-utils";
 import { INTERNAL_DIRECTORY } from "../consts";
-import { SyncError } from "../errors/errors";
+import { SyncError } from "../errors/sync-error";
 import { getPathKey, normalizePath } from "./path-unicode";
 
 export { getPathKey, normalizePath };
@@ -14,36 +16,20 @@ export { getPathKey, normalizePath };
 const writeTemporaryName =
     /^\.vaultlink-[a-z]+-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/iu;
 
-export const isWriteTemporaryPath = (path: string): boolean =>
-    path.split("/").some((part) => writeTemporaryName.test(part));
+const metadataName = /^\.(?:git|vaultlink|vault-link-sync)$/iu;
+
+export const isReservedPath = (path: PathInput): boolean =>
+    path
+        .split("/")
+        .some(
+            (part) => metadataName.test(part) || writeTemporaryName.test(part)
+        );
 
 export const arePathAliases = (left: PathInput, right: PathInput): boolean =>
     getPathKey(left) === getPathKey(right);
 
 export const isInternalPath = (path: PathInput): boolean =>
     arePathAliases(path.split("/")[0] ?? "", INTERNAL_DIRECTORY);
-
-export function matchesPathOrAncestor(
-    path: PathInput,
-    matches: (entry: PathInput) => boolean
-): boolean {
-    let entry = path;
-
-    while (entry.length > 0) {
-        if (matches(entry)) {
-            return true;
-        }
-
-        const slash = entry.lastIndexOf("/");
-        if (slash < 0) {
-            break;
-        }
-
-        entry = entry.slice(0, slash);
-    }
-
-    return false;
-}
 
 /** True if two file paths cannot coexist (exact/alias match, file/dir prefix, or case-alias parent dir). */
 export function pathsConflict(left: PathInput, right: PathInput): boolean {
@@ -141,13 +127,49 @@ export class PathIndex<T = never> {
         id: DocumentId,
         kind: "file" | "folder" = "file"
     ): RelativePath {
-        const parts = wanted.split("/").map(sanitizeSegment);
-        if (isInternalPath(parts.join("/"))) {
-            parts[0] = "_" + parts[0];
+        return this.allocateParts(portableParts(wanted), id, kind);
+    }
+
+    // Keep initial conflict names stable across scans, even when local
+    // documents have not yet been assigned permanent IDs.
+    public allocateInitial(
+        wanted: RelativePath,
+        tag: StateTag
+    ): RelativePath | Promise<RelativePath> {
+        const parts = portableParts(wanted);
+        if (this.conflict(parts) === undefined) {
+            return parseRelativePath(parts.join("/"));
         }
 
+        return this.initialConflict(parts, wanted, tag);
+    }
+
+    private async initialConflict(
+        parts: string[],
+        wanted: RelativePath,
+        tag: StateTag
+    ): Promise<RelativePath> {
+        const digest = await hash(
+            encoder.encode(JSON.stringify([tag, wanted]))
+        );
+        const token = [
+            digest.slice(0, 8),
+            digest.slice(8, 12),
+            digest.slice(12, 16),
+            digest.slice(16, 20),
+            digest.slice(20, 32)
+        ].join("-");
+
+        return this.allocateParts(parts, token, "file");
+    }
+
+    private allocateParts(
+        parts: string[],
+        token: string,
+        kind: "file" | "folder"
+    ): RelativePath {
         const current = [...parts];
-        const suffix = " (conflict " + id + ")";
+        const suffix = " (conflict " + token + ")";
 
         for (let attempt = 0; ; attempt++) {
             const index = this.conflict(current);
@@ -163,7 +185,7 @@ export class PathIndex<T = never> {
 
             if (candidate === current[index]) {
                 throw new Error(
-                    "Unable to allocate a portable path: " + wanted
+                    "Unable to allocate a portable path: " + parts.join("/")
                 );
             }
 
@@ -332,6 +354,16 @@ function reservedName(part: string): boolean {
     return /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$/u.test(
         stem
     );
+}
+
+function portableParts(wanted: PathInput): string[] {
+    const parts = wanted.split("/").map(sanitizeSegment);
+
+    if (isInternalPath(parts.join("/"))) {
+        parts[0] = "_" + parts[0];
+    }
+
+    return parts;
 }
 
 function sanitizeSegment(part: string): string {

@@ -1,13 +1,20 @@
 import type { PathInput, PublicationId, RequestId } from "../domain";
-import type { RecoveryBin } from "./recovery-bin";
 import type { FileStreams } from "./streams";
-import type { TextWithCursors } from "reconcile-text";
-import type { FileRevision, PublicationOutcome } from "../persistence/state";
 import type { FileSnapshot } from "../utils/content-utils";
 
 export enum FileKind {
     File = "file",
     Directory = "directory"
+}
+
+export interface FileRevision {
+    // Stable adapter identity across edits and moves, unique within the vault.
+    localId?: string;
+
+    // A change token can be reused by a different file.
+    fingerprint?: string;
+    // Native replacement identity. It follows a move but can change on save.
+    publicationId?: PublicationId;
 }
 
 export interface FileStat extends FileRevision {
@@ -18,6 +25,10 @@ export interface FileStat extends FileRevision {
     rolledBack?: PublicationId;
 }
 
+// A native copy supplies its final file identity. A host that can only
+// verify bytes acknowledges the staged token without persisting a file ID.
+export type PublicationOutcome = "copied" | "restored" | "verified";
+
 // A hard link keeps the staged identity. An exclusive copy has a different
 // identity, known only after publication or rollback has finished. A host
 // without native file IDs can still confirm the bytes it just published.
@@ -27,10 +38,9 @@ export type RecordPublication = (
 ) => Promise<void>;
 
 export interface FileListOptions {
-    root?: PathInput;
     signal?: AbortSignal;
 
-    // A first-sync preview must leave interrupted writes and moves untouched.
+    // Restore checks must leave interrupted writes and moves untouched.
     readOnly?: boolean;
 
     // Do not treat storage-blocked move receipts as abandoned files.
@@ -38,14 +48,13 @@ export interface FileListOptions {
 
     // Check each file before including it and each directory before descending.
     skip?: (path: PathInput) => boolean;
-
-    // Sync needs to protect blocked paths. Other callers fail on unsupported entries by default.
-    unsupported?: "throw" | "report";
 }
 
 export interface FileListing {
     // Omit stat when the scanner needs to read fresh metadata.
     files: { path: PathInput; stat?: FileStat }[];
+
+    // Report unsupported entries without following them or treating them as deletions.
     blocked: PathInput[];
 
     // A vanished volume can look like a batch of user deletions.
@@ -71,12 +80,6 @@ export type FileSystemOperations = FileOperations &
     );
 
 interface FileOperations {
-    readonly recovery?: RecoveryBin;
-
-    // Preflight a replacement before creating a recovery copy. The actual
-    // publication still has to check the live file again.
-    checkWritable?: (path: PathInput) => Promise<void>;
-
     listFilesRecursively: (options?: FileListOptions) => Promise<FileListing>;
 
     // Return undefined on missing file.
@@ -99,13 +102,6 @@ interface FileOperations {
     ) => FileMutation;
 
     deleteIfUnchanged: (path: PathInput, expected: Uint8Array) => Promise<void>;
-
-    // Optional atomic text update (e.g. live editor buffer); otherwise use writeIfUnchanged.
-    atomicUpdateText?: (
-        path: PathInput,
-        updater: (current: TextWithCursors) => TextWithCursors,
-        recordPublication?: RecordPublication
-    ) => Promise<string>;
 
     // Move a directory and its entire subtree to a free sibling name.
     renameDirectory: (from: PathInput, to: PathInput) => Promise<void>;

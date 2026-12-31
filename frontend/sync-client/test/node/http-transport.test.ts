@@ -3,10 +3,10 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { contentHash, parseContentHash } from "sync-client";
-import { nodeTransport } from "../src/http";
+import { contentHash, parseContentHash } from "sync-client/host";
+import { nodeTransport } from "sync-client/node";
 
-test("the CLI counts file payloads without multipart framing or response metadata", async () => {
+test("the Node transport counts file payloads without multipart framing or response metadata", async () => {
     await using server = createServer((request, response) => {
         request.resume();
         request.on("end", () => {
@@ -114,7 +114,7 @@ for (const connection of ["keep-alive", "close"]) {
 }
 
 for (const mode of ["refuse", "unsupported", "late", "abort"]) {
-    test(`large CLI uploads wait for 100 Continue (${mode})`, async () => {
+    test(`large Node uploads wait for 100 Continue (${mode})`, async () => {
         const controller = new AbortController();
         const content = Buffer.alloc(2 * 1024 * 1024);
         let pumps = 0;

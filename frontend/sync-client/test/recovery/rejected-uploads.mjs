@@ -7,9 +7,6 @@ import { vault } from "./fixtures.mjs";
 
 const previous = "last accepted version";
 const replacement = "edited and saved locally";
-const localLimit = {
-    maxFileSizeMB: Buffer.byteLength(previous) / (1024 * 1024)
-};
 
 function rejectContent(_, options) {
     if (options.body?.has("file")) {
@@ -60,91 +57,6 @@ async function assertConverged(v, files) {
         assert.equal(v.read(path), text);
     }
 }
-
-async function assertLocallyHeld(v, original, run) {
-    await assert.rejects(run(), {
-        failure: {
-            action: "awaitUpload",
-            path: "old.md",
-            upload: "new.txt",
-            kind: "storage",
-            retry: "nextSync"
-        }
-    });
-
-    assert.deepEqual(await v.snapshot(), original);
-    assert.equal(v.read("new.txt"), replacement);
-}
-
-test("an atomic save above the local size limit keeps the original until the new file shrinks", async (t) => {
-    const v = await vault(t, { "old.md": previous }, localLimit);
-    await v.client.start();
-    const original = await v.snapshot();
-
-    moveAndSave(v, "new.txt");
-    await assertLocallyHeld(v, original, v.sync);
-    await assertLocallyHeld(v, original, v.restart);
-
-    v.edit("new.txt", "smaller");
-    await assertConverged(v, { "new.txt": "smaller" });
-});
-
-test("a locally oversized file seen alongside a tracked file allows its later deletion", async (t) => {
-    const v = await vault(t, { "old.md": previous }, localLimit);
-    await v.client.start();
-    const original = await v.snapshot();
-
-    v.edit("separate.md", replacement);
-    await v.sync();
-
-    assert.deepEqual(await v.snapshot(), original);
-    assert.equal(v.read("old.md"), previous);
-
-    unlinkSync(join(v.root, "old.md"));
-    await v.restart();
-
-    assert.deepEqual(await v.paths(), []);
-    assert.equal(v.read("separate.md"), replacement);
-
-    await v.client.setSettings({ maxFileSizeMB: 1 });
-    await assertConverged(v, { "separate.md": replacement });
-});
-
-test("lowering the local limit after a 413 keeps the original until limits allow retry", async (t) => {
-    const v = await vault(t, { "old.md": previous }, { maxFileSizeMB: 1 });
-    await v.client.start();
-    const original = await v.snapshot();
-
-    moveAndSave(v, "new.txt");
-    v.intercept = rejectContent;
-    await assert.rejects(v.sync(), /413/);
-
-    assert.deepEqual(await v.snapshot(), original);
-
-    v.intercept = undefined;
-    await assertLocallyHeld(v, original, () =>
-        v.client.setSettings(localLimit)
-    );
-    await assertLocallyHeld(v, original, v.restart);
-
-    await v.client.setSettings({ maxFileSizeMB: 1 });
-    await assertConverged(v, { "new.txt": replacement });
-});
-
-test("lowering the limit preserves evidence of a separate rejected file", async (t) => {
-    const v = await vault(t, { "old.md": previous });
-    await v.client.start();
-    v.edit("separate.md", replacement);
-    v.intercept = rejectContent;
-    await assert.rejects(v.sync(), /413/);
-
-    unlinkSync(join(v.root, "old.md"));
-    await v.client.setSettings(localLimit);
-    await v.restart();
-
-    assert.deepEqual(await v.paths(), []);
-    assert.equal(v.read("separate.md"), replacement);
-});
 
 for (const path of ["new.md", "new.txt", "old.md/note.md"]) {
     test(`a rejected replacement at ${path} keeps the last accepted bytes live across restart`, async (t) => {

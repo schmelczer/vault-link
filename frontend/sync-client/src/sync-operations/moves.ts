@@ -1,7 +1,3 @@
-import type { DocumentId, RelativePath } from "../domain";
-import { posix } from "path";
-import { SyncError } from "../errors/errors";
-import type { FilePolicy } from "../persistence/settings";
 import { PathIndex, pathsConflict } from "../utils/portable-path";
 
 interface MoveStep<T> {
@@ -99,37 +95,6 @@ export function planMoves<T extends { from: string | undefined; to: string }>(
     }
 
     return { steps, blocked, block };
-}
-
-// Temporary names must still be visible to the next scan after a crash.
-export function allocateParkingPath(
-    occupied: PathIndex,
-    wanted: RelativePath,
-    id: DocumentId,
-    files: Pick<FilePolicy, "isIgnored">
-): RelativePath {
-    const candidate = occupied.allocate(wanted, id);
-    if (!files.isIgnored(candidate)) {
-        return candidate;
-    }
-
-    const fallback = occupied.allocate(
-        "vaultlink-move-" + id + posix.extname(wanted),
-        id
-    );
-    if (files.isIgnored(fallback)) {
-        throw new SyncError(
-            `Ignore patterns block temporary names for “${wanted}”. Adjust them to finish the rename.`,
-            {
-                kind: "conflict",
-                action: "adjustIgnoreRules",
-                retry: "manual",
-                path: wanted
-            }
-        );
-    }
-
-    return fallback;
 }
 
 function cycleMember<T>(waiting: ReadonlyMap<T, Set<T>>): T {

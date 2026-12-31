@@ -1,6 +1,6 @@
+import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,15 +9,20 @@ import { checkPresence, checkStatus, locateEdit } from "./observations.ts";
 import { digest } from "./oracle.ts";
 import type { Diagnostics, Ledger } from "./types.ts";
 
-const { parseDeviceId }: typeof import("sync-client") = createRequire(
-    import.meta.url
-)("sync-client");
+const {
+    parseDeviceId,
+    parseDocumentId,
+    parseRelativePath,
+    parseVaultUpdateId
+}: typeof import("sync-client/host") = createRequire(import.meta.url)(
+    "../sync-client/dist/replay.cjs"
+);
 
 test("a selection needs a matching identity, version and valid UTF-16 offsets", () => {
     const path = "cursor.md";
     const text = Buffer.from("A🌿B");
     const doc = {
-        documentId: "doc",
+        documentId: "11111111-2222-4333-8444-555555555555",
         path,
         version: 3,
         contentVersion: 2,
@@ -32,9 +37,9 @@ test("a selection needs a matching identity, version and valid UTF-16 offsets", 
         snapshot: { headEventId: 3, stateTag: "3:tag", documents: [doc] }
     };
     const item = {
-        documentId: doc.documentId,
-        vaultUpdateId: 2,
-        relativePath: path,
+        documentId: parseDocumentId(doc.documentId),
+        vaultUpdateId: parseVaultUpdateId(doc.contentVersion),
+        relativePath: parseRelativePath(path),
         cursors: [{ start: 1, end: 3 }],
         isOutdated: false
     };
@@ -63,7 +68,7 @@ test("a selection needs a matching identity, version and valid UTF-16 offsets", 
         /unexpected cursor/
     );
 
-    item.vaultUpdateId = 1;
+    item.vaultUpdateId = parseVaultUpdateId(1);
 
     assert.throws(current, /stale cursor version/);
     assert.throws(
@@ -76,7 +81,7 @@ test("a selection needs a matching identity, version and valid UTF-16 offsets", 
     checkPresence(view, path, "stale", ledger, text);
 
     item.isOutdated = false;
-    item.vaultUpdateId = 2;
+    item.vaultUpdateId = parseVaultUpdateId(doc.contentVersion);
     item.cursors = [{ start: 1, end: 5 }];
 
     assert.throws(current, /outside text/);
@@ -95,7 +100,7 @@ test("unresolved work must never be presented as complete", () => {
         /unresolved upload/
     );
     assert.throws(
-        () => checkStatus("SYNCING", "EXCLUDED"),
+        () => checkStatus("SYNCING", "BLOCKED"),
         /incorrect document status/
     );
 });

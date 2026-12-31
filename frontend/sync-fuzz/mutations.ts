@@ -2,15 +2,16 @@ import assert from "node:assert/strict";
 import { endurance } from "./campaigns.ts";
 import type { Scenario, Step } from "./types.ts";
 
-export interface Mutation {
+export type Mutation = {
     label: string;
-    target?: string;
-    layer?: "server response" | "persistence" | "filesystem";
-    original: string;
-    replacement: string;
     expected: RegExp;
     trace: Scenario;
-}
+} & (
+    | { layer?: never; original: string; replacement: string }
+    | { layer: "network" | "server response" | "persistence" | "filesystem" }
+);
+
+export const adapterVariant = "frontend/sync-fuzz/variant.json";
 
 const path = "note.md";
 const start: Step[] = [
@@ -61,42 +62,22 @@ const cursor: Scenario = {
     ]
 };
 
-const publish = "async putDocument(id, metadata, file, onProgress) {";
-
 export const mutations: Mutation[] = [
     {
         label: "inconsistent-snapshot",
-        target: "frontend/sync-fuzz/delivery.ts",
         layer: "server response",
-        original: "this.observed(value);",
-        replacement:
-            'if (value.documents.length) value.documents[0].updatedDate="2000-01-01T00:00:00Z"; this.observed(value);',
         trace: { version: 1, steps: [...start, ["start", "Fresh"], ["quiet"]] },
         expected: /incorrect delivered snapshot/
     },
     {
         label: "lost-checkpoint-row",
-        target: "frontend/sync-fuzz/worker.ts",
         layer: "persistence",
-        original: "const save = persistence.save.bind(persistence);",
-        replacement: `const persist = persistence.save.bind(persistence);
-        const save = (data,ids) => {
-            const copy=structuredClone(data);
-            const id=Object.keys(copy.sync?.docs ?? {})[0];
-            if(id) delete copy.sync.docs[id];
-            return persist(copy,ids);
-        };`,
         trace: { version: 1, audit: true, steps: start },
         expected: /checkpoint replay disagrees with save/
     },
     {
         label: "partial-publication",
-        target: "frontend/sync-client/dist/node.js",
         layer: "filesystem",
-        original:
-            "return this.write(relative, snapshot, { expected, recordPublication });",
-        replacement:
-            "return this.write(relative, { ...snapshot, content: snapshot.content.slice(1) }, { expected, recordPublication });",
         trace: {
             version: 1,
             steps: [
@@ -120,13 +101,8 @@ export const mutations: Mutation[] = [
         expected: /B: bytes of note.md/
     },
     {
-        // Replace the file before both the request and the acknowledgement
-        // check so the oracle can detect who authored the uploaded bytes.
         label: "unseen-merge",
-        original: publish,
-        replacement:
-            publish +
-            ' if (file?.content && new TextDecoder().decode(file.content) === "hello world") file = await toHashedSnapshot({content: new TextEncoder().encode("say hello world")});',
+        layer: "network",
         expected: /unseen upload by B/,
         trace: {
             version: 1,
@@ -148,17 +124,13 @@ export const mutations: Mutation[] = [
     },
     {
         label: "wrong-parent",
-        original: "parentVersionId: receipt.parentVersion,",
-        replacement: "parentVersionId: null,",
+        layer: "network",
         expected: /durable receipt differs from pending upload/,
         trace: pending
     },
     {
         label: "wrong-identity",
-        original: publish,
-        replacement:
-            publish +
-            " if (metadata.parentVersionId !== null) id = crypto.randomUUID();",
+        layer: "network",
         expected: /request was not durable before delivery/,
         trace: pending
     },
@@ -173,38 +145,32 @@ export const mutations: Mutation[] = [
         label: "stale-base",
         original: "const text = mergeChanges(original, localText, remoteText);",
         replacement: 'const text = mergeChanges("", localText, remoteText);',
-        expected: /unauthored or excluded upload/,
+        expected: /unauthored upload/,
         trace: merge
     },
     {
         label: "delete-as-rename",
-        original: "const upload = { ...metadata, deviceId: this.deviceId };",
-        replacement:
-            'const upload = { ...metadata, path: metadata.path ?? "resurrected.md", deviceId: this.deviceId };',
-        expected: /unauthored or excluded rename to resurrected.md/,
+        layer: "network",
+        expected: /unauthored rename to resurrected.md/,
         trace: endurance(42, 1)
     },
     {
         label: "cursor-owner",
-        original: "deviceId: parseDeviceId(deviceId),",
-        replacement: 'deviceId: "wrong",',
+        original: "visible.push({ userName, deviceId, documentsWithCursors });",
+        replacement:
+            'visible.push({ userName, deviceId: "wrong", documentsWithCursors });',
         expected: /wrong cursor owner/,
         trace: cursor
     },
     {
         label: "wrong-session",
-        original: "const upload = { ...metadata, deviceId: this.deviceId };",
-        replacement:
-            'const upload = { ...metadata, deviceId: "previous-session" };',
+        layer: "network",
         expected: /wrong session device for upload/,
         trace: { version: 1, steps: start }
     },
     {
         label: "foreign-save",
-        original: publish,
-        replacement:
-            publish +
-            ' if (file?.content && new TextDecoder().decode(file.content) === "local") file = await toHashedSnapshot({content: new TextEncoder().encode("elsewhere")});',
+        layer: "network",
         expected: /unseen upload by B/,
         trace: {
             version: 1,
@@ -226,22 +192,7 @@ export const mutations: Mutation[] = [
     },
     {
         label: "rename-bounce",
-        original: publish,
-        replacement:
-            publish +
-            `
-            if (metadata.path === "new.md" && !file && !this.bounced) {
-                this.bounced = true;
-                const result = await this.putDocument(id, metadata);
-                let current = result;
-                for (const path of ["old.md", "new.md"]) {
-                    current = await this.putDocument(id, {
-                        path, parentVersionId: current.document.version,
-                        requestId: crypto.randomUUID(), baseStateTag: current.stateTag
-                    });
-                }
-                return result;
-            }`,
+        layer: "network",
         expected: /unexplained rename new.md -> old.md/,
         trace: {
             version: 1,
@@ -259,41 +210,23 @@ export const mutations: Mutation[] = [
     },
     {
         label: "repeat-read",
-        original:
-            "const content = await service.getDocumentVersionContent(version, {",
-        replacement:
-            "for (let i = 0; i < 8; i++) await service.getDocumentVersionContent(version); const content = await service.getDocumentVersionContent(version, {",
+        layer: "network",
         expected: /repeated download without progress/,
         trace: { version: 1, steps: start }
-    },
-    {
-        label: "ignored-upload",
-        original: "return this.matches(path);",
-        replacement: 'return path !== "ignored.md" && this.matches(path);',
-        expected: /unauthored or excluded upload at ignored.md/,
-        trace: {
-            version: 1,
-            steps: [
-                ...start,
-                ["settings", "A", { ignorePatterns: ["ignored.md"] }],
-                ["write", "A", "ignored.md", "excluded"],
-                ["notify", "A", "ignored.md"],
-                ["settle"]
-            ]
-        }
     },
     {
         label: "restore-ancestor",
         original: "const text = mergeChanges(original, localText, remoteText);",
         replacement: "const text = original;",
-        expected: /unauthored or excluded upload/,
+        expected: /unauthored upload/,
         trace: merge
     },
     {
         label: "early-checkpoint",
-        original: "let paths = reconcileManifest(journal.state, manifest);",
+        original:
+            "const paths = await reconcileManifest(journal.state, manifest);",
         replacement:
-            "let paths = reconcileManifest(journal.state, manifest); journal.advance(manifest.headEventId, stateTag); await journal.commit();",
+            "const paths = await reconcileManifest(journal.state, manifest); journal.advance(manifest.headEventId, manifest.stateTag); await journal.commit();",
         expected: /durable head advanced before download/,
         trace: {
             version: 1,
@@ -320,8 +253,9 @@ export const mutations: Mutation[] = [
     },
     {
         label: "overwrite-binary",
-        original: 'kind: clean ? "replace" : "preserve",',
-        replacement: 'kind: "replace",',
+        original: 'return { kind: "preserve", expected: local };',
+        replacement:
+            'return { kind: "replace", expected: local, replacement: await remote.read() };',
         expected: /no recoverable copy of protected edit/,
         trace: {
             version: 1,
@@ -344,24 +278,20 @@ export const mutations: Mutation[] = [
     },
     {
         label: "premature-success",
-        original: "return DocumentSyncStatus.SYNCING;",
-        replacement: "return DocumentSyncStatus.UP_TO_DATE;",
+        original: 'return "SYNCING" /* SYNCING */;',
+        replacement: 'return "UP_TO_DATE";',
         expected: /unresolved upload reported UP_TO_DATE/,
         trace: pending
     },
     {
         label: "missing-receipt",
-        original: "...(operation && { operation })",
-        replacement:
-            '...(operation && (operation.kind !== "upload" || operation.parentVersion === null) && { operation })',
+        layer: "persistence",
         expected: /request was not durable before delivery/,
         trace: pending
     },
     {
         label: "wrong-receipt-path",
-        original: "...(operation && { operation })",
-        replacement:
-            '...(operation && { operation: { ...operation, path: "wrong.bin" } })',
+        layer: "persistence",
         expected: /durable receipt differs from pending upload/,
         trace: pending
     },
@@ -370,29 +300,39 @@ export const mutations: Mutation[] = [
         original: "const text = mergeChanges(original, localText, remoteText);",
         replacement:
             "const text = mergeChanges(original, localText, remoteText) + original;",
-        expected: /unauthored or excluded upload/,
+        expected: /unauthored upload/,
         trace: merge
     },
     {
         label: "truncated-upload",
-        original: "body: { metadata: JSON.stringify(upload), file }",
-        replacement:
-            "body: { metadata: JSON.stringify(upload), file: file?.content ? await toHashedSnapshot({ content: file.content.slice(1) }) : file }",
-        expected: /unauthored or excluded upload/,
+        layer: "network",
+        expected: /unauthored upload/,
         trace: merge
     },
     {
         label: "cursor-offset",
-        original: "end: Math.max(start, end) };",
-        replacement: "end: Math.max(start, end) + 1 };",
+        original:
+            "return { start: Math.min(start, end), end: Math.max(start, end) };",
+        replacement:
+            "return { start: Math.min(start, end), end: Math.max(start, end) + 1 };",
         expected: /wrong cursor selection/,
         trace: cursor
     }
 ];
 
-// Only modify the bytes entering a new runtime archive. A build change
-// invalidating a mutation is a harness failure, never a successful detection.
+// Adapter faults select a behavior in the archived worker. Only internal
+// algorithm defects require changing a statement in the replay bundle.
 export function mutate(source: Buffer, defect: Mutation) {
+    if (defect.layer) {
+        assert.equal(
+            JSON.parse(source.toString()).label,
+            "",
+            "expected control variant"
+        );
+
+        return Buffer.from(JSON.stringify({ label: defect.label }));
+    }
+
     const text = source.toString();
     const parts = text.split(defect.original);
 
@@ -401,53 +341,8 @@ export function mutate(source: Buffer, defect: Mutation) {
         2,
         "expected one mutation site for " + defect.label
     );
-    const guards: Record<string, string> = {
-        "wrong-parent": "receipt.parentVersion !== null",
-        "wrong-identity": "metadata.parentVersionId !== null",
-        "delete-as-rename": "metadata.path === null",
-        "rename-bounce": 'metadata.path === "new.md" && !file && !this.bounced',
-        "unseen-merge":
-            'file?.content && new TextDecoder().decode(file.content) === "hello world"',
-        "foreign-save":
-            'file?.content && new TextDecoder().decode(file.content) === "local"',
-        "truncated-upload": "file?.content?.length",
-        "ignored-upload": 'path === "ignored.md" && this.matches(path)',
-        "overwrite-binary": "!clean",
-        "missing-receipt":
-            'operation?.kind === "upload" && operation.parentVersion !== null',
-        "wrong-receipt-path": "operation",
-        "inconsistent-snapshot": "value.documents.length",
-        "partial-publication": "snapshot.content.length",
-        "lost-checkpoint-row": "id"
-    };
-    const signal =
-        "process.send({mutation:Boolean(" +
-        (guards[defect.label] ?? "true") +
-        ")})";
-    const replacement = defect.replacement;
-    let site = signal + "; " + replacement;
 
-    // The variants include complete statements, methods and object properties.
-    // Keep each marker inside its original evaluation context.
-    if (defect.label === "lost-checkpoint-row") {
-        site = replacement.replace("if(id)", signal + "; if(id)");
-    } else if (replacement.startsWith(publish)) {
-        site = replacement.replace(publish, publish + " " + signal + ";");
-    } else if (replacement.startsWith("...")) {
-        site = "...(" + signal + ", " + replacement.slice(3) + ")";
-    } else if (defect.original.startsWith("body:")) {
-        site = "body: (" + signal + ", " + replacement.slice(6) + ")";
-    } else if (defect.label === "cursor-offset") {
-        site = "end: (" + signal + ", Math.max(start, end) + 1) };";
-    } else if (
-        defect.label === "cursor-owner" ||
-        defect.label === "overwrite-binary" ||
-        defect.label === "wrong-parent"
-    ) {
-        site = replacement
-            .replace(": ", ": (" + signal + ", ")
-            .replace(/,$/u, "),");
-    }
-
-    return Buffer.from(parts.join(site));
+    return Buffer.from(
+        parts.join("process.send({mutation:true}); " + defect.replacement)
+    );
 }

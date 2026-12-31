@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import {
-    SyncError,
-    type PublicationId,
-    type RecordPublication
-} from "sync-client";
+import { parseRecoveryId } from "../src/domain";
+import { SyncError } from "sync-client";
+import type { PublicationId, RecordPublication } from "sync-client/host";
 import {
     entryAtSync,
     flush,
@@ -24,26 +22,17 @@ import {
     capture
 } from "./staged-files";
 
-export interface WriteCondition {
-    expected: Uint8Array | undefined;
-    recordPublication?: RecordPublication | undefined;
-}
-
-type DestinationRequirement = "absent" | "present" | "either";
-
 export async function replaceFile(
     file: VaultPath,
-    content: Uint8Array | string,
+    content: Uint8Array,
+    original: Uint8Array | undefined,
     probes: NativeFileProbes,
-    condition?: WriteCondition
+    recordPublication?: RecordPublication
 ): Promise<void> {
-    const requirement = condition
-        ? requiredDestination(condition.expected)
-        : "either";
-    const before = checkDestination(file, requirement);
+    const before = checkDestination(file, original);
     const hash = createHash("sha256").update(content).digest("hex");
     const parent = path.dirname(file.absolute);
-    const staged = temporary(parent, "write", randomUUID());
+    const staged = temporary(parent, "write", parseRecoveryId(randomUUID()));
     const fd = fs.openSync(staged, "wx", 0o600);
 
     try {
@@ -56,9 +45,22 @@ export async function replaceFile(
         }
 
         const expected =
-            condition?.expected === undefined
+            original === undefined
                 ? undefined
-                : createHash("sha256").update(condition.expected).digest("hex");
+                : createHash("sha256").update(original).digest("hex");
+
+        // Reject a concurrent save before recording the replacement receipt.
+        // Publication checks the bytes again after the asynchronous commit.
+        if (expected !== undefined && before) {
+            probes.checkpoint?.(`native:before-replace:${file.relative}`);
+
+            if (
+                !sameVersion(before, entryAtSync(file.absolute)) ||
+                hashFile(file.absolute) !== expected
+            ) {
+                throw SyncError.localChange(file.relative);
+            }
+        }
 
         await publish(
             file,
@@ -67,7 +69,7 @@ export async function replaceFile(
             expected,
             hash,
             probes,
-            condition?.recordPublication
+            recordPublication
         );
         probes.checkpoint?.(`native:published:${file.relative}`);
     } finally {
@@ -85,7 +87,7 @@ export async function publishDownload(
     probes: NativeFileProbes,
     recordPublication?: RecordPublication
 ): Promise<void> {
-    const before = checkDestination(file, requiredDestination(expected));
+    const before = checkDestination(file, expected);
     const original = fs.fstatSync(fd, { bigint: true });
 
     if (
@@ -129,17 +131,14 @@ export async function publishDownload(
     );
 }
 
-export function checkDestination(
+function checkDestination(
     file: VaultPath,
-    requirement: DestinationRequirement
+    expected: Uint8Array | string | undefined
 ): fs.BigIntStats | undefined {
     const { absolute, relative } = file;
     const before = entryAtSync(absolute);
 
-    if (
-        (requirement === "absent" && before) ||
-        (requirement === "present" && !before)
-    ) {
+    if ((before === undefined) !== (expected === undefined)) {
         throw SyncError.localChange(relative);
     }
 
@@ -155,12 +154,6 @@ export function checkDestination(
     }
 
     return before;
-}
-
-function requiredDestination(
-    expected: Uint8Array | string | undefined
-): DestinationRequirement {
-    return expected === undefined ? "absent" : "present";
 }
 
 function syncStagedFile(fd: number, before: fs.BigIntStats | undefined): void {
@@ -212,7 +205,8 @@ async function publish(
 
     if (before) {
         if (
-            (expected !== undefined && hashFile(absolute) !== expected) ||
+            expected === undefined ||
+            hashFile(absolute) !== expected ||
             !sameVersion(before, entryAtSync(absolute))
         ) {
             throw SyncError.localChange(relative);

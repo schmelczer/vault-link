@@ -8,16 +8,15 @@ Open `http://127.0.0.1:3000/` on the server computer. On another device, open th
 
 The workspace starts in **Local only** mode. Connecting syncs files in both directions, including any files you've already created or imported in this browser. The browser stores your files and access token on this device.
 
+Small text notes at the same path can [merge automatically](../architecture/#when-two-devices-edit-the-same-file). Rename one before connecting if you want to keep both notes separate. VaultLink keeps different binary attachments as separate files.
+
 1. Open **Workspace settings** in the top bar. Leave **Server URL** set to the address you opened.
 2. For **Vault name**, choose a name for a new vault or enter the name used on your other devices. Paste your **Access token**. If you run the server, you'll find it under `users` in [`config.yml`](../config/server#give-someone-access).
-3. To check for [merges and conflicts](../architecture/#before-the-first-sync) before connecting, select **Preview first sync**. Small text notes at the same path can merge automatically. Rename one first if you want to keep both notes separate. VaultLink keeps different binary attachments as separate files.
-4. Select **Connect vault** and wait for **Up to date**. Select the sync status in the top bar to see pending transfers, review errors or choose **Sync now**.
+3. Select **Connect vault** and wait for **Up to date**. Select the sync status in the top bar to see pending transfers, review errors or choose **Sync now**.
 
 During a transfer, **Sync activity** shows the current file, bytes transferred, speed and number of other files queued in that direction. Wait for **Up to date** before closing the tab.
 
-To investigate a file, open **Sync activity** from the top bar and select **Check sync**. Search by path, status or part of the explanation. Expand a file to compare the saved copy with the last checkpoint and the server. The check leaves files unchanged and excludes unsaved editor changes. If the server is unavailable, the report uses the last checkpoint and shows a warning.
-
-![Workspace settings with the notes vault, a masked access token and the Preview first sync button](./screenshots/settings.png){width=450}
+![Workspace settings with the notes vault, a masked access token and the Connect vault button](./screenshots/settings.png){width=450}
 
 Once the workspace has synced, its server and vault name are fixed. Use a separate browser profile for a different vault.
 

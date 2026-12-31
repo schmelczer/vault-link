@@ -9,28 +9,10 @@ export interface ClientOptions {
     remoteUri?: string;
     token?: string;
     vaultName?: string;
-    maxFileSizeMb?: number;
-    ignorePattern?: string[];
     websocketRetryIntervalMs?: number;
     logLevel?: string;
     healthPort?: number;
     quiet?: boolean;
-}
-
-export function parseFileSize(value: string): number {
-    const mb = Number(value);
-
-    if (
-        !/^\d+(?:\.\d+)?$/u.test(value) ||
-        !Number.isFinite(mb) ||
-        mb * 1024 * 1024 > Number.MAX_SAFE_INTEGER
-    ) {
-        throw new Error(
-            "--max-file-size-mb requires a nonnegative decimal size in MB"
-        );
-    }
-
-    return mb;
 }
 
 export function parseRetryInterval(value: string): number {
@@ -38,16 +20,6 @@ export function parseRetryInterval(value: string): number {
         value,
         MAX_TIMER_DELAY_MS,
         `--websocket-retry-interval-ms requires an integer between 1 and ${MAX_TIMER_DELAY_MS}`
-    );
-}
-
-export function isIgnorePatternList(value: unknown): value is string[] {
-    return (
-        Array.isArray(value) &&
-        value.every(
-            (item: unknown) =>
-                typeof item === "string" && item.trim().length > 0
-        )
     );
 }
 
@@ -102,23 +74,10 @@ export function loadClientConfig(file: string): ClientOptions {
                 options.logLevel = nonemptyString(value, key);
                 break;
 
-            case "max_file_size_mb":
-                options.maxFileSizeMb = parseFileSize(
-                    numericOption(value, key)
-                );
-                break;
-
             case "websocket_retry_interval_ms":
                 options.websocketRetryIntervalMs = parseRetryInterval(
                     numericOption(value, key)
                 );
-                break;
-
-            case "ignore_patterns":
-                if (!isIgnorePatternList(value)) {
-                    throw new Error(`${key} must be a list of strings`);
-                }
-                options.ignorePattern = value;
                 break;
 
             case "quiet":

@@ -1,5 +1,5 @@
 import { DocumentSession } from "./document-session.svelte";
-import { folderOf } from "./files";
+import { folderOf, isBase } from "./files";
 import { Vault, type Entry, type UndoAction } from "./storage";
 import { VaultSync } from "./sync.svelte";
 import { WikiIndex } from "./wiki-index";
@@ -13,13 +13,27 @@ type NavigationTarget =
     | { kind: "file"; id: string; focus?: boolean; rowOrigin?: RowOrigin }
     | { kind: "folder" | "table"; path: string };
 
-export class Workspace {
-    public current = $state.raw<DocumentSession>();
-    public focusBody = $state(false);
+type ActiveView =
+    | {
+          kind: "file";
+          session: DocumentSession;
+          folder: string;
+          focus: boolean;
+          rowOrigin?: RowOrigin;
+      }
+    | { kind: "folder" | "table"; folder: string };
 
-    public folder = $state("");
-    public table = $state(false);
-    public rowOrigin = $state.raw<RowOrigin>();
+export class Workspace {
+    public current = $derived.by(() =>
+        this.view.kind === "file" ? this.view.session : undefined
+    );
+    public focusBody = $derived.by(
+        () => this.view.kind === "file" && this.view.focus
+    );
+    public folder = $derived.by(() => this.view.folder);
+    public rowOrigin = $derived.by(() =>
+        this.view.kind === "file" ? this.view.rowOrigin : undefined
+    );
 
     public generation = 0;
     public sync: VaultSync;
@@ -53,7 +67,18 @@ export class Workspace {
     public recentFive = $derived(this.recent.slice(0, 5));
     public currentFile = $derived(this.current && this.file(this.current.id));
 
+    public table = $derived.by(
+        () =>
+            this.rowOrigin ??
+            (this.view.kind === "table" ||
+            (this.currentFile && isBase(this.currentFile.path))
+                ? { folder: this.folder, base: this.currentFile?.id }
+                : undefined)
+    );
+
     public selectedPath = $derived(this.currentFile?.path ?? this.folder);
+
+    private view = $state.raw<ActiveView>({ kind: "folder", folder: "" });
 
     private vault = $state.raw<Vault>();
     private structure = $state(0);
@@ -111,7 +136,15 @@ export class Workspace {
             // session or sync metadata from the previous lock lifetime.
             const snapshot =
                 this.current && (await db.snapshot(this.current.id));
-            this.current = snapshot && new DocumentSession(db, snapshot);
+            if (this.view.kind === "file") {
+                this.view = snapshot
+                    ? {
+                          ...this.view,
+                          session: new DocumentSession(db, snapshot)
+                      }
+                    : { kind: "folder", folder: this.folder };
+            }
+
             this.sync = new VaultSync(this, this.report);
         }
 
@@ -130,7 +163,10 @@ export class Workspace {
 
             if (!this.current) {
                 if (this.folder && !this.folders.includes(this.folder)) {
-                    this.folder = this.existingFolder(this.folder);
+                    this.view = {
+                        ...this.view,
+                        folder: this.existingFolder(this.folder)
+                    };
                     this.recordRoute(false);
                 }
 
@@ -138,7 +174,11 @@ export class Workspace {
             }
 
             if (this.currentFile) {
-                this.folder = folderOf(this.currentFile.path);
+                const folder = folderOf(this.currentFile.path);
+
+                if (this.folder !== folder) {
+                    this.view = { ...this.view, folder };
+                }
             } else if (!this.current.dirty) {
                 void this.openFolder(this.folder, false);
                 return;
@@ -181,6 +221,13 @@ export class Workspace {
 
         await this.current?.flush();
         await run();
+    }
+
+    public expandRow(): void {
+        if (this.view.kind === "file") {
+            const { session, folder, focus } = this.view;
+            this.view = { kind: "file", session, folder, focus };
+        }
     }
 
     public openFolder = async (path: string, push = true): Promise<void> =>
@@ -260,7 +307,7 @@ export class Workspace {
     private recordRoute(push: boolean): void {
         const hash = this.current
             ? "#file=" + this.current.id
-            : this.table
+            : this.view.kind === "table"
               ? "#table=" + encodeURIComponent(this.folder)
               : this.folder
                 ? "#folder=" + encodeURIComponent(this.folder)
@@ -327,19 +374,26 @@ export class Workspace {
                 return;
             }
 
-            if (id !== undefined && !this.db.entry(id)) {
-                throw new Error("This file was deleted.");
-            }
+            if (target.kind === "file") {
+                const file = this.db.entry(target.id);
 
-            this.current = id !== undefined ? destination : undefined;
-            this.table = target.kind === "table";
-            this.rowOrigin =
-                target.kind === "file" ? target.rowOrigin : undefined;
-            this.folder =
-                target.kind === "file"
-                    ? folderOf(this.currentFile?.path ?? "")
-                    : this.existingFolder(target.path);
-            this.focusBody = target.kind === "file" && target.focus === true;
+                if (!file || !destination) {
+                    throw new Error("This file was deleted.");
+                }
+
+                this.view = {
+                    kind: "file",
+                    session: destination,
+                    folder: folderOf(file.path),
+                    focus: target.focus === true,
+                    ...(target.rowOrigin && { rowOrigin: target.rowOrigin })
+                };
+            } else {
+                this.view = {
+                    kind: target.kind,
+                    folder: this.existingFolder(target.path)
+                };
+            }
 
             this.recordRoute(push);
             this.dismiss();

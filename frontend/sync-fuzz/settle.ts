@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { checkSettledCheckpoint } from "./checkpoint.ts";
 import { inspect } from "./inspection.ts";
 import {
-    Tree,
+    type Tree,
     readDisk,
     checkRecoveryMetadata,
     checkIdentities
@@ -72,15 +72,12 @@ export async function settle(
             const shared = model.shared(names, view.tree, view.writes);
             shared.tree.compareFiles(view.tree, "server");
 
-            const projections = new Map<string, Tree>();
+            const disks = new Map<string, Tree>();
 
             for (const name of names) {
-                const replica = model.replica(name);
-                const projection = replica.project(shared.tree);
-                projections.set(name, projection);
-
                 const disk = await readDisk(client(name).root, final);
-                projection.compareFiles(disk, name);
+                shared.tree.compareFiles(disk, name);
+                disks.set(name, disk);
 
                 const { sync } = await checkpoint(name);
 
@@ -110,20 +107,12 @@ export async function settle(
                     name + ": unacknowledged work"
                 );
 
-                checkRecoveryMetadata(
-                    sync,
-                    view.tree,
-                    disk,
-                    (path) => replica.protects(path, shared.tree),
-                    name
-                );
-
+                checkRecoveryMetadata(sync, view.tree, name);
                 await checkSettledCheckpoint(
                     sync,
                     ledger,
                     name,
-                    client(name).root,
-                    (path) => replica.protects(path, shared.tree)
+                    client(name).root
                 );
 
                 const publications = new Map<string, string>();
@@ -172,16 +161,14 @@ export async function settle(
                     check.through ??= view.head;
                 }
 
-                for (const [name, tree] of projections) {
+                for (const [name, tree] of disks) {
                     const replica = model.replica(name);
 
                     replica.local = tree;
                     replica.identities.clear();
 
                     for (const doc of view.snapshot.documents) {
-                        if (!replica.protects(doc.path, shared.tree)) {
-                            replica.identities.set(doc.path, doc.documentId);
-                        }
+                        replica.identities.set(doc.path, doc.documentId);
                     }
 
                     replica.downloads.clear();

@@ -1,4 +1,8 @@
-import { parseRelativePath, parseVaultUpdateId } from "../../src/domain";
+import {
+    parseDeviceId,
+    parseRelativePath,
+    parseVaultUpdateId
+} from "../../src/domain";
 import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { it } from "node:test";
@@ -6,7 +10,7 @@ import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
 import { createEmptySyncState } from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
-import type { ClientCursors } from "../../src/services/types/ClientCursors";
+import type { ClientCursors } from "../../src/services/websocket-message";
 import type { CursorPositionFromClient } from "../../src/services/types/CursorPositionFromClient";
 import { WebSocketManager } from "../../src/services/websocket-manager";
 import { EventListeners } from "../../src/utils/data-structures/event-listeners";
@@ -33,6 +37,40 @@ async function createStore(digest = "hash-v1"): Promise<ClientStore> {
         save: async () => undefined
     });
 }
+
+it("withdraws a selection when a different document takes the path", async (context) => {
+    const store = await createStore();
+    const sent: CursorPositionFromClient[] = [];
+    const tracker = new CursorTracker(store, {
+        isWebSocketConnected: true,
+        onWebSocketStatusChanged: new EventListeners(),
+        onRemoteCursorsUpdateReceived: new EventListeners(),
+        updateLocalCursors: (value): void => {
+            sent.push(value);
+        }
+    });
+    context.after(() => {
+        tracker.reset();
+    });
+    tracker.sendLocalCursorsToServer({ "note.md": [{ start: 6, end: 6 }] });
+
+    const journal = new SyncJournal(store);
+    const original = testId("document");
+    const doc = journal.requireFile(original);
+    journal.setDoc(original, {
+        ...store.state.docs[original],
+        ...doc,
+        path: parseRelativePath("moved.md")
+    });
+    journal.setDoc(testId("replacement"), store.state.docs[original]);
+    await journal.commit();
+    tracker.refresh();
+
+    const selection = sent[0]?.documentsWithCursors[0];
+    assert.equal(selection?.documentId, original);
+    assert.equal(Object.hasOwn(selection, "relativePath"), false);
+    assert.deepEqual(sent.at(-1)?.documentsWithCursors, []);
+});
 
 it("keeps selections within the server limits on send and reconnect", async (context) => {
     const store = await createStore();
@@ -68,97 +106,34 @@ it("keeps selections within the server limits on send and reconnect", async (con
     }
 });
 
-it("withdraws ignored selections and resumes with the latest selection when eligible", async (context) => {
-    context.mock.timers.enable({ apis: ["setInterval"] });
-    const { client } = await createClientFixture({ "private/note.md": "text" });
+it("withdraws a selection when its parent becomes inaccessible", async (context) => {
+    const path = "folder/note.md";
+    const { client, disk } = await createClientFixture({
+        [path]: { id: "note", text: "text" }
+    });
     context.after(async () => client.destroy());
     const sent = context.mock.method(
         WebSocketManager.prototype,
         "updateLocalCursors"
     );
-    const latest = (): ClientCursors["documentsWithCursors"] | undefined =>
+    const latest = ():
+        | CursorPositionFromClient["documentsWithCursors"]
+        | undefined =>
         sent.mock.calls.at(-1)?.arguments[0].documentsWithCursors;
-    const path = "private/note.md";
 
     await client.start();
     client.updateLocalCursors({ [path]: [{ start: 1, end: 1 }] });
 
-    assert.equal(latest()?.[0]?.relativePath, path);
+    assert.equal(latest()?.[0]?.documentId, testId("note"));
 
-    await client.setSettings({ ignorePatterns: ["private/**"] });
+    context.mock.method(disk, "listFilesRecursively", async () => ({
+        files: [],
+        blocked: ["folder"]
+    }));
+    client.requestSync();
+    await client.waitUntilFinished();
 
     assert.deepEqual(latest(), []);
-    const count = sent.mock.callCount();
-
-    client.updateLocalCursors({ [path]: [{ start: 2, end: 3 }] });
-    context.mock.timers.tick(15_000);
-
-    assert.equal(sent.mock.callCount(), count);
-
-    await client.setSettings({ ignorePatterns: [] });
-
-    assert.deepEqual(latest()?.[0]?.cursors, [{ start: 2, end: 3 }]);
-});
-
-it("filters excluded documents before checking remote cursor versions", async (context) => {
-    const { client, emitServerMessage } = await createClientFixture({
-        "visible.md": { id: "visible", text: "text" },
-        "private/note.md": { id: "hidden", text: "text" }
-    });
-    context.after(async () => client.destroy());
-    await client.setSettings({ ignorePatterns: ["private/**"] });
-    await client.start();
-
-    let visible: RemoteClientCursors[] = [];
-    client.onRemoteCursorsUpdated.add((clients) => {
-        visible = clients;
-    });
-
-    const selection = {
-        documentId: testId("visible"),
-        relativePath: "visible.md",
-        vaultUpdateId: 1,
-        cursors: [{ start: 1, end: 1 }]
-    };
-    const hidden = {
-        ...selection,
-        documentId: testId("hidden"),
-        relativePath: "old-name.md",
-        vaultUpdateId: 100
-    };
-    const draft = {
-        ...selection,
-        documentId: testId("unknown"),
-        relativePath: "private/draft.md",
-        vaultUpdateId: null
-    };
-
-    emitServerMessage({
-        type: "cursorPositions",
-        clients: [
-            {
-                userName: "Other",
-                deviceId: "one",
-                documentsWithCursors: [hidden, draft, selection]
-            },
-            {
-                userName: "Other",
-                deviceId: "two",
-                documentsWithCursors: [draft]
-            }
-        ]
-    });
-
-    assert.equal(visible.length, 1);
-    assert.deepEqual(visible[0], {
-        userName: "Other",
-        deviceId: "one",
-        documentsWithCursors: [{ ...selection, isOutdated: false }]
-    });
-
-    await client.setSettings({ maxFileSizeMB: 0 });
-
-    assert.deepEqual(visible, []);
 });
 
 it("shows fresh and stale selections independently and skips future and unknown documents", async (context) => {
@@ -177,14 +152,12 @@ it("shows fresh and stale selections independently and skips future and unknown 
 
     const first = {
         documentId: testId("first"),
-        relativePath: "first.md",
-        vaultUpdateId: 1,
+        vaultUpdateId: parseVaultUpdateId(1),
         cursors: [{ start: 1, end: 1 }]
     };
     const second = {
         ...first,
         documentId: testId("second"),
-        relativePath: "second.md",
         vaultUpdateId: null
     };
 
@@ -198,7 +171,6 @@ it("shows fresh and stale selections independently and skips future and unknown 
                     {
                         ...first,
                         documentId: testId("third"),
-                        relativePath: "third.md",
                         vaultUpdateId: 999
                     },
                     {
@@ -214,8 +186,8 @@ it("shows fresh and stale selections independently and skips future and unknown 
     });
 
     assert.deepEqual(visible[0]?.documentsWithCursors, [
-        { ...second, isOutdated: true },
-        { ...first, isOutdated: false }
+        { ...second, relativePath: "second.md", isOutdated: true },
+        { ...first, relativePath: "first.md", isOutdated: false }
     ]);
 });
 
@@ -239,12 +211,11 @@ it("stays idle with zero heartbeats when no cursors or listeners exist", async (
         websocket.onRemoteCursorsUpdateReceived.trigger([
             {
                 userName: "Other",
-                deviceId: "device",
+                deviceId: parseDeviceId("device"),
                 documentsWithCursors: [
                     {
                         documentId: testId("document"),
-                        relativePath: "note.md",
-                        vaultUpdateId: 1,
+                        vaultUpdateId: parseVaultUpdateId(1),
                         cursors: [{ start: 0, end: 1 }]
                     }
                 ]
@@ -283,12 +254,11 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
 
     const cursor = (version: number): ClientCursors => ({
         userName: "Other",
-        deviceId: "device",
+        deviceId: parseDeviceId("device"),
         documentsWithCursors: [
             {
                 documentId: testId("document"),
-                relativePath: "old-name.md",
-                vaultUpdateId: version,
+                vaultUpdateId: parseVaultUpdateId(version),
                 cursors: [{ start: version, end: version }]
             }
         ]
@@ -432,12 +402,11 @@ it("marks remote cursors outdated when the local document diverges or advances",
     websocket.onRemoteCursorsUpdateReceived.trigger([
         {
             userName: "Other",
-            deviceId: "device",
+            deviceId: parseDeviceId("device"),
             documentsWithCursors: [
                 {
                     documentId: testId("document"),
-                    relativePath: "note.md",
-                    vaultUpdateId: 1,
+                    vaultUpdateId: parseVaultUpdateId(1),
                     cursors: [{ start: 0, end: 1 }]
                 }
             ]

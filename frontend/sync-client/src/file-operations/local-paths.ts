@@ -1,17 +1,15 @@
 import type { PathInput } from "../domain";
 import { posix } from "path";
-import { createIgnoreMatcher } from "../persistence/settings";
 import {
     PathIndex,
     appendSuffix,
     conflictsWithFolder,
     getPathKey,
     isPortableSegment,
+    isReservedPath,
     normalizePath,
     pathsConflict
 } from "../utils/portable-path";
-
-const ignored = createIgnoreMatcher([]);
 
 /** Validate a local destination before writing, excluding the subtree being moved. */
 export function validatePath(
@@ -20,7 +18,11 @@ export function validatePath(
     folders: Iterable<PathInput> = [],
     movingFolder?: PathInput
 ): void {
-    if (!path.isWellFormed() || path !== normalizePath(path) || ignored(path)) {
+    if (
+        !path.isWellFormed() ||
+        path !== normalizePath(path) ||
+        isReservedPath(path)
+    ) {
         throw new Error(
             "Choose a different filename. This path is reserved or invalid."
         );

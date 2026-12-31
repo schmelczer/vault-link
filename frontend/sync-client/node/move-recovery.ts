@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+    parseRequestId,
+    type RequestId,
+    type PublicationId
+} from "sync-client/host";
+import { parseRecoveryId, type RecoveryId } from "../src/domain";
 import { SyncError } from "sync-client";
 import {
     entryAtSync,
@@ -15,28 +21,28 @@ import {
     type NativeFileProbes,
     identity,
     hashFile,
-    removeValidated,
+    capture,
     discardStagedFile,
     temporary,
     stageCopy,
+    copyExclusive,
     copyIfVacant,
     recoverCapture
 } from "./staged-files";
 
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu;
 const stagingName =
     /^\.vaultlink-(write|move|hold|origin)-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.tmp$/iu;
 
 export async function readDirectoryAfterRecovery(
     directory: string,
-    pendingMoves: ReadonlySet<string> | undefined,
-    rollbacks: Map<string, string>,
+    pendingMoves: ReadonlySet<RequestId> | undefined,
+    rollbacks: Map<PublicationId, PublicationId>,
     afterRecovery?: () => void
 ): Promise<string[]> {
     const names = await fs.promises.readdir(directory);
-    const moves: { staged: string; id: string }[] = [];
+    const moves: { staged: string; id: RequestId }[] = [];
     const writes: string[] = [];
-    const captures = new Set<string>();
+    const captures = new Set<RecoveryId>();
 
     for (const name of names) {
         const match = stagingName.exec(name);
@@ -44,18 +50,24 @@ export async function readDirectoryAfterRecovery(
             continue;
         }
 
-        const [, operation, id] = match;
-        assert(operation !== undefined && id !== undefined);
+        const [, kind, id] = match;
+        assert(kind !== undefined && id !== undefined);
 
-        if (pendingMoves?.has(id) === true) {
+        const operation = kind.toLowerCase();
+
+        if (operation === "hold" || operation === "origin") {
+            captures.add(parseRecoveryId(id));
+            continue;
+        }
+
+        const ticket = parseRequestId(id);
+        if (pendingMoves?.has(ticket) === true) {
             continue;
         }
 
         const staged = path.join(directory, name);
-        if (operation === "hold" || operation === "origin") {
-            captures.add(id);
-        } else if (operation.toLowerCase() === "move") {
-            moves.push({ staged, id });
+        if (operation === "move") {
+            moves.push({ staged, id: ticket });
         } else {
             writes.push(staged);
         }
@@ -83,8 +95,17 @@ export async function readDirectoryAfterRecovery(
 
     // A move can depend on a write marker to prove publication.
     for (const { staged, id } of moves) {
-        if (publishedName(directory, id) === undefined) {
+        const published = publishedName(directory, id);
+        if (published === undefined) {
             await restoreMove(staged, id);
+        } else if (
+            sameFile(
+                entryAtSync(staged),
+                entryAtSync(path.join(directory, published))
+            )
+        ) {
+            // Interrupted between linking the original and installing its backup.
+            fs.unlinkSync(staged);
         } else {
             discardStagedFile(staged);
         }
@@ -109,12 +130,24 @@ export function recoverStagedLink(
     const parent = path.dirname(target);
 
     for (const name of fs.readdirSync(parent)) {
-        if (stagingName.exec(name)?.[1] !== "write") {
+        const match = stagingName.exec(name);
+        const kind = match?.[1];
+        const ticket = match?.[2];
+        if (kind !== "write" && kind !== "move") {
             continue;
         }
 
         const staged = path.join(parent, name);
         if (sameFile(entry, entryAtSync(staged))) {
+            if (
+                kind === "move" &&
+                (ticket === undefined ||
+                    publishedName(parent, parseRequestId(ticket)) !==
+                        path.basename(target))
+            ) {
+                continue;
+            }
+
             fs.unlinkSync(staged);
             flush(parent, true);
             return true;
@@ -127,12 +160,12 @@ export function recoverStagedLink(
 export async function moveFile(
     source: VaultPath,
     target: VaultPath,
-    ticket: string,
+    ticket: RequestId,
     recovering: boolean,
     verifyRoot: () => void,
     probes: NativeFileProbes
 ): Promise<boolean> {
-    assert.match(ticket, uuid);
+    parseRequestId(ticket);
 
     const parent = path.dirname(target.absolute);
     const receipt = temporary(parent, "move", ticket);
@@ -153,7 +186,10 @@ export async function moveFile(
 
     const saved = entryAtSync(receipt);
     if (!saved) {
-        return false;
+        return (
+            recovering &&
+            publishedName(parent, ticket) === path.basename(target.absolute)
+        );
     }
 
     assert(isIndependentFile(saved), `Invalid move receipt: ${receipt}`);
@@ -161,36 +197,12 @@ export async function moveFile(
     const marker = temporary(parent, "write", ticket);
 
     if (!entryAtSync(marker) && !entryAtSync(source.absolute)) {
-        const created = await copyIfVacant(
+        const created = await publishMove(
             receipt,
-            target.absolute,
-            (candidate, copied) => {
-                if (!sameVersion(saved, entryAtSync(receipt))) {
-                    throw SyncError.localChange(source.relative);
-                }
-
-                // A hard link retains the staged identity. An exclusive copy
-                // receives a new one. Until recorded, keep the move receipt.
-                if (copied) {
-                    fs.unlinkSync(marker);
-                }
-
-                fs.writeFileSync(
-                    marker,
-                    [
-                        identity(candidate),
-                        path.basename(target.absolute),
-                        revision(saved)
-                    ].join("\0"),
-                    {
-                        flag: "wx",
-                        mode: 0o600,
-                        flush: true
-                    }
-                );
-
-                flush(parent, true);
-            }
+            marker,
+            saved,
+            target,
+            checkpoint
         );
 
         if (created) {
@@ -207,11 +219,11 @@ export async function moveFile(
     return false;
 }
 
-export function finishMove(parent: string, ticket: string): void {
-    assert.match(ticket, uuid);
+export function finishMove(parent: string, ticket: RequestId): void {
+    parseRequestId(ticket);
 
-    // A writer can retain an open handle to the original while the caller
-    // commits its checkpoint. Leave both names for the recovery scan.
+    // Keep the backup if a different writer replaced the destination
+    // while the caller was committing its checkpoint.
     if (
         entryAtSync(temporary(parent, "move", ticket)) &&
         publishedName(parent, ticket) === undefined
@@ -219,16 +231,91 @@ export function finishMove(parent: string, ticket: string): void {
         throw SyncError.localChange(parent);
     }
 
-    for (const kind of ["move", "write"]) {
+    for (const kind of ["move", "write"] as const) {
         fs.rmSync(temporary(parent, kind, ticket), { force: true });
     }
 
     flush(parent, true);
 }
 
+// Publish the captured inode itself so writers with an open descriptor
+// keep editing the visible file. Keep an independent recovery copy until
+// the journal commits, in case another writer replaces the destination.
+async function publishMove(
+    receipt: string,
+    marker: string,
+    saved: fs.BigIntStats,
+    target: VaultPath,
+    checkpoint: (phase: string) => void
+): Promise<boolean> {
+    const parent = path.dirname(receipt);
+    const backup = await stageCopy(receipt, parent);
+
+    function record(candidate: fs.BigIntStats, original: string): void {
+        fs.writeFileSync(
+            marker,
+            [
+                identity(candidate),
+                path.basename(target.absolute),
+                original
+            ].join("\0"),
+            { flag: "wx", mode: 0o600, flush: true }
+        );
+        flush(parent, true);
+    }
+
+    try {
+        if (!sameVersion(saved, entryAtSync(receipt))) {
+            throw SyncError.localChange(target.relative);
+        }
+
+        const copy = fs.lstatSync(backup, { bigint: true });
+        record(saved, linkedRevision(copy));
+
+        try {
+            fs.linkSync(receipt, target.absolute);
+        } catch (error) {
+            if (hasCode(error, "EEXIST")) {
+                return false;
+            }
+
+            if (!hasCode(error, "EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS")) {
+                throw error;
+            }
+
+            // Volumes without hard links require an exclusive copy. Keep
+            // the original receipt and verify it through acknowledgement.
+            fs.unlinkSync(marker);
+
+            return copyExclusive(backup, target.absolute, (published) => {
+                if (!sameVersion(saved, entryAtSync(receipt))) {
+                    throw SyncError.localChange(target.relative);
+                }
+
+                record(published, revision(saved));
+            });
+        }
+
+        checkpoint("linked");
+
+        if (
+            !sameFile(saved, entryAtSync(target.absolute)) ||
+            !sameFile(saved, entryAtSync(receipt))
+        ) {
+            throw SyncError.localChange(target.relative);
+        }
+
+        flush(parent, true);
+        fs.renameSync(backup, receipt);
+        return true;
+    } finally {
+        fs.rmSync(backup, { force: true });
+    }
+}
+
 async function restoreMove(
     receipt: string,
-    ticket: string,
+    ticket: RequestId,
     destination = ""
 ): Promise<void> {
     const parent = path.dirname(receipt);
@@ -275,7 +362,13 @@ function revision(entry: fs.BigIntStats): string {
     );
 }
 
-function publishedName(parent: string, ticket: string): string | undefined {
+// Installing the backup changes ctime. Its identity, size and mtime
+// survive the rename and distinguish this marker from copy publications.
+function linkedRevision(entry: fs.BigIntStats): string {
+    return ["linked", identity(entry), entry.size, entry.mtimeNs].join(":");
+}
+
+function publishedName(parent: string, ticket: RequestId): string | undefined {
     // A write temporary named with the ticket records the published file's identity and basename.
     const marker = temporary(parent, "write", ticket);
     const stat = entryAtSync(marker);
@@ -289,11 +382,9 @@ function publishedName(parent: string, ticket: string): string | undefined {
         .split("\0");
     const saved = entryAtSync(temporary(parent, "move", ticket));
 
-    if (extra !== undefined || !saved || revision(saved) !== original) {
-        return undefined;
-    }
-
     if (
+        extra !== undefined ||
+        original === undefined ||
         name === undefined ||
         name.length === 0 ||
         name !== path.basename(name)
@@ -302,7 +393,21 @@ function publishedName(parent: string, ticket: string): string | undefined {
     }
 
     const current = entryAtSync(path.join(parent, name));
-    return current && identity(current) === id ? name : undefined;
+    if (!current || identity(current) !== id) {
+        return undefined;
+    }
+
+    if (original.startsWith("linked:")) {
+        // Recovery may already have removed a second link to the visible
+        // file. Otherwise require the independent backup we staged.
+        return !saved ||
+            sameFile(saved, current) ||
+            linkedRevision(saved) === original
+            ? name
+            : undefined;
+    }
+
+    return saved && revision(saved) === original ? name : undefined;
 }
 
 async function stageMove(
@@ -349,7 +454,7 @@ async function stageMove(
             flush(parent, true);
 
             try {
-                removeValidated(source, before, digest);
+                capture(source, before, digest);
             } catch (failure) {
                 if (
                     SyncError.isLocalChange(failure) &&

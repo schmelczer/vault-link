@@ -7,7 +7,7 @@ import {
 import { checkpointEntry } from "./checkpoint.ts";
 import { createHash } from "node:crypto";
 import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
-import type { StoredClient } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
@@ -141,7 +141,7 @@ export async function readDisk(root: string, requireCleanup = false) {
             const path = posix.join(dir, e.name);
 
             if (path === ".vault-link-sync" && e.isDirectory()) {
-                // Offline recovery copies are not part of the shared tree.
+                // The client reserves this directory for local metadata.
                 continue;
             }
 
@@ -358,15 +358,9 @@ type DurableSync = NonNullable<StoredClient["sync"]>;
 export function checkRecoveryMetadata(
     sync: DurableSync,
     server: Tree,
-    disk: Tree,
-    protectedPath: (path: string) => boolean,
     where: string
 ) {
     for (const [id, remote] of Object.entries(sync.remoteDocs)) {
-        if (protectedPath(remote.path)) {
-            continue;
-        }
-
         const doc = checkpointEntry(sync.docs, id);
         assert(doc, where + ": missing recovery document " + id);
 
@@ -386,13 +380,9 @@ export function checkRecoveryMetadata(
         assert.equal(doc.discardedWriteHash, undefined, label);
     }
 
-    for (const [id, doc] of Object.entries(sync.docs)) {
-        if (Object.hasOwn(sync.remoteDocs, id)) {
-            continue;
-        }
-
+    for (const id of Object.keys(sync.docs)) {
         assert(
-            doc.path && disk.files.has(doc.path) && protectedPath(doc.path),
+            Object.hasOwn(sync.remoteDocs, id),
             where + ": stale recovery document " + id
         );
     }

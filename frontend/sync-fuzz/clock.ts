@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
-import type { SyncClock } from "sync-client";
+import type { SyncClock } from "sync-client/host";
 
 type TimerGate = (label: string) => Promise<void> | void;
 

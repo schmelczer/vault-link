@@ -8,7 +8,7 @@ export default {
         ["start", "B"],
         ["settle"],
 
-        ["arm", "A", "write", "native:text-read:note.md", "hold"],
+        ["arm", "A", "write", "native:before-replace:note.md", "hold"],
         ["write", "B", "note.md", "server edit"],
         ["notify", "B", "note.md"],
         ["hit", "write"],

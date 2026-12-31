@@ -1,23 +1,28 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { constants, readdirSync, renameSync, type BigIntStats } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+    constants,
+    readdirSync,
+    realpathSync,
+    renameSync,
+    type BigIntStats
+} from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
-    fileRecovery,
-    parsePublicationId,
+    type RequestId,
+    type PublicationId,
     FileKind,
-    SyncError,
     type FileListing,
     type FileListOptions,
     type FileSnapshot,
     type FileStat,
     type FolderChanges,
-    type RecordPublication,
-    type TextWithCursors
-} from "sync-client";
+    type RecordPublication
+} from "sync-client/host";
+import { SyncError } from "sync-client";
 import {
-    removeValidated,
+    capture,
     hashFile,
     identity,
     type NativeFileProbes
@@ -28,11 +33,7 @@ import {
     readDirectoryAfterRecovery,
     recoverStagedLink
 } from "./move-recovery";
-import {
-    checkDestination,
-    replaceFile,
-    type WriteCondition
-} from "./file-staging";
+import { replaceFile } from "./file-staging";
 import {
     entryAt,
     entryAtSync,
@@ -49,29 +50,6 @@ import {
 export type { NativeFileProbes } from "./staged-files";
 
 export class NodeFileSystemOperations {
-    public readonly recovery = fileRecovery(
-        this,
-        async (source, target, digest) => {
-            const from = await this.resolve(source);
-            const to = await this.resolve(target);
-
-            await fs.copyFile(
-                from.absolute,
-                to.absolute,
-                constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE
-            );
-
-            if (hashFile(to.absolute) !== digest) {
-                await fs.unlink(to.absolute);
-                throw SyncError.localChange(source);
-            }
-
-            flush(to.absolute);
-            flush(path.dirname(to.absolute), true);
-            this.probes.checkpoint?.(`native:archived:${source}`);
-        }
-    );
-
     public readonly verifyRoot: () => void;
 
     public constructor(
@@ -81,15 +59,30 @@ export class NodeFileSystemOperations {
         this.verifyRoot = pinPath(root, true);
     }
 
+    public pathInVault(file: string): string | undefined {
+        // Include aliases of both the vault and the active configuration.
+        const relative = path.relative(
+            realpathSync.native(this.root),
+            realpathSync.native(file)
+        );
+
+        if (
+            !relative ||
+            relative === ".." ||
+            relative.startsWith(".." + path.sep) ||
+            path.isAbsolute(relative)
+        ) {
+            return undefined;
+        }
+
+        return relative.split(path.sep).join("/");
+    }
+
     public async stat(relative: string): Promise<FileStat | undefined> {
         const { absolute } = await this.resolve(relative);
         const entry = await entryAt(absolute);
 
         return entry && describe(entry);
-    }
-
-    public async checkWritable(relative: string): Promise<void> {
-        checkDestination(await this.resolve(relative), "present");
     }
 
     public async read(relative: string): Promise<FileSnapshot | undefined> {
@@ -112,18 +105,16 @@ export class NodeFileSystemOperations {
     }
 
     public async listFilesRecursively({
-        root = "",
         skip,
         signal,
         readOnly = false,
-        pendingMoves,
-        unsupported = "throw"
+        pendingMoves
     }: FileListOptions = {}): Promise<FileListing> {
-        await this.resolve(root);
+        this.verifyRoot();
 
         const files: FileListing["files"] = [];
         const blocked: string[] = [];
-        const directories = [root];
+        const directories = [""];
         const versions = new Map<string, BigIntStats>();
 
         for (;;) {
@@ -152,9 +143,8 @@ export class NodeFileSystemOperations {
                 }
 
                 if (
-                    unsupported === "report" &&
-                    (name.includes("\\") ||
-                        (process.platform === "win32" && name.includes(":")))
+                    name.includes("\\") ||
+                    (process.platform === "win32" && name.includes(":"))
                 ) {
                     blocked.push(relative);
                     this.probes.unsupported?.(relative);
@@ -184,15 +174,13 @@ export class NodeFileSystemOperations {
                     const stat = describe(entry);
                     const rolledBack = rollbacks.get(identity(entry));
                     if (rolledBack !== undefined) {
-                        stat.rolledBack = parsePublicationId(rolledBack);
+                        stat.rolledBack = rolledBack;
                     }
 
                     files.push({ path: relative, stat });
-                } else if (unsupported === "report") {
+                } else {
                     blocked.push(relative);
                     this.probes.unsupported?.(relative);
-                } else {
-                    throw unsupportedEntry(relative);
                 }
             }
         }
@@ -288,17 +276,6 @@ export class NodeFileSystemOperations {
         flush(path.dirname(source.absolute), true);
     }
 
-    public async write(
-        relative: string,
-        snapshot: FileSnapshot,
-        condition?: WriteCondition
-    ): Promise<void> {
-        await this.createDirectory(parentOf(relative));
-
-        const file = await this.resolve(relative);
-        await replaceFile(file, snapshot.content, this.probes, condition);
-    }
-
     public async writeIfUnchanged(
         relative: string,
         expected: Uint8Array | undefined,
@@ -306,53 +283,21 @@ export class NodeFileSystemOperations {
         _folders?: FolderChanges,
         recordPublication?: RecordPublication
     ): Promise<void> {
-        return this.write(relative, snapshot, { expected, recordPublication });
-    }
+        await this.createDirectory(parentOf(relative));
 
-    public async atomicUpdateText(
-        relative: string,
-        updater: (current: TextWithCursors) => TextWithCursors,
-        recordPublication?: RecordPublication
-    ): Promise<string> {
         const file = await this.resolve(relative);
-        const before = entryAtSync(file.absolute);
-        const snapshot = await this.read(relative);
-
-        if (!before || !snapshot) {
-            throw SyncError.localChange(relative);
-        }
-
-        const expected = snapshot.content;
-        const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(
-            expected
+        await replaceFile(
+            file,
+            snapshot.content,
+            expected,
+            this.probes,
+            recordPublication
         );
-        this.probes.checkpoint?.(`native:text-read:${relative}`);
-
-        const result = updater({ text, cursors: [] });
-
-        if (text !== result.text) {
-            // No publication has started yet. Retry a concurrent edit against
-            // the shared base before recording a replacement receipt.
-            const current = entryAtSync(file.absolute);
-            if (
-                !sameVersion(before, current) ||
-                before.size !== current?.size
-            ) {
-                throw SyncError.localChange(relative);
-            }
-
-            await replaceFile(file, result.text, this.probes, {
-                expected,
-                recordPublication
-            });
-        }
-
-        return result.text;
     }
 
-    public async deleteFile(
+    public async deleteIfUnchanged(
         relative: string,
-        expected?: Uint8Array | string
+        expected: Uint8Array | string
     ): Promise<void> {
         const { absolute } = await this.resolve(relative);
         const before = entryAtSync(absolute);
@@ -367,19 +312,13 @@ export class NodeFileSystemOperations {
 
         this.probes.checkpoint?.(`native:before-unlink:${relative}`);
 
-        if (typeof expected === "string") {
-            if (hashFile(absolute) !== expected) {
-                throw SyncError.localChange(relative);
-            }
-        } else if (expected !== undefined) {
-            const live = await this.read(relative);
-            if (!live) {
-                return;
-            }
+        const digest =
+            typeof expected === "string"
+                ? expected
+                : createHash("sha256").update(expected).digest("hex");
 
-            if (Buffer.compare(live.content, expected) !== 0) {
-                throw SyncError.localChange(relative);
-            }
+        if (hashFile(absolute) !== digest) {
+            throw SyncError.localChange(relative);
         }
 
         const current = entryAtSync(absolute);
@@ -392,32 +331,13 @@ export class NodeFileSystemOperations {
         }
 
         this.probes.checkpoint?.(`native:validated-unlink:${relative}`);
-        removeValidated({ absolute, relative }, before, expected, this.probes);
-    }
-
-    public async deleteIfUnchanged(
-        relative: string,
-        expected: Uint8Array
-    ): Promise<void> {
-        return this.deleteFile(relative, expected);
-    }
-
-    public async rename(from: string, to: string): Promise<void> {
-        const ticket = randomUUID();
-        await this.createDirectory(parentOf(to));
-
-        const moved = await this.recoverableRename(from, to, ticket, false);
-        await this.finishRename(to, ticket);
-
-        if (!moved) {
-            throw SyncError.localChange(to);
-        }
+        capture({ absolute, relative }, before, digest, undefined, this.probes);
     }
 
     public async recoverableRename(
         from: string,
         to: string,
-        ticket: string,
+        ticket: RequestId,
         recovering: boolean
     ): Promise<boolean> {
         const source = await this.resolve(from);
@@ -433,7 +353,7 @@ export class NodeFileSystemOperations {
         );
     }
 
-    public async finishRename(to: string, ticket: string): Promise<void> {
+    public async finishRename(to: string, ticket: RequestId): Promise<void> {
         const { absolute: parent } = await this.resolve(parentOf(to));
         finishMove(parent, ticket);
     }
@@ -478,11 +398,11 @@ export class NodeFileSystemOperations {
 async function listDirectory(
     directory: string,
     readOnly: boolean,
-    pendingMoves?: ReadonlySet<string>
+    pendingMoves?: ReadonlySet<RequestId>
 ): Promise<{
     names: string[];
     version: BigIntStats;
-    rollbacks: Map<string, string>;
+    rollbacks: Map<PublicationId, PublicationId>;
 }> {
     const before = await entryAt(directory);
     if (before?.isDirectory() !== true) {
@@ -490,7 +410,7 @@ async function listDirectory(
     }
 
     let version = before;
-    const rollbacks = new Map<string, string>();
+    const rollbacks = new Map<PublicationId, PublicationId>();
     const names = readOnly
         ? await fs.readdir(directory)
         : await readDirectoryAfterRecovery(
@@ -532,7 +452,7 @@ function checkVolume(
     root: string,
     versions: ReadonlyMap<string, BigIntStats>,
     relative: string,
-    publicationId: string
+    publicationId: PublicationId
 ): void {
     const device = /^(-?\d+):\d+:-?\d+$/u.exec(publicationId)?.[1];
     if (device === undefined) {

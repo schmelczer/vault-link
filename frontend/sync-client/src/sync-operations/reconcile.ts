@@ -2,21 +2,14 @@ import {
     type DocumentId,
     type RelativePath,
     type StateTag,
-    documentEntries,
-    parseDocumentId
+    documentEntries
 } from "../domain";
 import { SyncError } from "../errors/errors";
-import type { FileSystemOperations } from "../file-operations/filesystem-operations";
 import { applyFilePlan } from "../file-operations/file-apply";
-import type { ClientStore } from "../persistence/store";
-import {
-    observedFile,
-    requireCheckpoint,
-    sharedContentHash,
-    type SyncSnapshot
-} from "../persistence/state";
+import type { FileSystemOperations } from "../file-operations/filesystem-operations";
+import { recoverPathChanges, type PathRecovery } from "../file-operations/rename";
 import { SyncJournal } from "../persistence/journal";
-import type { VaultSnapshot } from "../services/http-response";
+import type { ClientStore } from "../persistence/store";
 import type { SyncService } from "../services/sync-service";
 import {
     describeWrite,
@@ -24,15 +17,11 @@ import {
     type SyncDetails,
     type SyncHistory
 } from "../tracing/sync-history";
-import { recoverPathChanges } from "../file-operations/rename";
-import { recoverUploads } from "./recovery";
+import { resolvePath } from "./document-policy";
 import { scanEdits, scanLocal } from "./local-scan";
-import {
-    documentExclusions,
-    indexSnapshot,
-    type Manifest,
-    type ScanExclusions
-} from "./manifest";
+import { planScan, type Manifest, type Scan } from "./manifest";
+import { recoverUploads } from "./recovery";
+import { readSnapshot, resetHistory, type RemoteSnapshot } from "./remote-snapshot";
 import type { TransferTracker } from "./transfer-progress";
 import { uploadChanges } from "./upload";
 
@@ -51,190 +40,79 @@ export interface SyncContext {
     mergeableFileExtensions: string[];
     onHistoryReset: () => void;
     verify?: boolean;
-    previousScan?: ScanExclusions;
-    onScan: (exclusions: ScanExclusions) => void;
+    previousScan?: Scan;
+    onScan: (scan: Scan) => void;
 }
 
 export async function reconcile(
     context: SyncContext,
     dirtyPaths: ReadonlySet<RelativePath>
 ): Promise<PassResult> {
-    const { store, fs, history, signal } = context;
+    const { store, fs, service, signal } = context;
     const journal = new SyncJournal(store);
+    const recovery = await recoverPathChanges(fs, journal, signal);
+    const snapshot = await readSnapshot(service, store.state);
 
-    const recovering = await recoverPathChanges(fs, journal, signal);
-    const manifest = await scanVault(context, journal, dirtyPaths, recovering);
+    // A 304 and a known set of in-place edits let us skip folder planning.
+    if (snapshot.source === "cache" && dirtyPaths.size && context.previousScan && !context.verify) {
+        const edits = await scanEdits(fs, store, journal, dirtyPaths, context.previousScan, signal);
 
-    if ("edits" in manifest) {
-        return uploadChanges(
-            context,
-            journal,
-            new Set(),
-            new Map(),
-            manifest.edits
-        );
+        if (edits) {
+            await journal.commit();
+            return uploadChanges(context, journal, { edits });
+        }
     }
 
-    // A pause can interrupt a batch after earlier operations committed.
-    const changes = new Map<DocumentId, SyncDetails>();
-    const { deferred, ignoredConflict, movedDirectories, failure } =
-        await applyFilePlan(context, journal, manifest, changes).finally(() => {
-            for (const details of changes.values()) {
-                history.addHistoryEntry({
-                    status: SyncStatus.SUCCESS,
-                    origin: "remote",
-                    details
-                });
-            }
-        });
-
-    for (const [from, to] of movedDirectories) {
-        history.addHistoryEntry({
-            status: SyncStatus.SUCCESS,
-            origin: "remote",
-            details: describeWrite(from, to)
-        });
-    }
+    const manifest = await scanVault(context, journal, snapshot, recovery, dirtyPaths);
+    const files = await applyRemoteChanges(context, journal, manifest);
 
     if (signal.aborted) {
         return "complete";
     }
 
-    for (const [id, op] of recovering) {
-        deferred.set(id, op.path);
+    // The paths of every child have changed. Match them again before uploading.
+    if (files.movedDirectories.size) {
+        return "rescan";
     }
 
-    const result = await uploadChanges(
-        context,
-        journal,
-        manifest.excluded,
-        deferred
-    );
-
-    if (result !== "complete") {
-        return result;
+    for (const [id, move] of recovery.moves) {
+        files.deferred.set(id, move.path);
     }
 
-    if (failure) {
+    const failure = files.failure ?? recovery.failure ??
+        deferredFailure(manifest.blockedDownload, files.deferred);
+    const result = await uploadChanges(context, journal, {
+        blockedIds: [...manifest.blockedIds, ...files.deferred.keys()],
+        retryIncoming: failure !== undefined
+    });
+
+    // Independent uploads may finish even if one download has to wait.
+    if (result === "complete" && failure) {
         throw failure;
     }
 
-    const blockedPath = manifest.blockedDownloads?.[0];
-    if (blockedPath !== undefined) {
-        throw new SyncError(
-            `A protected local path blocks the incoming file “${blockedPath}”.`,
-            {
-                kind: "conflict",
-                action: "reviewConflict",
-                retry: "automatic",
-                path: blockedPath
-            }
-        );
-    }
-
-    if (ignoredConflict !== undefined) {
-        throw new SyncError(
-            `Ignore rules block the conflict name for “${ignoredConflict}”. Free the original path or adjust the rules to retry.`,
-            {
-                kind: "conflict",
-                action: "adjustIgnoreRules",
-                retry: "automatic",
-                path: ignoredConflict
-            }
-        );
-    }
-
-    const firstDeferred = deferred.values().next();
-
-    if (firstDeferred.done !== true) {
-        throw new SyncError(
-            `Insufficient storage for “${firstDeferred.value}” (${deferred.size} deferred). Free space to retry.`,
-            {
-                kind: "storage",
-                action: "freeSpace",
-                retry: "automatic",
-                path: firstDeferred.value,
-                deferred: deferred.size
-            }
-        );
-    }
-
-    // Files may have appeared inside the directory after the last scan.
-    return movedDirectories.size ? "rescan" : result;
+    return result;
 }
 
-export function historyChanged(
-    current: SyncSnapshot,
-    snapshot: VaultSnapshot
-): boolean {
-    return (
-        snapshot.historyReset === true ||
-        (current.headEventId !== undefined &&
-            (snapshot.headEventId < current.headEventId ||
-                (snapshot.headEventId === current.headEventId &&
-                    snapshot.stateTag !== current.stateTag)))
-    );
-}
-
-// Resolve interrupted operations against both sides before choosing paths.
 async function scanVault(
     context: SyncContext,
     journal: SyncJournal,
-    dirtyPaths: ReadonlySet<RelativePath>,
-    recovering: Awaited<ReturnType<typeof recoverPathChanges>>
-): Promise<Manifest | { edits: ReadonlySet<DocumentId> }> {
-    const { store, service } = context;
-    const current = store.state;
-    const { pendingStateTag, inFlight } = current;
-    const cached =
-        current.headEventId !== undefined &&
-        pendingStateTag === undefined &&
-        inFlight === undefined
-            ? current
-            : undefined;
+    snapshot: RemoteSnapshot,
+    { moves }: PathRecovery,
+    dirtyPaths: ReadonlySet<RelativePath>
+): Promise<Manifest> {
+    const { store, service, signal } = context;
+    const { remoteDocs, stateTag, headEventId } = snapshot;
+    const reset = snapshot.source === "restore";
 
-    const snapshot = await service.getVaultSnapshot(
-        cached?.stateTag,
-        pendingStateTag ?? current.stateTag
-    );
-    const checkpoint = requireCheckpoint(snapshot ?? cached);
-
-    // A 304 confirms that no new remote paths need to be applied. Polls,
-    // manual checks and recovery still enumerate the whole namespace.
-    if (
-        !snapshot &&
-        cached &&
-        dirtyPaths.size &&
-        context.previousScan &&
-        context.verify !== true &&
-        !recovering.size
-    ) {
-        const edits = await scanEdits(
-            context.fs,
-            store,
-            journal,
-            dirtyPaths,
-            context.previousScan,
-            context.signal
-        );
-
-        if (edits) {
-            await journal.commit();
-            return { edits };
-        }
-    }
-
-    const remoteDocs = snapshot ? indexSnapshot(snapshot) : current.remoteDocs;
-    const reset = snapshot !== undefined && historyChanged(current, snapshot);
-
-    if (reset && recovering.size) {
+    if (reset && moves.size) {
         throw new SyncError(
             "Free storage to finish pending file moves before resetting history.",
             {
                 kind: "storage",
                 action: "freeSpace",
                 retry: "automatic",
-                deferred: recovering.size
+                deferred: moves.size
             }
         );
     }
@@ -243,125 +121,106 @@ async function scanVault(
         context.onHistoryReset();
     }
 
-    const moves = [...recovering.values()];
-    const protectedPaths = new Set(moves.flatMap((op) => [op.from, op.path]));
-    const ignoredFiles = await scanLocal(context.fs, journal, {
+    const pending = [...moves.values()];
+    const protectedPaths = new Set(pending.flatMap((move) => [move.from, move.path]));
+    const blockedPaths = await scanLocal(context.fs, journal, {
         dirtyPaths,
-        ...(moves.length > 0 && {
-            protectedPaths,
-            pendingMoves: new Set(moves.map((op) => op.requestId))
-        }),
+        protectedPaths,
+        pendingMoves: new Set(pending.map((move) => move.requestId)),
         remoteDocs,
         historyReset: reset,
         verify: context.verify ?? false,
-        signal: context.signal
+        signal
     });
 
     if (reset) {
         resetHistory(journal, remoteDocs);
     }
 
-    const exclusions = documentExclusions(
-        journal.state,
-        remoteDocs,
-        store.files,
-        ignoredFiles,
-        protectedPaths
-    );
-
-    context.onScan(exclusions);
-
+    const scan = planScan(journal.state, remoteDocs, store, blockedPaths, protectedPaths);
     const manifest = {
-        ...checkpoint,
+        ...scan,
+        firstSync: store.state.headEventId === undefined,
+        headEventId,
+        stateTag,
         remoteDocs,
-        ignoredFiles,
-        displaced: exclusions.displaced,
-        ...(exclusions.blockedDownloads !== undefined && {
-            blockedDownloads: exclusions.blockedDownloads
-        }),
-        excluded: exclusions.documents
+        blockedPaths
     };
 
+    // A lost upload reply can change the base used to resolve a deletion.
     await recoverUploads(journal, manifest, service);
-    preserveLocalEdits(journal, manifest);
 
-    context.signal.throwIfAborted();
+    for (const [id, doc] of documentEntries(journal.state.docs)) {
+        if (!scan.blockedIds.has(id) && resolvePath(doc, remoteDocs[id]).kind === "fork") {
+            journal.fork(id);
+        }
+    }
 
+    signal.throwIfAborted();
     await journal.commit();
+    context.onScan(scan);
 
     return manifest;
 }
 
-// Match files and verify interrupted writes against the old identities first.
-// Only server versions and receipts belong to the discarded history.
-function resetHistory(
+async function applyRemoteChanges(
+    context: SyncContext,
     journal: SyncJournal,
-    remoteDocs: SyncSnapshot["remoteDocs"]
-): void {
-    const previous = journal.state;
-    journal.reset();
+    manifest: Manifest
+): ReturnType<typeof applyFilePlan> {
+    const changes = new Map<DocumentId, SyncDetails>();
 
-    for (const [id, doc] of documentEntries(previous.docs)) {
-        if (doc.path === undefined) {
-            continue;
-        }
-
-        const file =
-            doc.observedHash === undefined
-                ? { path: doc.path }
-                : observedFile(doc.path, doc.observedHash, doc);
-
-        if (!remoteDocs[id]) {
-            // A different document may now own this name. Keep surviving
-            // local files separate and never reuse a deleted server ID.
-            if (doc.observedHash !== undefined) {
-                journal.setDoc(parseDocumentId(crypto.randomUUID()), file);
-            }
-
-            continue;
-        }
-
-        const digest = sharedContentHash(doc);
-        const pending = previous.inFlight?.[id];
-
-        // An excluded file may still be awaiting its first scan after a crash.
-        const writeHash =
-            pending?.kind === "write" &&
-            pending.resultHash === pending.base.hash
-                ? pending.resultHash
-                : doc.discardedWriteHash;
-
-        // The last shared name distinguishes an offline rename from a remote
-        // move. A first download may only have reserved its destination.
-        const basePath =
-            doc.basePath ??
-            (doc.observedHash === undefined ? doc.path : undefined);
-
-        journal.setDoc(id, {
-            ...file,
-            ...(basePath !== undefined && { basePath }),
-            ...(digest !== undefined && { discardedBranchHash: digest }),
-            ...(writeHash !== undefined && { discardedWriteHash: writeHash })
+    const record = (details: SyncDetails): void => {
+        context.history.addHistoryEntry({
+            status: SyncStatus.SUCCESS,
+            origin: "remote",
+            details
         });
+    };
+
+    const files = await applyFilePlan(context, journal, manifest, changes).finally(() => {
+        // A pause can interrupt a batch after earlier operations committed.
+        for (const details of changes.values()) {
+            record(details);
+        }
+    });
+
+    for (const [from, to] of files.movedDirectories) {
+        record(describeWrite(from, to));
     }
+
+    return files;
 }
 
-function preserveLocalEdits(
-    journal: SyncJournal,
-    { remoteDocs, excluded }: Manifest
-): void {
-    // A remote deletion may race a local edit made from its parent.
-    // Publish surviving local work under a fresh identity.
-    for (const [id, doc] of documentEntries(journal.state.docs)) {
-        if (
-            !remoteDocs[id] &&
-            doc.basePath !== undefined &&
-            doc.observedHash !== undefined &&
-            (doc.observedHash !== sharedContentHash(doc) ||
-                doc.path !== doc.basePath) &&
-            !excluded.has(id)
-        ) {
-            journal.fork(id);
-        }
+function deferredFailure(
+    blocked: RelativePath | undefined,
+    deferred: ReadonlyMap<DocumentId, RelativePath>
+): SyncError | undefined {
+    if (blocked !== undefined) {
+        return new SyncError(
+            `A protected local path blocks the incoming file “${blocked}”.`,
+            {
+                kind: "conflict",
+                action: "reviewConflict",
+                retry: "automatic",
+                path: blocked
+            }
+        );
     }
+
+    const path = deferred.values().next().value;
+    if (path === undefined) {
+        return undefined;
+    }
+
+    return new SyncError(
+        `Insufficient storage for “${path}” (${deferred.size} deferred). Free space to retry.`,
+        {
+            kind: "storage",
+            action: "freeSpace",
+            retry: "automatic",
+            path,
+            deferred: deferred.size
+        }
+    );
 }

@@ -2,8 +2,10 @@ import {
     type PathInput,
     type RelativePath,
     type DocumentId,
-    documentKeys
+    documentKeys,
+    parseRelativePath
 } from "../domain";
+import { getPathKey, isReservedPath } from "../utils/portable-path";
 import { validateStoredState } from "./validate-state";
 import type { Logger } from "../tracing/logger";
 import { EventListeners } from "../utils/data-structures/event-listeners";
@@ -15,7 +17,6 @@ import {
     type SyncSnapshot
 } from "./state";
 import {
-    FilePolicy,
     resolveSettings,
     getVaultKey,
     redactSettings,
@@ -43,13 +44,13 @@ export interface MetadataPersistenceProvider {
     ) => Promise<void>;
 }
 
-/** Single serialized owner of settings, ignore/size policy, and persisted sync state. */
+/** Single serialized owner of settings and persisted sync state. */
 export class ClientStore {
     public readonly onSyncStateChanged = new EventListeners<[]>();
 
     private readonly lock = new Lock();
+    private readonly metadataKey: string | undefined;
     private currentSettings: SyncSettings;
-    private policy: FilePolicy;
     private syncState: SyncState;
     private owners: Map<RelativePath, DocumentId>;
     private uncertainSave = false;
@@ -59,12 +60,13 @@ export class ClientStore {
         private readonly persistence: MetadataPersistenceProvider,
         private readonly logger?: Logger
     ) {
+        const metadataPath = persistence.vaultRelativePath;
+        this.metadataKey =
+            metadataPath === undefined
+                ? undefined
+                : getPathKey(parseRelativePath(metadataPath));
+
         this.currentSettings = resolveSettings(stored.settings);
-        this.policy = new FilePolicy(
-            this.currentSettings,
-            persistence.vaultRelativePath,
-            logger
-        );
 
         logger?.debug(
             `Loaded settings: ${JSON.stringify(redactSettings(this.currentSettings), null, 2)}`
@@ -91,10 +93,6 @@ export class ClientStore {
         return this.owners.size;
     }
 
-    public get files(): FilePolicy {
-        return this.policy;
-    }
-
     public static async load(
         persistence: MetadataPersistenceProvider,
         logger?: Logger
@@ -104,10 +102,30 @@ export class ClientStore {
     }
 
     public settingsSnapshot(): SyncSettings {
-        return {
-            ...this.currentSettings,
-            ignorePatterns: [...this.currentSettings.ignorePatterns]
-        };
+        return { ...this.currentSettings };
+    }
+
+    public isMetadata(path: PathInput): boolean {
+        if (isReservedPath(path)) {
+            return true;
+        }
+
+        const file = this.metadataKey;
+        if (file === undefined) {
+            return false;
+        }
+
+        const candidate = getPathKey(path);
+
+        return (
+            candidate === file ||
+            candidate.startsWith(file + ".") ||
+            candidate.startsWith(file + "/")
+        );
+    }
+
+    public containsMetadata(path: PathInput): boolean {
+        return this.metadataKey?.startsWith(getPathKey(path) + "/") === true;
     }
 
     public findDocumentId(path: RelativePath): DocumentId | undefined {
@@ -125,18 +143,10 @@ export class ClientStore {
             const previous = this.settingsSnapshot();
             const nextSync = bindVault(nextSettings, this.syncState);
 
-            const policy = new FilePolicy(
-                nextSettings,
-                this.persistence.vaultRelativePath,
-                this.logger
-            );
-
             await this.persist({ settings, sync: nextSync });
 
             this.currentSettings = nextSettings;
             this.syncState = nextSync;
-
-            this.policy = policy;
 
             this.logger?.debug(
                 `Updated settings: ${JSON.stringify(redactSettings(nextSettings))}`

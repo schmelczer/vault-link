@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { normalizePath } from "sync-client";
+    import { normalizePath } from "sync-client/host";
     import type { Snippet } from "svelte";
     import Folder from "@lucide/svelte/icons/folder";
     import Search from "@lucide/svelte/icons/search";

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import type { StoredClient, SyncClient, DocumentId } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
+import type { SyncClient, DocumentId } from "sync-client";
 import { checkpointEntry } from "./checkpoint.ts";
 import { digest } from "./oracle.ts";
 

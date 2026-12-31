@@ -8,8 +8,8 @@
     },
     "scripts": {
         "dev": "npm run build -- --watch",
-        "build": "esbuild src/cli.ts --bundle --platform=node --target=node26 --conditions=vault-link-source --outfile=dist/cli.js",
-        "test": "tsx --conditions=vault-link-source --test \"test/**/*.test.ts\"",
+        "build": "esbuild src/cli.ts --bundle --platform=node --target=node26 --outfile=dist/cli.js",
+        "test": "tsx --test \"test/**/*.test.ts\"",
         "prepack": "npm run build",
         "pretest": "npm run build",
         "check": "tsc --noEmit"

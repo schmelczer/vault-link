@@ -175,16 +175,11 @@
             }
 
             case "delete":
-                await db.deleteFile(action.file.path, "local", action.file);
+                await db.deleteSelection([action.file]);
                 break;
 
             case "rename":
-                await db.rename(
-                    action.file.path,
-                    path,
-                    "local",
-                    action.file.id
-                );
+                await db.rename(action.file.path, path, action.file.id);
                 break;
 
             case "new-folder":

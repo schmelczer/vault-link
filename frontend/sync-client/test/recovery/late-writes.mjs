@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { vault } from "./fixtures.mjs";
 
 async function timeOutUpload(v) {
@@ -54,7 +56,7 @@ for (const delayed of [false, true]) {
         const v = await vault(t, { "note.md": "Hello" });
         await v.client.start();
         const original = await v.id("note.md");
-        await v.fs.deleteFile("note.md");
+        fs.unlinkSync(join(v.root, "note.md"));
         const deliver = await timeOutUpload(v);
 
         v.edit("note.md", "Hello");
@@ -82,7 +84,7 @@ for (const draft of ["Hello world!", "Hello", null]) {
         const deliver = await timeOutUpload(v);
 
         if (draft === null) {
-            await v.fs.deleteFile("note.md");
+            fs.unlinkSync(join(v.root, "note.md"));
         } else {
             v.edit("note.md", draft);
         }
@@ -277,4 +279,85 @@ test("a linkless restart recognizes an original restored during the new scan", a
     assert.equal(v.read("note.bin"), "replacement");
     assert.deepEqual(await v.paths(), ["note.bin"]);
     assert.equal((await v.snapshot()).headEventId, 2);
+});
+
+test("a peer deletion after a late committed rename must win over a conflicting retry", async (t) => {
+    const v = await vault(t, { "a.md": "old" });
+    await v.client.start();
+    const id = await v.id("a.md");
+    v.move("a.md", "b.md");
+    const deliver = await timeOutUpload(v);
+
+    v.beforePut = async () => {
+        v.beforePut = undefined;
+        const reply = await (await deliver()).json();
+        assert.equal(reply.type, "Accepted");
+
+        await v.put(id, null);
+    };
+
+    await v.sync();
+
+    assert.deepEqual(await v.paths(), []);
+});
+
+test("a peer rename should survive when our matching rename was never delivered", async (t) => {
+    const v = await vault(t, { "a.md": "old" });
+    await v.client.start();
+    const id = await v.id("a.md");
+    v.move("a.md", "b.md");
+    await timeOutUpload(v);
+    v.move("b.md", "a.md");
+    await v.sync();
+
+    await v.put(id, "b.md");
+    await v.restart();
+
+    assert.deepEqual(await v.paths(), ["b.md"]);
+});
+
+test("a save through an open handle after an incoming rename reaches the server", async (t) => {
+    const v = await vault(t, { "a.md": "old" });
+    await v.client.start();
+    const id = await v.id("a.md");
+    const fd = fs.openSync(join(v.root, "a.md"), "r+");
+    t.after(() => {
+        fs.closeSync(fd);
+    });
+
+    await v.put(id, "b.md");
+    await v.sync();
+    fs.writeSync(fd, "new", 0);
+    await v.sync();
+
+    assert.equal(v.read("b.md"), "new");
+    assert.deepEqual(await v.paths(), ["b.md"]);
+
+    const [document] = (await v.snapshot()).documents;
+    assert.equal(document.documentId, id);
+    assert.equal(
+        document.contentHash,
+        createHash("sha256").update("new").digest("hex")
+    );
+});
+
+test("a save during a metadata-only rename reaches the server without a watcher", async (t) => {
+    const v = await vault(t, { "a.md": "old" });
+    await v.client.start();
+    v.move("a.md", "b.md");
+    v.beforePut = () => {
+        v.beforePut = undefined;
+        v.edit("b.md", "new");
+    };
+
+    await v.sync();
+
+    assert.deepEqual(v.writes, ["a.md", "b.md", "b.md"]);
+    assert.equal(v.client.getDocumentSyncingStatus("b.md"), "UP_TO_DATE");
+
+    const document = (await v.snapshot()).documents[0];
+    assert.equal(
+        document.contentHash,
+        createHash("sha256").update("new").digest("hex")
+    );
 });

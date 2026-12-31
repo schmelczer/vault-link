@@ -215,16 +215,16 @@ test("a moved local edit must not be marked current with stale server bytes", as
     }
 });
 
-test("a newer save reported by the editor must reach the server or remain pending", async (t) => {
+test("a newer save after publication must reach the server or remain pending", async (t) => {
     const v = await vault(t, { "a.md": "base" });
     await v.client.start();
     await v.put(await v.id("a.md"), "a.md", "peer");
-    const update = v.fs.atomicUpdateText.bind(v.fs);
-    v.fs.atomicUpdateText = async (path, fn, receipt) => {
-        await update(path, fn, receipt);
-        v.edit(path, "typed");
+    const update = v.fs.writeIfUnchanged.bind(v.fs);
 
-        return "typed";
+    v.fs.writeIfUnchanged = async (...args) => {
+        await update(...args);
+        v.edit(args[0], "typed");
+        v.client.syncLocallyUpdatedFiles([args[0]]);
     };
 
     await v.sync();
@@ -266,4 +266,71 @@ test("an incomplete receipt keeps the interrupted upload recoverable", async (t)
     assert.equal((await v.persistence.load()).sync.inFlight, undefined);
     assert.equal(v.writes.length, writes);
     assert.equal(v.read("note.bin"), "changed");
+});
+
+for (const later of [null, "a.md"]) {
+    test(
+        "a temporary local name must stay private after peer " +
+            (later ? "revert" : "delete"),
+        async (t) => {
+            const v = await vault(t, { "a.md": "old" });
+            await v.client.start();
+            const id = await v.id("a.md");
+            await v.put(id, "A.md");
+
+            v.probes.checkpoint = (label) => {
+                if (label.startsWith("native:copied:a.md->")) {
+                    throw new Error("interrupted during rename");
+                }
+            };
+
+            await assert.rejects(v.sync(), /interrupted during rename/u);
+            delete v.probes.checkpoint;
+            await v.put(id, later);
+            await v.restart();
+
+            assert.deepEqual(await v.paths(), later ? [later] : []);
+        }
+    );
+}
+
+test("startup verification must survive a snapshot failure", async (t) => {
+    const v = await vault(t, { "a.md": "old" });
+    const list = v.fs.listFilesRecursively.bind(v.fs);
+    const stat = v.fs.stat.bind(v.fs);
+
+    v.fs.stat = async (path) => {
+        const result = await stat(path);
+        if (result?.kind === "file") result.fingerprint = "coarse";
+
+        return result;
+    };
+
+    v.fs.listFilesRecursively = async (options) => {
+        const result = await list(options);
+        for (const f of result.files) f.stat.fingerprint = "coarse";
+
+        return result;
+    };
+
+    await v.client.start();
+    v.edit("a.md", "new");
+    let once = true;
+
+    v.intercept = async (url) => {
+        if (once && url.includes("vault-snapshot")) {
+            once = false;
+            throw new Error("offline");
+        }
+    };
+
+    await assert.rejects(v.restart(), /offline/u);
+    v.client.syncLocallyUpdatedFiles(["b.md"]);
+    await v.client.waitUntilFinished();
+
+    assert.equal(
+        (await v.snapshot()).headEventId,
+        2,
+        "Offline edit still missing from the server"
+    );
 });

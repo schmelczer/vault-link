@@ -7,15 +7,13 @@ import {
     asBlob,
     asBytes,
     openDatabase,
-    recoveryBin,
     FileStore,
     type Entry,
     type Schema,
     type Change
 } from "./vault-database";
+import { SyncError } from "sync-client";
 import {
-    type RecoveryBin,
-    SyncError,
     type FileListing,
     type FileListOptions,
     type FileStat,
@@ -24,9 +22,9 @@ import {
     tryDecodeText,
     validatePath,
     type FileSnapshot,
-    type MetadataPersistenceProvider,
     type RecordPublication
-} from "sync-client";
+} from "sync-client/host";
+import type { MetadataPersistenceProvider } from "sync-client/persistence";
 import {
     folderOf,
     inFolder,
@@ -80,7 +78,6 @@ export interface VaultSnapshot {
 }
 
 export class Vault {
-    public readonly recovery: RecoveryBin;
     public readonly properties = new PropertyIndex(this);
     public readonly persistence: MetadataPersistenceProvider;
     public onUndo?: (action: UndoAction) => void;
@@ -101,7 +98,6 @@ export class Vault {
 
     private constructor(private readonly db: IDBPDatabase<Schema>) {
         this.persistence = indexedPersistence(db);
-        this.recovery = recoveryBin(db, async (path) => this.read(path));
 
         this.store = new FileStore(db, this.index.byId);
         this.transactions = new VaultTransactions(
@@ -250,12 +246,6 @@ export class Vault {
         await this.transactions.idle;
 
         return !this.index.hasFolder(path) && !this.index.entries.has(path);
-    }
-
-    public async write(path: string, snapshot: FileSnapshot): Promise<void> {
-        return this.transactions.run(async () => {
-            await this.transactions.put(path, snapshot.content, "engine");
-        });
     }
 
     public async writeIfUnchanged(
@@ -428,11 +418,10 @@ export class Vault {
     public async rename(
         from: string,
         to: string,
-        origin: Origin = "engine",
-        expectedId?: string
+        expectedId: string
     ): Promise<void> {
         return this.transactions.run(async () =>
-            this.move(from, to, origin, expectedId)
+            this.move(from, to, "local", expectedId)
         );
     }
 
@@ -463,32 +452,13 @@ export class Vault {
         });
     }
 
-    public async deleteFile(
-        path: string,
-        origin: Origin = "engine",
-        expected = this.index.entries.get(path)
-    ): Promise<void> {
-        return this.transactions.run(async () => {
-            if (
-                origin === "local" &&
-                (expected?.path !== path || !this.index.matches(expected))
-            ) {
-                throw new Error(
-                    "The file changed. Review it before deleting it."
-                );
-            }
-
-            await this.remove(path, origin);
-        });
-    }
-
     public async deleteIfUnchanged(
         path: string,
         expected: Uint8Array
     ): Promise<void> {
         return this.transactions.run(async () => {
             await this.transactions.compareBytes(path, expected);
-            await this.remove(path, "engine");
+            await this.removeFiles([this.index.existing(path)], "engine");
         });
     }
 
@@ -547,7 +517,7 @@ export class Vault {
         from: string,
         to: string,
         origin: Origin,
-        expectedId?: string,
+        expectedId: string,
         folders?: FolderChanges
     ): Promise<void> {
         this.index.existing(from, expectedId);
@@ -605,13 +575,6 @@ export class Vault {
             if (action) {
                 this.onUndo(action);
             }
-        }
-    }
-
-    private async remove(path: string, origin: Origin): Promise<void> {
-        const file = this.index.entries.get(path);
-        if (file) {
-            await this.removeFiles([file], origin);
         }
     }
 

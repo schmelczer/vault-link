@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import type { HttpTransport } from "sync-client";
+import variant from "./variant.json" with { type: "json" };
+import type { HttpTransport } from "sync-client/host";
 import type { VaultDocument } from "../sync-client/src/services/types/VaultDocument.ts";
 import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 import type { Delivery } from "./types.ts";
@@ -112,6 +113,15 @@ export class Downloads {
                         path === "vault-snapshot" &&
                         Array.isArray(value?.documents)
                     ) {
+                        if (
+                            variant.label === "inconsistent-snapshot" &&
+                            value.documents[0]
+                        ) {
+                            process.send?.({ mutation: true });
+                            value.documents[0].updatedDate =
+                                "2000-01-01T00:00:00Z";
+                        }
+
                         this.observed(value);
                         this.report({
                             seenHead: value.headEventId,

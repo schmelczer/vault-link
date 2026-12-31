@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import { createFaults } from "./faults.ts";
 import { isAsyncBoundary } from "./schedule.ts";
-import type {
-    SyncClient as Client,
-    StoredClient,
-    MetadataPersistenceProvider
-} from "sync-client";
+import type { SyncClient as Client } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
 import {
     errorOf,
     type Diagnostics,
@@ -21,6 +19,7 @@ import { CheckpointAudit } from "./checkpoint-audit.ts";
 import { readCheckpoint, verifySavedCheckpoint } from "./checkpoint.ts";
 import { checkCompatibility } from "./compatibility.ts";
 import { Discovery } from "./discovery.ts";
+import { injectStorageFault, withNetworkFault } from "./worker-variants.ts";
 import { createNetwork } from "./worker-network.ts";
 
 // Each actor runs the production bundle and CLI adapters in a killable Node process.
@@ -62,20 +61,19 @@ if (identitySeed) {
 
 const {
     SyncClient,
+    DEFAULT_SETTINGS,
     fetchTransport,
-    DEFAULT_SETTINGS
-}: typeof import("sync-client") = req("sync-client");
-const {
+    nodeTransport,
+    SqlitePersistence,
     NodeFileSystemOperations,
-    StreamingFiles,
-    ClientPersistence
-}: typeof import("sync-client/node") = req("sync-client/node");
+    StreamingFiles
+}: typeof import("../sync-client/replay") = req(
+    "../sync-client/dist/replay.cjs"
+);
 
 let closeState: (() => void) | undefined;
 
-function cliAdapters(): typeof import("../local-client-cli/src/vault-state.ts") &
-    typeof import("../local-client-cli/src/http.ts") &
-    typeof import("../local-client-cli/src/file-watcher.ts") {
+function cliWatcher(): typeof import("../local-client-cli/src/file-watcher.ts") {
     if (
         existsSync(
             new URL(
@@ -90,17 +88,12 @@ function cliAdapters(): typeof import("../local-client-cli/src/vault-state.ts") 
     // Unarchived workers run directly from the TypeScript checkout.
     req("tsx/cjs");
 
-    return {
-        ...req("./src/vault-state.ts"),
-        ...req("./src/http.ts"),
-        ...req("./src/file-watcher.ts")
-    };
+    return req("./src/file-watcher.ts");
 }
 
 let client: Client | undefined, startup: Promise<void> | undefined;
 const discovery = new Discovery();
 let vaultRoot: string, storePath: string;
-let cliWorker = false;
 
 function activeClient(): Client {
     assert(client, "client has not started");
@@ -205,7 +198,6 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             validToken = token;
             vaultRoot = root;
             storePath = metadata;
-            cliWorker = !!cmd[6];
 
             if (cmd[5] === "wan") {
                 network.state.latency = new Latency(
@@ -214,7 +206,8 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             }
 
             let writing: string | undefined;
-            const cli = cmd[6];
+            const cli = cmd[6]?.streaming;
+            const { credential, ...overrides } = cmd[6]?.settings ?? {};
             network.state.chunkBytes = cmd[7];
             auditing = !!cmd[8];
             const Disk = cli ? StreamingFiles : NodeFileSystemOperations;
@@ -257,44 +250,34 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
             const settings = {
                 ...DEFAULT_SETTINGS,
                 remoteUri: base,
-                token,
+                token:
+                    credential === "invalid"
+                        ? "invalid-fuzz-credential"
+                        : token,
                 vaultName: "test",
                 isSyncEnabled: true,
                 networkRetryIntervalMs: 120,
-                webSocketRetryIntervalMs: 120
+                webSocketRetryIntervalMs: 120,
+                ...overrides
             };
 
-            let persistence: MetadataPersistenceProvider;
+            mkdirSync(metadata, { recursive: true });
+
+            const persistence = SqlitePersistence.open(
+                join(metadata, "state.sqlite"),
+                {
+                    settings,
+                    verifyRoot: disk.verifyRoot,
+                    checkpoint: synchronousPoint
+                }
+            );
+            closeState = () => persistence.close();
 
             if (cli) {
-                const { VaultState, nodeTransport } = cliAdapters();
-                mkdirSync(metadata, { recursive: true });
-
-                const state = VaultState.open(
-                    metadata,
-                    { ...settings, ...cli },
-                    disk.verifyRoot,
-                    undefined,
-                    synchronousPoint
-                );
-                closeState = () => state.close();
-                persistence = state;
                 network.state.transport = nodeTransport;
-            } else {
-                const store = new ClientPersistence(metadata, synchronousPoint);
-                const initial = store.load.bind(store);
-
-                store.load = async () => {
-                    const data = await initial();
-
-                    return {
-                        ...data,
-                        settings: { ...settings, ...data?.settings }
-                    };
-                };
-
-                persistence = store;
             }
+
+            injectStorageFault(disk, persistence);
 
             const monitor = new CheckpointAudit();
 
@@ -307,7 +290,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     const data = await load();
 
                     if (data?.sync) {
-                        durable = await readCheckpoint(metadata, cliWorker);
+                        durable = await readCheckpoint(metadata);
                     }
 
                     return data;
@@ -324,7 +307,6 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                     try {
                         durable = await verifySavedCheckpoint(
                             metadata,
-                            cliWorker,
                             data,
                             succeeded ? undefined : durable
                         );
@@ -357,7 +339,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 client = await SyncClient.create({
                     fs: instrument(disk, "fs"),
                     persistence: instrument(persistence, "metadata"),
-                    transport: network.instrumentedTransport,
+                    transport: withNetworkFault(network.instrumentedTransport),
                     webSocket: network.Socket,
                     ...(clock && { clock })
                 });
@@ -430,11 +412,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
 
         case "compat":
             await startup;
-            await checkCompatibility(
-                storePath,
-                activeClient().settings,
-                cliWorker ? cliAdapters().VaultState : undefined
-            );
+            await checkCompatibility(storePath, activeClient().settings);
             break;
 
         case "watch":
@@ -444,7 +422,7 @@ async function command(cmd: WorkerCommand): Promise<void | Diagnostics> {
                 await discovery.start(
                     vaultRoot,
                     activeClient(),
-                    cliAdapters().watchVault
+                    cliWatcher().watchVault
                 );
             } else {
                 discovery.close();

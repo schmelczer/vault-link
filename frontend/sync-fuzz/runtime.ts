@@ -13,13 +13,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const project = fileURLToPath(new URL("../../", import.meta.url));
-const client = "frontend/sync-client/dist/sync-client.node.js";
+const client = "frontend/sync-client/dist/replay.cjs";
 const cli = "frontend/local-client-cli";
-const adapters = "frontend/sync-client/dist/node.js";
 
 // Replay scripts and manifest hashes use this path inside runtime archives.
 const driver = "frontend/sync-fuzz";
-const matcher = driver + "/node_modules/minimatch/index.cjs";
 const reconciler = driver + "/node_modules/reconcile-text/index.js";
 
 interface Manifest {
@@ -82,14 +80,10 @@ export function snapshotRuntime(
     if (archived) {
         for (const name of [
             client,
-            adapters,
             cli + "/adapters.cjs",
             driver + "/worker.ts",
             driver + "/run.ts",
-            matcher,
-            reconciler,
-            "frontend/node_modules/sync-client/index.js",
-            "frontend/node_modules/sync-client/node.js"
+            reconciler
         ]) {
             assert(archived[name], "Incomplete runtime archive: " + name);
         }
@@ -110,12 +104,7 @@ export function snapshotRuntime(
     } else {
         copy(client);
 
-        for (const name of [
-            adapters,
-            "frontend/sync-client/package.json",
-            cli + "/package.json",
-            "sync-server/Dockerfile"
-        ]) {
+        for (const name of [cli + "/package.json", "sync-server/Dockerfile"]) {
             copy(name);
         }
 
@@ -137,21 +126,15 @@ export function snapshotRuntime(
             }
         }
 
-        // Replays need only Node and Docker. Always use the original dependencies.
-        const matcherPackage = driver + "/node_modules/minimatch/package.json";
-        const clientModule = "frontend/node_modules/sync-client/index.js";
-
         // Archived replays skip this branch and need no build tools.
         const requireFuzz = createRequire(join(driverRoot, "package.json"));
         const esbuild = requireFuzz("esbuild") as typeof import("esbuild");
 
         const adaptersBundle = esbuild.buildSync({
             stdin: {
-                contents:
-                    'export { VaultState } from "./vault-state"; export { nodeTransport } from "./http"; export { watchVault } from "./file-watcher";',
+                contents: 'export { watchVault } from "./file-watcher";',
                 resolveDir: join(source, cli, "src")
             },
-            external: ["sync-client", "sync-client/node"],
             bundle: true,
             write: false,
             platform: "node",
@@ -163,30 +146,6 @@ export function snapshotRuntime(
         save(cli + "/adapters.cjs", adapter.contents);
 
         save(reconciler, readFileSync(requireFuzz.resolve("reconcile-text")));
-        save(matcherPackage, JSON.stringify({ main: "index.cjs" }));
-
-        save(
-            clientModule,
-            'module.exports = require("../../sync-client/dist/sync-client.node.js");\n'
-        );
-
-        save(
-            "frontend/node_modules/sync-client/node.js",
-            'module.exports = require("../../sync-client/dist/node.js");\n'
-        );
-
-        const built = esbuild.buildSync({
-            entryPoints: [requireFuzz.resolve("minimatch")],
-            bundle: true,
-            write: false,
-            platform: "node",
-            format: "cjs",
-            target: "node26"
-        });
-
-        const [output] = built.outputFiles;
-        assert(output, "esbuild produced no output");
-        save(matcher, output.contents);
     }
 
     assert(!variant || hashes[target], "unknown mutation target " + target);

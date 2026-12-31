@@ -399,24 +399,6 @@ test("sync activity tracks an outstanding upload and undo restores a synced dele
 
     await page.locator(".sync-pill").click();
     await dialog.getByText("No pending transfers.").waitFor();
-    await exactButton(dialog, "Check sync").click();
-    const summary = dialog.locator("summary").filter({ hasText: "Report.md" });
-
-    await summary.click();
-    await dialog
-        .getByText("Local bytes, server hash and checkpoint agree.")
-        .waitFor();
-
-    const filter = dialog.getByLabel("Filter sync diagnostics");
-
-    await filter.fill("no match here");
-    await dialog.getByText("No matching files.").waitFor();
-    await filter.fill("checkpoint agree");
-    await summary.waitFor();
-
-    await exactButton(dialog, "Local recovery").click();
-    await dialog.getByText("No local recovery copies yet.").waitFor();
-
     await exactButton(dialog, "Close dialog").click();
 
     const held = Promise.withResolvers();
@@ -478,45 +460,22 @@ test("sync activity tracks an outstanding upload and undo restores a synced dele
     await page.getByLabel("Note body").getByText("Updated Original").waitFor();
 });
 
-test("first-sync preview compares files without saving credentials or connecting", async (t) => {
+test("cancelling workspace settings discards unsaved connection details", async (t) => {
     const { page } = await workspace(t);
-    const server = await syncServer(t);
-    const token = server.headers.Authorization.slice("Bearer ".length);
+    const settings = exactButton(page, "Workspace settings");
+    const server = page.getByLabel("Server URL");
+    const vault = page.getByLabel("Vault name");
+    const token = page.getByLabel("Access token");
 
-    await server.publish(crypto.randomUUID(), "Remote.md", "remote");
-    await server.publish(crypto.randomUUID(), "Shared.md", "peer edit");
-    await createNote(page, "Local");
-    await createNote(page, "Shared");
-    await typeNote(page, "local edit");
+    await settings.click();
+    await server.fill("https://sync.example.com");
+    await vault.fill("another");
+    await token.fill("temporary");
 
-    await exactButton(page, "Workspace settings").click();
-    await page.getByLabel("Server URL").fill(server.url);
-    await page.getByLabel("Access token").fill("incorrect-token");
-    await exactButton(page, "Preview first sync").click();
-    await page
-        .getByRole("alert")
-        .filter({ hasText: "Check your token" })
-        .waitFor();
-
-    await page.getByLabel("Access token").fill(token);
-    await exactButton(page, "Preview first sync").click();
-
-    const preview = page.getByRole("region", { name: "First-sync preview" });
-    await preview.getByText("Uploads (1)").click();
-    await preview.getByText("Local.md").waitFor();
-    await preview.getByText("Downloads (1)").click();
-    await preview.getByText("Remote.md").waitFor();
-    await preview.getByText("Text merges (1)").click();
-    await preview.getByText("Shared.md").waitFor();
-
-    assert.equal((await server.snapshot()).headEventId, 2);
-    assert.equal(await page.getByLabel("Note body").innerText(), "local edit");
-
-    await page.getByLabel("Vault name").fill("another");
-    await preview.waitFor({ state: "hidden" });
     await exactButton(page, "Cancel").click();
-    await exactButton(page, "Workspace settings").click();
+    await settings.click();
 
-    assert.equal(await page.getByLabel("Access token").inputValue(), "");
-    assert.equal(await page.getByLabel("Vault name").inputValue(), "default");
+    assert.equal(await server.inputValue(), new URL(page.url()).origin);
+    assert.equal(await vault.inputValue(), "default");
+    assert.equal(await token.inputValue(), "");
 });

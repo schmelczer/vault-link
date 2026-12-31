@@ -44,9 +44,16 @@ test("a request that throws during a linked file move rolls back the whole trans
         }
     );
 
-    await assert.rejects(vault.rename("image.png", "new.png", "local"), {
-        name: "QuotaExceededError"
-    });
+    await assert.rejects(
+        vault.rename(
+            "image.png",
+            "new.png",
+            present(vault.entryAtPath("image.png")).id
+        ),
+        {
+            name: "QuotaExceededError"
+        }
+    );
 
     const reopened = await Vault.open(name);
 
@@ -86,8 +93,12 @@ test("local moves preserve inline links, titles, fragments and reference definit
     );
 
     await vault.create("image.png", new Blob(["image"]));
-    await vault.rename("image.png", "Media/image 1.png", "local");
-    await vault.rename(note.path, "Deep/Journal/Trip.md", "local");
+    await vault.rename(
+        "image.png",
+        "Media/image 1.png",
+        present(vault.entryAtPath("image.png")).id
+    );
+    await vault.rename(note.path, "Deep/Journal/Trip.md", note.id);
 
     const text = (await vault.snapshot(note.id))?.text;
 
@@ -111,8 +122,8 @@ test("moves normalize decomposed link targets and leave plain text untouched", a
 
     assert.deepEqual([...linkedPaths(links, note.path)], [pdf.path]);
 
-    await vault.rename(pdf.path, "Archive/Book.pdf", "local");
-    await vault.rename(plain.path, "Archive/Example.txt", "local");
+    await vault.rename(pdf.path, "Archive/Book.pdf", pdf.id);
+    await vault.rename(plain.path, "Archive/Example.txt", plain.id);
 
     assert.equal(
         (await vault.snapshot(note.id))?.text,
@@ -148,7 +159,7 @@ test("backlinks and moves share references but only moves rewrite unused definit
 
     const reads = t.mock.method(IDBObjectStore.prototype, "get");
 
-    await vault.rename(target.path, "y.bin", "local");
+    await vault.rename(target.path, "y.bin", target.id);
 
     assert.equal(reads.mock.callCount(), 2);
     assert.deepEqual(
@@ -158,10 +169,14 @@ test("backlinks and moves share references but only moves rewrite unused definit
     assert.equal((await vault.snapshot(unused.id))?.text, "[unused]: <y.bin>");
     assert.deepEqual(await backlinks(), [linked.path]);
 
-    await vault.write(linked.path, { content: encoder.encode("No link") });
+    await vault.writeIfUnchanged(
+        linked.path,
+        present(await vault.read(linked.path)).content,
+        { content: encoder.encode("No link") }
+    );
     assert.deepEqual(await backlinks(), []);
 
-    await vault.deleteFile(unused.path);
+    await vault.deleteSelection([present(vault.entry(unused.id))]);
     await vault.create(unused.path, new Blob(["[[y.bin]]"]));
 
     assert.deepEqual(await backlinks(), [unused.path]);
@@ -173,7 +188,11 @@ test("a warm link index skips unrelated notes and invalidates replaced and moved
     const second = await vault.create("B.md", new Blob(["unrelated"]));
 
     await vault.create("x.bin", new Blob());
-    await vault.rename("x.bin", "y.bin", "local");
+    await vault.rename(
+        "x.bin",
+        "y.bin",
+        present(vault.entryAtPath("x.bin")).id
+    );
 
     // eslint-disable-next-line @typescript-eslint/unbound-method -- The mock invokes the original with the intercepted object store.
     const { get } = IDBObjectStore.prototype;
@@ -191,16 +210,32 @@ test("a warm link index skips unrelated notes and invalidates replaced and moved
         }
     );
 
-    await vault.rename("y.bin", "z.bin", "local");
+    await vault.rename(
+        "y.bin",
+        "z.bin",
+        present(vault.entryAtPath("y.bin")).id
+    );
     assert.equal(reads.length, 0);
 
-    await vault.write(first.path, { content: encoder.encode("[file](z.bin)") });
-    await vault.rename("z.bin", "new.bin", "local");
+    await vault.writeIfUnchanged(first.path, encoder.encode("unrelated"), {
+        content: encoder.encode("[file](z.bin)")
+    });
+    reads.length = 0;
+
+    await vault.rename(
+        "z.bin",
+        "new.bin",
+        present(vault.entryAtPath("z.bin")).id
+    );
 
     assert.deepEqual(reads, [first.id]);
 
-    await vault.rename(first.path, "Docs/A.md", "local");
-    await vault.rename("new.bin", "last.bin", "local");
+    await vault.rename(first.path, "Docs/A.md", first.id);
+    await vault.rename(
+        "new.bin",
+        "last.bin",
+        present(vault.entryAtPath("new.bin")).id
+    );
 
     assert.equal(
         (await vault.snapshot(first.id))?.text,
@@ -221,8 +256,16 @@ test("wiki links follow local moves, preserve aliases and ignore literal example
 
     await vault.create("Journal/Log.md", new Blob());
     await vault.create("Images/Photo.jpg", new Blob());
-    await vault.rename("Journal/Log.md", "Archive/Old Log.md", "local");
-    await vault.rename("Images/Photo.jpg", "Images/Camp.jpg", "local");
+    await vault.rename(
+        "Journal/Log.md",
+        "Archive/Old Log.md",
+        present(vault.entryAtPath("Journal/Log.md")).id
+    );
+    await vault.rename(
+        "Images/Photo.jpg",
+        "Images/Camp.jpg",
+        present(vault.entryAtPath("Images/Photo.jpg")).id
+    );
 
     assert.equal(
         (await vault.snapshot(note.id))?.text,
@@ -244,7 +287,11 @@ for (const target of ["My #1.md", "Plan [2].md", " Leading.md"]) {
             actions.push(action.run);
         };
 
-        await vault.rename("Old.md", target, "local");
+        await vault.rename(
+            "Old.md",
+            target,
+            present(vault.entryAtPath("Old.md")).id
+        );
 
         const text = present((await vault.snapshot(note.id))?.text);
         const href = encodeURIComponent(target);
@@ -263,7 +310,7 @@ test("moving a wiki link into a folder with a duplicate title keeps the original
 
     await vault.create("A/Project.md", new Blob());
     await vault.create("B/Project.md", new Blob());
-    await vault.rename(note.path, "B/Note.md", "local");
+    await vault.rename(note.path, "B/Note.md", note.id);
 
     assert.equal((await vault.snapshot(note.id))?.text, "[[A/Project]]");
 });

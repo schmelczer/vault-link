@@ -228,12 +228,7 @@ export async function replay(
                     await kill(a, false);
 
                     const replica = model.replica(a);
-                    replica.settings = {};
-
-                    replica.configure({
-                        ignorePatterns: [],
-                        ...c.checkpointSettings
-                    });
+                    replica.settings = { ...c.checkpointSettings };
 
                     await recoverDevice(
                         c,
@@ -392,15 +387,14 @@ export async function replay(
             case "settings": {
                 // setSettings can finish the rescan before resolving.
                 const replica = model.replica(a);
-                const previous = { ignorePatterns: [], ...replica.settings };
-                replica.configure(b);
+                const previous = replica.settings;
+                replica.settings = { ...previous, ...b };
                 model.offer(a);
 
                 try {
                     await running(a).call(op, b);
                 } catch (error) {
-                    replica.settings = {};
-                    replica.configure(previous);
+                    replica.settings = previous;
                     throw error;
                 }
                 break;
@@ -540,7 +534,9 @@ export async function replay(
                     await checkProtection(op === "start" ? name : target);
                 }
 
-                await step(cmd);
+                // The driver may reject a request before the client sees a
+                // mismatching reply. Report that first violation even on rejection.
+                await step(cmd).finally(checkBackground);
 
                 if (op === "hit" || op === "prepared") {
                     await checkProtection(target);

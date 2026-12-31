@@ -1,5 +1,5 @@
 import { createTwoFilesPatch, OMIT_HEADERS } from "diff";
-import { tryDecodeText } from "sync-client";
+import { tryDecodeText } from "sync-client/host";
 import { formatBytes } from "sync-client/presentation";
 
 // Tokenizing multi-megabyte files into lines can exhaust a mobile browser's memory.

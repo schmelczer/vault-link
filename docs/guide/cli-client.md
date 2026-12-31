@@ -23,23 +23,20 @@ Set `VAULTLINK_TOKEN` to your server access token. Use printable ASCII without l
 export VAULTLINK_TOKEN='replace-with-your-access-token'
 ```
 
-For `--vault-name`, choose a name for a new vault or use the name of an existing vault. The examples use `notes`. The local folder can have a different name.
+For `--vault-name`, choose a name for a new vault or use the name of an existing vault. The examples use `notes`. The local folder can have a different name. If an option value starts with `--`, use an equals sign, as in `--vault-name=--notes`.
 
 An empty folder is the simplest way to join an existing vault. If you already have files locally, VaultLink uploads them too. When two different binary attachments share a path, the server copy keeps its name and the local copy syncs under a name containing `(conflict …)`. Small text notes at the same path can merge automatically. Rename one before syncing if you want to keep the notes separate.
 
-Before connecting a folder, you can run this example with `--preview`. It uses a server on the same machine. For another host, use its HTTPS URL.
+Run this command to start syncing with a server on the same machine. For another host, use its HTTPS URL.
 
 ```sh
-vaultlink --preview \
+vaultlink \
   --local-path "$HOME/notes" \
   --remote-uri http://127.0.0.1:3000 \
-  --vault-name notes \
-  --ignore-pattern '.trash/**' '**/.DS_Store'
+  --vault-name notes
 ```
 
-The [first sync preview](../architecture/#before-the-first-sync) lists expected uploads, downloads, merges and conflicts, then exits without changing files. It works with a new folder or one without a saved sync state, including after a failed first connection. Stop any running client before previewing the folder.
-
-**Remove `--preview` and run the command again to start syncing.** The CLI creates the folder if needed and syncs in both directions. Keep it running to receive updates. Press Ctrl+C to stop it. To check the connection, save a note here and open it on another connected device.
+The CLI creates the folder if needed and syncs in both directions. Keep it running to receive updates. Press Ctrl+C to stop it. To check the connection, save a note here and open it on another connected device.
 
 In an interactive terminal the CLI shows the active file, bytes transferred, speed and number of other files queued in the same direction. Use `--quiet` to hide progress and the startup banner. Redirecting standard error to a file also suppresses progress updates.
 
@@ -51,9 +48,9 @@ The default server allows one upload or download at a time across all vaults and
 NODE_OPTIONS='--max-old-space-size=16 --max-semi-space-size=1' vaultlink --config client.yaml
 ```
 
-Preview and sync keep the document list in memory. If Node reports a heap allocation failure for a vault with many files, remove the small heap limits or increase them.
+The CLI keeps the document list in memory. If Node reports a heap allocation failure for a vault with many files, remove the small heap limits or increase them.
 
-The CLI and server have no file size limit by default. They stream files in chunks and stage writes on disk, so you can sync files larger than the available RAM on either machine. To remove a saved upload limit, delete `server.max_body_size_mb` from the server's `config.yml` and restart the server.
+The CLI has no file size limit. The server accepts uploads of any size by default. They stream files in chunks and stage writes on disk, so you can sync files larger than the available RAM on either machine. To remove a saved upload limit, delete `server.max_body_size_mb` from the server's `config.yml` and restart the server.
 
 Allow several times the file size in free disk space for staging, SQLite history and the write-ahead log. Check proxy request sizes and timeouts. If any input to a three-way text merge exceeds 16 KiB, the client saves concurrent edits as separate files.
 
@@ -63,14 +60,13 @@ The heap settings limit only part of the CLI's memory. To enforce a budget, run 
 
 ## Run with a YAML config
 
-Save `client.yaml` in the client service directory, outside the folder being synced. Restrict read access if it contains a token. To check what will happen to `files/` before the first sync, run `vaultlink --config client.yaml --preview`.
+Save `client.yaml` in the client service directory, outside the folder being synced. Restrict read access if it contains a token.
 
 ```yaml
 local_path: files
 remote_uri: http://127.0.0.1:3000
 vault_name: notes
 token: "replace-with-your-access-token"
-ignore_patterns: [".trash/**", "**/.DS_Store"]
 websocket_retry_interval_ms: 3500
 log_level: INFO
 quiet: true
@@ -89,23 +85,34 @@ vaultlink healthcheck --config client.yaml
 
 You can also select the YAML file with `VAULTLINK_CONFIG`. Command-line options override environment variables, and environment variables override YAML. You can omit `token` from the file and supply `VAULTLINK_TOKEN` instead. A relative `local_path` in YAML resolves beside the config file. Paths supplied on the command line or in the environment resolve from the working directory.
 
-## Choose what to sync
+## Configuration reference
 
-The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. It saves local copies before replacements and deletions in `.vault-link-sync/recovery`. The CLI excludes `.git`, `.vaultlink` and `.vault-link-sync` at every depth, including case variants, and protects symlinks and special files.
+| Option                          | Environment variable                    | Meaning                                                            |
+| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------ |
+| `-l, --local-path`              | `VAULTLINK_LOCAL_PATH`                  | Folder to sync                                                     |
+| `-r, --remote-uri`              | `VAULTLINK_REMOTE_URI`                  | HTTP(S) base URL, optionally with a path prefix                    |
+| `-t, --token`                   | `VAULTLINK_TOKEN`                       | Server access token                                                |
+| `-v, --vault-name`              | `VAULTLINK_VAULT_NAME`                  | Trimmed, case-insensitive server vault name                        |
+| `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms                                   |
+| `--log-level`                   | `VAULTLINK_LOG_LEVEL`                   | DEBUG, INFO, WARNING, ERROR. Default INFO                          |
+| `-q, --quiet`                   | `VAULTLINK_QUIET`                       | Suppress the startup banner. The environment accepts true or false |
+| YAML `health_port`              | `VAULTLINK_HEALTH_PORT`                 | Optional loopback health listener. Docker sets 8374                |
 
-Keep vaults in separate folders. If the CLI detects nested vault metadata, it warns that ordinary files in the child folder can sync to both vaults. Exclude the whole child folder with a pattern like `--ignore-pattern 'child/**'` if you need to keep it there.
+## Files and local state
+
+The CLI syncs ordinary files of any size, including hidden files and temporary files. Before connecting an existing folder, move private settings, access tokens and anything else you want to keep local outside the vault.
+
+The CLI stores sync state in `.vaultlink/state.sqlite` and holds one writer lock per local vault. It reserves `.git`, `.vaultlink` and `.vault-link-sync` at every depth, including case variants. It protects symlinks, hard links and special files. If the active YAML file is inside the vault, the CLI keeps it and dot-suffixed backups such as `client.yaml.bak` local.
+
+Keep vaults in separate folders. If the CLI detects nested vault metadata, it warns that ordinary files in the child folder can sync to both vaults.
 
 If a missing file's last known device differs from the device now holding its parent folder, the CLI pauses sync and retries. Reconnect the original volume before continuing. A replacement folder on the same device can look like an intentional deletion. Pause sync before changing mounts.
 
-Other hidden folders can sync. Before syncing an existing folder, check for private settings and access tokens. Use `--ignore-pattern` to exclude them, for example `--ignore-pattern '**/.config/**'`. Quote each glob so the shell passes it through unchanged. A leading `#` is literal. Each pattern adds an exclusion. The CLI rejects empty patterns and negated patterns beginning with `!`. Escape a literal leading exclamation mark with a backslash, as in `--ignore-pattern '\!private/**'`.
-
-To skip large files, set a limit in MiB with `--max-file-size-mb`, `VAULTLINK_MAX_FILE_SIZE_MB` or `max_file_size_mb` in YAML. Omit all three for unlimited file sizes on the client. Use `--help` to see all options.
-
 The CLI syncs local deletions to the server and your other devices automatically. You can [restore a deleted file in the web app](./web-app#restore-a-deleted-file) while it remains in the recycle bin.
 
-When a local or server size limit blocks a possible replacement, the CLI keeps the previous server copy and logs both paths. An editor can replace the original file during a save, even after a rename. If a file disappears in the same scan that discovers new or replaced content, the CLI may wait for that content to upload before sending the deletion. A file that already coexisted with the original and stayed unchanged won't block the deletion.
+When the server rejects a possible replacement because of its size, the CLI keeps the previous server copy and logs both paths. An editor can replace the original file during a save, even after a rename. If a file disappears in the same scan that discovers new or replaced content, the CLI may wait for that content to upload before sending the deletion. A file that already coexisted with the original and stayed unchanged won't block the deletion.
 
-To finish a held deletion, reduce the file size, raise the applicable limit or check whether an ignore rule is blocking the replacement. Other uploads can continue. When a file replaces a folder or vice versa, other devices may see a temporary conflict name until the replacement finishes. A protected local path blocking an incoming file also keeps the client unhealthy until the obstruction clears.
+To finish a held deletion, reduce the file size or raise the server upload limit. Other uploads can continue. When a file replaces a folder or vice versa, other devices may see a temporary conflict name until the replacement finishes. A protected local path blocking an incoming file also keeps the client unhealthy until the obstruction clears.
 
 ## Run the CLI with Docker
 

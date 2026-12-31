@@ -2,7 +2,8 @@ import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { openDB } from "idb";
-import { FileKind, SyncError } from "sync-client";
+import { FileKind } from "sync-client/host";
+import { SyncError } from "sync-client";
 import { Vault, type Schema } from "../src/storage";
 import { encoder } from "../src/files";
 import { present, decoder } from "./vault-helpers";
@@ -25,7 +26,7 @@ test("destination lookups visit only conflicting paths across moves and restarts
     }
 
     await vault.moveFolder("Notes", "NOTES");
-    await vault.deleteFile("NOTES/0.md");
+    await vault.deleteIfUnchanged("NOTES/0.md", data);
 
     const freed = await vault.listPortablePaths("NOTES/0.md");
     assert.deepEqual([...freed.files], []);
@@ -62,10 +63,10 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
     const file = await vault.create("Photos/image.png", bytes);
 
     await vault.persistence.save({
-        settings: { vaultName: "test", maxFileSizeMB: 10 }
+        settings: { vaultName: "test" }
     });
     await vault.star(file.path);
-    await vault.rename(file.path, "Media/photo.png", "local");
+    await vault.rename(file.path, "Media/photo.png", file.id);
 
     const reopened = await Vault.open(name);
 
@@ -73,13 +74,13 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
         content: bytes
     });
     assert.deepEqual(await reopened.persistence.load(), {
-        settings: { vaultName: "test", maxFileSizeMB: Infinity }
+        settings: { vaultName: "test" }
     });
     assert.equal((await reopened.stat("Media"))?.kind, FileKind.Directory);
     assert.equal(await reopened.stat("Photos"), undefined);
     assert.equal((await reopened.snapshot(file.id))?.entry.starred, true);
 
-    const listing = await reopened.listFilesRecursively({ root: "Media" });
+    const listing = await reopened.listFilesRecursively();
 
     assert.deepEqual(listing.files, [
         {
@@ -96,8 +97,12 @@ test("binary files, fingerprints and sync metadata survive reopening", async () 
     );
     assert.equal(await reopened.removeEmptyDirectory("Media"), false);
 
-    await reopened.deleteFile("Media/photo.png");
-    await reopened.deleteFile("Media/photo.png");
+    await reopened.deleteIfUnchanged("Media/photo.png", bytes);
+
+    await assert.rejects(
+        reopened.deleteIfUnchanged("Media/photo.png", bytes),
+        SyncError.isLocalChange
+    );
 
     assert.equal(await reopened.snapshot(file.id), undefined);
 });
@@ -111,7 +116,7 @@ test("snapshot MIME follows renames and ignores the original blob type", async (
     );
     const first = present(await vault.snapshot(file.id));
 
-    await vault.rename(file.path, "renamed.jpg", "local");
+    await vault.rename(file.path, "renamed.jpg", file.id);
     const renamed = present(await vault.snapshot(file.id));
 
     assert.equal(first.blob.type, "image/png");
@@ -160,7 +165,7 @@ test("overwrite, alias and prefix collisions leave both files intact", async () 
     const vault = await Vault.open(crypto.randomUUID());
     const one = await vault.create("Folder/Écho.md", Uint8Array.of(1));
 
-    await vault.create("B.md", Uint8Array.of(2));
+    const two = await vault.create("B.md", Uint8Array.of(2));
 
     for (const path of [
         "FOLDER/other.md",
@@ -174,7 +179,7 @@ test("overwrite, alias and prefix collisions leave both files intact", async () 
         );
     }
 
-    await assert.rejects(vault.rename(one.path, "B.md", "local"), /conflicts/u);
+    await assert.rejects(vault.rename(one.path, "B.md", one.id), /conflicts/u);
     await assert.rejects(
         vault.renameIfUnchanged(one.path, "B.md", { localId: one.id }),
         SyncError.isLocalChange
@@ -187,7 +192,7 @@ test("overwrite, alias and prefix collisions leave both files intact", async () 
     assert.deepEqual((await vault.read("B.md"))?.content, Uint8Array.of(2));
     assert.deepEqual((await vault.read(one.path))?.content, Uint8Array.of(1));
 
-    await vault.rename("B.md", "b.md");
+    await vault.renameIfUnchanged("B.md", "b.md", { localId: two.id });
     assert.deepEqual((await vault.read("b.md"))?.content, Uint8Array.of(2));
 });
 
@@ -205,7 +210,9 @@ test("imports, edits and sync writes succeed even when the estimate reports no s
 
     const note = await vault.create("Note.md", new Blob(["original"]));
     await vault.edit(note.id, note.revision, "original🌲");
-    await vault.write("remote.pdf", { content: Uint8Array.of(1) });
+    await vault.writeIfUnchanged("remote.pdf", undefined, {
+        content: Uint8Array.of(1)
+    });
 
     assert.equal((await vault.snapshot(note.id))?.text, "original🌲");
     assert.deepEqual(
@@ -250,7 +257,7 @@ test("a workspace with 5000 notes accepts large imports and sync writes", async 
     assert.equal((await vault.snapshot(attachment.id))?.blob.size, large.size);
 
     const remote = new Uint8Array(11 * 1024 * 1024);
-    await vault.write("remote.bin", { content: remote });
+    await vault.writeIfUnchanged("remote.bin", undefined, { content: remote });
 
     assert.equal((await vault.stat("remote.bin"))?.size, remote.length);
 });
@@ -264,7 +271,9 @@ test("large UTF-8 notes can be imported, edited and opened after syncing", async
 
     assert.equal((await vault.snapshot(file.id))?.text, text + "a");
 
-    await vault.write(file.path, { content: encoder.encode(text + "b") });
+    await vault.writeIfUnchanged(file.path, encoder.encode(text + "a"), {
+        content: encoder.encode(text + "b")
+    });
     assert.equal((await vault.snapshot(file.id))?.text, text + "b");
 });
 
@@ -337,7 +346,9 @@ test("a remote plan cannot delete or replace a file edited since its scan", asyn
 
     const rescanned = present(await vault.read(note.path)).content;
 
-    await vault.rename(note.path, "Renamed.md");
+    await vault.renameIfUnchanged(note.path, "Renamed.md", {
+        localId: note.id
+    });
     await vault.writeIfUnchanged("Renamed.md", rescanned, {
         content: encoder.encode("updated")
     });
@@ -357,7 +368,7 @@ test("draft recovery uses a portable, available sibling even for a full-length f
     await vault.rename(
         first.path,
         first.path.replace("(draft)", "(DRAFT)"),
-        "local"
+        first.id
     );
 
     const second = await vault.saveDraft(path, "second");
@@ -390,7 +401,7 @@ test("a plan cannot move a replacement file or an edited source using stale meta
         })
     );
 
-    await vault.deleteFile(file.path, "local");
+    await vault.deleteSelection([present(vault.entry(file.id))]);
     await vault.create(file.path, new Blob(["first"]));
 
     await assert.rejects(

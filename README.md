@@ -1,11 +1,5 @@
 # VaultLink — self-hosted file sync
 
-|     |                                                                                                                                                          |     |     |
-| --- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | --- | --- |
-|     | Incremental remote sync — Fetch only changes since the last checkpoint. Currently, one remote edit causes the server to return the entire document list. |     |     |
-|     | Skip redundant downloads — Compare local and server content hashes before downloading identical files.                                                   |     |     |
-|     | Resumable transfers — Resume interrupted large uploads and downloads from the last verified chunk.                                                       |     |     |
-
 [![Check](https://git.schmelczer.dev/andras/vault-link/badges/workflows/check.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=check.yml)
 [![E2E tests](https://git.schmelczer.dev/andras/vault-link/badges/workflows/e2e.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=e2e.yml)
 [![Docker images](https://git.schmelczer.dev/andras/vault-link/badges/workflows/publish-docker.yml/badge.svg)](https://git.schmelczer.dev/andras/vault-link/actions?workflow=publish-docker.yml)
@@ -45,7 +39,7 @@ Run `scripts/bootstrap.sh` after checkout or when lockfiles change. It runs `npm
 
 The scripts share `scripts/utils/prerequisites.sh`. Each command checks the tools it uses before starting. With nvm, run `nvm install && nvm use` in the repository root to match `.nvmrc`. Development uses mkcert for HTTPS. Docker campaigns need a running Docker daemon.
 
-Run `npm run check` from `frontend` to type-check every workspace. The apps and their tests resolve the sync client from source. Only the integration tests and fault scenarios require its standalone bundles. The workspaces use TypeScript 7. The root TypeScript 6 package provides the compiler API for ESLint.
+Run `npm run check` from `frontend` to type-check every workspace. The apps and their tests resolve the sync client from source. Recovery tests and fault scenarios share one Node bundle, `dist/replay.cjs`. The workspaces use TypeScript 7. The root TypeScript 6 package provides the compiler API for ESLint.
 
 #### Before pushing
 
@@ -111,7 +105,7 @@ For a native Linux check, keep `VAULTLINK_TEST_CLI` set and point `VAULTLINK_TES
 VAULTLINK_TEST_SERVER="$HOME/Downloads/sync-server-linux-x86_64" scripts/load-test.py --conflicts
 ```
 
-Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets both file limits to fit the case and opts into the [small Node heap](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). The CLI normally uses Node's default heap. File counts and concurrent clients can increase memory usage.
+Each positional argument specifies a file count and bytes per file, e.g. `1x33554432`. The harness sets the server upload limit to fit the case and opts into the [small Node heap](./docs/guide/cli-client.md#running-the-server-and-cli-in-128-mb). The CLI normally uses Node's default heap. File counts and concurrent clients can increase memory usage.
 
 #### Run E2E tests and replay sync failures
 
@@ -125,6 +119,11 @@ export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
 docker pull "$SYNC_FUZZ_IMAGE"
 E2E_WORKERS=8 node scripts/e2e-runner.mjs
 ```
+
+## Roadmap
+
+- Fetch only remote changes since the last checkpoint.
+- Resume interrupted transfers from the last verified chunk.
 
 ## Projects
 

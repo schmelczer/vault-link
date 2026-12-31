@@ -2,14 +2,11 @@ const { workspaces } = require("./package.json");
 
 const clientEntries = Object.values(
     require("./sync-client/package.json").exports
-)
-    .map((entry) => entry["vault-link-source"])
-    .filter(Boolean)
-    .map((file) => RegExp.escape(file.slice(2)));
+).map((file) => RegExp.escape(file.slice(2)));
 const client = "^sync-client/(" + clientEntries.join("|") + ")$";
 
 // Each app consumes the client through its package entry points. The replay
-// driver also needs CLI adapters and the server's generated protocol types.
+// driver also needs the CLI watcher and the server's generated protocol types.
 function boundaries(name) {
     const other = workspaces.filter((workspace) => workspace !== name);
     const path = "^" + name + "/";
@@ -19,7 +16,8 @@ function boundaries(name) {
 
     if (name === "sync-fuzz") {
         allowed.push(
-            "^local-client-cli/src/(vault-state|http|file-watcher)\\.ts$",
+            "^local-client-cli/src/file-watcher\\.ts$",
+            "^sync-client/replay\\.ts$",
             "^sync-client/src/services/types/"
         );
     }
@@ -35,11 +33,8 @@ function boundaries(name) {
             name: name + "-test-boundary",
             severity: "error",
             from: { path: tests },
-            // Adapter tests compare the same sync internals across hosts.
-            to: {
-                path: target,
-                pathNot: [...allowed, "^sync-client/(src|test)/"]
-            }
+            // Use shared fixtures to exercise adapter behavior between passes.
+            to: { path: target, pathNot: [...allowed, "^sync-client/test/"] }
         }
     ];
 }
@@ -71,12 +66,7 @@ module.exports = {
         tsPreCompilationDeps: "specify",
         enhancedResolveOptions: {
             exportsFields: ["exports"],
-            conditionNames: [
-                "vault-link-source",
-                "import",
-                "require",
-                "default"
-            ]
+            conditionNames: ["import", "require", "default"]
         }
     }
 };

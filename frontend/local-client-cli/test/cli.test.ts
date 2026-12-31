@@ -16,13 +16,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { HEALTH_HOST, HEALTH_PATH } from "../src/consts";
 import { serveHealth } from "../src/health";
-import { createTestMount } from "./test-mount";
+import { createTestMount } from "../../sync-client/test/node/test-mount";
 
 const executable = path.resolve(__dirname, "../dist/cli.js");
 
 const serverConfig = {
     cursorHeartbeatMs: 15_000,
-    supportedApiVersion: 9,
+    supportedApiVersion: 10,
     serverVersion: "test",
     isAuthenticated: true,
     mergeableFileExtensions: ["md"]
@@ -55,19 +55,16 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     const { root, replace, restore } = await createTestMount(base);
 
     const configPath = path.join(root, "private[config].yaml");
-    await fs.writeFile(
-        configPath,
-        "token: test\nignore_patterns: ['#private/**']\n"
-    );
+    await fs.writeFile(configPath, "token: test\n");
 
     for (const file of [
         "child/.vaultlink/state.sqlite",
         "child/.VaUlT-LiNk-SyNc/recovery/copy.data",
-        "#private/draft.md"
+        "private[config].yaml.bak"
     ]) {
         const name = path.join(root, file);
         await fs.mkdir(path.dirname(name), { recursive: true });
-        await fs.writeFile(name, "excluded");
+        await fs.writeFile(name, "metadata");
     }
 
     const healthReservation = createServer();
@@ -345,17 +342,17 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
     const nested = path.join(root, "project", ".GIT");
     await fs.mkdir(nested, { recursive: true });
     await fs.writeFile(path.join(nested, "config"), "private");
-    await fs.writeFile(path.join(root, "note.md"), "x");
+    await fs.writeFile(path.join(root, ".hidden.md"), "x");
 
     await until(
-        () => [...docs.values()].some((doc) => doc.path === "note.md"),
+        () => [...docs.values()].some((doc) => doc.path === ".hidden.md"),
         diagnostic
     );
 
-    await fs.unlink(path.join(root, "note.md"));
+    await fs.unlink(path.join(root, ".hidden.md"));
     await fs.symlink(
         path.join(base, "outside"),
-        path.join(root, "note.md"),
+        path.join(root, ".hidden.md"),
         "junction"
     );
 
@@ -495,118 +492,6 @@ for (const retryConfig of [false, true]) {
     });
 }
 
-test("CLI preview exits after read-only requests and leaves staging files alone", async (t) => {
-    const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-preview-"));
-    t.after(async () => fs.rm(root, { recursive: true, force: true }));
-    const staged = ".vaultlink-write-00000000-0000-0000-0000-000000000001.tmp";
-    const config = path.join(root, "config.yaml");
-
-    await fs.writeFile(path.join(root, "local.md"), "local");
-    await fs.writeFile(path.join(root, staged), "unfinished");
-    await fs.writeFile(
-        config,
-        "token: preview-test-token\nignore_patterns: ['#private/**']\n"
-    );
-    await fs.mkdir(path.join(root, "#private"));
-    await fs.writeFile(path.join(root, "#private", "draft.md"), "excluded");
-    const recovery = path.join(root, "child", ".vault-link-sync", "recovery");
-    await fs.mkdir(recovery, { recursive: true });
-    await fs.writeFile(path.join(recovery, "copy.data"), "excluded");
-
-    const requests: string[] = [];
-    const server = createServer((req, res) => {
-        requests.push(`${req.method} ${req.url}`);
-
-        const data =
-            req.url?.endsWith("/config") === true
-                ? serverConfig
-                : {
-                      headEventId: 0,
-                      stateTag: "0:empty",
-                      documents: []
-                  };
-
-        res.end(JSON.stringify(data));
-    });
-    server.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(async () => server[Symbol.asyncDispose]());
-
-    const preview = async (folder: string): Promise<string> => {
-        const run = spawn(
-            process.execPath,
-            [
-                executable,
-                "--preview",
-                "--config",
-                config,
-                "-r",
-                "http://127.0.0.1:" + portOf(server),
-                "-v",
-                "notes",
-                "-l",
-                folder
-            ],
-            { timeout: 10_000 }
-        );
-
-        const [stdout, stderr] = await Promise.all([
-            buffer(run.stdout),
-            buffer(run.stderr),
-            once(run, "close")
-        ]);
-
-        assert.equal(run.exitCode, 0, stderr.toString());
-        return stdout.toString();
-    };
-
-    const initial = await fs.readdir(root);
-
-    const invalid = spawnSync(
-        process.execPath,
-        [
-            executable,
-            "--config",
-            config,
-            "-r",
-            "http://127.0.0.1:" + portOf(server),
-            "-v",
-            "notes",
-            "-l",
-            root,
-            "--ignore-pattern",
-            "--preview"
-        ],
-        { encoding: "utf8", timeout: 3000 }
-    );
-
-    assert.equal(invalid.status, 1);
-    assert.match(invalid.stderr, /Missing option value before --preview/u);
-    assert.deepEqual(await fs.readdir(root), initial);
-    assert.deepEqual(requests, []);
-
-    const result = await preview(root);
-    const missing = await preview(path.join(root, "not-created"));
-
-    assert.match(result, /Uploads \(1\)\s+local\.md/u);
-    assert.doesNotMatch(
-        result,
-        /preview-test-token|config\.yaml|vaultlink-write|draft\.md|copy\.data/u
-    );
-    assert.match(missing, /Uploads \(0\)/u);
-    assert.deepEqual(await fs.readdir(root), initial);
-    assert.equal(
-        await fs.readFile(path.join(root, staged), "utf8"),
-        "unfinished"
-    );
-    assert.deepEqual(requests, [
-        "GET /vaults/notes/config",
-        "GET /vaults/notes/vault-snapshot",
-        "GET /vaults/notes/config",
-        "GET /vaults/notes/vault-snapshot"
-    ]);
-});
-
 test("healthcheck supports loopback ports restricted by fetch", async (t) => {
     const port = 6000;
     const close = await serveHealth(port, () => "healthy").catch(
@@ -679,9 +564,16 @@ test("a transient config error cannot hide a permanent failure after the handsha
     assert.equal(requests, 3);
 });
 
-test("large snapshots fit the configured heap in preview, initial sync and restart", async (t) => {
+test("large snapshots fit the configured heap while a blocked download waits across restart", async (t) => {
     const root = await fs.mkdtemp(path.join(tmpdir(), "vaultlink-heap-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
+
+    // Exercise the whole manifest and checkpoint without transferring 10,000 files.
+    await fs.symlink(
+        path.join(root, "missing"),
+        path.join(root, "large"),
+        "junction"
+    );
 
     const count = 10_000;
     const snapshot = JSON.stringify({
@@ -689,7 +581,7 @@ test("large snapshots fit the configured heap in preview, initial sync and resta
         stateTag: count + ":test",
         documents: Array.from({ length: count }, (_, index) => ({
             documentId: randomUUID(),
-            path: "ignored/" + index + ".md",
+            path: "large/" + index + ".md",
             version: index + 1,
             contentVersion: index + 1,
             contentSize: 10,
@@ -711,7 +603,9 @@ test("large snapshots fit the configured heap in preview, initial sync and resta
     const url = await connectServer(server);
     t.after(async () => server[Symbol.asyncDispose]());
 
-    for (const preview of [true, false, false]) {
+    const conflict = "Sync failed (conflict, reviewConflict, automatic)";
+
+    for (let run = 0; run < 2; run++) {
         const child = spawn(
             process.execPath,
             [
@@ -724,41 +618,34 @@ test("large snapshots fit the configured heap in preview, initial sync and resta
                 "notes",
                 "-t",
                 "test",
-                "--ignore-pattern",
-                "ignored/**",
                 "--log-level",
-                "DEBUG",
-                ...(preview ? ["--preview"] : [])
+                "ERROR"
             ],
             {
                 env: {
                     ...process.env,
                     NODE_OPTIONS: "--max-old-space-size=256"
                 },
+                stdio: ["ignore", "ignore", "pipe"],
                 timeout: 15_000
             }
         );
-        let output = "";
-        child.stdout.on("data", (chunk) => {
-            output += chunk;
 
-            if (!preview && output.includes("Sync status: idle")) {
+        let stderr = "";
+        child.stderr.on("data", (chunk) => {
+            stderr += chunk;
+
+            if (stderr.includes(conflict)) {
                 child.kill("SIGTERM");
             }
         });
-        const [stderr] = await Promise.all([
-            buffer(child.stderr),
-            once(child, "close")
-        ]);
 
-        assert.match(
-            output,
-            preview ? /Downloads \(0\)/u : /Sync status: idle/u,
-            stderr.toString()
-        );
+        await once(child, "close");
 
-        if (preview || process.platform !== "win32") {
-            assert.equal(child.exitCode, 0, stderr.toString());
+        assert.ok(stderr.includes(conflict), stderr);
+
+        if (process.platform !== "win32") {
+            assert.equal(child.exitCode, 0, stderr);
         }
     }
 });

@@ -1,6 +1,6 @@
 import { type RelativePath, type PathInput, isRelativePath } from "../domain";
 import { reconcile, type PassResult, type SyncContext } from "./reconcile";
-import { isInternalPath } from "../utils/portable-path";
+import { isReservedPath } from "../utils/portable-path";
 import { systemClock, type SyncClock } from "../services/clock";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 import {
@@ -114,7 +114,7 @@ export class SyncScheduler {
         let changed = false;
 
         for (const path of paths) {
-            if (isInternalPath(path)) {
+            if (isReservedPath(path)) {
                 continue;
             }
 

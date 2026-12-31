@@ -387,7 +387,6 @@ it("requires a canonical document ID and explicit version or null for each curso
 
     const document = {
         documentId: testId("note"),
-        relativePath: "note.md",
         cursors: [{ start: 0, end: 1 }]
     };
 
@@ -551,7 +550,6 @@ it("coalesces rapid selections and cancels queued updates on disconnect", async 
             documentsWithCursors: [
                 {
                     documentId: testId("a"),
-                    relativePath: "a.md",
                     vaultUpdateId: 1,
                     cursors: [{ start: at, end: at }]
                 }

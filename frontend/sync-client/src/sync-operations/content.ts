@@ -1,16 +1,14 @@
-import {
-    type ContentHash,
-    type DocumentId,
-    type RelativePath,
-    type StateTag,
-    parseContentHash
+import type {
+    ContentHash,
+    DocumentId,
+    RelativePath,
+    StateTag
 } from "../domain";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
-import { diffChars } from "diff";
-import { reconcile } from "reconcile-text";
+import { chooseContent } from "./document-policy";
+import { mergeChanges } from "./merge-text";
 import type { ReportProgress, TransferTracker } from "./transfer-progress";
 import { MERGE_LIMIT } from "../consts";
-import type { FilePolicy } from "../persistence/settings";
 import {
     sharedContentHash,
     type DocumentBase,
@@ -28,7 +26,6 @@ import {
     type SyncService
 } from "../services/sync-service";
 import {
-    hash,
     tryDecodeText,
     isFileTypeMergeable,
     toHashedSnapshot,
@@ -45,8 +42,7 @@ export type PlannedContentWrite =
           expected: LocalContent | undefined;
           replacement: RemoteContent;
       }
-    | { kind: "text"; expected: HashedSnapshot; replacement: HashedSnapshot }
-    | { kind: "preserve"; expected: LocalContent; replacement: RemoteContent };
+    | { kind: "preserve"; expected: LocalContent; cached?: HashedSnapshot };
 
 interface MergeBase {
     hash: ContentHash;
@@ -55,47 +51,49 @@ interface MergeBase {
 
 export async function planContentWrite(
     local: LocalContent | undefined,
-    remote: RemoteContent,
+    remote: { hash: ContentHash; read: () => Promise<RemoteContent> },
     mergeable: boolean,
     base?: MergeBase,
     discardedBranchHash?: ContentHash
 ): Promise<PlannedContentWrite | undefined> {
-    if (!local) {
-        return { kind: "replace", expected: undefined, replacement: remote };
-    }
+    const shared = base?.hash ?? discardedBranchHash;
+    const choice = chooseContent(local?.hash, remote.hash, shared);
 
-    if (local.hash === remote.hash) {
+    if (choice === "keep") {
         return undefined;
     }
 
-    // A restore invalidates version numbers but either side may still match
-    // the last shared bytes.
-    const sharedHash = base?.hash ?? discardedBranchHash;
-    const clean = local.hash === sharedHash;
+    if (!local || choice === "replace") {
+        return {
+            kind: "replace",
+            expected: local,
+            replacement: await remote.read()
+        };
+    }
 
-    if (remote.hash === sharedHash) {
-        return undefined;
+    // Move a conflicting file before fetching bytes for its final path.
+    const localText =
+        mergeable && local.content ? mergeText(local.content) : undefined;
+
+    if (localText === undefined) {
+        return { kind: "preserve", expected: local };
+    }
+
+    const cached = await remote.read();
+    if (!cached.content) {
+        cached.dispose();
+        throw new Error("A text merge requires a buffered download.");
     }
 
     const fallback: PlannedContentWrite = {
-        kind: clean ? "replace" : "preserve",
+        kind: "preserve",
         expected: local,
-        replacement: remote
+        cached
     };
+    const remoteText = mergeText(cached.content);
 
-    if (!mergeable || !local.content || !remote.content) {
+    if (remoteText === undefined) {
         return fallback;
-    }
-
-    const localText = mergeText(local.content);
-    const remoteText = mergeText(remote.content);
-
-    if (localText === undefined || remoteText === undefined) {
-        return fallback;
-    }
-
-    if (clean) {
-        return { kind: "text", expected: local, replacement: remote };
     }
 
     // Only concurrent text edits need a historical download.
@@ -116,7 +114,7 @@ export async function planContentWrite(
 
     return replacement.hash === local.hash
         ? undefined
-        : { kind: "text", expected: local, replacement };
+        : { kind: "replace", expected: local, replacement };
 }
 
 export interface DownloadContext {
@@ -144,10 +142,8 @@ export async function prepareDownload(
     }: DownloadContext,
     { id, path, remote, stateTag }: DownloadTarget,
     current: (DocumentBase & MaterializedFile) | undefined,
-    policy: Pick<FilePolicy, "isOversized">,
     cached?: HashedSnapshot
 ): Promise<{
-    source: RemoteContent;
     write: PlannedContentWrite | undefined;
     content: DownloadedContent;
 }> {
@@ -166,12 +162,12 @@ export async function prepareDownload(
         sharedContentHash(current) === undefined;
     const mergeable =
         !awaitingFirstDownload &&
+        remote.contentSize <= MERGE_LIMIT &&
         isFileTypeMergeable(path, mergeableFileExtensions);
     const forMerge =
         fs.streams !== undefined &&
         currentPath !== undefined &&
         mergeable &&
-        remote.contentSize <= MERGE_LIMIT &&
         ((await fs.stat(currentPath))?.size ?? 0) <= MERGE_LIMIT;
 
     const local =
@@ -179,21 +175,28 @@ export async function prepareDownload(
             ? undefined
             : await inspectFile(fs, currentPath, signal, forMerge);
 
-    if (
-        current &&
-        (local?.hash !== current.observedHash || policy.isOversized(local.size))
-    ) {
+    if (current && local?.hash !== current.observedHash) {
         throw SyncError.localChange(current.path);
     }
 
     async function download(report?: ReportProgress): Promise<RemoteContent> {
         if (fs.streams && !forMerge) {
-            return fs.streams.stage(
+            const staged = await fs.streams.stage(
                 async (consume) =>
                     service.streamDocument(version, consume, signal, report),
                 remote.contentSize,
                 currentPath
             );
+
+            if (staged.hash !== remote.contentHash) {
+                staged.dispose();
+                throw SyncError.protocol(
+                    "The download does not match the saved digest for " + path,
+                    "automatic"
+                );
+            }
+
+            return staged;
         }
 
         const content = await service.getDocumentVersionContent(version, {
@@ -211,16 +214,9 @@ export async function prepareDownload(
         // The buffered reader already verified the bytes against this digest.
         return {
             content: new Uint8Array(content),
-            hash: parseContentHash(remote.contentHash)
+            hash: remote.contentHash
         };
     }
-
-    const remoteSnapshot =
-        cached ??
-        (await (transfers
-            ? transfers.track("download", path, remote.contentSize, download)
-            : download()));
-    checkDownload(remoteSnapshot, remote, path);
 
     const known = current?.baseContent;
     const base: MergeBase | undefined =
@@ -239,197 +235,39 @@ export async function prepareDownload(
               }
             : undefined;
 
-    let write = await planContentWrite(
+    const write = await planContentWrite(
         local,
-        remoteSnapshot,
+        {
+            hash: remote.contentHash,
+            read: async () =>
+                cached ??
+                (transfers
+                    ? transfers.track(
+                          "download",
+                          path,
+                          remote.contentSize,
+                          download
+                      )
+                    : download())
+        },
         mergeable,
         base,
         current?.discardedBranchHash
     );
 
-    if (
-        write?.kind === "text" &&
-        policy.isOversized(write.replacement.content.length)
-    ) {
-        // Keep both eligible inputs as independent files if the merge would exclude itself.
-        write = {
-            kind: "preserve",
-            expected: write.expected,
-            replacement: remoteSnapshot
-        };
-    }
-
     // Only the executor publishes this metadata, after the corresponding bytes.
     return {
-        source: remoteSnapshot,
         write,
         content: {
             resultHash:
-                write?.replacement.hash ?? local?.hash ?? remoteSnapshot.hash,
-            base: { version: remote.contentVersion, hash: remoteSnapshot.hash },
+                write?.kind === "replace"
+                    ? write.replacement.hash
+                    : (local?.hash ?? remote.contentHash),
+            base: { version: remote.contentVersion, hash: remote.contentHash },
             baseVersion: remote.version,
             ...(currentPath === undefined && { basePath: remote.path })
         }
     };
-}
-
-function checkDownload(
-    remoteSnapshot: RemoteContent,
-    remote: RemoteDocMeta,
-    path: RelativePath
-): void {
-    if (remoteSnapshot.hash !== remote.contentHash) {
-        if ("dispose" in remoteSnapshot) {
-            remoteSnapshot.dispose();
-        }
-
-        throw SyncError.protocol(
-            "The download does not match the saved digest for " + path,
-            "automatic"
-        );
-    }
-}
-
-interface TextEdit {
-    start: number;
-    end: number;
-    insert: string;
-}
-
-// A word diff can repeat unchanged text when independent edits touch the
-// same word. Work in Unicode scalars to avoid splitting a pair.
-function mergeChanges(
-    original: string,
-    local: string,
-    remote: string
-): string | undefined {
-    if (original.length === 0) {
-        return reconcile(original, local, remote).text;
-    }
-
-    if (
-        local.startsWith(original) &&
-        local.endsWith(original) &&
-        remote.startsWith(original) &&
-        remote.endsWith(original)
-    ) {
-        // Both alignments are possible. Keep the two versions.
-        return undefined;
-    }
-
-    const base = Array.from(original);
-    const a = changedRange(base, Array.from(local));
-    const b = changedRange(base, Array.from(remote));
-    const [first, last] = a.end <= b.start ? [a, b] : [b, a];
-
-    // Keep the linear path for separated edits, including large insertions.
-    // Touching ranges may include two insertions at the same boundary.
-    if (first.end < last.start) {
-        return applyEdits(base, [first, last]);
-    }
-
-    // The first and last edits can surround an untouched section that a
-    // peer changed. Refine both sides before deciding whether they overlap.
-    const left = changedRanges(original, local);
-    const right = changedRanges(original, remote);
-    if (!left || !right) {
-        return undefined;
-    }
-
-    const edits = [...left, ...right].sort(
-        (x, y) => x.start - y.start || x.end - y.end
-    );
-    const merged = applyEdits(base, edits);
-
-    // Preserve the existing policy for a single competing edit on each side.
-    // More complex overlaps need a conflict copy.
-    return merged === undefined && left.length === 1 && right.length === 1
-        ? reconcile(original, local, remote).text
-        : merged;
-}
-
-function changedRange(
-    base: readonly string[],
-    edited: readonly string[]
-): TextEdit {
-    let start = 0;
-    while (start < base.length && base[start] === edited[start]) {
-        start++;
-    }
-
-    let end = base.length;
-    let stop = edited.length;
-    while (end > start && stop > start && base[end - 1] === edited[stop - 1]) {
-        end--;
-        stop--;
-    }
-
-    return { start, end, insert: edited.slice(start, stop).join("") };
-}
-
-function changedRanges(
-    original: string,
-    edited: string
-): TextEdit[] | undefined {
-    // Bound the quadratic work for unrelated inputs. Keep both copies if
-    // there are too many changes to establish a safe alignment.
-    const changes = diffChars(original, edited, { maxEditLength: 512 });
-    if (!changes) {
-        return undefined;
-    }
-
-    const edits: TextEdit[] = [];
-    let offset = 0;
-
-    for (const change of changes) {
-        if (change.added || change.removed) {
-            let edit = edits.at(-1);
-            if (edit?.end !== offset) {
-                edit = { start: offset, end: offset, insert: "" };
-                edits.push(edit);
-            }
-
-            if (change.added) {
-                edit.insert += change.value;
-                continue;
-            }
-
-            edit.end += change.count;
-        }
-
-        offset += change.count;
-    }
-
-    return edits;
-}
-
-function applyEdits(
-    base: readonly string[],
-    edits: readonly TextEdit[]
-): string | undefined {
-    let previous: TextEdit | undefined = undefined;
-    const result: string[] = [];
-
-    for (const edit of edits) {
-        if (previous?.start === edit.start && previous.end === edit.end) {
-            if (previous.insert !== edit.insert) {
-                return undefined;
-            }
-
-            continue;
-        }
-
-        const offset = previous?.end ?? 0;
-        if (edit.start < offset) {
-            return undefined;
-        }
-
-        result.push(base.slice(offset, edit.start).join(""), edit.insert);
-        previous = edit;
-    }
-
-    result.push(base.slice(previous?.end ?? 0).join(""));
-    return result.join("");
 }
 
 function mergeText(content: Uint8Array): string | undefined {
@@ -438,15 +276,7 @@ function mergeText(content: Uint8Array): string | undefined {
 
 async function readMergeBase(base: MergeBase): Promise<string | undefined> {
     try {
-        const bytes = await base.read();
-        if ((await hash(bytes)) !== base.hash) {
-            throw SyncError.protocol(
-                "The downloaded common version does not match its saved digest.",
-                "automatic"
-            );
-        }
-
-        return mergeText(bytes);
+        return mergeText(await base.read());
     } catch (error) {
         // Missing history starts from empty text. Oversized history cannot be merged.
         if (

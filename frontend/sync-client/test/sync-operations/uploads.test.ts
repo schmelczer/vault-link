@@ -76,10 +76,10 @@ describe("Publishing local changes", () => {
         );
     });
 
-    it("keeps the document ID when a tracked file moves out of an ignored path", async (context) => {
+    it("keeps the document ID when a tracked hidden file moves", async (context) => {
         const uploads: (string | null)[] = [];
         const { client, disk } = await fixture(
-            { "hidden.md": { id: "note", text: "text" } },
+            { ".hidden.md": { id: "note", text: "text" } },
             {
                 observePut: (id, request) => {
                     assert.equal(id, testId("note"));
@@ -89,7 +89,7 @@ describe("Publishing local changes", () => {
             (state) => {
                 state.headEventId = parseVaultUpdateId(1);
                 state.stateTag = parseStateTag("1:h");
-                setSyncBase(state, vaultDoc("note", "hidden.md", 1, "text"));
+                setSyncBase(state, vaultDoc("note", ".hidden.md", 1, "text"));
             }
         );
         context.after(async () => client.destroy());
@@ -101,12 +101,10 @@ describe("Publishing local changes", () => {
         });
 
         await client.start();
-        await client.setSettings({ ignorePatterns: ["hidden.md"] });
 
-        await disk.userRename("hidden.md", "visible.md");
-        client.syncLocallyUpdatedFiles(["hidden.md", "visible.md"]);
+        await disk.userRename(".hidden.md", "visible.md");
+        client.syncLocallyUpdatedFiles([".hidden.md", "visible.md"]);
         await client.waitUntilFinished();
-        await client.setSettings({ ignorePatterns: [] });
 
         assert.deepEqual(uploads, ["visible.md"]);
         assert.equal(client.documentCount, 1);
@@ -116,7 +114,7 @@ describe("Publishing local changes", () => {
         );
     });
 
-    it("avoids ignored names even for temporary server moves", async (context) => {
+    it("uses one temporary server move to swap two files", async (context) => {
         const uploads: (string | null)[] = [];
         const { client, persistence } = await fixture(
             { "a.md": { id: "a", text: "A" }, "b.md": { id: "b", text: "B" } },
@@ -133,21 +131,18 @@ describe("Publishing local changes", () => {
             }
         );
         context.after(async () => client.destroy());
-        await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
 
         await client.start();
 
         assert.equal(uploads.length, 3);
-        assert.ok(
-            uploads.every((path) => path !== null && !path.includes("conflict"))
-        );
+        assert.match(uploads[0] ?? "", /conflict/u);
 
         const remote = persistence.snapshot().sync?.remoteDocs;
         assert.equal(remote?.[testId("a")]?.path, "a.md");
         assert.equal(remote[testId("b")]?.path, "b.md");
     });
 
-    it("applies ignore patterns to generated conflict names before upload", async (context) => {
+    it("uploads a generated conflict copy exactly once", async (context) => {
         const uploads: string[] = [];
         const { client, disk } = await fixture(
             { "doc.md": { id: "local", text: "local" }, "other.md": "other" },
@@ -170,20 +165,15 @@ describe("Publishing local changes", () => {
             }
         );
         context.after(async () => client.destroy());
-        await client.setSettings({ ignorePatterns: ["**/*conflict*"] });
 
         await client.start();
         client.requestSync();
         await client.waitUntilFinished();
 
         const conflict = `doc (conflict ${testId("local")}).md`;
-        assert.deepEqual(uploads, ["other.md"]);
+        assert.deepEqual(uploads.sort(), [conflict, "other.md"]);
         assert.deepEqual(disk.userFiles().get(conflict), bytes("local"));
         assert.deepEqual(disk.userFiles().get("doc.md"), bytes("peer"));
-
-        await client.setSettings({ ignorePatterns: [] });
-
-        assert.deepEqual(uploads, ["other.md", conflict]);
     });
 
     it("hashes an upload once during the scan and once to verify the bytes before sending", async (context) => {

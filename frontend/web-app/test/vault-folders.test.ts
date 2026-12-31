@@ -2,10 +2,10 @@ import { testId } from "../../sync-client/test/values";
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { FileKind, parseRelativePath } from "sync-client";
+import { FileKind, parseRelativePath } from "sync-client/host";
 import { Vault } from "../src/storage";
 import { encoder } from "../src/files";
-import { resolveDestination } from "../../sync-client/src/file-operations/file-paths";
+import { incomingPath } from "../../sync-client/test/adapter-fixture";
 import { present } from "./vault-helpers";
 
 test("empty folders persist alongside folders inferred from files", async () => {
@@ -47,9 +47,8 @@ test("empty folders persist alongside folders inferred from files", async () => 
             `Trips/PLANS/Ideas (conflict ${testId("remote")})`
         ]
     ] as const) {
-        const { path } = await resolveDestination(
+        const path = await incomingPath(
             reopened,
-            {},
             testId("remote"),
             parseRelativePath(wanted)
         );
@@ -220,8 +219,10 @@ test("delete checks the confirmed file identity, revision, and folder contents i
     const vault = await Vault.open(crypto.randomUUID());
     const note = await vault.create("Old/A.md", new Blob(["before"]));
     const original = vault.folderSnapshot("Old");
-    const write = vault.write(note.path, { content: encoder.encode("remote") });
-    const stale = vault.deleteFile(note.path, "local", note);
+    const write = vault.writeIfUnchanged(note.path, encoder.encode("before"), {
+        content: encoder.encode("remote")
+    });
+    const stale = vault.deleteSelection([note]);
 
     await write;
 
@@ -234,13 +235,10 @@ test("delete checks the confirmed file identity, revision, and folder contents i
 
     const confirmed = present(vault.entry(note.id));
 
-    await vault.deleteFile(note.path);
+    await vault.deleteIfUnchanged(note.path, encoder.encode("remote"));
     const replacement = await vault.create(note.path, new Blob(["remote"]));
 
-    await assert.rejects(
-        vault.deleteFile(note.path, "local", confirmed),
-        /file changed/u
-    );
+    await assert.rejects(vault.deleteSelection([confirmed]), /file changed/u);
 
     const beforeFolder = vault.folderSnapshot("Old");
     await vault.createFolder("Old/Empty");
@@ -258,7 +256,7 @@ test("delete checks the confirmed file identity, revision, and folder contents i
         /folder changed/u
     );
 
-    await vault.deleteFile(note.path, "local", replacement);
+    await vault.deleteSelection([replacement]);
 
     assert.equal(await vault.stat(note.path), undefined);
     assert.ok(await vault.stat("Old/B.md"));
@@ -277,7 +275,7 @@ test("batch moves are atomic and undo restores exact links without losing later 
     await assert.rejects(db.moveSelection([a, b], "Shelf"), /conflict/u);
     assert.equal(db.entry(a.id)?.path, a.path);
 
-    await db.deleteFile(conflict.path);
+    await db.deleteSelection([conflict]);
 
     const actions: (() => Promise<void>)[] = [];
 

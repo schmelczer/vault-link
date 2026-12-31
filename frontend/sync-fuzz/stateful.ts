@@ -217,7 +217,7 @@ export function cursorReuse(a: string, b: string, root: string): Step[] {
 }
 
 // Move a whole subtree twice while a reader is recovering its first move.
-// Keep new edits in the intermediate directory private until the final name.
+// Add a draft offline before the final rename.
 export function interruptedTree(a: string, b: string, root: string): Step[] {
     const src = root + "/inbox";
     const mid = root + "/working";
@@ -234,16 +234,12 @@ export function interruptedTree(a: string, b: string, root: string): Step[] {
         ["notify", b, mid, src],
         ["hit", tag],
         ["kill", a],
-        ["settings", b, { ignorePatterns: [mid + "/drafts"] }],
-        ["write", b, mid + "/drafts/new.md", root + " edited during recovery"],
-        ["notify", b, mid],
         ["settle", [b]],
-        ["status", b, mid + "/drafts/new.md", "EXCLUDED"],
         ["kill", b],
+        ["write", b, mid + "/drafts/new.md", root + " edited during recovery"],
         ["move", b, mid, dest],
         ["start", a],
         ["start", b],
-        ["settings", b, { ignorePatterns: [] }],
         ["notify", b, dest, mid],
         ["delta", 2]
     ];

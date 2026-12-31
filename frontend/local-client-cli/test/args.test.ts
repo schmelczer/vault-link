@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as assert from "node:assert/strict";
 import { parseArgs } from "../src/args";
-import { MAX_PORT, MAX_TIMER_DELAY_MS } from "../src/consts";
-import { createIgnoreMatcher, LogLevel } from "sync-client";
+import { MAX_PORT, MAX_TIMER_DELAY_MS, SYNC_INTERVAL_MS } from "../src/consts";
+import { DEFAULT_SETTINGS, LogLevel } from "sync-client";
 
 const original = { ...process.env };
 
@@ -44,21 +44,17 @@ const required = [
     " Notes "
 ];
 
-test("sync is the default mode and preview is opt-in", () => {
-    const sync = parseArgs(required);
-    const preview = parseArgs([...required, "--preview"]);
-
-    assert.equal(sync.mode, "sync");
-    assert.equal(preview.mode, "preview");
-});
-
-test("a missing value cannot consume a standalone preview request", () => {
-    for (const flag of ["--ignore-pattern", "--config", "-l", "-v", "-t"]) {
+test("a missing value cannot consume a standalone long option", () => {
+    for (const flag of ["--config", "-l", "-v", "-t"]) {
         assert.throws(
-            () => parseArgs([...required, flag, "--preview"]),
-            /Missing option value before --preview/u
+            () => parseArgs([...required, flag, "--unknown"]),
+            /Missing value for/u
         );
     }
+
+    const options = parseArgs([...required, "--token=--literal"]);
+
+    assert.equal(options.settings.token, "--literal");
 });
 
 test("validate raw vault names and printable tokens before starting", () => {
@@ -82,15 +78,14 @@ test("validate raw vault names and printable tokens before starting", () => {
 
     const options = parseArgs([...required, "--token", "a b!~"]);
 
-    assert.equal(options.token, "a b!~");
+    assert.equal(options.settings.token, "a b!~");
 });
 
 test("required flags, canonical identity and defaults", () => {
     const opts = parseArgs(required);
 
-    assert.equal(opts.remoteUri, "https://example.test");
-    assert.equal(opts.vaultName, "notes");
-    assert.equal(opts.maxFileSizeMb, Infinity);
+    assert.equal(opts.settings.remoteUri, "https://example.test");
+    assert.equal(opts.settings.vaultName, "notes");
     assert.equal(opts.logLevel, LogLevel.INFO);
     assert.equal(opts.quiet, false);
 
@@ -121,57 +116,21 @@ test("required flags, canonical identity and defaults", () => {
     }
 });
 
-test("environment lists, booleans and CLI overrides", () => {
-    process.env.VAULTLINK_IGNORE_PATTERNS = '["private notes/**","**/*.tmp"]';
+test("the quiet flag overrides the environment", () => {
     process.env.VAULTLINK_QUIET = "false";
 
-    const result = parseArgs(required);
+    const result = parseArgs([...required, "--quiet"]);
 
-    assert.equal(result.quiet, false);
-    assert.deepEqual(result.ignorePattern, ["private notes/**", "**/*.tmp"]);
-
-    process.env.VAULTLINK_QUIET = "true";
-    assert.equal(parseArgs(required).quiet, true);
-
-    process.env.VAULTLINK_IGNORE_PATTERNS = "broken";
-    assert.throws(() => parseArgs(required), /JSON array/);
-    assert.deepEqual(
-        parseArgs([
-            ...required,
-            "--ignore-pattern",
-            "one",
-            "two",
-            "--ignore-pattern",
-            "three"
-        ]).ignorePattern,
-        ["one", "two", "three"]
-    );
+    assert.equal(result.quiet, true);
+    assert.equal(parseArgs(required).quiet, false);
 });
 
-test("numeric limits", () => {
-    assert.equal(
-        parseArgs([
-            ...required,
-            "--max-file-size-mb",
-            "50",
-            "--max-file-size-mb",
-            "0.5"
-        ]).maxFileSizeMb,
-        0.5
-    );
-
-    for (const value of ["-1", "Infinity", "1e100"]) {
-        assert.throws(
-            () => parseArgs([...required, "--max-file-size-mb", value]),
-            /max-file-size/
-        );
-    }
-
+test("the WebSocket retry interval must fit a timer", () => {
     const retry = [...required, "--websocket-retry-interval-ms"];
 
     const options = parseArgs([...retry, String(MAX_TIMER_DELAY_MS)]);
 
-    assert.equal(options.websocketRetryIntervalMs, MAX_TIMER_DELAY_MS);
+    assert.equal(options.settings.webSocketRetryIntervalMs, MAX_TIMER_DELAY_MS);
 
     for (const value of ["0", "1.5", String(MAX_TIMER_DELAY_MS + 1), "12ms"]) {
         assert.throws(() => parseArgs([...retry, value]), /retry-interval/);
@@ -203,8 +162,6 @@ remote_uri: http://127.0.0.1:3000
 vault_name: notes
 token: file-token
 health_port: 8374
-ignore_patterns: ['*.tmp', '**/.DS_Store']
-max_file_size_mb: 0.5
 websocket_retry_interval_ms: 1200
 log_level: warning
 quiet: true`;
@@ -221,63 +178,23 @@ test("a YAML block scalar with a trailing newline cannot enter the network retry
     );
 });
 
-test("CLI, YAML and environment exclusions share the same glob policy", (t) => {
-    const config = configFile(t, "");
-    const fromSources = (pattern: string): (() => string[])[] => {
-        const patterns = JSON.stringify([pattern]);
-        writeFileSync(config, "ignore_patterns: " + patterns);
-        Reflect.deleteProperty(process.env, "VAULTLINK_IGNORE_PATTERNS");
-
-        return [
-            (): string[] =>
-                parseArgs([...required, "--ignore-pattern", pattern])
-                    .ignorePattern,
-            (): string[] =>
-                parseArgs([...required, "--config", config]).ignorePattern,
-            (): string[] => {
-                process.env.VAULTLINK_IGNORE_PATTERNS = patterns;
-
-                return parseArgs(required).ignorePattern;
-            }
-        ];
-    };
-
-    for (const read of fromSources("#private/**")) {
-        const ignore = createIgnoreMatcher(read());
-
-        assert.equal(ignore("#private/draft.md"), true);
-        assert.equal(ignore("draft.md"), false);
-    }
-
-    for (const read of fromSources("\\!private/**")) {
-        const ignore = createIgnoreMatcher(read());
-
-        assert.equal(ignore("!private/draft.md"), true);
-        assert.equal(ignore("draft.md"), false);
-    }
-
-    for (const invalid of ["", "  ", "!notes/**", "a".repeat(65537)]) {
-        for (const read of fromSources(invalid)) {
-            assert.throws(read, /ignore/iu);
-        }
-    }
-});
-
 test("YAML config accepts all client settings and resolves paths beside the file", (t) => {
     const file = configFile(t, yamlSettings);
     const args = parseArgs(["node", "cli.js", "--config", file]);
 
     assert.deepEqual(args, {
-        mode: "sync",
         configPath: file,
         localPath: join(dirname(file), "files"),
-        remoteUri: "http://127.0.0.1:3000",
-        vaultName: "notes",
-        token: "file-token",
+        settings: {
+            ...DEFAULT_SETTINGS,
+            remoteUri: "http://127.0.0.1:3000",
+            vaultName: "notes",
+            token: "file-token",
+            isSyncEnabled: true,
+            webSocketRetryIntervalMs: 1200,
+            syncIntervalMs: SYNC_INTERVAL_MS
+        },
         healthPort: 8374,
-        ignorePattern: ["*.tmp", "**/.DS_Store"],
-        maxFileSizeMb: 0.5,
-        websocketRetryIntervalMs: 1200,
         logLevel: LogLevel.WARNING,
         quiet: true
     });
@@ -289,7 +206,7 @@ test("flags override environment, environment overrides YAML, and override paths
         VAULTLINK_CONFIG: file,
         VAULTLINK_HEALTH_PORT: "8351",
         VAULTLINK_TOKEN: "env-token",
-        VAULTLINK_MAX_FILE_SIZE_MB: "2"
+        VAULTLINK_LOG_LEVEL: "warning"
     };
     const saved = { ...process.env };
 
@@ -309,24 +226,20 @@ test("flags override environment, environment overrides YAML, and override paths
         "cli.js",
         "-l",
         "cli-files",
-        "--max-file-size-mb",
-        "0",
-        "--ignore-pattern",
-        "*.log"
+        "--log-level",
+        "DEBUG"
     ]);
 
     assert.equal(args.localPath, "cli-files");
     assert.equal(args.healthPort, 8351);
-    assert.equal(args.token, "env-token");
-    assert.equal(args.maxFileSizeMb, 0);
-    assert.deepEqual(args.ignorePattern, ["*.log"]);
+    assert.equal(args.settings.token, "env-token");
+    assert.equal(args.logLevel, LogLevel.DEBUG);
 
-    const override = configFile(t, "quiet: false\nignore_patterns: []");
+    const override = configFile(t, "quiet: false");
     const partial = parseArgs([...required, "--config", override]);
 
-    assert.equal(partial.token, "token");
+    assert.equal(partial.settings.token, "token");
     assert.equal(partial.quiet, false);
-    assert.deepEqual(partial.ignorePattern, []);
 });
 
 test("config fails early for missing files, malformed YAML, unknown keys, and invalid values", (t) => {
@@ -344,10 +257,7 @@ test("config fails early for missing files, malformed YAML, unknown keys, and in
         ["unknown: true", /Unknown option 'unknown'/u],
         ["local_path: ' '", /local_path/u],
         [`health_port: ${MAX_PORT + 1}`, /health.port/u],
-        ["ignore_patterns: '*.tmp'", /ignore_patterns/u],
-        ["ignore_patterns: [true]", /ignore_patterns/u],
         ["quiet: 'false'", /quiet/u],
-        ["max_file_size_mb: -2", /max-file-size-mb/u],
         ["websocket_retry_interval_ms: 1.5", /websocket-retry-interval-ms/u]
     ] as const) {
         writeFileSync(file, yaml);

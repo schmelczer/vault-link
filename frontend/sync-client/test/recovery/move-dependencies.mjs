@@ -95,36 +95,6 @@ test("a peer edit merged into a rejected destination keeps the source live acros
     assert.equal(await v.id(target), id);
 });
 
-test("temporarily ignoring a rejected upload keeps its source deletion on hold", async (t) => {
-    const v = await vault(t, { "old.md": "source" });
-    await v.client.start();
-    const original = await v.snapshot();
-
-    moveAndReplace(v, "old.md");
-    v.intercept = rejectUploads;
-    await assert.rejects(v.sync(), /413/);
-
-    assert.deepEqual(await v.snapshot(), original);
-
-    const writes = v.writes.length;
-    await assert.rejects(
-        v.client.setSettings({ ignorePatterns: [target] }),
-        /Holding deletion/
-    );
-    await assert.rejects(v.restart(), /Holding deletion/);
-
-    assert.equal(v.writes.length, writes);
-    assert.deepEqual(await v.snapshot(), original);
-    assert.equal(v.read(target), edited);
-
-    await assert.rejects(v.client.setSettings({ ignorePatterns: [] }), /413/);
-
-    assert.deepEqual(await v.snapshot(), original);
-    assert.equal(v.read(target), edited);
-
-    await acceptReplacement(v, ["old.md"]);
-});
-
 test("a held deletion survives two independent deletions alongside the same rejected upload", async (t) => {
     const v = await vault(t, {
         "old.md": "source",

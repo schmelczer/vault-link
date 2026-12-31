@@ -1,0 +1,138 @@
+[
+  {
+    "name": "accepted rename",
+    "valid": true,
+    "message": {
+      "type": "Accepted",
+      "document": {
+        "documentId": "ab123456-7890-1234-5678-0123456789ab",
+        "path": "note.md",
+        "version": 2,
+        "contentVersion": 1,
+        "updatedDate": "2026-01-01T00:00:00Z",
+        "userId": "user",
+        "deviceId": "desktop",
+        "contentSize": 4,
+        "contentHash": "abababababababababababababababababababababababababababababababab"
+      },
+      "stateTag": "2:head"
+    }
+  },
+  {
+    "name": "acknowledged deletion",
+    "valid": true,
+    "message": {
+      "type": "Deleted",
+      "documentId": "ab123456-7890-1234-5678-0123456789ab",
+      "vaultUpdateId": 3,
+      "stateTag": "3:head"
+    }
+  },
+  {
+    "name": "conflict",
+    "valid": true,
+    "message": {
+      "type": "Conflict",
+      "headEventId": 3
+    }
+  },
+  {
+    "name": "missing conflict head",
+    "valid": false,
+    "message": {
+      "type": "Conflict"
+    }
+  },
+  {
+    "name": "unknown acknowledgement",
+    "valid": false,
+    "message": {
+      "type": "Renamed"
+    }
+  },
+  {
+    "name": "missing deletion tag",
+    "valid": false,
+    "message": {
+      "type": "Deleted",
+      "documentId": "ab123456-7890-1234-5678-0123456789ab",
+      "vaultUpdateId": 3
+    }
+  },
+  {
+    "name": "malformed ID",
+    "valid": false,
+    "message": {
+      "type": "Accepted",
+      "document": {
+        "documentId": "note",
+        "path": "note.md",
+        "version": 2,
+        "contentVersion": 1,
+        "updatedDate": "2026-01-01T00:00:00Z",
+        "userId": "user",
+        "deviceId": "desktop",
+        "contentSize": 4,
+        "contentHash": "abababababababababababababababababababababababababababababababab"
+      },
+      "stateTag": "2:head"
+    }
+  },
+  {
+    "name": "malformed timestamp",
+    "valid": false,
+    "message": {
+      "type": "Accepted",
+      "document": {
+        "documentId": "ab123456-7890-1234-5678-0123456789ab",
+        "path": "note.md",
+        "version": 2,
+        "contentVersion": 1,
+        "updatedDate": "invalid",
+        "userId": "user",
+        "deviceId": "desktop",
+        "contentSize": 4,
+        "contentHash": "abababababababababababababababababababababababababababababababab"
+      },
+      "stateTag": "2:head"
+    }
+  },
+  {
+    "name": "invalid size",
+    "valid": false,
+    "message": {
+      "type": "Accepted",
+      "document": {
+        "documentId": "ab123456-7890-1234-5678-0123456789ab",
+        "path": "note.md",
+        "version": 2,
+        "contentVersion": 1,
+        "updatedDate": "2026-01-01T00:00:00Z",
+        "userId": "user",
+        "deviceId": "desktop",
+        "contentSize": -1,
+        "contentHash": "abababababababababababababababababababababababababababababababab"
+      },
+      "stateTag": "2:head"
+    }
+  },
+  {
+    "name": "string version",
+    "valid": false,
+    "message": {
+      "type": "Accepted",
+      "document": {
+        "documentId": "ab123456-7890-1234-5678-0123456789ab",
+        "path": "note.md",
+        "version": 2,
+        "contentVersion": "1",
+        "updatedDate": "2026-01-01T00:00:00Z",
+        "userId": "user",
+        "deviceId": "desktop",
+        "contentSize": 4,
+        "contentHash": "abababababababababababababababababababababababababababababababab"
+      },
+      "stateTag": "2:head"
+    }
+  }
+]

@@ -23,22 +23,9 @@ vaultlink --local-path ./notes --remote-uri https://sync.example.com --vault-nam
 
 ## Configuration
 
-Use `--config client.yaml` or `VAULTLINK_CONFIG` to select a YAML file. CLI settings override environment variables, which override YAML values. Relative local paths in YAML resolve beside the config file. The client excludes its active YAML file and dot-suffixed backups such as `client.yaml.bak` when the file is inside the synced folder.
+See the [configuration reference](https://git.schmelczer.dev/andras/vault-link/src/branch/main/docs/guide/cli-client.md#configuration-reference) for command-line flags, environment variables, YAML settings and defaults.
 
-| Option                          | Environment variable                    | Meaning                                                                                           |
-| ------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `-l, --local-path`              | `VAULTLINK_LOCAL_PATH`                  | Folder to sync                                                                                    |
-| `-r, --remote-uri`              | `VAULTLINK_REMOTE_URI`                  | HTTP(S) base URL, optionally with a path prefix                                                   |
-| `-t, --token`                   | `VAULTLINK_TOKEN`                       | Server access token                                                                               |
-| `-v, --vault-name`              | `VAULTLINK_VAULT_NAME`                  | Trimmed, case-insensitive server vault name                                                       |
-| `--max-file-size-mb`            | `VAULTLINK_MAX_FILE_SIZE_MB`            | Maximum file size in MiB, unlimited by default                                                    |
-| `--ignore-pattern`              | `VAULTLINK_IGNORE_PATTERNS`             | Repeatable CLI glob. The environment accepts a JSON array, e.g. `["private notes/**","**/*.tmp"]` |
-| `--websocket-retry-interval-ms` | `VAULTLINK_WEBSOCKET_RETRY_INTERVAL_MS` | Reconnect delay, default 3500 ms                                                                  |
-| `--log-level`                   | `VAULTLINK_LOG_LEVEL`                   | DEBUG, INFO, WARNING, ERROR. Default INFO                                                         |
-| `-q, --quiet`                   | `VAULTLINK_QUIET`                       | Suppress the startup banner. The environment accepts true or false                                |
-| YAML `health_port`              | `VAULTLINK_HEALTH_PORT`                 | Optional loopback health listener. Docker sets 8374                                               |
-
-The client excludes Git and VaultLink metadata directories at every depth, including case variants. Use `--ignore-pattern` to exclude private files in other hidden directories. Symlinks, hard links and special files are protected during reconciliation.
+The client reserves Git and VaultLink metadata directories at every depth, including case variants. All other ordinary files can sync, including hidden and temporary files of any size. Keep private files outside the vault. Symlinks, hard links and special files are protected during reconciliation.
 
 ## Storage and recovery
 
@@ -46,9 +33,9 @@ The CLI streams file contents and computes hashes incrementally by default. Conc
 
 The CLI uses SQLite transactions in `.vaultlink/state.sqlite` for document state, upload receipts and pending moves. The open database holds the vault's writer lock. Runtime settings and credentials come from the command line, environment or YAML. If the SQLite checkpoint is missing, the CLI starts a fresh sync with the files on disk. It leaves unrelated metadata alone.
 
-Use a filesystem that supports SQLite locks. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned write files. Recovery only processes write and move staging files. Other private staging entries stay on disk and are excluded from sync.
+Use a filesystem that supports SQLite locks. The client pins the vault and state directory identities so replacing or unmounting them suspends reconciliation. After a crash, the next scan reclaims abandoned write files. Recovery only processes write and move staging files. Other private staging entries stay local.
 
-Moves stage a complete copy before removing the source and create the destination exclusively. Recovery uses the identity of the file the client created to recognize a completed move. If another file occupies the destination, recovery preserves the staged bytes under a `recovered-…` sibling name. Writes through an old open file descriptor continue to affect the old inode.
+Moves create the destination exclusively and keep a recovery copy until the checkpoint commits. On a single volume with hard link support, the destination keeps the original file identity, so writes through open file handles follow the move. Across volumes or without hard link support, the CLI copies the file. Writers must reopen the destination to continue editing it. If another file takes the destination during a move, recovery preserves the staged bytes under a `recovered-…` sibling name.
 
 Guarded deletes compare the live bytes immediately before unlinking. Replacements check the current file before renaming the staged content over it. A concurrent save between the check and the unlink or rename can be lost. Newly created files can be visible while their contents are being copied. On Windows, directory flushes are unavailable through Node.
 

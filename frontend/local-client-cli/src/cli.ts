@@ -1,32 +1,23 @@
 #!/usr/bin/env node
 
-import { lstatSync } from "node:fs";
-import { mkdir, realpath } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { Command, CommanderError, Option } from "commander";
 import {
     classifySyncError,
     SyncError,
-    previewFirstSync,
-    DEFAULT_SETTINGS,
     Logger,
     SyncAttemptStatus,
     SyncClient
 } from "sync-client";
+import { syncFailureMessage, transferDetails } from "sync-client/presentation";
 import {
-    previewGroups,
-    syncFailureMessage,
-    previewNote,
-    transferDetails
-} from "sync-client/presentation";
-import { StreamingFiles } from "sync-client/node";
-import { nodeTransport } from "./http";
+    nodeTransport,
+    SqlitePersistence,
+    StreamingFiles
+} from "sync-client/node";
 import { loadClientConfig } from "./config";
-import {
-    CHECKPOINT_FILENAME,
-    METADATA_DIRECTORY,
-    SYNC_INTERVAL_MS
-} from "./consts";
+import { CHECKPOINT_FILENAME, METADATA_DIRECTORY } from "./consts";
 import { parseArgs } from "./args";
 import { checkHealth, serveHealth } from "./health";
 import { watchVault } from "./file-watcher";
@@ -34,24 +25,6 @@ import { printLog } from "./logger-formatter";
 import packageJson from "../package.json";
 
 const checkpointPath = `${METADATA_DIRECTORY}/${CHECKPOINT_FILENAME}`;
-
-async function metadataPath(
-    root: string,
-    file: string | undefined
-): Promise<string | undefined> {
-    if (file === undefined || file.length === 0) {
-        return undefined;
-    }
-
-    const config = path.relative(await realpath(root), await realpath(file));
-
-    return config &&
-        !path.isAbsolute(config) &&
-        config !== ".." &&
-        !config.startsWith(".." + path.sep)
-        ? config.split(path.sep).join("/")
-        : undefined;
-}
 
 async function run(): Promise<void> {
     if (process.argv[2] === "healthcheck") {
@@ -74,7 +47,7 @@ async function run(): Promise<void> {
     }
 
     const args = parseArgs(process.argv);
-    const port = args.healthPort;
+    const { settings, healthPort: port } = args;
     const root = path.resolve(args.localPath);
     const logger = new Logger(0, args.logLevel);
 
@@ -82,102 +55,44 @@ async function run(): Promise<void> {
 
     if (!args.quiet) {
         logger.info(
-            `VaultLink ${packageJson.version}: ${root} ↔ ${args.remoteUri} (${args.vaultName})`
+            `VaultLink ${packageJson.version}: ${root} ↔ ${settings.remoteUri} (${settings.vaultName})`
         );
     }
 
-    if (args.mode === "sync") {
-        await mkdir(root, { recursive: true });
-    }
+    await mkdir(root, { recursive: true });
 
     const nestedVaults = new Set<string>();
-    const disk =
-        args.mode === "sync" || lstatSync(root, { throwIfNoEntry: false })
-            ? new StreamingFiles(root, {
-                  unsupported: (name): void => {
-                      logger.warn(`Skipping unsupported file: ${name}`);
-                  },
-                  skipped: (name): void => {
-                      if (!/\/\.vault(?:link|-link-sync)$/iu.test(name)) {
-                          return;
-                      }
+    const disk = new StreamingFiles(root, {
+        unsupported: (name): void => {
+            logger.warn(`Skipping unsupported file: ${name}`);
+        },
+        skipped: (name): void => {
+            if (!/\/\.vault(?:link|-link-sync)$/iu.test(name)) {
+                return;
+            }
 
-                      const parent = path.posix.dirname(name);
-                      if (!nestedVaults.has(parent)) {
-                          nestedVaults.add(parent);
-                          logger.warn(
-                              `Nested vault metadata in ${parent}. Its ordinary files can sync to both vaults.`
-                          );
-                      }
-                  }
-              })
-            : undefined;
-
-    const settings = {
-        ...DEFAULT_SETTINGS,
-        vaultName: args.vaultName,
-        remoteUri: args.remoteUri,
-        token: args.token,
-        isSyncEnabled: true,
-        maxFileSizeMB: args.maxFileSizeMb,
-        webSocketRetryIntervalMs: args.websocketRetryIntervalMs,
-        syncIntervalMs: SYNC_INTERVAL_MS,
-        ignorePatterns: [
-            ...args.ignorePattern,
-            "**/.[gG][iI][tT]/**",
-            "**/.[vV][aA][uU][lL][tT][lL][iI][nN][kK]/**",
-            "**/.[vV][aA][uU][lL][tT]-[lL][iI][nN][kK]-[sS][yY][nN][cC]/**"
-        ]
-    };
-
-    const vaultConfig = disk
-        ? await metadataPath(root, args.configPath)
-        : undefined;
-    const { VaultState } = await import("./vault-state");
-
-    if (args.mode === "preview") {
-        if (
-            (await disk?.stat(checkpointPath)) &&
-            !VaultState.isEmpty(path.join(root, checkpointPath))
-        ) {
-            throw new Error(
-                "First-sync preview requires a folder without an existing VaultLink checkpoint."
-            );
-        }
-
-        const preview = await previewFirstSync({
-            settings,
-            transport: nodeTransport,
-            ...(disk && { fs: disk }),
-            ...(vaultConfig !== undefined && { metadataPath: vaultConfig })
-        });
-
-        console.log("First-sync preview");
-        console.log(previewNote);
-
-        for (const [label, paths] of previewGroups(preview)) {
-            console.log(`${label} (${paths.length})`);
-
-            for (const file of paths) {
-                console.log("  " + file);
+            const parent = path.posix.dirname(name);
+            if (!nestedVaults.has(parent)) {
+                nestedVaults.add(parent);
+                logger.warn(
+                    `Nested vault metadata in ${parent}. Its ordinary files can sync to both vaults.`
+                );
             }
         }
+    });
 
-        return;
-    }
-
-    if (!disk) {
-        throw new Error("The local folder is missing.");
-    }
+    const vaultConfig =
+        args.configPath !== undefined
+            ? disk.pathInVault(args.configPath)
+            : undefined;
 
     await disk.createDirectory(METADATA_DIRECTORY);
 
-    const state = VaultState.open(
-        path.join(root, METADATA_DIRECTORY),
+    const state = SqlitePersistence.open(path.join(root, checkpointPath), {
         settings,
-        disk.verifyRoot,
-        vaultConfig
-    );
+        verifyRoot: disk.verifyRoot,
+        ...(vaultConfig !== undefined && { vaultRelativePath: vaultConfig })
+    });
     await using cleanup = new AsyncDisposableStack();
 
     cleanup.defer(() => {
@@ -323,7 +238,7 @@ async function run(): Promise<void> {
     }
 
     cleanup.defer(
-        watchVault(root, client, settings.ignorePatterns, (ready) => {
+        watchVault(root, client, (ready) => {
             watching = ready;
             lastSuccess = undefined;
         })

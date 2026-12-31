@@ -1,11 +1,11 @@
 <script lang="ts">
     import {
         SyncStatus,
-        type SyncClient,
+        type HistoryEntry,
+        type PendingTransfers,
         type TransferProgress
     } from "sync-client";
     import { historyMessage, transferDetails } from "sync-client/presentation";
-    import SyncDiagnostics from "./SyncDiagnostics.svelte";
     import type { Workspace } from "./workspace.svelte";
     import ArrowUp from "@lucide/svelte/icons/arrow-up";
     import ArrowDown from "@lucide/svelte/icons/arrow-down";
@@ -17,8 +17,8 @@
     }: { workspace: Workspace; settings: () => void } = $props();
 
     let sync = $derived(workspace.sync);
-    let history = $state.raw<SyncClient["history"]["entries"]>([]);
-    let pending = $state.raw<ReturnType<SyncClient["getPendingTransfers"]>>({
+    let history = $state.raw<readonly HistoryEntry[]>([]);
+    let pending = $state.raw<PendingTransfers>({
         uploads: [],
         downloads: []
     });
@@ -52,7 +52,7 @@
 
         const refresh = () => {
             pending = client.getPendingTransfers(files, dirty);
-            history = client.history.entries.slice();
+            history = client.history.entries;
         };
 
         refresh();
@@ -70,7 +70,7 @@
         const historyChanged = client.history.onHistoryUpdated.add(schedule);
         const stateChanged = client.onSyncStateChanged.add(schedule);
 
-        // A scan can change exclusions without committing any documents.
+        // A scan can detect a blocked path without committing any documents.
         const attemptChanged = client.onSyncAttemptStatusChanged.add(schedule);
 
         return () => {
@@ -158,14 +158,6 @@
             </div>
         {/each}
     {/if}
-{/if}
-{#if sync.client}
-    {#key sync.client}
-        <SyncDiagnostics
-            client={sync.client}
-            dirty={workspace.current?.dirty ?? false}
-        />
-    {/key}
 {/if}
 
 <button class="secondary" onclick={settings}>Manage sync</button>

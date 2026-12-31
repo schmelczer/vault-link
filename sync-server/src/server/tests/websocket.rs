@@ -335,7 +335,7 @@ async fn cursor_changes_reach_peers_without_echoing_to_the_sender() {
             json!({
                 "type": "cursorPositions",
                 "documentsWithCursors": [{
-                    "documentId": uuid::Uuid::new_v4(), "relativePath": "a.md",
+                    "documentId": uuid::Uuid::new_v4(),
                     "vaultUpdateId": null, "cursors": [{"start": 1, "end": 2}],
                 }]
             })

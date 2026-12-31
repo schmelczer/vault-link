@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, readdir } from "node:fs/promises";
 import { join, posix } from "node:path";
-import type { StoredClient } from "sync-client";
+import type { StoredClient } from "sync-client/persistence";
 import type { VaultSnapshot } from "../sync-client/src/services/types/VaultSnapshot.ts";
 import type { UploadStatus } from "../sync-client/src/services/types/UploadStatus.ts";
 import { setTimeout as sleep } from "node:timers/promises";

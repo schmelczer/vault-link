@@ -8,13 +8,13 @@ import { Coverage, observeFeatures, pickSeed } from "./coverage.ts";
 import { adapterCuts } from "./cuts.ts";
 import { differentialProgram, lineage } from "./differential.ts";
 import { generate } from "./generate.ts";
-import { mutate, mutations } from "./mutations.ts";
+import { adapterVariant, mutate, mutations } from "./mutations.ts";
 import type { Attempt, Scenario } from "./types.ts";
 import { validate } from "./validate.ts";
 
-test("each sync defect changes exactly one site in a copy of the current bundle", () => {
+test("each sync defect selects one worker fault or one replay statement", () => {
     const source = readFileSync(
-        new URL("../sync-client/dist/sync-client.node.js", import.meta.url)
+        new URL("../sync-client/dist/replay.cjs", import.meta.url)
     );
     const original = Buffer.from(source);
     const labels = new Set<string>();
@@ -23,19 +23,23 @@ test("each sync defect changes exactly one site in a copy of the current bundle"
         validate(defect.trace);
         labels.add(defect.label);
 
-        const input = defect.target
-            ? readFileSync(new URL("../../" + defect.target, import.meta.url))
-            : source;
-        const changed = mutate(input, defect);
-
-        assert(!input.equals(changed), defect.label);
-
-        if (!defect.target || defect.target.endsWith(".js")) {
-            assert.doesNotThrow(
-                () => new Script(changed.toString()),
-                defect.label
+        if (defect.layer) {
+            const config = readFileSync(
+                new URL("../../" + adapterVariant, import.meta.url)
             );
+            const variant = mutate(config, defect);
+
+            assert.deepEqual(JSON.parse(variant.toString()), {
+                label: defect.label
+            });
+            assert.throws(() => mutate(variant, defect), /control variant/);
+            continue;
         }
+
+        const changed = mutate(source, defect);
+
+        assert(!source.equals(changed), defect.label);
+        assert.doesNotThrow(() => new Script(changed.toString()), defect.label);
 
         assert.throws(
             () => mutate(Buffer.from(defect.original.repeat(2)), defect),
@@ -82,11 +86,9 @@ test("all adapter crash traces name a real cut and rejoin with a fresh reader", 
 
     for (const family of [
         "sqlite",
-        "log",
         "upload",
         "download",
         "restore",
-        "ignore",
         "sibling",
         "held"
     ]) {
@@ -132,7 +134,6 @@ test("fixed seeds exercise stateful recovery, time, status and stale cursor chec
         "stale",
         "absent",
         "pending",
-        "EXCLUDED",
         "UP_TO_DATE",
         "second tree move",
         "partial",

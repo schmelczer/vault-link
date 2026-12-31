@@ -89,8 +89,6 @@ const localSettings = new Set([
     "webSocketRetryIntervalMs",
     "requestTimeoutMs",
     "syncIntervalMs",
-    "ignorePatterns",
-    "maxFileSizeMB",
     "credential",
     "vaultName"
 ]);
@@ -250,7 +248,7 @@ function validArgument(
             return (
                 v === "pending" ||
                 v === "UP_TO_DATE" ||
-                v === "EXCLUDED" ||
+                v === "BLOCKED" ||
                 v === "SYNCING_IS_DISABLED"
             );
 
@@ -367,13 +365,6 @@ function validPayload(param: string, v: unknown): boolean {
 
                     if (key === "isSyncEnabled") {
                         return typeof value === "boolean";
-                    }
-
-                    if (key === "ignorePatterns") {
-                        return (
-                            Array.isArray(value) &&
-                            value.every((p) => typeof p === "string")
-                        );
                     }
 
                     return typeof value === "number";

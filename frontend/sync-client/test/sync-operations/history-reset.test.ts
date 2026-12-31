@@ -96,110 +96,7 @@ describe("Server history resets", () => {
         assert.deepEqual(disk.userFiles().get("new.md"), bytes("text"));
     });
 
-    for (const restored of ["old", "restored"]) {
-        it(`keeps an ignored note's identity across a restore and restart (${restored})`, async (context) => {
-            const f = await fixture(
-                { "note.md": { id: "a", text: "old" } },
-                {
-                    getVaultSnapshot: async (tag) =>
-                        tag === '"1:restored"'
-                            ? undefined
-                            : {
-                                  headEventId: 1,
-                                  stateTag: "1:restored",
-                                  historyReset: true,
-                                  documents: [
-                                      vaultDoc("a", "note.md", 1, restored)
-                                  ]
-                              },
-                    getDocumentVersionContent: async () => bytes(restored),
-                    observePut: () =>
-                        assert.fail("Unexpected upload of an ignored note")
-                },
-                (state) => {
-                    state.headEventId = parseVaultUpdateId(1);
-                    state.stateTag = parseStateTag("1:old");
-                    setSyncBase(state, vaultDoc("a", "note.md", 1, "old"));
-                }
-            );
-            context.after(async () => f.client.destroy());
-            await f.client.setSettings({ ignorePatterns: ["note.md"] });
-
-            await f.client.start();
-            await f.client.destroy();
-
-            assert.deepEqual(f.disk.userFiles().get("note.md"), bytes("old"));
-
-            await f.recreateClient();
-            await f.client.setSettings({ ignorePatterns: [] });
-            await f.client.start();
-
-            assert.deepEqual(
-                f.disk.userFiles(),
-                new Map([["note.md", bytes(restored)]])
-            );
-            assert.equal(
-                f.persistence.snapshot().sync?.docs[testId("a")]?.baseVersion,
-                1
-            );
-        });
-    }
-
-    for (const edited of [false, true]) {
-        it(`handles deletion after a restore while the file was ignored (edited: ${edited})`, async (context) => {
-            const uploads: string[] = [];
-            const note = vaultDoc("a", "note.md", 1, "old");
-            const { client, disk } = await fixture(
-                { "note.md": { id: "a", text: "old" } },
-                {
-                    getVaultSnapshot: async (tag) =>
-                        tag === '"1:old"'
-                            ? {
-                                  headEventId: 1,
-                                  stateTag: "1:restored",
-                                  historyReset: true,
-                                  documents: [note]
-                              }
-                            : {
-                                  headEventId: 2,
-                                  stateTag: "2:deleted",
-                                  documents: []
-                              },
-                    observePut: (id) => {
-                        uploads.push(id);
-                    }
-                },
-                (state) => {
-                    state.headEventId = parseVaultUpdateId(1);
-                    state.stateTag = parseStateTag("1:old");
-                    setSyncBase(state, note);
-                }
-            );
-            context.after(async () => client.destroy());
-            await client.setSettings({ ignorePatterns: ["note.md"] });
-            await client.start();
-
-            if (edited) {
-                await disk.userWrite("note.md", bytes("offline"));
-            }
-
-            await client.setSettings({ ignorePatterns: [] });
-
-            assert.deepEqual(
-                disk.userFiles().get("note.md"),
-                edited ? bytes("offline") : undefined
-            );
-            assert.equal(uploads.length, edited ? 1 : 0);
-            assert.ok(!uploads.includes(testId("a")));
-        });
-    }
-
-    for (const scenario of [
-        "clean",
-        "ignored",
-        "merged",
-        "edited after the crash"
-    ]) {
+    for (const scenario of ["clean", "merged", "edited after the crash"]) {
         it(`recovers an interrupted update across a restore (${scenario})`, async (context) => {
             const original = "first\nmiddle\nlast";
             const discarded = "first\nmiddle\nDISCARDED";
@@ -266,21 +163,13 @@ describe("Server history resets", () => {
 
             await f.recreateClient();
 
-            if (scenario === "ignored") {
-                await f.client.setSettings({ ignorePatterns: ["note.md"] });
-            }
-
             await f.client.start();
-
-            if (scenario === "ignored") {
-                await f.client.setSettings({ ignorePatterns: [] });
-            }
 
             const text = new TextDecoder().decode(
                 f.disk.userFiles().get("note.md")
             );
 
-            if (scenario === "clean" || scenario === "ignored") {
+            if (scenario === "clean") {
                 assert.equal(text, "RESTORED");
                 assert.deepEqual(uploads, []);
             } else {
@@ -291,12 +180,7 @@ describe("Server history resets", () => {
         });
     }
 
-    for (const scenario of [
-        "published",
-        "unrelated",
-        "ignored",
-        "different ID"
-    ]) {
+    for (const scenario of ["published", "unrelated", "different ID"]) {
         it(`verifies an interrupted first write across a restore (${scenario})`, async (context) => {
             const published = scenario === "published";
             const id = scenario === "different ID" ? "new" : "peer";
@@ -348,15 +232,7 @@ describe("Server history resets", () => {
             );
             context.after(async () => client.destroy());
 
-            if (scenario === "ignored") {
-                await client.setSettings({ ignorePatterns: ["note.md"] });
-            }
-
             await client.start();
-
-            if (scenario === "ignored") {
-                await client.setSettings({ ignorePatterns: [] });
-            }
 
             const files = disk.userFiles();
             assert.deepEqual(files.get("note.md"), bytes("restored"));

@@ -1,22 +1,39 @@
 import {
+    type DeviceId,
+    type DocumentId,
+    type VaultUpdateId,
     isDeviceId,
     isDocumentId,
-    isRelativePath,
     isVaultUpdateId
 } from "../domain";
 import type { CursorSpan } from "./types/CursorSpan";
-import type { DocumentWithCursors } from "./types/DocumentWithCursors";
-import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
+import type { ClientCursors as WireClient } from "./types/ClientCursors";
+import type { DocumentWithCursors as WireDocument } from "./types/DocumentWithCursors";
+import type { WebSocketServerMessage as WireServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 
+export interface DocumentWithCursors extends WireDocument {
+    documentId: DocumentId;
+    vaultUpdateId: VaultUpdateId | null;
+}
+
+export interface ClientCursors extends WireClient {
+    deviceId: DeviceId;
+    documentsWithCursors: DocumentWithCursors[];
+}
+
+export type WebSocketServerMessage = WireServerMessage &
+    (
+        | { type: "pong" }
+        | { type: "vaultChanged"; headEventId: VaultUpdateId }
+        | { type: "cursorPositions"; clients: ClientCursors[] }
+    );
+
 // The server fans out many clients in one frame. Cursor limits apply to
-// each originating client independently, including the UTF-8 path budget.
+// each originating client independently.
 export const MAX_DOCUMENTS = 128;
 export const MAX_SPANS = 1024;
-export const MAX_PATH_BYTES = 4096;
-export const MAX_TOTAL_PATH_BYTES = 16 * 1024;
 export const MAX_MESSAGE_BYTES = 64 * 1024;
-const encoder = new TextEncoder();
 
 export function isClientMessage(
     value: unknown
@@ -32,6 +49,7 @@ export function isClientMessage(
             return (
                 only(value, "type", "token", "deviceId") &&
                 typeof value.token === "string" &&
+                value.token.isWellFormed() &&
                 isDeviceId(value.deviceId)
             );
         case "cursorPositions":
@@ -79,22 +97,22 @@ export function isCursorSpan(value: unknown): value is CursorSpan {
     );
 }
 
-function isClient(value: unknown): boolean {
+function isClient(value: unknown): value is ClientCursors {
     return (
         isRecord(value) &&
         only(value, "userName", "deviceId", "documentsWithCursors") &&
         typeof value.userName === "string" &&
+        value.userName.isWellFormed() &&
         isDeviceId(value.deviceId) &&
         validDocuments(value.documentsWithCursors)
     );
 }
 
-function validDocuments(value: unknown): boolean {
+function validDocuments(value: unknown): value is DocumentWithCursors[] {
     if (!Array.isArray(value) || value.length > MAX_DOCUMENTS) {
         return false;
     }
 
-    let remaining = MAX_TOTAL_PATH_BYTES;
     let spans = MAX_SPANS;
 
     for (const doc of value) {
@@ -102,11 +120,9 @@ function validDocuments(value: unknown): boolean {
             return false;
         }
 
-        const bytes = encoder.encode(doc.relativePath).length;
-        remaining -= bytes;
         spans -= doc.cursors.length;
 
-        if (bytes > MAX_PATH_BYTES || remaining < 0 || spans < 0) {
+        if (spans < 0) {
             return false;
         }
     }
@@ -117,11 +133,8 @@ function validDocuments(value: unknown): boolean {
 function isDocument(value: unknown): value is DocumentWithCursors {
     return (
         isRecord(value) &&
-        only(value, "documentId", "relativePath", "vaultUpdateId", "cursors") &&
+        only(value, "documentId", "vaultUpdateId", "cursors") &&
         isDocumentId(value.documentId) &&
-        isRelativePath(value.relativePath) &&
-        value.relativePath.isWellFormed() &&
-        !/\p{Cc}/u.test(value.relativePath) &&
         (value.vaultUpdateId === null ||
             isVaultUpdateId(value.vaultUpdateId)) &&
         Array.isArray(value.cursors) &&

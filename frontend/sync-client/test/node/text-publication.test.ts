@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { SyncError } from "sync-client";
 import { NodeFileSystemOperations } from "../../node/node-filesystem";
 
-test("a save during a text read retries without recording a stale replacement", async (t) => {
+test("a save before publication retries without recording a stale replacement", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "vaultlink-text-"));
     t.after(async () => rm(root, { recursive: true, force: true }));
 
@@ -17,7 +17,7 @@ test("a save during a text read retries without recording a stale replacement", 
     let saved = false;
     const disk = new NodeFileSystemOperations(root, {
         checkpoint(label): void {
-            if (!saved && label === "native:text-read:title.md") {
+            if (!saved && label === "native:before-replace:title.md") {
                 writeFileSync(file, "predraft");
                 saved = true;
             }
@@ -25,21 +25,23 @@ test("a save during a text read retries without recording a stale replacement", 
     });
     const publications: string[] = [];
 
-    const apply = async (): Promise<string> =>
-        disk.atomicUpdateText(
+    const apply = async (text: string): Promise<void> =>
+        disk.writeIfUnchanged(
             "title.md",
-            ({ text, cursors }) => ({ text: text + "s", cursors }),
+            new TextEncoder().encode(text),
+            { content: new TextEncoder().encode(text + "s") },
+            undefined,
             async (id) => {
                 publications.push(id);
             }
         );
 
-    await assert.rejects(apply(), SyncError.isLocalChange);
+    await assert.rejects(apply("draft"), SyncError.isLocalChange);
 
     assert.equal(await readFile(file, "utf8"), "predraft");
     assert.equal(publications.length, 0);
 
-    await apply();
+    await apply("predraft");
 
     assert.equal(await readFile(file, "utf8"), "predrafts");
     assert.equal(publications.length, 1);

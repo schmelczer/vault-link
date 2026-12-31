@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { join } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
 import { vault, StreamingFiles } from "./fixtures.mjs";
 
 test("a corrupt streamed download leaves neither a published file nor a staging file", async (t) => {
@@ -141,9 +142,9 @@ for (const evidence of [
 
             await v.client.start();
             await v.put(await v.id("a.md"), "a.md", "peer");
-            const update = v.fs.atomicUpdateText.bind(v.fs);
-            v.fs.atomicUpdateText = async (path, fn) => {
-                await update(path, fn);
+            const update = v.fs.writeIfUnchanged.bind(v.fs);
+            v.fs.writeIfUnchanged = async (...args) => {
+                await update(...args);
                 throw Error("Interrupted");
             };
 
@@ -151,7 +152,7 @@ for (const evidence of [
             assert.equal(v.read("a.md"), "peer");
 
             v.edit("a.md", "base");
-            v.fs.atomicUpdateText = update;
+            v.fs.writeIfUnchanged = update;
             await v.restart();
 
             assert.ok((await v.paths()).map(v.read).includes("base"));
@@ -179,246 +180,31 @@ test("a missed equal-length edit with a coarse fingerprint must eventually be de
     assert.equal((await v.snapshot()).headEventId, 2);
 });
 
-test("integrity checks compare live bytes, checkpoint and peer without modifying the vault", async (t) => {
-    const v = await vault(
-        t,
-        { "both.bin": "base", "stable.md": "same", "local.md": "saved" },
-        { ignorePatterns: ["private.*"] }
-    );
-    await v.client.start();
-    v.edit("both.bin", "mine");
-    v.edit("local.md", "newer");
-    v.edit("private.txt", "private");
-    v.edit(".vaultlink-write-" + randomUUID() + ".tmp", "staged");
-    v.mkdir("folder");
-    await v.put(await v.id("both.bin"), "both.bin", "peer");
-    await v.put(randomUUID(), "folder", "blocked");
-    const state = await v.persistence.load();
-    const inventory = readdirSync(v.root);
-    const head = await v.snapshot();
-
-    const report = await v.client.checkIntegrity();
-    const statuses = Object.fromEntries(
-        report.files.map((row) => [row.path, row.status])
-    );
-
-    assert.deepEqual(statuses, {
-        "both.bin": "conflict",
-        "stable.md": "verified",
-        "local.md": "pending",
-        "private.txt": "excluded",
-        folder: "pending"
-    });
-    assert.deepEqual(report.warnings, [{ code: "conflictingCopies" }]);
-    assert.equal(
-        report.files.find((row) => row.path === "both.bin").reason.code,
-        "diverged"
-    );
-    assert.equal(report.serverHead, head.headEventId);
-    assert.equal(report.checkpointHead, state.sync.headEventId);
-    assert.deepEqual(await v.persistence.load(), state);
-    assert.deepEqual(await v.snapshot(), head);
-    assert.deepEqual(readdirSync(v.root), inventory);
-    assert.equal(v.read("both.bin"), "mine");
-});
-
-test("integrity describes an uncertain upload without replaying it or querying its status", async (t) => {
-    const v = await vault(t, { "note.bin": "before" });
-    await v.client.start();
-    v.edit("note.bin", "changed");
-    v.dropNextReply = true;
-
-    await assert.rejects(v.sync(), /Injected lost reply/u);
-    const state = await v.persistence.load();
-    const writes = v.writes.length;
-    const queries = v.statusRequests.length;
-
-    const report = await v.client.checkIntegrity();
-
-    assert.equal(report.files[0].status, "awaitingConfirmation");
-    assert.equal(v.writes.length, writes);
-    assert.equal(v.statusRequests.length, queries);
-    assert.deepEqual(await v.persistence.load(), state);
-});
-
-test("offline checks never verify cached bytes and report files that changed during inspection", async (t) => {
-    const v = await vault(t, { "note.bin": "before", "stable.md": "saved" });
-    await v.client.start();
-    const read = v.fs.read.bind(v.fs);
-    v.intercept = () => new Response("offline", { status: 503 });
-    v.fs.read = async (name) => {
-        const result = await read(name);
-
-        if (name === "note.bin") {
-            v.edit(name, "modified during the check");
-        }
-
-        return result;
-    };
-
-    const report = await v.client.checkIntegrity();
-
-    assert.equal(report.serverHead, undefined);
-    assert.deepEqual(report.warnings, [
-        {
-            code: "snapshotUnavailable",
-            failure: {
-                kind: "connectivity",
-                action: "checkConnection",
-                retry: "automatic",
-                status: 503
-            }
-        }
-    ]);
-    assert.equal(report.files[0].status, "blocked");
-    assert.equal(report.files[1].status, "unverified");
-    assert.equal(v.read("note.bin"), "modified during the check");
-});
-
-test("replacements and deletions survive restart in the local recovery bin", async (t) => {
+test("incoming replacements and deletions leave only the synced files on disk", async (t) => {
     const v = await vault(t, { "note.md": "original", "image.bin": "photo" });
+
     await v.client.start();
     await v.put(await v.id("note.md"), "note.md", "replacement");
     await v.put(await v.id("image.bin"), null);
 
     await v.sync();
-    await v.restart();
-
-    const entries = await v.client.recoveryEntries();
-    assert.deepEqual(
-        entries.map((entry) => [entry.reason, entry.path]).sort(),
-        [
-            ["delete", "image.bin"],
-            ["replace", "note.md"]
-        ]
-    );
-    assert.deepEqual(await v.paths(), ["note.md"]);
-
-    for (const entry of entries) {
-        const copy = await v.client.restoreRecoveryCopy(entry.id);
-
-        assert.match(copy, /^recovered-/u);
-        assert.equal(
-            v.read(copy),
-            entry.reason === "delete" ? "photo" : "original"
-        );
-    }
 
     assert.equal(v.read("note.md"), "replacement");
-});
+    assert.deepEqual(readdirSync(v.root), ["note.md"]);
 
-test("a failed recovery backup leaves the current file in place", async (t) => {
-    const v = await vault(t, { "note.bin": "original" });
-    await v.client.start();
-    await v.put(await v.id("note.bin"), "note.bin", "replacement");
-    const failure = t.mock.method(v.fs.recovery, "save", async () => {
-        throw new Error("backup unavailable");
-    });
-
-    await assert.rejects(v.sync(), /backup unavailable/u);
-
-    assert.equal(v.read("note.bin"), "original");
-    failure.mock.restore();
     await v.restart();
 
-    assert.equal(v.read("note.bin"), "replacement");
+    assert.deepEqual(await v.paths(), ["note.md"]);
+    assert.deepEqual(readdirSync(v.root), ["note.md"]);
 });
 
-test("streaming recovery verifies large binaries before publishing a new copy", async (t) => {
-    const original = "binary\0".repeat(20000);
-    const v = await vault(t, { "note.bin": original });
-    const disk = new StreamingFiles(v.root);
-    v.fs.recovery = disk.recovery;
-    const stage = t.mock.method(disk.streams, "stage");
-
-    await v.client.start();
-    await v.put(await v.id("note.bin"), "note.bin", "replacement");
-
-    await v.sync();
-    const [entry] = await v.client.recoveryEntries();
-    const copy = await v.client.restoreRecoveryCopy(entry.id);
-
-    assert.equal(stage.mock.callCount(), 1);
-    assert.equal(v.read(copy), original);
-    assert.equal(v.read("note.bin"), "replacement");
-
-    v.edit(
-        ".vault-link-sync/recovery/" + entry.id + ".data",
-        "x".repeat(original.length)
-    );
-
-    await assert.rejects(v.client.restoreRecoveryCopy(entry.id), /damaged/u);
-
-    assert.deepEqual(
-        readdirSync(v.root).filter((name) => name.startsWith("recovered-")),
-        [copy]
-    );
-    assert.equal(v.read("note.bin"), "replacement");
-});
-
-test("a torn recovery index is reported without hiding other archived files", async (t) => {
-    const v = await vault(t, { "note.bin": "original" });
-    await v.client.start();
-    await v.put(await v.id("note.bin"), null);
-    await v.sync();
-    const damaged = ".vault-link-sync/recovery/" + randomUUID() + ".json";
-    v.edit(damaged, '{"id":');
-
-    const report = await v.client.checkIntegrity();
-    const entries = await v.client.recoveryEntries();
-
-    assert.deepEqual(report.warnings, [
-        { code: "unreadableRecoveryEntry", path: damaged }
-    ]);
-    assert.equal(entries.length, 1);
-    assert.equal(v.read(damaged), '{"id":');
-
-    const restored = await v.client.restoreRecoveryCopy(entries[0].id);
-
-    assert.equal(v.read(restored), "original");
-});
-
-test("integrity follows a native rename even when the file is edited at its new path", async (t) => {
-    const v = await vault(t, { "original.bin": "before" });
-    await v.client.start();
-    v.move("original.bin", "renamed.bin");
-    v.edit("renamed.bin", "latest");
-
-    const pending = await v.client.checkIntegrity();
-
-    assert.equal(pending.files.length, 1);
-    assert.equal(pending.files[0].path, "renamed.bin");
-    assert.equal(pending.files[0].serverPath, "original.bin");
-    assert.deepEqual(pending.files[0].reason, { code: "localRename" });
-
-    await v.put(await v.id("original.bin"), null);
-    const conflict = await v.client.checkIntegrity();
-
-    assert.equal(conflict.files.length, 1);
-    assert.equal(conflict.files[0].status, "conflict");
-    assert.equal(v.read("renamed.bin"), "latest");
-});
-
-test("integrity does not verify an inconsistent size for the same server version", async (t) => {
-    const v = await vault(t, { "note.bin": "unchanged" });
-    await v.client.start();
-    const snapshot = await v.snapshot();
-    snapshot.historyReset = false;
-    snapshot.historyReset = false;
-    snapshot.documents[0].contentSize++;
-    v.intercept = (url) =>
-        url.includes("/vault-snapshot") ? Response.json(snapshot) : undefined;
-
-    const report = await v.client.checkIntegrity();
-
-    assert.equal(report.files[0].status, "conflict");
-    assert.equal(v.read("note.bin"), "unchanged");
-});
-
-test("retries verify and reuse a recovery copy before publishing a replacement", async (t) => {
+test("a denied replacement retries after restart without blocking independent uploads", async (t) => {
     const v = await vault(t, { "a.bin": "original" });
+
     await v.client.start();
     await v.put(await v.id("a.bin"), "a.bin", "replacement");
+    v.edit("other.md", "independent");
+
     const write = v.fs.writeIfUnchanged.bind(v.fs);
     const mock = t.mock.method(
         v.fs,
@@ -431,36 +217,31 @@ test("retries verify and reuse a recovery copy before publishing a replacement",
             return write(path, ...args);
         }
     );
-    v.edit("other.md", "independent");
 
     await assert.rejects(v.sync(), /permissions/);
     await assert.rejects(v.restart(), /permissions/);
 
     assert.equal(v.read("a.bin"), "original");
     assert.deepEqual(await v.paths(), ["a.bin", "other.md"]);
-    const entries = await v.client.recoveryEntries();
-    assert.equal(entries.length, 1);
-    assert.equal(
-        v.read(".vault-link-sync/recovery/" + entries[0].id + ".data"),
-        "original"
-    );
 
     mock.mock.restore();
+
     await v.sync();
 
     assert.equal(v.read("a.bin"), "replacement");
-    assert.deepEqual(await v.client.recoveryEntries(), entries);
 });
 
-test("a failed deletion archive protects dependent downloads and permits independent uploads", async (t) => {
+test("a failed deletion blocks dependent downloads and permits independent uploads", async (t) => {
     const v = await vault(t, { "note.md": "original" });
+
     await v.client.start();
     await v.put(await v.id("note.md"), null);
     await v.put(randomUUID(), "note.md", "new owner");
-    const failure = t.mock.method(v.fs.recovery, "save", async () => {
+    v.edit("other.md", "independent");
+
+    const failure = t.mock.method(v.fs, "deleteIfUnchanged", async () => {
         throw Object.assign(new Error("Out of space"), { code: "ENOSPC" });
     });
-    v.edit("other.md", "independent");
 
     await assert.rejects(v.sync(), /storage/);
 
@@ -468,20 +249,22 @@ test("a failed deletion archive protects dependent downloads and permits indepen
     assert.deepEqual(await v.paths(), ["note.md", "other.md"]);
 
     failure.mock.restore();
+
     await v.sync();
 
     assert.equal(v.read("note.md"), "new owner");
-    assert.equal((await v.client.recoveryEntries()).length, 1);
 });
 
-test("a read-only destination defers its dependent move before archiving", async (t) => {
+test("a read-only destination defers its dependent move", async (t) => {
     const v = await vault(t, { "old.md": "original" });
+
     await v.client.start();
     const id = await v.id("old.md");
     await v.put(id, "moved.md", "replacement");
     await v.put(randomUUID(), "old.md", "new owner");
     v.edit("independent.md", "local edit");
-    const denied = t.mock.method(v.fs, "checkWritable", async () => {
+
+    const denied = t.mock.method(v.fs, "writeIfUnchanged", async () => {
         throw Object.assign(new Error("Read-only"), { code: "EACCES" });
     });
 
@@ -490,14 +273,78 @@ test("a read-only destination defers its dependent move before archiving", async
 
     assert.equal(v.read("old.md"), "original");
     assert.equal(await v.fs.stat("moved.md"), undefined);
-    assert.deepEqual(await v.client.recoveryEntries(), []);
     assert.ok((await v.paths()).includes("independent.md"));
 
     denied.mock.restore();
+
     await v.sync();
 
     assert.equal(v.read("old.md"), "new owner");
     assert.equal(v.read("moved.md"), "replacement");
     assert.equal(await v.id("moved.md"), id);
-    assert.equal((await v.client.recoveryEntries()).length, 1);
+});
+
+test("a new byte sequence must survive a text replacement", async (t) => {
+    const v = await vault(t, { "a.md": "\uFFFD" });
+    await v.client.start();
+    await v.put(await v.id("a.md"), "a.md", "peer");
+    const changed = Buffer.from([0xff]);
+    let injected = false;
+
+    const update = v.fs.writeIfUnchanged.bind(v.fs);
+
+    v.fs.writeIfUnchanged = async (...args) => {
+        if (!injected && args[0] === "a.md") {
+            injected = true;
+            v.edit("a.md", changed);
+        }
+
+        return update(...args);
+    };
+
+    await v.sync();
+
+    assert.ok(injected);
+
+    const files = readdirSync(v.root).filter((p) => p.endsWith(".md"));
+    const copies = files.map((p) => readFileSync(join(v.root, p)));
+
+    assert.ok(
+        copies.some((bytes) => bytes.equals(changed)),
+        "Concurrent FF byte disappeared from disk"
+    );
+});
+
+test("a single denied move should allow an unrelated upload to finish", async (t) => {
+    const v = await vault(t, { a: "old" });
+    await v.client.start();
+    await v.put(await v.id("a"), "b");
+    v.edit("c", "new");
+
+    const denied = t.mock.method(v.fs, "recoverableRename", async () => {
+        throw Object.assign(new Error("read-only"), { code: "EACCES" });
+    });
+
+    await assert.rejects(
+        v.sync(),
+        (error) => error.failure?.action === "checkPermissions"
+    );
+
+    assert.equal(v.client.lastFailure.path, "b");
+    assert.ok((await v.paths()).includes("c"), "Independent upload starved");
+
+    v.edit("d", "another edit");
+    await assert.rejects(
+        v.restart(),
+        (error) => error.failure?.action === "checkPermissions"
+    );
+
+    assert.equal(v.client.lastFailure.path, "b");
+    assert.ok((await v.paths()).includes("d"));
+
+    denied.mock.restore();
+    await v.sync();
+
+    assert.equal(v.read("b"), "old");
+    assert.deepEqual(await v.paths(), ["b", "c", "d"]);
 });

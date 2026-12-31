@@ -1,8 +1,7 @@
 import {
     parseStateTag,
     parseVaultUpdateId,
-    parseRelativePath,
-    type RelativePath
+    parseRelativePath
 } from "../../src/domain";
 import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
@@ -13,13 +12,14 @@ import { MemoryPersistence, vaultDoc } from "../test-helpers";
 import { getVaultKey } from "../../src/persistence/settings";
 import { createEmptySyncState } from "../../src/persistence/state";
 import {
-    documentExclusions,
+    type Manifest,
+    planScan,
     reconcileManifest,
     recordManifest
 } from "../../src/sync-operations/manifest";
 
 describe("manifest reconciliation", () => {
-    it("merges independent local and remote changes and resolves path conflicts deterministically", () => {
+    it("merges independent local and remote changes and resolves path conflicts deterministically", async () => {
         const state = createEmptySyncState("test");
 
         state.docs = {
@@ -39,7 +39,7 @@ describe("manifest reconciliation", () => {
             }
         };
 
-        const next = reconcileManifest(state, {
+        const next = await reconcileManifest(state, {
             remoteDocs: {
                 [testId("shared")]: vaultDoc("shared", "shared.md", 1, "hello"),
                 [testId("remoteNew")]: vaultDoc(
@@ -51,8 +51,8 @@ describe("manifest reconciliation", () => {
             },
             headEventId: parseVaultUpdateId(2),
             stateTag: parseStateTag("2:h"),
-            excluded: new Set(),
-            ignoredFiles: new Set()
+            blockedIds: new Set(),
+            blockedPaths: new Set()
         });
 
         assert.equal(next[testId("shared")], "local-rename.md");
@@ -63,7 +63,7 @@ describe("manifest reconciliation", () => {
         );
     });
 
-    it("preserves excluded server entries via frozen basePath and baseVersion", async () => {
+    it("preserves blocked server entries via frozen basePath and baseVersion", async () => {
         const state = createEmptySyncState(getVaultKey(undefined));
 
         state.remoteDocs = {
@@ -99,9 +99,6 @@ describe("manifest reconciliation", () => {
             }
         };
 
-        const isIgnored = (path: string): boolean =>
-            path.startsWith("private/");
-
         const remoteDocs = {
             ...state.remoteDocs,
             [testId("secret")]: vaultDoc(
@@ -112,27 +109,23 @@ describe("manifest reconciliation", () => {
                 1
             )
         };
-        const ignoredFiles = new Set<RelativePath>();
-        const { documents: excluded } = documentExclusions(
-            state,
-            remoteDocs,
-            { isIgnored, isOversized: () => false },
-            ignoredFiles
-        );
+        const blockedPaths = new Set([parseRelativePath("private")]);
         const store = await ClientStore.load(
             new MemoryPersistence({ sync: state })
         );
         const journal = new SyncJournal(store);
 
+        const { blockedIds } = planScan(state, remoteDocs, store, blockedPaths);
+
         const manifest = {
             remoteDocs,
-            excluded,
-            ignoredFiles,
+            blockedIds,
+            blockedPaths,
             headEventId: parseVaultUpdateId(3),
             stateTag: parseStateTag("3:h")
         };
 
-        const paths = reconcileManifest(state, manifest);
+        const paths = await reconcileManifest(state, manifest);
         recordManifest(journal, manifest, paths, new Map());
 
         assert.equal(paths[testId("secret")], "private/secret.md");
@@ -148,36 +141,7 @@ describe("manifest reconciliation", () => {
         assert.equal(journal.state.docs[testId("secret")]?.baseVersion, 1);
     });
 
-    it("allows a rename out of an ignored folder only when the old name is free", () => {
-        const state = createEmptySyncState("test");
-        state.docs[testId("a")] = {
-            basePath: parseRelativePath("private/a"),
-            path: parseRelativePath("a"),
-            observedHash: testHash("a")
-        };
-        state.docs[testId("b")] = {
-            basePath: parseRelativePath("private/b"),
-            path: parseRelativePath("b"),
-            observedHash: testHash("b")
-        };
-
-        const { documents: excluded } = documentExclusions(
-            state,
-            {
-                [testId("a")]: vaultDoc("a", "private/a", 1, "a"),
-                [testId("b")]: vaultDoc("b", "private/b", 2, "b")
-            },
-            {
-                isIgnored: (path) => path.startsWith("private/"),
-                isOversized: () => false
-            },
-            new Set([parseRelativePath("private/B")])
-        );
-
-        assert.deepEqual(excluded, new Set([testId("b")]));
-    });
-
-    it("freezes both sides of oversized path conflicts, including aliases and ancestors", () => {
+    it("blocks conflicting aliases and descendants of inaccessible paths", async () => {
         const state = createEmptySyncState("test");
         state.docs[testId("local")] = {
             path: parseRelativePath("large/x"),
@@ -186,28 +150,28 @@ describe("manifest reconciliation", () => {
 
         const remote = {
             [testId("small")]: vaultDoc("small", "N.bin", 1, "tiny"),
-            [testId("large")]: vaultDoc("large", "large", 2, "oversized"),
+            [testId("large")]: vaultDoc("large", "large", 2, "remote"),
             [testId("other")]: vaultDoc("other", "other.md", 3, "tiny")
         };
-        const ignored = new Set([parseRelativePath("n.bin")]);
-        const { documents: excluded } = documentExclusions(
-            state,
-            remote,
-            { isIgnored: () => false, isOversized: (size) => size > 5 },
-            ignored
-        );
+        const blockedPaths = new Set([
+            parseRelativePath("n.bin"),
+            parseRelativePath("large")
+        ]);
+        const store = await ClientStore.load(new MemoryPersistence());
+
+        const { blockedIds } = planScan(state, remote, store, blockedPaths);
 
         assert.deepEqual(
-            excluded,
+            blockedIds,
             new Set(["small", "large", "local"].map(testId))
         );
 
-        const next = reconcileManifest(state, {
+        const next = await reconcileManifest(state, {
             remoteDocs: remote,
             headEventId: parseVaultUpdateId(3),
             stateTag: parseStateTag("3:h"),
-            excluded,
-            ignoredFiles: ignored
+            blockedIds,
+            blockedPaths
         });
 
         assert.equal(next[testId("local")], "large/x");
@@ -216,7 +180,42 @@ describe("manifest reconciliation", () => {
         assert.equal(next[testId("other")], "other.md");
     });
 
-    it("reserves ignored paths and breaks local ties by ID regardless of scan order", () => {
+    it("keeps first-sync conflict names stable across scan orders and new IDs", async () => {
+        const a = testId("a");
+        const b = testId("b");
+        const first = {
+            path: parseRelativePath("a*b.txt"),
+            observedHash: testHash("first")
+        };
+        const second = {
+            path: parseRelativePath("a?b.txt"),
+            observedHash: testHash("second")
+        };
+        const state = createEmptySyncState("test");
+        const manifest: Manifest = {
+            firstSync: true,
+            remoteDocs: {},
+            headEventId: parseVaultUpdateId(0),
+            stateTag: parseStateTag("0:h"),
+            blockedIds: new Set(),
+            blockedPaths: new Set()
+        };
+
+        state.docs = { [a]: first, [b]: second };
+        const forward = await reconcileManifest(state, manifest);
+        state.docs = { [a]: second, [b]: first };
+        const reverse = await reconcileManifest(state, manifest);
+
+        assert.equal(forward[a], "a_b.txt");
+        assert.match(
+            forward[b] ?? "",
+            /^a_b \(conflict [a-f0-9-]{36}\)\.txt$/u
+        );
+        assert.equal(reverse[b], forward[a]);
+        assert.equal(reverse[a], forward[b]);
+    });
+
+    it("reserves blocked paths and breaks local ties by ID regardless of scan order", async () => {
         const state = createEmptySyncState("test");
         state.docs[testId("z")] = {
             path: parseRelativePath("Note.md"),
@@ -227,16 +226,16 @@ describe("manifest reconciliation", () => {
             observedHash: testHash("a")
         };
         state.docs[testId("b")] = {
-            path: parseRelativePath("ignored.md"),
+            path: parseRelativePath("blocked.md"),
             observedHash: testHash("b")
         };
 
-        const resolved = reconcileManifest(state, {
+        const resolved = await reconcileManifest(state, {
             remoteDocs: {},
             headEventId: parseVaultUpdateId(0),
             stateTag: parseStateTag("0:h"),
-            excluded: new Set(),
-            ignoredFiles: new Set([parseRelativePath("ignored.md")])
+            blockedIds: new Set(),
+            blockedPaths: new Set([parseRelativePath("blocked.md")])
         });
 
         assert.equal(resolved[testId("a")], "note.md");
@@ -246,7 +245,7 @@ describe("manifest reconciliation", () => {
         );
         assert.equal(
             resolved[testId("b")],
-            `ignored (conflict ${testId("b")}).md`
+            `blocked (conflict ${testId("b")}).md`
         );
     });
 });

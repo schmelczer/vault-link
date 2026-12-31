@@ -1,6 +1,18 @@
 type Listener<Args extends unknown[]> = (...args: Args) => unknown;
 
+/** A subscription returns a function that removes just that listener. */
+export interface EventSource<Args extends unknown[]> {
+    readonly add: (listener: Listener<Args>) => () => void;
+    readonly remove: (listener: Listener<Args>) => boolean;
+}
+
 export class EventListeners<Args extends unknown[]> {
+    // Only the publisher can dispatch an event or clear its subscriptions.
+    public readonly source: EventSource<Args> = Object.freeze({
+        add: this.add.bind(this),
+        remove: this.remove.bind(this)
+    });
+
     private readonly listeners = new Set<Listener<Args>>();
 
     public constructor(

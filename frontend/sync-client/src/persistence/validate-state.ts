@@ -9,7 +9,8 @@ import {
     isVaultUpdateId,
     matchesEvent
 } from "../domain";
-import { SyncError } from "../errors/errors";
+import { SyncError } from "../errors/sync-error";
+import type { SyncSettings } from "./settings";
 import type {
     DocState,
     PendingOperation,
@@ -20,7 +21,48 @@ import type {
 type Fields = Omit<SyncState, "docs" | "remoteDocs" | "inFlight">;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        (Object.getPrototypeOf(value) === Object.prototype ||
+            Object.getPrototypeOf(value) === null)
+    );
+}
+
+export function validateStoredSettings(
+    value: unknown
+): asserts value is Partial<SyncSettings> | undefined {
+    if (value === undefined) {
+        return;
+    }
+
+    if (!isRecord(value)) {
+        throw invalid("checkpoint settings");
+    }
+
+    for (const field of ["remoteUri", "token", "vaultName"]) {
+        if (field in value && typeof value[field] !== "string") {
+            throw invalid("checkpoint settings");
+        }
+    }
+
+    for (const field of [
+        "webSocketRetryIntervalMs",
+        "requestTimeoutMs",
+        "networkRetryIntervalMs",
+        "syncIntervalMs"
+    ]) {
+        if (value[field] !== undefined && typeof value[field] !== "number") {
+            throw invalid("checkpoint interval");
+        }
+    }
+
+    if (
+        value.isSyncEnabled !== undefined &&
+        typeof value.isSyncEnabled !== "boolean"
+    ) {
+        throw invalid("checkpoint settings");
+    }
 }
 
 export function validateCheckpointFields(
@@ -47,8 +89,6 @@ export function validateCheckpointFields(
     }
 }
 
-// Check the complete base once. Subsequent log records only need to
-// validate their replacement rows, even for a large vault.
 export function validateStoredState(
     value: unknown
 ): asserts value is SyncState {
@@ -63,12 +103,6 @@ export function validateStoredState(
 
     if (inFlight !== undefined) {
         validateTable(inFlight, validateOperation);
-    }
-
-    for (const [id, doc] of Object.entries(docs)) {
-        if (doc.oversized !== undefined && (remoteDocs[id] || inFlight?.[id])) {
-            throw invalid("size exclusion");
-        }
     }
 }
 
@@ -103,17 +137,6 @@ export function validateDoc(value: unknown): asserts value is DocState {
     }
 
     if (
-        value.oversized !== undefined &&
-        (!isRecord(value.oversized) ||
-            !validRevision(value.oversized) ||
-            !isLocalPath(value.oversized.path) ||
-            value.path !== undefined ||
-            value.basePath !== undefined)
-    ) {
-        throw invalid("size exclusion");
-    }
-
-    if (
         value.unconfirmed !== undefined &&
         (!Array.isArray(value.unconfirmed) ||
             !value.unconfirmed.every(validUpload))
@@ -142,50 +165,41 @@ export function validateRemote(value: unknown): asserts value is RemoteDocMeta {
 export function validateOperation(
     value: unknown
 ): asserts value is PendingOperation {
-    if (!isRecord(value)) {
+    if (!isRecord(value) || !validOperation(value)) {
         throw invalid("pending operation");
     }
+}
 
+function validOperation(value: Record<string, unknown>): boolean {
     switch (value.kind) {
         case "upload":
-            if (validUpload(value)) {
-                return;
-            }
-
-            break;
+            return validUpload(value);
         case "delete":
-            return;
+            return Object.keys(value).length === 1;
         case "write":
-            if (
+            return (
                 isLocalPath(value.path) &&
                 isContentHash(value.resultHash) &&
                 validBase(value.base) &&
                 isVaultUpdateId(value.baseVersion) &&
+                value.base.version <= value.baseVersion &&
                 optional(value.basePath, isLocalPath) &&
                 optional(value.publicationId, isPublicationId)
-            ) {
-                return;
-            }
-
-            break;
+            );
         case "move":
             if (!isLocalPath(value.from) || !isLocalPath(value.path)) {
                 throw invalid("local filename");
             }
 
-            if (
+            return (
                 isRequestId(value.requestId) &&
                 typeof value.recoverable === "boolean" &&
                 isContentHash(value.expectedHash) &&
                 optional(value.remotePath, isRelativePath)
-            ) {
-                return;
-            }
-
-            break;
+            );
+        default:
+            return false;
     }
-
-    throw invalid("pending operation");
 }
 
 function validateTable<T>(
@@ -219,7 +233,9 @@ function validUpload(value: unknown): boolean {
     );
 }
 
-function validBase(value: unknown): boolean {
+function validBase(
+    value: unknown
+): value is NonNullable<DocState["baseContent"]> {
     return (
         isRecord(value) &&
         isContentHash(value.hash) &&

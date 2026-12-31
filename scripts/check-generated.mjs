@@ -1,22 +1,10 @@
 import assert from "node:assert/strict";
-import { globSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join, relative } from "node:path";
-import client from "../frontend/sync-client/package.json" with { type: "json" };
 import cli from "../frontend/local-client-cli/package.json" with { type: "json" };
 
 const frontend = join(import.meta.dirname, "../frontend");
-const declarations = globSync("{src,node}/**/*.ts", {
-  cwd: join(frontend, "sync-client"),
-}).map((file) => join("types", file.replace(/\.ts$/, ".d.ts")));
-
-// Compare with the public entry points so a renamed bundle cannot ship twice.
-const bundles = Object.values(client.exports)
-  .filter((entry) => typeof entry === "object")
-  .flatMap((entry) => Object.values(entry))
-  .filter((file) => file.endsWith(".js"))
-  .map((file) => file.replace(/^\.\/dist\//, ""));
-
-check("sync-client", [...declarations, ...bundles]);
+check("sync-client", ["replay.cjs"]);
 check("local-client-cli", [cli.bin.vaultlink.replace(/^\.\/dist\//, "")]);
 
 function check(workspace, expected) {

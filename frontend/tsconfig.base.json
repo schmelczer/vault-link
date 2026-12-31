@@ -2,7 +2,6 @@
     "compilerOptions": {
         "module": "ESNext",
         "moduleResolution": "bundler",
-        "customConditions": ["vault-link-source"],
         "target": "ES2024",
         "lib": ["ES2024", "DOM", "DOM.Iterable"],
         "types": ["node"],

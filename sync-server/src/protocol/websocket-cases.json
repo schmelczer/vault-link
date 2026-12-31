@@ -1,0 +1,280 @@
+[
+  {
+    "name": "ping",
+    "valid": true,
+    "message": {
+      "type": "ping"
+    }
+  },
+  {
+    "name": "unknown ping field",
+    "valid": false,
+    "message": {
+      "type": "ping",
+      "nonce": 1
+    }
+  },
+  {
+    "name": "unknown type",
+    "valid": false,
+    "message": {
+      "type": "hello"
+    }
+  },
+  {
+    "name": "handshake",
+    "valid": true,
+    "message": {
+      "type": "handshake",
+      "token": "t",
+      "deviceId": "desktop"
+    }
+  },
+  {
+    "name": "blank device",
+    "valid": false,
+    "message": {
+      "type": "handshake",
+      "token": "t",
+      "deviceId": "  "
+    }
+  },
+  {
+    "name": "unknown handshake field",
+    "valid": false,
+    "message": {
+      "type": "handshake",
+      "token": "t",
+      "deviceId": "desktop",
+      "version": 2
+    }
+  },
+  {
+    "name": "clear presence",
+    "valid": true,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": []
+    }
+  },
+  {
+    "name": "selection and dirty document",
+    "valid": true,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        },
+        {
+          "documentId": "00000000-0000-0000-0000-000000000000",
+          "vaultUpdateId": null,
+          "cursors": []
+        }
+      ]
+    }
+  },
+  {
+    "name": "unknown envelope field",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [],
+      "extra": true
+    }
+  },
+  {
+    "name": "missing version",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "unknown document field",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ],
+          "extra": 1
+        }
+      ]
+    }
+  },
+  {
+    "name": "uppercase UUID",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "AB123456-7890-1234-5678-0123456789AB",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "invalid UUID",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "note",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "negative version",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": -1,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "unsafe version",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 9007199254740992,
+          "cursors": [
+            {
+              "start": 1,
+              "end": 0
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "negative offset",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": -1,
+              "end": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "unsafe offset",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 0,
+              "end": 9007199254740992
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "unknown span field",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "ab123456-7890-1234-5678-0123456789ab",
+          "vaultUpdateId": 1,
+          "cursors": [
+            {
+              "start": 0,
+              "end": 0,
+              "extra": true
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "obsolete cursor path",
+    "valid": false,
+    "message": {
+      "type": "cursorPositions",
+      "documentsWithCursors": [
+        {
+          "documentId": "00000000-0000-0000-0000-000000000000",
+          "vaultUpdateId": null,
+          "relativePath": "note.md",
+          "cursors": []
+        }
+      ]
+    }
+  }
+]

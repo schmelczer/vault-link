@@ -19,7 +19,7 @@ test("uploads use bounded chunks and reject a replaced source", async (t) => {
     const fs = await vault(t);
     const content = Buffer.alloc(3 * 65536 + 1, 0xac);
 
-    await fs.write("x", { content });
+    await fs.writeIfUnchanged("x", undefined, { content });
     await assert.rejects(fs.read("x"), SyncError.isLocalChange);
 
     const source = await fs.streams.inspect("x");
@@ -40,7 +40,7 @@ test("uploads use bounded chunks and reject a replaced source", async (t) => {
     );
     assert.equal(hash.digest("hex"), source.hash);
 
-    await fs.write("x", { content: new Uint8Array([1]) });
+    await fs.writeIfUnchanged("x", content, { content: new Uint8Array([1]) });
 
     await assert.rejects(
         source.pump(async () => undefined),
@@ -80,7 +80,9 @@ test("a pause stops directory traversal and streamed hashing", async (t) => {
     const fs = await vault(t);
     const controller = new AbortController();
     const reason = new Error("paused");
-    await fs.write("note.md", { content: Buffer.alloc(2 * 65536) });
+    await fs.writeIfUnchanged("note.md", undefined, {
+        content: Buffer.alloc(2 * 65536)
+    });
 
     const listing = fs.listFilesRecursively({
         signal: controller.signal,
@@ -100,7 +102,9 @@ test("a pause stops directory traversal and streamed hashing", async (t) => {
 
 test("publication checks for edits and preserves the new local file", async (t) => {
     const fs = await vault(t);
-    await fs.write("note.md", { content: Buffer.alloc(MERGE_LIMIT) });
+    const initial = Buffer.alloc(MERGE_LIMIT);
+
+    await fs.writeIfUnchanged("note.md", undefined, { content: initial });
 
     const original = await fs.streams.inspect("note.md");
     assert.ok(original);
@@ -114,7 +118,9 @@ test("publication checks for edits and preserves the new local file", async (t) 
     );
 
     try {
-        await fs.write("note.md", { content: Buffer.from("saved") });
+        await fs.writeIfUnchanged("note.md", initial, {
+            content: Buffer.from("saved")
+        });
 
         await assert.rejects(
             staged.publish("note.md", original.hash),

@@ -9,23 +9,17 @@ test("intermediate uploads need eligible authored bytes at that path before disp
     const model = new Expectations();
     const actor = model.replica("A");
     actor.started = true;
-    actor.configure({ ignorePatterns: ["private"] });
 
     const check = (path: string, value: string) =>
         model.checkUpload(path, digest(bytes(value)), "A");
 
-    model.change("A", "private/x", bytes("secret"));
     model.change("A", "x", bytes("Hello world"));
     model.change("A", "elsewhere", bytes("Hello"));
 
-    assert.throws(() => check("private/x", "secret"), /excluded upload/);
     assert.throws(() => check("x", "Hello"), /unauthored/);
     check("x", "Hello world");
 
-    actor.configure({ ignorePatterns: [] });
-    model.offer("A");
-    check("private/x", "secret");
-    model.shared(["A"], model.authored).confirm(3);
+    model.shared(["A"], model.authored).confirm(2);
 
     model.change("A", "x", bytes("updated"));
     assert.throws(() => check("x", "Hello world"), /unauthored/);

@@ -1,5 +1,4 @@
 import {
-    type DocumentId,
     type RelativePath,
     documentKeys,
     type PathInput,
@@ -7,25 +6,32 @@ import {
 } from "../domain";
 import { documentIds } from "../persistence/state";
 import type { ClientStore } from "../persistence/store";
-import { documentExclusions, type ScanExclusions } from "./manifest";
-import { pendingUpload } from "./upload";
+import type { Scan } from "./manifest";
+import { pendingUpload } from "./document-policy";
 
 export interface IndexedFile {
     id: string;
     path: PathInput;
     revision: string;
-    size?: number;
+}
+
+export interface PendingTransfers {
+    uploads: RelativePath[];
+    downloads: RelativePath[];
 }
 
 // Relate the committed server versions and outstanding file operations to
 // the current local directory. Keep the two directions separate for conflicts.
 export function pendingTransfers(
-    { state, files: policy }: Pick<ClientStore, "state" | "files">,
+    store: ClientStore,
     files: readonly IndexedFile[],
     dirty?: RelativePath,
-    scan: ScanExclusions = documentExclusions(state, state.remoteDocs, policy)
-): { uploads: RelativePath[]; downloads: RelativePath[] } {
-    const { documents, excludesPath } = scan;
+    scan?: Scan
+): PendingTransfers {
+    const { state } = store;
+    const isBlocked = (path: RelativePath): boolean =>
+        scan?.isBlocked(path) ?? store.isMetadata(path);
+
     const uploads = new Set<RelativePath>();
     const downloads = new Set<RelativePath>();
     const untracked = new Map(
@@ -35,32 +41,38 @@ export function pendingTransfers(
         ])
     );
 
-    // A draft may not have an index entry yet. Indexed edits follow the
-    // same size and document exclusions as saved files below.
+    // A draft may not have an index entry yet.
     if (
         dirty !== undefined &&
         !files.some((file) => file.path === dirty) &&
-        !excludesPath(dirty)
+        !isBlocked(dirty)
     ) {
         uploads.add(dirty);
     }
 
-    function recordTarget(
-        targets: Set<RelativePath>,
-        path: RelativePath | undefined
-    ): void {
-        if (path !== undefined) {
-            targets.add(path);
-        }
+    const ids = documentIds(state);
+    for (const id of documentKeys(state.inFlight ?? {})) {
+        ids.add(id);
     }
 
-    function recordTransfer(
-        id: DocumentId,
-        file: (IndexedFile & { path: RelativePath }) | undefined
-    ): void {
-        const doc = lookup(state.docs, id);
-        const remote = lookup(state.remoteDocs, id);
-        const operation = lookup(state.inFlight, id);
+    for (const id of ids) {
+        const doc = state.docs[id];
+        const file =
+            doc?.localId !== undefined ? untracked.get(doc.localId) : undefined;
+
+        if (file) {
+            untracked.delete(file.id);
+        }
+
+        if (
+            scan?.blockedIds.has(id) === true ||
+            (file && isBlocked(file.path))
+        ) {
+            continue;
+        }
+
+        const remote = state.remoteDocs[id];
+        const operation = state.inFlight?.[id];
         const path = file?.path ?? doc?.path ?? doc?.basePath ?? remote?.path;
 
         if (operation?.kind === "upload") {
@@ -91,29 +103,8 @@ export function pendingTransfers(
         }
     }
 
-    const ids = documentIds(state);
-    for (const id of documentKeys(state.inFlight ?? {})) {
-        ids.add(id);
-    }
-
-    for (const id of ids) {
-        const doc = lookup(state.docs, id);
-        const file =
-            doc?.localId !== undefined ? untracked.get(doc.localId) : undefined;
-
-        if (file) {
-            untracked.delete(file.id);
-        }
-
-        if (documents.has(id) || (file && excludesPath(file.path, file.size))) {
-            continue;
-        }
-
-        recordTransfer(id, file);
-    }
-
     for (const entry of untracked.values()) {
-        if (!excludesPath(entry.path, entry.size)) {
+        if (!isBlocked(entry.path)) {
             uploads.add(entry.path);
         }
     }
@@ -121,9 +112,11 @@ export function pendingTransfers(
     return { uploads: [...uploads], downloads: [...downloads] };
 }
 
-function lookup<T>(
-    records: Readonly<Record<DocumentId, T>> | undefined,
-    id: DocumentId
-): T | undefined {
-    return records && Object.hasOwn(records, id) ? records[id] : undefined;
+function recordTarget(
+    targets: Set<RelativePath>,
+    path: RelativePath | undefined
+): void {
+    if (path !== undefined) {
+        targets.add(path);
+    }
 }

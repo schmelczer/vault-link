@@ -1,6 +1,7 @@
 import "fake-indexeddb/auto";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { present } from "./vault-helpers";
 import { Vault } from "../src/storage";
 import { encoder } from "../src/files";
 import { patchProperty, readNote, type Property } from "../src/frontmatter";
@@ -185,16 +186,24 @@ test("the property index follows creates, moves, edits and deletion and refuses 
     await editCell(vault, initial, status);
     assert.equal((await read())[0]?.fields[1]?.value, "Ready");
 
-    await vault.write(initial.path, {
-        content: encoder.encode("---\nstatus: Done\n---\nRemote")
-    });
+    await vault.writeIfUnchanged(
+        initial.path,
+        present(await vault.read(initial.path)).content,
+        {
+            content: encoder.encode("---\nstatus: Done\n---\nRemote")
+        }
+    );
 
     await assert.rejects(editCell(vault, initial, status));
     assert.equal((await read())[0]?.fields[0]?.value, "Done");
 
-    await vault.rename(initial.path, "Outside.md");
+    await vault.renameIfUnchanged(initial.path, "Outside.md", {
+        localId: initial.id
+    });
     assert.equal((await read()).length, 1);
 
-    await vault.deleteFile("Work/Second.markdown");
+    await vault.deleteSelection([
+        present(vault.entryAtPath("Work/Second.markdown"))
+    ]);
     assert.deepEqual(await read(), []);
 });

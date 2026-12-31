@@ -1,5 +1,6 @@
 import native, { writeFileSync } from "node:fs";
-import { createIgnoreMatcher, SyncError } from "sync-client";
+import { parseRequestId, isReservedPath } from "sync-client/host";
+import { SyncError } from "sync-client";
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 import * as fs from "fs/promises";
@@ -10,6 +11,17 @@ import { NodeFileSystemOperations } from "sync-client/node";
 function present<T>(value: T | undefined): T {
     assert.ok(value !== undefined, "Expected the entry to exist");
     return value;
+}
+
+async function move(
+    disk: NodeFileSystemOperations,
+    from: string,
+    to: string
+): Promise<void> {
+    const ticket = parseRequestId(crypto.randomUUID());
+
+    assert.ok(await disk.recoverableRename(from, to, ticket, false));
+    await disk.finishRename(to, ticket);
 }
 
 async function listedPaths(disk: NodeFileSystemOperations): Promise<string[]> {
@@ -27,7 +39,8 @@ test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) 
     assert.equal(await disk.stat(file), undefined);
 
     const content = Buffer.from("text\r\n");
-    await disk.write(file, { content });
+
+    await disk.writeIfUnchanged(file, undefined, { content });
 
     const before = await disk.stat(file);
 
@@ -38,10 +51,14 @@ test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) 
         content
     );
 
-    await disk.write(file, { content: Buffer.from("changed") });
+    const changed = Buffer.from("changed");
+
+    await disk.writeIfUnchanged(file, content, { content: changed });
+
     assert.notEqual((await disk.stat(file))?.fingerprint, before.fingerprint);
 
-    await disk.rename(file, "three/renamed.md");
+    await disk.createDirectory("three");
+    await move(disk, file, "three/renamed.md");
 
     assert.equal(await disk.stat(file), undefined);
     assert.equal(
@@ -51,8 +68,8 @@ test("file lifecycle preserves bytes, fingerprints and nested paths", async (t) 
         "changed"
     );
 
-    await disk.deleteFile("three/renamed.md");
-    await disk.deleteFile("three/renamed.md");
+    await disk.deleteIfUnchanged("three/renamed.md", changed);
+    await disk.deleteIfUnchanged("three/renamed.md", changed);
 
     assert.equal(await disk.stat("three/renamed.md"), undefined);
 });
@@ -81,7 +98,7 @@ test("NodeFileSystemOperations - removeEmptyDirectory does not remove files", as
     const fsOps = new NodeFileSystemOperations(tempDir);
 
     try {
-        await fsOps.write("parent/file.txt", {
+        await fsOps.writeIfUnchanged("parent/file.txt", undefined, {
             content: new TextEncoder().encode("preserve me")
         });
 
@@ -97,38 +114,26 @@ test("NodeFileSystemOperations - removeEmptyDirectory does not remove files", as
     }
 });
 
-test("NodeFileSystemOperations - atomic text updates use current text and preserve bytes on updater failure", async (t) => {
+test("guarded replacements reject stale bytes and missing files", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-text-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
     const disk = new NodeFileSystemOperations(root);
+    const original = new TextEncoder().encode("original");
+    const replacement = { content: new TextEncoder().encode("short") };
 
-    await disk.write("note.md", {
-        content: new TextEncoder().encode("original text")
-    });
+    await disk.writeIfUnchanged("note.md", undefined, { content: original });
+    await disk.writeIfUnchanged("note.md", original, replacement);
 
-    assert.equal(
-        await disk.atomicUpdateText("note.md", (current) => {
-            assert.deepEqual(current, { text: "original text", cursors: [] });
-            return { text: "short", cursors: [] };
-        }),
-        "short"
+    await assert.rejects(
+        disk.writeIfUnchanged("note.md", original, replacement)
     );
     await assert.rejects(
-        disk.atomicUpdateText("note.md", () => {
-            throw new Error("updater failed");
-        }),
-        /updater failed/
+        disk.writeIfUnchanged("missing.md", original, replacement)
     );
     assert.equal(
         await fs.readFile(path.join(root, "note.md"), "utf8"),
         "short"
-    );
-    await assert.rejects(
-        disk.atomicUpdateText("missing.md", () => ({
-            text: "new",
-            cursors: []
-        }))
     );
     assert.equal(await disk.stat("missing.md"), undefined);
 });
@@ -148,16 +153,23 @@ test("partial text and binary writes preserve existing files and leave new desti
     });
 
     await assert.rejects(
-        disk.atomicUpdateText("note.md", () => ({
-            text: "merged",
-            cursors: []
-        })),
+        disk.writeIfUnchanged(
+            "note.md",
+            new TextEncoder().encode("local edit"),
+            {
+                content: new TextEncoder().encode("merged")
+            }
+        ),
         { code: "ENOSPC" }
     );
 
     for (const name of ["note.md", "new.bin"]) {
         await assert.rejects(
-            disk.write(name, { content: new Uint8Array([1, 2]) }),
+            disk.writeIfUnchanged(
+                name,
+                name === "note.md" ? Buffer.from("local edit") : undefined,
+                { content: new Uint8Array([1, 2]) }
+            ),
             { code: "ENOSPC" }
         );
     }
@@ -172,16 +184,16 @@ test("partial text and binary writes preserve existing files and leave new desti
     assert.ok(listing.blocked.every((entry) => entry === "._note.md"));
 });
 
-test("scan excludes a directory before inspecting its contents", async (t) => {
+test("scan prunes metadata directories before inspecting its contents", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-prune-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
-    await fs.mkdir(path.join(root, "private"));
+    await fs.mkdir(path.join(root, ".vaultlink"));
     await fs.writeFile(path.join(root, "note.md"), "visible");
 
     const disk = new NodeFileSystemOperations(root);
 
-    const link = path.join(root, "private", "link");
+    const link = path.join(root, ".vaultlink", "link");
 
     if (process.platform === "win32") {
         await fs.symlink(path.join(root, "missing"), link, "junction");
@@ -190,7 +202,7 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
     }
 
     const { files, blocked } = await disk.listFilesRecursively({
-        skip: createIgnoreMatcher(["private/**"])
+        skip: isReservedPath
     });
 
     assert.deepEqual(
@@ -198,13 +210,17 @@ test("scan excludes a directory before inspecting its contents", async (t) => {
         ["note.md"]
     );
     assert.deepEqual(blocked, []);
-    await assert.rejects(disk.listFilesRecursively(), /private.*link/);
+
+    const full = await disk.listFilesRecursively();
+
+    assert.deepEqual(full.blocked, [".vaultlink/link"]);
+    await assert.rejects(disk.read(".vaultlink/link"), /vaultlink.*link/);
 });
 
 test("interrupted moves preserve independent edits to source and destination at each native boundary", async (t) => {
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
 
-    for (const boundary of ["move-staged", "copied", "unlinked"]) {
+    for (const boundary of ["move-staged", "copied", "unlinked", "linked"]) {
         for (const edit of ["none", "source", "destination", "both"]) {
             await t.test(boundary + " with " + edit, async (row) => {
                 const root = await fs.mkdtemp(
@@ -269,6 +285,7 @@ test("interrupted moves preserve independent edits to source and destination at 
                     published,
                     !editedDestination &&
                         (boundary === "copied" ||
+                            boundary === "linked" ||
                             (boundary === "unlinked" && !editedSource))
                 );
 
@@ -311,7 +328,7 @@ test("recovery requires publication evidence and keeps it until the caller commi
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
     const disk = new NodeFileSystemOperations(root);
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
 
     await fs.writeFile(path.join(root, "unrelated"), "a");
 
@@ -339,7 +356,7 @@ test("a file created at the destination during a move is preserved, even with id
 
     await fs.writeFile(path.join(root, "source.md"), "original");
 
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
     const disk = new NodeFileSystemOperations(root, {
         checkpoint(label): void {
             if (label === "native:unlinked:source.md->target.md") {
@@ -379,7 +396,7 @@ test("a scan cleans up a published move after the caller commits", async (t) => 
     await fs.writeFile(path.join(root, "source"), "original");
 
     const disk = new NodeFileSystemOperations(root);
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
 
     assert.equal(
         await disk.recoverableRename("source", "target", ticket, false),
@@ -396,7 +413,7 @@ test("a scan preserves the staged copy when the published destination was replac
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
     const disk = new NodeFileSystemOperations(root);
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
 
     await fs.writeFile(path.join(root, "source"), "original");
     await disk.recoverableRename("source", "target", ticket, false);
@@ -421,7 +438,7 @@ test("a pending move survives a replaced destination and repeated recovery", asy
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-pending-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
     const receipt = path.join(root, `.vaultlink-move-${ticket}.tmp`);
     const conflict = path.join(root, `recovered-${ticket}.md`);
 
@@ -532,7 +549,7 @@ test("a scan reclaims abandoned writes and reports protected links", async (t) =
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-reclaim-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
-    const ticket = "11111111-2222-4333-8444-555555555555";
+    const ticket = parseRequestId("11111111-2222-4333-8444-555555555555");
 
     await fs.writeFile(path.join(root, "note.md"), "local bytes");
 
@@ -549,9 +566,7 @@ test("a scan reclaims abandoned writes and reports protected links", async (t) =
 
     const disk = new NodeFileSystemOperations(root);
 
-    const { files, blocked } = await disk.listFilesRecursively({
-        unsupported: "report"
-    });
+    const { files, blocked } = await disk.listFilesRecursively();
 
     assert.deepEqual(
         files.map((file) => file.path),
@@ -565,7 +580,7 @@ test("a scan reclaims abandoned writes and reports protected links", async (t) =
     assert.deepEqual((await fs.readdir(root)).sort(), ["note.md", "private"]);
 });
 
-test("a subtree scan only recovers supported staging files", async (t) => {
+test("a vault scan leaves unknown staging directories untouched", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-scan-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
 
@@ -578,13 +593,11 @@ test("a subtree scan only recovers supported staging files", async (t) => {
     await fs.mkdir(privateDir, { recursive: true });
     await fs.writeFile(path.join(privateDir, "one.md"), "private");
     await fs.writeFile(path.join(folder, "one.md"), "new");
-    await fs.writeFile(path.join(root, "outside.md"), "outside the scan");
 
     const disk = new NodeFileSystemOperations(root);
 
     const { files } = await disk.listFilesRecursively({
-        root: "notes",
-        skip: createIgnoreMatcher([])
+        skip: isReservedPath
     });
 
     assert.deepEqual(
@@ -644,7 +657,7 @@ test("creates, guarded writes, moves and deletes work on a volume without hard l
     );
 
     await disk.writeIfUnchanged("note", original, { content: changed });
-    await disk.rename("note", "moved");
+    await move(disk, "note", "moved");
 
     await assert.rejects(
         disk.deleteIfUnchanged("moved", original),
@@ -851,7 +864,7 @@ test("a local save at the deletion boundary survives a guarded delete", async (t
 test("a save through an open source handle survives move acknowledgement", async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "vaultlink-handle-"));
     t.after(async () => fs.rm(root, { recursive: true, force: true }));
-    const ticket = crypto.randomUUID();
+    const ticket = parseRequestId(crypto.randomUUID());
     const disk = new NodeFileSystemOperations(root);
     const source = path.join(root, "old.md");
     await fs.writeFile(source, "original");
@@ -859,20 +872,19 @@ test("a save through an open source handle survives move acknowledgement", async
 
     await disk.recoverableRename("old.md", "new.md", ticket, false);
     await handle.writeFile("late save");
-    await assert.rejects(
-        disk.finishRename("new.md", ticket),
-        SyncError.isLocalChange
-    );
+    await disk.finishRename("new.md", ticket);
 
-    const recovered = "recovered-" + ticket;
-    assert.deepEqual((await listedPaths(disk)).sort(), ["new.md", recovered]);
-    assert.equal(
-        await fs.readFile(path.join(root, recovered), "utf8"),
-        "late save"
-    );
+    assert.deepEqual(await listedPaths(disk), ["new.md"]);
     assert.equal(
         await fs.readFile(path.join(root, "new.md"), "utf8"),
-        "original"
+        "late save"
+    );
+
+    await handle.write("newer save", 0);
+
+    assert.equal(
+        await fs.readFile(path.join(root, "new.md"), "utf8"),
+        "newer save"
     );
 });
 

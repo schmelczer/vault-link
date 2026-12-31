@@ -1,5 +1,8 @@
 import { MAX_LOG_MESSAGE_COUNT } from "../consts";
-import { EventListeners } from "../utils/data-structures/event-listeners";
+import {
+    EventListeners,
+    type EventSource
+} from "../utils/data-structures/event-listeners";
 
 export enum LogLevel {
     DEBUG = "DEBUG",
@@ -15,28 +18,28 @@ const LOG_LEVEL_ORDER = {
     [LogLevel.ERROR]: 3
 };
 
-export function meetsLogLevel(level: LogLevel, minimum: LogLevel): boolean {
+function meetsLogLevel(level: LogLevel, minimum: LogLevel): boolean {
     return LOG_LEVEL_ORDER[level] >= LOG_LEVEL_ORDER[minimum];
 }
 
-export class LogLine {
-    public timestamp = new Date();
-
-    public constructor(
-        public level: LogLevel,
-        public message: string
-    ) {}
+export interface LogLine {
+    readonly timestamp: Date;
+    readonly level: LogLevel;
+    readonly message: string;
 }
 
 export class Logger {
-    public readonly onLogEmitted = new EventListeners<[message: LogLine]>();
-
-    private readonly messages: LogLine[] = [];
+    readonly #emitted = new EventListeners<[message: LogLine]>();
+    readonly #messages: LogLine[] = [];
 
     public constructor(
         private readonly limit = MAX_LOG_MESSAGE_COUNT,
         private readonly minimum = LogLevel.DEBUG
     ) {}
+
+    public get onLogEmitted(): EventSource<[message: LogLine]> {
+        return this.#emitted.source;
+    }
 
     public debug(message: string): void {
         this.pushMessage(message, LogLevel.DEBUG);
@@ -55,7 +58,7 @@ export class Logger {
     }
 
     public getMessages(minimum: LogLevel): LogLine[] {
-        return this.messages.filter((message) =>
+        return this.#messages.filter((message) =>
             meetsLogLevel(message.level, minimum)
         );
     }
@@ -65,16 +68,20 @@ export class Logger {
             return;
         }
 
-        const logLine = new LogLine(level, message);
+        const logLine = Object.freeze({
+            level,
+            message,
+            timestamp: new Date()
+        });
 
         if (this.limit > 0) {
-            this.messages.push(logLine);
+            this.#messages.push(logLine);
 
-            if (this.messages.length > this.limit) {
-                this.messages.shift();
+            if (this.#messages.length > this.limit) {
+                this.#messages.shift();
             }
         }
 
-        this.onLogEmitted.trigger(logLine);
+        this.#emitted.trigger(logLine);
     }
 }

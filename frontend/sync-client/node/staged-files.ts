@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SyncError, parsePublicationId, type PublicationId } from "sync-client";
+import { SyncError } from "sync-client";
+import {
+    parsePublicationId,
+    type RequestId,
+    type PublicationId
+} from "sync-client/host";
+import { parseRecoveryId, type RecoveryId } from "../src/domain";
 import {
     entryAtSync,
     flush,
@@ -18,20 +24,6 @@ export interface NativeFileProbes {
     write?: typeof fs.writeFileSync;
     unsupported?: (relative: string) => void;
     skipped?: (relative: string) => void;
-}
-
-export function removeValidated(
-    file: VaultPath,
-    before: fs.BigIntStats,
-    expected?: Uint8Array | string,
-    probes?: NativeFileProbes
-): void {
-    const digest =
-        typeof expected === "string" || expected === undefined
-            ? expected
-            : createHash("sha256").update(expected).digest("hex");
-
-    capture(file, before, digest, undefined, probes);
 }
 
 export function identity(entry: fs.BigIntStats): PublicationId {
@@ -73,7 +65,13 @@ export function discardStagedFile(staged: string): void {
     fs.unlinkSync(staged);
 }
 
-export function temporary(parent: string, kind: string, id: string): string {
+export function temporary(
+    parent: string,
+    ...[kind, id]:
+        | [kind: "hold" | "origin", id: RecoveryId]
+        | [kind: "move" | "write", id: RequestId]
+        | [kind: "write", id: RecoveryId]
+): string {
     return path.join(parent, `.vaultlink-${kind}-${id}.tmp`);
 }
 
@@ -95,39 +93,8 @@ export function publishIfVacant(
             throw error;
         }
 
-        const source = entryAtSync(staged);
-        assert(source && isIndependentFile(source));
-
-        try {
-            fs.copyFileSync(staged, target, fs.constants.COPYFILE_EXCL);
-        } catch (failure) {
-            if (hasCode(failure, "EEXIST")) {
-                return false;
-            }
-
-            throw failure;
-        }
-
-        const published = entryAtSync(target);
-        if (
-            !published ||
-            !isIndependentFile(published) ||
-            hashFile(target) !== hashFile(staged)
-        ) {
-            throw SyncError.localChange(target);
-        }
-
-        flush(target);
-        copied?.(published);
-
-        // Flushing a copy and recording move evidence can both take time.
-        // In recovery the source may be the only copy of a displaced edit.
-        if (
-            !sameVersion(source, entryAtSync(staged)) ||
-            !sameVersion(published, entryAtSync(target)) ||
-            hashFile(target) !== hashFile(staged)
-        ) {
-            throw SyncError.localChange(target);
+        if (!copyExclusive(staged, target, copied)) {
+            return false;
         }
     }
 
@@ -135,11 +102,54 @@ export function publishIfVacant(
     return true;
 }
 
+export function copyExclusive(
+    staged: string,
+    target: string,
+    copied?: (entry: fs.BigIntStats) => void
+): boolean {
+    const source = entryAtSync(staged);
+    assert(source && isIndependentFile(source));
+
+    try {
+        fs.copyFileSync(staged, target, fs.constants.COPYFILE_EXCL);
+    } catch (failure) {
+        if (hasCode(failure, "EEXIST")) {
+            return false;
+        }
+
+        throw failure;
+    }
+
+    const published = entryAtSync(target);
+    if (
+        !published ||
+        !isIndependentFile(published) ||
+        hashFile(target) !== hashFile(staged)
+    ) {
+        throw SyncError.localChange(target);
+    }
+
+    flush(target);
+    copied?.(published);
+
+    // Flushing a copy and recording move evidence can both take time.
+    // In recovery the source may be the only copy of a displaced edit.
+    if (
+        !sameVersion(source, entryAtSync(staged)) ||
+        !sameVersion(published, entryAtSync(target)) ||
+        hashFile(target) !== hashFile(staged)
+    ) {
+        throw SyncError.localChange(target);
+    }
+
+    return true;
+}
+
 export async function stageCopy(
     saved: string,
     parent: string
 ): Promise<string> {
-    const staged = temporary(parent, "write", randomUUID());
+    const staged = temporary(parent, "write", parseRecoveryId(randomUUID()));
     await fs.promises.copyFile(
         saved,
         staged,
@@ -189,9 +199,9 @@ export async function copyIfVacant(
 export function capture(
     file: VaultPath,
     before: fs.BigIntStats,
-    expected?: string,
+    digest: string,
     replacement?: {
-        identity: string;
+        identity: PublicationId;
         hash: string;
         install: () => void;
         restored: (id: PublicationId) => void;
@@ -199,10 +209,9 @@ export function capture(
     probes?: NativeFileProbes
 ): void {
     const directory = path.dirname(file.absolute);
-    const id = randomUUID();
+    const id = parseRecoveryId(randomUUID());
     const held = temporary(directory, "hold", id);
     const marker = temporary(directory, "origin", id);
-    const digest = expected ?? hashFile(file.absolute);
 
     fs.writeFileSync(
         marker,
@@ -266,13 +275,13 @@ export function capture(
 
 export function recoverCapture(
     directory: string,
-    id: string
-): { stagedId: string; restoredId: PublicationId } | undefined {
+    id: RecoveryId
+): { stagedId: PublicationId; restoredId: PublicationId } | undefined {
     const held = temporary(directory, "hold", id);
     const marker = temporary(directory, "origin", id);
     const entry = entryAtSync(held);
     const rollback: {
-        copied?: { stagedId: string; restoredId: PublicationId };
+        copied?: { stagedId: PublicationId; restoredId: PublicationId };
     } = {};
 
     if (entry) {
@@ -326,7 +335,7 @@ export function recoverCapture(
                     hashFile(target) === digest
                 ) {
                     rollback.copied = {
-                        stagedId: replacement,
+                        stagedId: parsePublicationId(replacement),
                         restoredId: identity(copy)
                     };
                 }

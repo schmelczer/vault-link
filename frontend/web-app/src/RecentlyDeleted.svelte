@@ -1,8 +1,7 @@
 <script lang="ts">
     import { onMount } from "svelte";
+    import { normalizePath, validatePath } from "sync-client/host";
     import {
-        normalizePath,
-        validatePath,
         type DeletedDocument,
         type SyncClient,
         type TrashPage

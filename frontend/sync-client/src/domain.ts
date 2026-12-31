@@ -1,12 +1,12 @@
-import { SyncError } from "./errors/errors";
+import { SyncError } from "./errors/sync-error";
 
 declare const domain: unique symbol;
 
 type Domain<Value, Name extends string> = Value & { readonly [domain]: Name };
 
 export type DocumentId = Domain<string, "DocumentId">;
-export type RequestId = Domain<string, "RequestId">;
 export type RecoveryId = Domain<string, "RecoveryId">;
+export type RequestId = Domain<string, "RequestId">;
 export type PublicationId = Domain<string, "PublicationId">;
 export type DeviceId = Domain<string, "DeviceId">;
 export type RelativePath = Domain<string, "RelativePath">;
@@ -19,8 +19,8 @@ export type StateTag = Domain<string, "StateTag">;
 type DomainInput<
     T extends
         | DocumentId
-        | RequestId
         | RecoveryId
+        | RequestId
         | PublicationId
         | DeviceId
         | RelativePath
@@ -32,11 +32,18 @@ type DomainInput<
 };
 
 export type DocumentIdInput = DomainInput<DocumentId>;
-export type RecoveryIdInput = DomainInput<RecoveryId>;
 export type PathInput = DomainInput<RelativePath>;
 type HashInput = DomainInput<ContentHash>;
 type TagInput = DomainInput<StateTag>;
 export type UpdateIdInput = DomainInput<VaultUpdateId>;
+
+export function parseRecoveryId(value: DomainInput<RecoveryId>): RecoveryId {
+    if (!isRecoveryId(value)) {
+        throw SyncError.protocol("Invalid recovery ID", "manual");
+    }
+
+    return value;
+}
 
 export function parseRequestId(value: DomainInput<RequestId>): RequestId {
     if (!isRequestId(value)) {
@@ -47,18 +54,6 @@ export function parseRequestId(value: DomainInput<RequestId>): RequestId {
 }
 
 export function isRequestId(value: unknown): value is RequestId {
-    return isUuid(value);
-}
-
-export function parseRecoveryId(value: RecoveryIdInput): RecoveryId {
-    if (!isRecoveryId(value)) {
-        throw SyncError.protocol("Invalid recovery ID", "manual");
-    }
-
-    return value;
-}
-
-export function isRecoveryId(value: unknown): value is RecoveryId {
     return isUuid(value);
 }
 
@@ -87,7 +82,11 @@ export function parseDeviceId(value: DomainInput<DeviceId>): DeviceId {
 }
 
 export function isDeviceId(value: unknown): value is DeviceId {
-    return typeof value === "string" && value.trim().length > 0;
+    return (
+        typeof value === "string" &&
+        value.isWellFormed() &&
+        /\P{White_Space}/u.test(value)
+    );
 }
 
 export function parseDocumentId(value: DocumentIdInput): DocumentId {
@@ -154,7 +153,7 @@ export function parseStateTag(value: TagInput): StateTag {
 }
 
 export function isRelativePath(value: unknown): value is RelativePath {
-    return isLocalPath(value, false) && !/^[a-z]:/iu.test(value);
+    return isLocalPath(value, false) && !/^[a-zA-Z]:/u.test(value);
 }
 
 export function isLocalPath(
@@ -199,31 +198,24 @@ export function matchesEvent(
     return isStateTag(tag) && tag.startsWith(String(event) + ":");
 }
 
-// Object.keys and Object.entries erase the domain of record keys.
+// HTTP and checkpoint readers validate keys before constructing these tables.
+// Object.keys and Object.entries erase the key type of a typed record.
 export function documentKeys(
     table: Readonly<Record<DocumentId, unknown>>
 ): DocumentId[] {
-    const keys = Object.keys(table);
-
-    if (!keys.every(isDocumentId)) {
-        throw SyncError.protocol("Invalid document ID", "manual");
-    }
-
-    return keys;
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Only validated DocumentId keys enter this record.
+    return Object.keys(table) as DocumentId[];
 }
 
 export function documentEntries<T>(
     table: Readonly<Record<DocumentId, T>>
 ): [DocumentId, T][] {
-    return documentKeys(table).map((id) => {
-        const row = table[id];
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-type-assertion -- Restore the key type erased by Object.entries.
+    return Object.entries(table) as [DocumentId, T][];
+}
 
-        if (row === undefined) {
-            throw SyncError.protocol("Missing document row", "manual");
-        }
-
-        return [id, row];
-    });
+function isRecoveryId(value: unknown): value is RecoveryId {
+    return isUuid(value);
 }
 
 function isUuid(value: unknown): value is string {

@@ -156,6 +156,7 @@ impl VaultRead<'_> {
         id: &DocumentId,
         request_id: uuid::Uuid,
         through: VaultUpdateId,
+        fingerprint: Option<[u8; 32]>,
     ) -> Result<UploadStatus> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(UploadStatus::default());
@@ -163,14 +164,19 @@ impl VaultRead<'_> {
 
         Ok(sqlx::query_as(
             "SELECT
-                (SELECT event_id FROM events JOIN documents ON vault_update_id = event_id
-                 WHERE request_id = ?1 AND document_id = ?2 AND event_id <= ?3) AS version,
+                (SELECT event_id FROM events
+                 WHERE request_id = ?1 AND event_id <= ?3 AND
+                       CASE WHEN ?4 IS NULL THEN EXISTS(
+                           SELECT 1 FROM documents
+                           WHERE vault_update_id = events.event_id AND document_id = ?2
+                       ) ELSE request_fingerprint = ?4 END) AS version,
                 EXISTS(SELECT 1 FROM documents
                        WHERE document_id = ?2 AND vault_update_id <= ?3) AS has_history",
         )
         .bind(request_id.hyphenated())
         .bind(id.hyphenated())
         .bind(through)
+        .bind(fingerprint.as_ref().map(<[u8; 32]>::as_slice))
         .fetch_one(tx)
         .await?)
     }

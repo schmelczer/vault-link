@@ -32,10 +32,6 @@ describe("applyFilePlan", () => {
         const remote = await toHashedSnapshot({
             content: bytes("line1\nmiddle\nREMOTE\n")
         });
-        const merged = await toHashedSnapshot({
-            content: bytes("LOCAL\nmiddle\nREMOTE\n")
-        });
-
         await disk.userWrite("note.md", local.content);
 
         const initial = createEmptySyncState(defaultKey);
@@ -72,12 +68,6 @@ describe("applyFilePlan", () => {
             )
         };
 
-        // The selection has moved since the local snapshot was planned.
-        await disk.write("note.md", {
-            content: local.content,
-            cursors: [{ id: 10, position: local.content.length }]
-        });
-
         const { context, journal, manifest } = fileFixture(
             disk,
             store,
@@ -94,9 +84,6 @@ describe("applyFilePlan", () => {
             [...changes.values()],
             [{ type: SyncType.UPDATE, relativePath: "note.md" }]
         );
-        assert.deepEqual((await disk.read("note.md"))?.cursors, [
-            { id: 10, position: merged.content.length }
-        ]);
         assert.equal(savedPendingMerges[0], true);
         assert.equal(savedPendingMerges.at(-1), false);
         assert.equal(store.state.inFlight, undefined);
@@ -222,12 +209,9 @@ describe("applyFilePlan", () => {
                 assert.equal(deferred.has(testId("a")), outcome === "deferred");
             }
 
-            // A conflicting stream is staged again after moving the local edit.
             assert.deepEqual(
                 events,
-                outcome === "preserved"
-                    ? ["stage", "dispose", "stage", "dispose"]
-                    : ["stage", "dispose"]
+                outcome === "unchanged" ? [] : ["stage", "dispose"]
             );
             assert.equal(
                 publish.mock.callCount(),
@@ -318,7 +302,7 @@ describe("applyFilePlan", () => {
         assert.equal(store.documentCount, 0);
     });
 
-    it("uses the guarded write when fs.atomicUpdateText is omitted", async () => {
+    it("compares the planned bytes again before publishing a merge", async () => {
         const disk = new MemoryDisk();
         const base = await toHashedSnapshot({
             content: bytes("hello\nworld\n")

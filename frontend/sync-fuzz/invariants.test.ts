@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { Actor } from "./actor.ts";
 import { CheckpointAudit } from "./checkpoint-audit.ts";
 import { checkSettledCheckpoint, verifySavedCheckpoint } from "./checkpoint.ts";
+import { checkCompatibility } from "./compatibility.ts";
 import { checkDispute, contested, disputes } from "./contested.ts";
 import { manifestDigest } from "./delivery.ts";
 import { generate } from "./generate.ts";
@@ -17,25 +18,31 @@ import { validate } from "./validate.ts";
 import type { Attempt, Delivery, Ledger } from "./types.ts";
 
 const {
+    DEFAULT_SETTINGS,
+    NodeFileSystemOperations,
+    SqlitePersistence,
     parseRelativePath,
     parseContentHash,
-    parseDocumentId,
     parsePublicationId,
     parseRequestId,
+    parseDocumentId,
+    parseVaultUpdateId,
     parseStateTag
-}: typeof import("sync-client") = createRequire(import.meta.url)("sync-client");
+}: typeof import("../sync-client/replay") = createRequire(import.meta.url)(
+    "../sync-client/dist/replay.cjs"
+);
+const firstRequest = parseRequestId("00000000-0000-0000-0000-000000000002");
 const documentId = parseDocumentId("00000000-0000-0000-0000-000000000001");
 const path = parseRelativePath("item.bin");
 const hash = parseContentHash(digest(bytes("base")));
 const base = parseStateTag("0:empty");
 const tag = parseStateTag("1:one");
-const firstRequestId = parseRequestId("00000000-0000-0000-0000-000000000002");
 const creation = {
     actor: "A",
     documentId,
     request: {
         deviceId: "A",
-        requestId: firstRequestId,
+        requestId: firstRequest,
         parentVersionId: null,
         baseStateTag: base,
         path,
@@ -177,7 +184,7 @@ test("settled metadata must match native file identity and a dispatched request"
     const ledger: Ledger = { acks: new Map() };
     const receipt = {
         kind: "upload",
-        requestId: firstRequestId,
+        requestId: firstRequest,
         parentVersion: null,
         baseStateTag: base,
         path,
@@ -197,8 +204,7 @@ test("settled metadata must match native file identity and a dispatched request"
             },
             ledger,
             "A",
-            root,
-            () => false
+            root
         );
 
     await check({});
@@ -212,7 +218,7 @@ test("settled metadata must match native file identity and a dispatched request"
         /unexplained unconfirmed/
     );
 
-    ledger.attempts = new Map([[firstRequestId, [creation]]]);
+    ledger.attempts = new Map([[firstRequest, [creation]]]);
     await check({ unconfirmed: [receipt] });
     await assert.rejects(
         check({ unconfirmed: [receipt, receipt] }),
@@ -223,10 +229,12 @@ test("settled metadata must match native file identity and a dispatched request"
 test("a failed save may commit or roll back, but cannot mix the two checkpoints", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "checkpoint-failure-"));
     t.after(() => rm(root, { recursive: true, force: true }));
-    const file = join(root, "client.json");
-    const { ClientPersistence }: typeof import("sync-client/node") =
-        createRequire(import.meta.url)("sync-client/node");
-    const store = new ClientPersistence(file);
+    const store = SqlitePersistence.open(join(root, "state.sqlite"), {
+        settings: DEFAULT_SETTINGS,
+        verifyRoot: new NodeFileSystemOperations(root).verifyRoot
+    });
+    t.after(() => store.close());
+
     const sync = { vaultKey: "v", stateTag: base, docs: {}, remoteDocs: {} };
     const old = { settings: {}, sync };
     const next = {
@@ -239,22 +247,74 @@ test("a failed save may commit or roll back, but cannot mix the two checkpoints"
     };
 
     await store.save(old);
-    const previous = await verifySavedCheckpoint(file, false, old);
+    const previous = await verifySavedCheckpoint(root, old);
 
-    await verifySavedCheckpoint(file, false, next, previous);
+    await verifySavedCheckpoint(root, next, previous);
     await assert.rejects(
-        verifySavedCheckpoint(file, false, next),
+        verifySavedCheckpoint(root, next),
         /different checkpoint rows/
     );
 
     await store.save({ ...next, sync: { ...next.sync, stateTag: base } });
     await assert.rejects(
-        verifySavedCheckpoint(file, false, next, previous),
+        verifySavedCheckpoint(root, next, previous),
         /different checkpoint rows/
     );
 
     await store.save(next);
-    await verifySavedCheckpoint(file, false, next, previous);
+    await verifySavedCheckpoint(root, next, previous);
+});
+
+test("SQLite preserves pending uploads across incompatible checkpoints and servers", async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "compatibility-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+
+    const settings = {
+        ...DEFAULT_SETTINGS,
+        remoteUri: "http://test",
+        vaultName: "test",
+        isSyncEnabled: true
+    };
+    const version = parseVaultUpdateId(1);
+    const sync = {
+        vaultKey: JSON.stringify([settings.remoteUri, settings.vaultName]),
+        stateTag: tag,
+        headEventId: version,
+        docs: {},
+        remoteDocs: {
+            [documentId]: {
+                path,
+                version,
+                contentVersion: version,
+                contentHash: hash,
+                contentSize: 4,
+                userId: "test"
+            }
+        },
+        inFlight: {
+            [documentId]: {
+                kind: "upload" as const,
+                requestId: firstRequest,
+                path,
+                parentVersion: version,
+                baseStateTag: tag,
+                hash
+            }
+        }
+    };
+
+    const state = SqlitePersistence.open(join(root, "state.sqlite"), {
+        settings,
+        verifyRoot: new NodeFileSystemOperations(root).verifyRoot
+    });
+
+    try {
+        await state.save({ settings, sync });
+    } finally {
+        state.close();
+    }
+
+    await checkCompatibility(root, settings);
 });
 
 test("changing IDs and advancing unrelated files cannot mask a retry cycle", () => {

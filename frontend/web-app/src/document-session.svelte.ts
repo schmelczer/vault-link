@@ -78,7 +78,7 @@ export class DocumentSession {
 
     public async rename(from: string, to: string): Promise<void> {
         this.pendingRename = this.flush().then(async () => {
-            await this.vault.rename(from, to, "local", this.id);
+            await this.vault.rename(from, to, this.id);
             await this.refresh();
         });
 
