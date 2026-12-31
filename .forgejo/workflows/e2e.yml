@@ -64,13 +64,36 @@ jobs:
 
       - name: Compare buffered and streaming clients on the same histories
         run: |
-          node frontend/sync-fuzz/run.ts --differential --seed 37 --rounds 8 --cases 3 \
+          node frontend/sync-fuzz/run.ts --differential --paired --seed 37 --rounds 8 --cases 3 \
             --artifacts "$E2E_ARTIFACTS/differential"
+
+      - name: Exercise repeated recovery under native file discovery and audit
+        run: |
+          node frontend/sync-fuzz/run.ts --profile combined --paired --cases 1 --seed 42 \
+            --rounds 6 --clients 3 --join-files 1 --artifacts "$E2E_ARTIFACTS/combined"
 
       - name: Compare equivalent histories across restarts and delivery schedules
         run: |
           node frontend/sync-fuzz/run.ts --metamorphic --seed 42 \
             --artifacts "$E2E_ARTIFACTS/metamorphic"
+
+      - name: Check concurrent revisions against the two-document reference model
+        run: |
+          node frontend/sync-fuzz/run.ts --explore --seed 42 \
+            ${{ github.event_name == 'schedule' && '--all-orders' || '' }} \
+            --artifacts "$E2E_ARTIFACTS/reference"
+
+      - name: Check native file discovery and interrupted upgrades
+        run: |
+          node frontend/sync-fuzz/run.ts --adapters --seed 42 --rounds 3 \
+            --artifacts "$E2E_ARTIFACTS/adapters"
+
+      - name: Reuse names and check every retired generation
+        if: github.event_name == 'schedule'
+        run: |
+          node frontend/sync-fuzz/run.ts --endurance --seed 42 --rounds 32 \
+            --mutation-matrix delete-as-rename,wrong-session,repeat-read \
+            --artifacts "$E2E_ARTIFACTS/endurance"
 
       - name: Verify the oracle detects seeded sync defects
         run: node frontend/sync-fuzz/run.ts --mutations --artifacts "$E2E_ARTIFACTS/mutations"
