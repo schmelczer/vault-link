@@ -248,7 +248,8 @@ export class NodeFileSystemOperations {
             return true;
         } catch (error) {
             if (hasCode(error, "ENOENT")) {
-                return true;
+                // Windows also reports ENOENT when a file occupies the path.
+                return (await entryAt(absolute)) === undefined;
             }
 
             if (hasCode(error, "ENOTEMPTY", "EEXIST", "ENOTDIR")) {
