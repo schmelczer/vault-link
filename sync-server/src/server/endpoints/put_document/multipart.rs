@@ -54,8 +54,23 @@ async fn read_form(
     let limit = state.config.max_body_bytes();
 
     // Leave room for metadata and multipart framing even at the file size limit.
+    let envelope_limit = (limit as u64).saturating_add(64 * 1024);
+
+    // Reject an impossible upload before polling the body. With Expect:
+    // 100-continue the client can receive the 413 before sending any bytes.
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+
+    if declared.is_some_and(|bytes| bytes > envelope_limit) {
+        return Err(ErrorKind::PayloadTooLarge.error(anyhow!("Upload exceeds size limit")));
+    }
+
+    // The streaming limits still apply to requests with no declared length.
     let limits = SizeLimit::new()
-        .whole_stream((limit as u64).saturating_add(64 * 1024))
+        .whole_stream(envelope_limit)
         .for_field("metadata", 16 * 1024)
         .for_field("sha256", 64);
     let mut form = Multipart::with_constraints(

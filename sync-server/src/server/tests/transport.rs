@@ -396,6 +396,39 @@ async fn invalid_content_types_are_rejected_before_waiting_for_a_transfer_slot()
 }
 
 #[tokio::test]
+async fn oversized_multipart_requests_are_refused_before_the_body_is_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = Config::default();
+    config.database.databases_directory_path = directory.path().to_owned();
+    config.server.max_body_size_mb = NonZeroUsize::new(1);
+
+    let token = config.users[0].token.clone();
+    let router = build_router(AppState::try_new(config).await.unwrap());
+    let body = Body::from_stream(futures_util::stream::poll_fn(
+        |_| -> std::task::Poll<Option<io::Result<Vec<u8>>>> {
+            panic!("the client is still waiting for permission to send its file")
+        },
+    ));
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(format!("/vaults/test/documents/{}", uuid::Uuid::new_v4()))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(header::CONTENT_TYPE, MULTIPART)
+        .header(header::EXPECT, "100-continue")
+        .header(header::CONTENT_LENGTH, 1024 * 1024 + 64 * 1024 + 1)
+        .body(body)
+        .unwrap();
+
+    assert_json_error(
+        router,
+        request,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "PayloadTooLarge",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn binary_upload_checks_hash_size_and_receipt_before_publishing_chunks() {
     use sha2::{Digest as _, Sha256};
 
