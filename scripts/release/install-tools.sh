@@ -2,14 +2,24 @@
 
 set -euo pipefail
 
+cd "$(dirname "$0")/../.."
+source scripts/release/targets.sh
+
 apt=(apt-get)
 
 if (( EUID != 0 )); then
     apt=(sudo apt-get)
 fi
 
+packages=(qemu-user curl jq zip unzip)
+
+while read -r _ _ arch _ _ cross; do
+    # The release runner already has the native amd64 toolchain.
+    [[ $arch != amd64 ]] || continue
+
+    read -r -a deps <<< "$cross"
+    packages+=("${deps[@]}")
+done < <(server_targets)
+
 "${apt[@]}" update
-"${apt[@]}" install -y \
-    gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-    gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
-    musl-tools gcc-mingw-w64-x86-64 qemu-user curl jq zip unzip
+"${apt[@]}" install -y "${packages[@]}"

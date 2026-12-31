@@ -12,6 +12,9 @@ publish_cli() (
 
     npmrc=$(mktemp)
     trap 'rm -f "$npmrc"' EXIT
+
+    # npm expands the variable at read time. Keep the token out of the file.
+    # shellcheck disable=SC2016
     printf '%s:_authToken=${PACKAGES_TOKEN}\n' "${registry#*:}" > "$npmrc"
     export NPM_CONFIG_USERCONFIG="$npmrc"
 

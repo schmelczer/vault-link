@@ -13,14 +13,19 @@ if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 
-for file in "${manifests[@]}"; do
-    if ! grep -Eq "^[[:space:]]*\"version\": \"${version//./[.]}\"(,)?$" "$file"; then
-        echo "$file does not match $GITHUB_REF_NAME" >&2
-        exit 1
-    fi
-done
+version_files
 
-if ! grep -Fxq "version = \"$version\"" sync-server/Cargo.toml; then
+node -e '
+    const [tag, ...files] = process.argv.slice(1);
+
+    for (const file of files) {
+        if (require("./" + file).version !== tag) {
+            throw new Error(file + " does not match " + tag);
+        }
+    }
+' "$version" "${manifests[@]}"
+
+if [[ $(server_version) != "$version" ]]; then
     echo "sync-server/Cargo.toml does not match $GITHUB_REF_NAME" >&2
     exit 1
 fi

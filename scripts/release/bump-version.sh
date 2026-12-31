@@ -25,16 +25,23 @@ command -v cargo-set-version >/dev/null || cargo install cargo-edit --locked
 echo "Bumping sync-server versions"
 (cd sync-server && cargo set-version --bump "$bump")
 
-echo "Bumping frontend versions"
-(cd frontend && npm version "$bump" "${workspace_args[@]}")
+tag=$(server_version)
+version_files
 
-# BRAT reads the manifest from the repository root.
-cp frontend/obsidian-plugin/manifest.json manifest.json
+echo "Bumping frontend versions to $tag"
+(cd frontend && npm version "$tag" --no-git-tag-version "${workspace_args[@]}")
+
+# BRAT and webpack both use the root manifest.
+node -e '
+    const manifest = require("./manifest.json");
+    manifest.version = process.argv[1];
+
+    require("node:fs").writeFileSync("manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+' "$tag"
 
 manifests+=(frontend/package-lock.json)
 frontend/node_modules/.bin/prettier --write "${manifests[@]}"
 
-tag=$(node -p "require('./frontend/obsidian-plugin/package.json').version")
 GITHUB_REF_NAME="$tag" scripts/release/check-version.sh
 git add -- "${manifests[@]}" sync-server/Cargo.toml sync-server/Cargo.lock
 git commit -m "Bump versions to $tag"

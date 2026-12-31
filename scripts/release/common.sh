@@ -1,28 +1,34 @@
-# Shared by the tag checks, version bump and release packaging scripts.
-versioned_workspaces=(sync-client obsidian-plugin local-client-cli)
-workspace_args=()
-manifests=(manifest.json frontend/obsidian-plugin/manifest.json)
+#!/usr/bin/env bash
 
-for workspace in "${versioned_workspaces[@]}"; do
-    workspace_args+=(--workspace "$workspace")
-    manifests+=("frontend/$workspace/package.json")
-done
+source scripts/release/targets.sh
 
-release_targets=(
-    x86_64-unknown-linux-gnu x86_64-unknown-linux-musl aarch64-unknown-linux-gnu
-    armv7-unknown-linux-gnueabihf x86_64-pc-windows-gnu
-)
+release_targets=()
 
-server_filename() {
-    case "$1" in
-        x86_64-unknown-linux-gnu) echo sync-server-linux-x86_64 ;;
-        x86_64-unknown-linux-musl) echo sync-server-linux-x86_64-musl ;;
-        aarch64-unknown-linux-gnu) echo sync-server-linux-aarch64 ;;
-        armv7-unknown-linux-gnueabihf) echo sync-server-linux-armv7 ;;
-        x86_64-pc-windows-gnu) echo sync-server-windows-x86_64.exe ;;
-        *windows*) echo "sync-server-${1//-/_}.exe" ;;
-        *) echo "sync-server-${1//-/_}" ;;
-    esac
+while read -r target _; do
+    release_targets+=("$target")
+done < <(server_targets)
+
+server_version() {
+    awk -F '"' '/^version = / {print $2; exit}' sync-server/Cargo.toml
+}
+
+# Only workspaces with a package version participate in a tagged release.
+version_files() {
+    local workspaces workspace
+
+    workspaces=$(node -p '
+        require("./frontend/package.json").workspaces
+            .filter(name => Object.hasOwn(require("./frontend/" + name + "/package.json"), "version"))
+            .join("\n")
+    ')
+
+    manifests=(manifest.json)
+    workspace_args=()
+
+    while IFS= read -r workspace; do
+        workspace_args+=(--workspace "${workspace:?No versioned workspaces}")
+        manifests+=("frontend/$workspace/package.json")
+    done <<< "$workspaces"
 }
 
 # Generate checksums only for the exact set of expected regular files.

@@ -17,5 +17,9 @@ else
     npm exec -- playwright install chromium webkit
 fi
 
-VAULTLINK_TEST_BROWSER=chromium npm run test:browser -w vaultlink-web
-VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web
+# Each suite owns its browser, temporary vaults and server ports.
+jobs=${VAULTLINK_BROWSER_JOBS:-$(node -p 'require("node:os").availableParallelism() > 1 ? 2 : 1')}
+
+./node_modules/.bin/concurrently --names chromium,webkit --max-processes "$jobs" \
+    "VAULTLINK_TEST_BROWSER=chromium npm run test:browser -w vaultlink-web" \
+    "VAULTLINK_TEST_BROWSER=webkit npm run test:browser -w vaultlink-web"

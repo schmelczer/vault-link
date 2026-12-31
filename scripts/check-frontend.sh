@@ -19,12 +19,24 @@ if [[ ${1:-} == --fix ]]; then
     format=--write
 fi
 
+npm run check:workflows
+npm run check:duplicates
+
+# ShellCheck also runs on inline workflow scripts through actionlint.
+(
+    cd ..
+    git ls-files --cached --others --exclude-standard -z '*.sh' | xargs -0 shellcheck -x
+)
+
 npm run build
+node ../scripts/check-generated.mjs
 npm run check
+npm run check:structure
 
 # The standalone pretest hooks would rebuild the CLI and sync client.
 npm test --ignore-scripts
-node --test ../scripts/e2e-runner.test.mjs
+npm run test:lint
+node --test ../scripts/*.test.mjs
 
 # Report both style checks even when one fails or still needs manual fixes.
 status=0
@@ -32,6 +44,6 @@ status=0
 
 cd ..
 frontend/node_modules/.bin/prettier "$format" --ignore-path .gitignore --ignore-path .prettierignore \
-    '**/*.{ts,js,json,md,yml,yaml}' '!docs/**' || status=1
+    '**/*.{ts,mts,js,mjs,cjs,css,svelte,json,md,yml,yaml}' '!docs/**' || status=1
 
 exit "$status"

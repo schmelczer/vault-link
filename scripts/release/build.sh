@@ -10,17 +10,11 @@ root=$PWD
 build_servers() (
     cd sync-server
 
-    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
-    export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
-    export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc
-    export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
-
     for target in "$@"; do
         ext=""
         if [[ $target == *windows* ]]; then ext=.exe; fi
 
-        rustup target add "$target"
-        cargo build --locked --release --target "$target"
+        build_server "$target"
         cp "${CARGO_TARGET_DIR:-target}/$target/release/sync_server$ext" "$assets/$(server_filename "$target")"
     done
 )

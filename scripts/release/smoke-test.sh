@@ -70,7 +70,7 @@ check_server() (
     target=$1
     shift
 
-    echo "Testing sync-server-linux-$target"
+    echo "Testing $target"
     mkdir "$work/$target"
     cd "$work/$target"
 
@@ -82,7 +82,7 @@ check_server() (
 
     # The first poll can run before the background process opens its log.
     touch server.log
-    RUST_LOG=sync_server::server=info "$@" "$release/sync-server-linux-$target" \
+    RUST_LOG=sync_server::server=info "$@" "$release/$target" \
         config.yml --color never >server.log 2>&1 &
     server_pid=$!
 
@@ -105,5 +105,10 @@ check_server() (
 )
 
 check_downloads
-check_server armv7 qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf
-check_server aarch64 qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu
+
+while read -r _ name arch _; do
+    case "$arch" in
+        arm/v7) check_server "$name" qemu-arm -cpu cortex-a7 -L /usr/arm-linux-gnueabihf ;;
+        arm64) check_server "$name" qemu-aarch64 -cpu cortex-a53 -L /usr/aarch64-linux-gnu ;;
+    esac
+done < <(server_targets)
