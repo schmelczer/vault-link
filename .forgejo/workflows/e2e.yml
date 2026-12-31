@@ -9,7 +9,7 @@ on:
 
 concurrency:
   group: e2e-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
   CI: "true"
@@ -18,6 +18,8 @@ env:
 
 jobs:
   campaigns:
+    # A same-repository PR already gets a campaign on its source branch.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: vault-link-docker
     timeout-minutes: ${{ github.event_name == 'schedule' && 600 || 90 }}
 
@@ -26,33 +28,61 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: ./.forgejo/actions/setup-node
         with:
-          node-version-file: .nvmrc
+          workspaces: sync-client local-client-cli sync-fuzz
 
       - name: Build sync client and CLI
-        run: scripts/e2e/build-clients.sh
+        run: |
+          npm --prefix frontend run build --workspace sync-client --workspace local-client-cli
 
       - name: Build server image
-        run: scripts/e2e/build-server.sh
+        run: |
+          image=$(docker build -q -f sync-server/Dockerfile .)
+          echo "SYNC_FUZZ_IMAGE=$image" >> "$GITHUB_ENV"
 
-      - name: Check scenario runner and storage fault simulation
-        run: scripts/e2e/check-runner.sh
+      # The frontend job runs these checks on pushes.
+      - name: Check scenario runner
+        if: github.event_name != 'push'
+        run: |
+          npm --prefix frontend run check -w sync-fuzz
+          npm --prefix frontend test -w sync-fuzz --ignore-scripts
+
+      - name: Check storage fault simulation
+        run: bash frontend/sync-fuzz/test-media.sh
 
       - name: Check combined server and CLI memory
-        run: scripts/e2e/check-memory.sh
+        run: |
+          scripts/load-test.py --cgroup "$SYNC_FUZZ_IMAGE" --conflicts --timeout 600 \
+            1x0 1x4096 1x16777216 1x268435457 1x1073741824
 
       - name: Replay corpus and exercise race schedules
-        run: scripts/e2e/replay.sh
+        run: node frontend/sync-fuzz/run.ts --corpus --races --cases 4 --artifacts "$E2E_ARTIFACTS/replay"
+
+      - name: Compare buffered and streaming clients on the same histories
+        run: |
+          node frontend/sync-fuzz/run.ts --differential --seed 37 --rounds 8 --cases 3 \
+            --artifacts "$E2E_ARTIFACTS/differential"
+
+      - name: Verify the oracle detects seeded sync defects
+        run: node frontend/sync-fuzz/run.ts --mutations --artifacts "$E2E_ARTIFACTS/mutations"
 
       - name: Sweep crash boundaries and larger cases
         if: github.event_name == 'schedule'
-        run: scripts/e2e/sweep.sh
+        run: |
+          node frontend/sync-fuzz/run.ts --sweep --cases 16 --clients 6 \
+            --join-files 28 --file-bytes 32768 --artifacts "$E2E_ARTIFACTS/sweep"
+
+      - name: Exercise a persistent vault across generated batches
+        if: github.event_name == 'schedule'
+        run: |
+          node frontend/sync-fuzz/run.ts --batches 12 --rounds 5 --clients 3 \
+            --artifacts "$E2E_ARTIFACTS/persistent"
 
       - name: Run generated sync scenarios
         env:
           E2E_DURATION_SECONDS: ${{ github.event_name == 'schedule' && '28800' || '' }}
-        run: scripts/e2e.sh --prebuilt
+        run: node scripts/e2e-runner.mjs --prebuilt
 
       - name: Upload E2E logs and replay traces
         if: always()

@@ -1,0 +1,9 @@
+self-hosted-runner:
+  labels: [vault-link-docker]
+
+paths:
+  ".forgejo/workflows/*.yml":
+    ignore:
+      # Forgejo runners support Node 20 actions and fully qualified action URLs.
+      - '^runtime "node20" is deprecated in GitHub Actions'
+      - '^specifying action "https://github\.com/actions/upload-artifact@[0-9a-f]{40}" in invalid format'

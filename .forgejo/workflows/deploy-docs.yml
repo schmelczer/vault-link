@@ -19,9 +19,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: ./.forgejo/actions/setup-node
         with:
-          node-version-file: .nvmrc
+          project: docs
+          install: "false"
 
       - name: Build docs
         run: scripts/build-docs.sh

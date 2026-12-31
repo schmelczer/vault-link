@@ -1,0 +1,45 @@
+name: Set up the sync server toolchain
+description: Install the Rust version pinned by the server
+inputs:
+  cache-debug:
+    description: Reuse compiled dependencies for checks
+    required: false
+    default: "false"
+  components:
+    description: Additional rustup components
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - id: rust
+      shell: bash
+      run: |
+        version=$(awk -F '"' '/^channel = / { print $2 }' sync-server/rust-toolchain.toml)
+        echo "version=${version:?Missing toolchain channel}" >> "$GITHUB_OUTPUT"
+
+    - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      with:
+        toolchain: ${{ steps.rust.outputs.version }}
+        components: ${{ inputs.components }}
+
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-${{ runner.os }}-${{ hashFiles('sync-server/Cargo.lock') }}
+        restore-keys: cargo-${{ runner.os }}-
+
+    - uses: actions/cache@v4
+      if: inputs.cache-debug == 'true'
+      with:
+        path: |
+          sync-server/target/debug/.fingerprint
+          sync-server/target/debug/build
+          sync-server/target/debug/deps
+          !sync-server/target/debug/.fingerprint/sync_server-*
+          !sync-server/target/debug/build/sync_server-*
+          !sync-server/target/debug/deps/sync_server-*
+        key: rust-debug-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.version }}-${{ env.RUSTFLAGS }}-${{ hashFiles('sync-server/Cargo.lock') }}

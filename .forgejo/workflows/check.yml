@@ -2,7 +2,12 @@ name: Check
 
 on:
   push:
+    paths-ignore: ["docs/**"]
   workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CI: "true"
@@ -18,16 +23,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - uses: ./.forgejo/actions/setup-rust
         with:
-          toolchain: "1.100.1"
           components: clippy, rustfmt
+          cache-debug: "true"
 
       - name: Check server and generated API bindings
         run: scripts/check-server.sh
 
       - name: Audit Rust dependencies
-        run: scripts/audit-server.sh
+        working-directory: sync-server
+        run: |
+          cargo install cargo-audit --locked --version 0.23.0
+          cargo audit
 
   frontend:
     runs-on: ubuntu-latest
@@ -37,28 +45,32 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: ./.forgejo/actions/setup-node
+
+      - uses: ./.forgejo/actions/setup-rust
         with:
-          node-version-file: .nvmrc
+          cache-debug: "true"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('frontend/package-lock.json') }}
+
+      - name: Install ShellCheck if missing
+        run: |
+          if ! command -v shellcheck >/dev/null; then
+            apt=(apt-get)
+
+            if (( EUID != 0 )); then
+              apt=(sudo apt-get)
+            fi
+
+            "${apt[@]}" update
+            "${apt[@]}" install -y shellcheck
+          fi
 
       - name: Build, test and lint frontend workspaces
         run: scripts/check-frontend.sh
 
-  browser:
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
-
-      - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.100.1"
-
-      - name: Test web app in Chromium and WebKit
-        run: scripts/check-browser.sh
+      - name: Test Unicode paths, sync recovery and the web app in Chromium and WebKit
+        run: scripts/utils/test-browsers.sh

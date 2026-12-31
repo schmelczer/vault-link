@@ -1,6 +1,8 @@
 name: Publish VaultLink release
 
 on:
+  # Manual runs verify the same packages and smoke tests without publishing.
+  workflow_dispatch:
   push:
     tags: ["*"]
 
@@ -18,19 +20,18 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: ./.forgejo/actions/setup-node
+
       - name: Check release version
-        run: scripts/release/check-version.sh
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            GITHUB_REF_NAME=$(node -p "require('./manifest.json').version")
+            export GITHUB_REF_NAME
+          fi
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .nvmrc
+          scripts/release/check-version.sh
 
-      - name: Install frontend dependencies
-        run: scripts/install-frontend.sh
-
-      - uses: https://github.com/dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
-        with:
-          toolchain: "1.100.1"
+      - uses: ./.forgejo/actions/setup-rust
 
       - name: Install cross-compilation and smoke-test tools
         run: scripts/release/install-tools.sh
@@ -42,6 +43,7 @@ jobs:
         run: scripts/release/smoke-test.sh
 
       - name: Publish downloads and CLI to Forgejo
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PACKAGES_TOKEN: ${{ secrets.PACKAGES_TOKEN }}
