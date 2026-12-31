@@ -1,7 +1,7 @@
 # Sync server
 
-For Raspberry Pi Zero 2 W binaries, Docker platforms, and memory settings, see the
-[Raspberry Pi setup instructions](../docs/guide/server-setup.md#raspberry-pi-zero-2-w).
+For binaries, Docker platforms, and memory settings, see the
+[Raspberry Pi setup instructions](../docs/guide/server-setup.md#raspberry-pi).
 
 ## Code layout
 
@@ -54,7 +54,7 @@ From the repository root, run the pull request scenarios against the latest serv
 export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
 docker pull "$SYNC_FUZZ_IMAGE"
 
-scripts/install-frontend.sh -w sync-client -w local-client-cli -w sync-fuzz
+npm ci --prefix frontend -w sync-client -w local-client-cli -w sync-fuzz
 npm --prefix frontend run build -w sync-client
 node frontend/sync-fuzz/run.ts --corpus --races --cases 4
 ```

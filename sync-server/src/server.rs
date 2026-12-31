@@ -2,6 +2,7 @@ mod auth;
 mod endpoints;
 mod extractors;
 mod timed_write;
+mod website;
 mod websocket;
 
 #[cfg(test)]
@@ -64,7 +65,7 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/config", get(endpoints::server_config::get_server_config))
         .route("/ws", get(endpoints::websocket::websocket_handler));
 
-    website_routes()
+    website::routes()
         .nest("/vaults/{vault_id}", vault_routes)
         .fallback(|| async { ErrorKind::NotFound.error(anyhow!("Page not found")) })
         .method_not_allowed_fallback(|| async {
@@ -82,6 +83,10 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         ))
         .layer(middleware::map_response(
             |mut response: Response| async move {
+                if response.headers().contains_key(header::CACHE_CONTROL) {
+                    return response;
+                }
+
                 response
                     .headers_mut()
                     .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -101,19 +106,6 @@ fn build_router(app_state: Arc<AppState>) -> Router {
                 .on_response(DefaultOnResponse::new().level(Level::INFO)),
         )
         .with_state(app_state)
-}
-
-fn website_routes() -> Router<Arc<AppState>> {
-    const FILES: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/website.rs"));
-
-    FILES
-        .iter()
-        .fold(Router::new(), |router, &(path, content_type, body)| {
-            router.route(
-                path,
-                get(move || async move { ([(header::CONTENT_TYPE, content_type)], body) }),
-            )
-        })
 }
 
 async fn start_server(app: Router, app_state: Arc<AppState>) -> Result<()> {

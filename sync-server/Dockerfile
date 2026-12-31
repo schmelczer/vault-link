@@ -22,23 +22,8 @@ COPY --from=website /build/frontend/web-app/dist /usr/src/frontend/web-app/dist
 # Build ARM binaries with native tools. Only the small runtime setup needs emulation.
 ARG BUILDARCH
 ARG TARGETARCH
-RUN set -eu; \
-    if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
-        cargo build --locked --release; \
-        cp target/release/sync_server /sync_server; \
-    else \
-        case "$TARGETARCH" in \
-            arm64) target=aarch64-unknown-linux-gnu; gcc=aarch64-linux-gnu; libc=arm64 ;; \
-            arm) target=armv7-unknown-linux-gnueabihf; gcc=arm-linux-gnueabihf; libc=armhf ;; \
-            amd64) target=x86_64-unknown-linux-gnu; gcc=x86_64-linux-gnu; libc=amd64 ;; \
-            *) echo "Unsupported target architecture: $TARGETARCH" >&2; exit 1 ;; \
-        esac; \
-        apt-get update; \
-        apt-get install -y --no-install-recommends "gcc-$(echo "$gcc" | tr '_' '-')" "libc6-dev-$libc-cross"; \
-        rustup target add "$target"; \
-        cargo build --locked --release --target "$target" --config "target.$target.linker='$gcc-gcc'"; \
-        cp "target/$target/release/sync_server" /sync_server; \
-    fi
+COPY scripts/release/targets.sh ./
+RUN bash -euo pipefail -c 'source targets.sh && build_docker_server'
 
 FROM debian:trixie-slim
 
