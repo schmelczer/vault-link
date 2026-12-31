@@ -1,4 +1,8 @@
-import {parsePublicationId,  parseRelativePath, parseVaultUpdateId } from "../../src/domain";
+import {
+    parsePublicationId,
+    parseRelativePath,
+    parseVaultUpdateId
+} from "../../src/domain";
 import { testId, testHash } from "../values";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -194,7 +198,10 @@ describe("scanLocal", () => {
         const journal = new SyncJournal(
             await ClientStore.load(new MemoryPersistence())
         );
-        const info = { fingerprint: "same", publicationId: parsePublicationId("original") };
+        const info = {
+            fingerprint: "same",
+            publicationId: parsePublicationId("original")
+        };
         journal.setDoc(testId("one"), {
             ...info,
             path: parseRelativePath("a.bin"),

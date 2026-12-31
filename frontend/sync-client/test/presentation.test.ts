@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {parseRelativePath} from "../src/domain";
+import { parseRelativePath } from "../src/domain";
 import {
     connectionMessage,
     diagnosticMessage,
@@ -36,7 +36,10 @@ test("the presentation layer chooses preview labels and order", () => {
 
 test("the same file operation can describe local and remote activity", () => {
     const entry = {
-        details: { type: SyncType.DELETE, relativePath: parseRelativePath("note.md") },
+        details: {
+            type: SyncType.DELETE,
+            relativePath: parseRelativePath("note.md")
+        },
         timestamp: new Date()
     } as const;
 

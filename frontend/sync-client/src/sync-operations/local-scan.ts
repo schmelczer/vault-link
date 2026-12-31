@@ -1,7 +1,9 @@
 import {
     type ContentHash,
     type RelativePath,
-    type RequestId, type PublicationId, type DocumentId,
+    type RequestId,
+    type PublicationId,
+    type DocumentId,
     documentEntries,
     parseDocumentId,
     parseLocalPath,

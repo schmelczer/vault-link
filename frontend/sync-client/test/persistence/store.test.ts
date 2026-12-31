@@ -1,4 +1,5 @@
-import {parseRequestId, 
+import {
+    parseRequestId,
     parseRelativePath,
     parseStateTag,
     parseVaultUpdateId

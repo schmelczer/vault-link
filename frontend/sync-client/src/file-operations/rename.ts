@@ -1,4 +1,9 @@
-import { parseRequestId, type DocumentId, type RelativePath, documentEntries } from "../domain";
+import {
+    parseRequestId,
+    type DocumentId,
+    type RelativePath,
+    documentEntries
+} from "../domain";
 import type { FileSystemOperations } from "./filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
 import type { DocState, LocalOperation } from "../persistence/state";

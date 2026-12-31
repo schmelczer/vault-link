@@ -1,5 +1,8 @@
 import {
-    type ContentHash, type RecoveryId, isRecoveryId, parseRecoveryId,
+    type ContentHash,
+    type RecoveryId,
+    isRecoveryId,
+    parseRecoveryId,
     type RelativePath,
     isLocalPath,
     isContentHash,
@@ -38,7 +41,6 @@ export interface RecoveryBin {
 }
 
 const folder = INTERNAL_DIRECTORY + "/recovery";
-
 
 export async function archiveFile(
     fs: FileSystemOperations,
@@ -263,13 +265,15 @@ async function recoveryId(
     const key = JSON.stringify([operation, path, reason, digest]);
     const hex = await hash(new TextEncoder().encode(key));
 
-    return parseRecoveryId([
-        hex.slice(0, 8),
-        hex.slice(8, 12),
-        hex.slice(12, 16),
-        hex.slice(16, 20),
-        hex.slice(20, 32)
-    ].join("-"));
+    return parseRecoveryId(
+        [
+            hex.slice(0, 8),
+            hex.slice(8, 12),
+            hex.slice(12, 16),
+            hex.slice(16, 20),
+            hex.slice(20, 32)
+        ].join("-")
+    );
 }
 
 function recoveryPath(id: RecoveryId): string {

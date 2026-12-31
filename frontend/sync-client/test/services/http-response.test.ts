@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {parseDeviceId, parseRequestId,  parseStateTag } from "../../src/domain";
+import { parseDeviceId, parseRequestId, parseStateTag } from "../../src/domain";
 import { DEFAULT_SETTINGS } from "../../src/persistence/settings";
 import { SyncService } from "../../src/services/sync-service";
 import { vaultDoc } from "../test-helpers";

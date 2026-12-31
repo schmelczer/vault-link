@@ -1,5 +1,6 @@
 import {
-    SyncError, parsePublicationId,
+    SyncError,
+    parsePublicationId,
     validatePath,
     type FolderChanges,
     type RecordPublication

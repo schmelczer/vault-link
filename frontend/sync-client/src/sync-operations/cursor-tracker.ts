@@ -1,5 +1,7 @@
 import {
-    parseDeviceId, type DeviceId, type DocumentId,
+    parseDeviceId,
+    type DeviceId,
+    type DocumentId,
     type RelativePath,
     type VaultUpdateId,
     parseRelativePath,
@@ -12,7 +14,14 @@ import type { ClientStore } from "../persistence/store";
 import type { ClientCursors } from "../services/types/ClientCursors";
 import type { CursorSpan } from "../services/types/CursorSpan";
 import type { DocumentWithCursors } from "../services/types/DocumentWithCursors";
-import { isCursorSpan, MAX_DOCUMENTS, MAX_SPANS, MAX_PATH_BYTES, MAX_TOTAL_PATH_BYTES, MAX_MESSAGE_BYTES } from "../services/websocket-message";
+import {
+    isCursorSpan,
+    MAX_DOCUMENTS,
+    MAX_SPANS,
+    MAX_PATH_BYTES,
+    MAX_TOTAL_PATH_BYTES,
+    MAX_MESSAGE_BYTES
+} from "../services/websocket-message";
 import type { WebSocketManager } from "../services/websocket-manager";
 import { EventListeners } from "../utils/data-structures/event-listeners";
 
@@ -277,7 +286,11 @@ export class CursorTracker {
 
             if (documentsWithCursors.length) {
                 const { userName, deviceId } = client;
-                visible.push({ userName, deviceId: parseDeviceId(deviceId), documentsWithCursors });
+                visible.push({
+                    userName,
+                    deviceId: parseDeviceId(deviceId),
+                    documentsWithCursors
+                });
             }
         }
 

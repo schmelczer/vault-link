@@ -4,7 +4,8 @@ import { constants, readdirSync, renameSync, type BigIntStats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
-    fileRecovery, parsePublicationId,
+    fileRecovery,
+    parsePublicationId,
     FileKind,
     SyncError,
     type FileListing,

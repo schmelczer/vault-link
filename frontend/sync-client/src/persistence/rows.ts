@@ -1,6 +1,12 @@
 import { type DocumentIdInput, isDocumentId, type DocumentId } from "../domain";
 import type { SyncState } from "./state";
-import {isRecord, validateCheckpointFields, validateDoc, validateOperation, validateRemote} from "./validate-state";
+import {
+    isRecord,
+    validateCheckpointFields,
+    validateDoc,
+    validateOperation,
+    validateRemote
+} from "./validate-state";
 
 export interface CheckpointCounts {
     docs: number;
@@ -8,7 +14,9 @@ export interface CheckpointCounts {
     inFlight: number;
 }
 
-type Header = Omit<SyncState, keyof CheckpointCounts> & { counts: CheckpointCounts };
+type Header = Omit<SyncState, keyof CheckpointCounts> & {
+    counts: CheckpointCounts;
+};
 
 // A changed ID replaces all three entries together. An absent field removes
 // the corresponding entry, including a receipt cleared by an acknowledgement.
@@ -19,31 +27,34 @@ export interface CheckpointRow {
     operation?: NonNullable<SyncState["inFlight"]>[DocumentId];
 }
 
-export function checkpointHeader({
-    docs, remoteDocs, inFlight, ...fields
-}: SyncState, counts?: CheckpointCounts): Header {
-    return { ...fields, counts: counts ?? {
-        docs: Object.keys(docs).length,
-        remoteDocs: Object.keys(remoteDocs).length,
-        inFlight: Object.keys(inFlight ?? {}).length
-    } };
+export function checkpointHeader(
+    { docs, remoteDocs, inFlight, ...fields }: SyncState,
+    counts?: CheckpointCounts
+): Header {
+    return {
+        ...fields,
+        counts: counts ?? {
+            docs: Object.keys(docs).length,
+            remoteDocs: Object.keys(remoteDocs).length,
+            inFlight: Object.keys(inFlight ?? {}).length
+        }
+    };
 }
 
-export function validateCheckpointHeader(header: unknown): asserts header is Header {
-    if (!isRecord(header) || "docs" in header || "remoteDocs" in header || "inFlight" in header) {
+export function validateCheckpointHeader(
+    header: unknown
+): asserts header is Header {
+    if (
+        !isRecord(header) ||
+        "docs" in header ||
+        "remoteDocs" in header ||
+        "inFlight" in header
+    ) {
         throw new Error("Invalid vault checkpoint header");
     }
 
     validateCounts(header.counts);
     validateCheckpointFields(header);
-}
-
-export function validateCounts(value: unknown): asserts value is CheckpointCounts {
-    if (!isRecord(value) || ![value.docs, value.remoteDocs, value.inFlight].every(
-        (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
-    )) {
-        throw new Error("Invalid or missing checkpoint row counts");
-    }
 }
 
 export function validateCheckpointId(id: unknown): asserts id is DocumentId {
@@ -72,23 +83,6 @@ export function* checkpointRows(
             ...(remote && { remote }),
             ...(operation && { operation })
         };
-    }
-}
-
-// A missing remote row can be fetched again. A missing local row or
-// receipt loses user intent, so never let sync overwrite that evidence.
-export function checkCheckpointCounts(state: SyncState, expected: CheckpointCounts,
-    actual: CheckpointCounts = checkpointHeader(state).counts): void {
-    if (actual.docs !== expected.docs || actual.inFlight !== expected.inFlight) {
-        throw new Error("Incomplete local document or operation checkpoint");
-    }
-
-    if (actual.remoteDocs > expected.remoteDocs) {
-        throw new Error("Unexpected remote checkpoint rows");
-    }
-
-    if (actual.remoteDocs < expected.remoteDocs && state.stateTag !== undefined) {
-        state.pendingStateTag ??= state.stateTag;
     }
 }
 
@@ -122,7 +116,12 @@ export function replayCheckpoint(
         index?.update(row);
     }
 
-    const state = { ...fields, docs, remoteDocs, ...(Object.keys(inFlight).length > 0 && { inFlight }) };
+    const state = {
+        ...fields,
+        docs,
+        remoteDocs,
+        ...(Object.keys(inFlight).length > 0 && { inFlight })
+    };
     checkCheckpointCounts(state, counts, index?.counts);
 
     return state;
@@ -132,7 +131,11 @@ export function replayCheckpoint(
 // across saves. Recounting all documents per receipt would be quadratic.
 export class CheckpointIndex {
     private readonly membership = new Map<DocumentId, number>();
-    private readonly totals: CheckpointCounts = { docs: 0, remoteDocs: 0, inFlight: 0 };
+    private readonly totals: CheckpointCounts = {
+        docs: 0,
+        remoteDocs: 0,
+        inFlight: 0
+    };
 
     public constructor(state?: SyncState) {
         if (state) {
@@ -166,8 +169,50 @@ export class CheckpointIndex {
     }
 }
 
+function validateCounts(value: unknown): asserts value is CheckpointCounts {
+    if (
+        !isRecord(value) ||
+        ![value.docs, value.remoteDocs, value.inFlight].every(
+            (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+        )
+    ) {
+        throw new Error("Invalid or missing checkpoint row counts");
+    }
+}
+
+// A missing remote row can be fetched again. A missing local row or
+// receipt loses user intent, so never let sync overwrite that evidence.
+function checkCheckpointCounts(
+    state: SyncState,
+    expected: CheckpointCounts,
+    actual: CheckpointCounts = checkpointHeader(state).counts
+): void {
+    if (
+        actual.docs !== expected.docs ||
+        actual.inFlight !== expected.inFlight
+    ) {
+        throw new Error("Incomplete local document or operation checkpoint");
+    }
+
+    if (actual.remoteDocs > expected.remoteDocs) {
+        throw new Error("Unexpected remote checkpoint rows");
+    }
+
+    if (
+        actual.remoteDocs < expected.remoteDocs &&
+        state.stateTag !== undefined
+    ) {
+        state.pendingStateTag ??= state.stateTag;
+    }
+}
+
 function validateRow(row: unknown): asserts row is CheckpointRow {
-    if (!isRecord(row) || Object.keys(row).some((key) => !["id", "remote", "doc", "operation"].includes(key))) {
+    if (
+        !isRecord(row) ||
+        Object.keys(row).some(
+            (key) => !["id", "remote", "doc", "operation"].includes(key)
+        )
+    ) {
         throw new Error("Invalid vault checkpoint row");
     }
 

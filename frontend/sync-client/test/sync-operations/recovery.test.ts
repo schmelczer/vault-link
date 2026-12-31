@@ -1,5 +1,6 @@
 import { testId } from "../values";
-import {parseRequestId, 
+import {
+    parseRequestId,
     parseStateTag,
     parseVaultUpdateId,
     parseRelativePath
@@ -223,7 +224,9 @@ describe("Recovering interrupted syncs", () => {
                 getUploadStatus: async (query) => {
                     assert.deepEqual(query, {
                         documentId: testId("a"),
-                        requestId: parseRequestId("00000000-0000-0000-0000-000000000002"),
+                        requestId: parseRequestId(
+                            "00000000-0000-0000-0000-000000000002"
+                        ),
                         baseStateTag: "2:h"
                     });
 
@@ -275,7 +278,9 @@ describe("Recovering interrupted syncs", () => {
                     [testId("a")]: {
                         kind: "upload",
                         baseStateTag: parseStateTag("1:h"),
-                        requestId: parseRequestId("00000000-0000-0000-0000-000000000002"),
+                        requestId: parseRequestId(
+                            "00000000-0000-0000-0000-000000000002"
+                        ),
                         parentVersion: parseVaultUpdateId(1),
                         path: parseRelativePath("a.md"),
                         hash: h2
@@ -625,7 +630,7 @@ describe("Recovering interrupted syncs", () => {
         const pending = f.persistence.snapshot().sync?.inFlight?.[testId("a")];
 
         assert.equal(pending?.kind, "upload");
-        assert.ok(pending.requestId);
+        assert.equal(pending.requestId, docRequestIds[0]);
 
         f.client.requestSync();
 

@@ -1,4 +1,5 @@
-import {parseDeviceId, 
+import {
+    parseDeviceId,
     parseRelativePath,
     parseStateTag,
     parseVaultUpdateId,

@@ -1,4 +1,4 @@
-import {parseDeviceId, type DeviceId} from "../domain";
+import { parseDeviceId, type DeviceId } from "../domain";
 import packageJson from "../../package.json";
 
 export function createClientId(): DeviceId {
@@ -9,5 +9,7 @@ export function createClientId(): DeviceId {
               ? process.platform
               : "unknown";
 
-    return parseDeviceId(`vault-link/${packageJson.version} (${crypto.randomUUID()}; ${platform})`);
+    return parseDeviceId(
+        `vault-link/${packageJson.version} (${crypto.randomUUID()}; ${platform})`
+    );
 }

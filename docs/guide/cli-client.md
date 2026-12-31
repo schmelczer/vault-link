@@ -45,7 +45,7 @@ In an interactive terminal the CLI shows the active file, bytes transferred, spe
 
 ## Running the server and CLI in 128 MB
 
-The default server allows one upload or download at a time across all vaults and uses up to two SQLite connections per vault. The CLI uses Node's default heap size and honors `NODE_OPTIONS`. For a vault with a small number of files, you can opt into the smaller heap used for the memory test.
+The default server allows one upload or download at a time across all vaults and uses up to two SQLite connections per vault. The CLI uses Node's default heap size and honours `NODE_OPTIONS`. For a vault with a small number of files, you can opt into the smaller heap used for the memory test.
 
 ```sh
 NODE_OPTIONS='--max-old-space-size=16 --max-semi-space-size=1' vaultlink --config client.yaml

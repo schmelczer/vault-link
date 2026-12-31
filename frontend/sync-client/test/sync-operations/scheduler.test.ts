@@ -1,5 +1,6 @@
 import { testId } from "../values";
-import {parseRequestId, 
+import {
+    parseRequestId,
     parseStateTag,
     parseVaultUpdateId,
     parseRelativePath

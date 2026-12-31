@@ -1,6 +1,9 @@
 import { SUPPORTED_API_VERSION } from "../consts";
 import {
-    isContentHash, isDeviceId, matchesEvent, type DeviceId,
+    isContentHash,
+    isDeviceId,
+    matchesEvent,
+    type DeviceId,
     isDocumentId,
     isRelativePath,
     isVaultUpdateId,
@@ -200,7 +203,8 @@ export function documentUpdate(
         path === null &&
         type === "Deleted" &&
         reply.documentId === expected &&
-        isVaultUpdateId(reply.vaultUpdateId) && matchesEvent(stateTag, reply.vaultUpdateId)
+        isVaultUpdateId(reply.vaultUpdateId) &&
+        matchesEvent(stateTag, reply.vaultUpdateId)
     ) {
         return {
             type,
@@ -213,13 +217,21 @@ export function documentUpdate(
     if (path !== null && type === "Accepted") {
         const document = vaultDocument(reply.document);
 
-        if (file && (document.contentVersion !== document.version ||
-            document.contentHash !== file.hash ||
-            document.contentSize !== ("size" in file ? file.size : file.content.byteLength))) {
+        if (
+            file &&
+            (document.contentVersion !== document.version ||
+                document.contentHash !== file.hash ||
+                document.contentSize !==
+                    ("size" in file ? file.size : file.content.byteLength))
+        ) {
             throw invalid("acknowledged file content");
         }
 
-        if (document.documentId === expected && document.path === path && matchesEvent(stateTag, document.version)) {
+        if (
+            document.documentId === expected &&
+            document.path === path &&
+            matchesEvent(stateTag, document.version)
+        ) {
             return { type, document, stateTag };
         }
     }
@@ -298,7 +310,12 @@ function vaultDocument(value: unknown): VaultDocument {
         throw invalid("content hash");
     }
 
-    return { ...documentFields(row, version), version, contentHash, updatedDate };
+    return {
+        ...documentFields(row, version),
+        version,
+        contentHash,
+        updatedDate
+    };
 }
 
 function deletedDocument(value: unknown): DeletedDocument {
@@ -313,11 +330,17 @@ function deletedDocument(value: unknown): DeletedDocument {
         throw invalid("deleted document");
     }
 
-    return { ...documentFields(row, deletedVersion), deletedVersion, stateTag, deletedDate };
+    return {
+        ...documentFields(row, deletedVersion),
+        deletedVersion,
+        stateTag,
+        deletedDate
+    };
 }
 
 function documentFields(
-    row: Record<string, unknown>, version: VaultUpdateId
+    row: Record<string, unknown>,
+    version: VaultUpdateId
 ): Pick<
     VaultDocument,
     | "documentId"
@@ -332,7 +355,8 @@ function documentFields(
     if (
         !isDocumentId(documentId) ||
         !isRelativePath(path) ||
-        !isVaultUpdateId(contentVersion) || contentVersion > version
+        !isVaultUpdateId(contentVersion) ||
+        contentVersion > version
     ) {
         throw invalid("document identity or version");
     }

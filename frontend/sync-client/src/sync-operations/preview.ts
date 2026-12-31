@@ -1,5 +1,6 @@
 import {
-    parseDeviceId, type PathInput,
+    parseDeviceId,
+    type PathInput,
     parseRelativePath,
     type RelativePath,
     documentEntries,
@@ -75,7 +76,11 @@ export async function previewFirstSync({
         throw SyncError.authentication("Enter an access token.");
     }
 
-    const service = new SyncService(parseDeviceId("preview"), () => settings, transport);
+    const service = new SyncService(
+        parseDeviceId("preview"),
+        () => settings,
+        transport
+    );
     service.session = signal;
     const { mergeableFileExtensions } = await service.getConfig();
     const snapshot = await service.getVaultSnapshot();

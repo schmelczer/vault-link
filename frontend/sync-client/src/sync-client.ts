@@ -47,10 +47,13 @@ import type {
 } from "./sync-operations/transfer-progress";
 import { validatePath } from "./file-operations/local-paths";
 import {
-    parseRecoveryId, type RecoveryIdInput, type DocumentIdInput,
+    parseRecoveryId,
+    type RecoveryIdInput,
+    type DocumentIdInput,
     type PathInput,
     type UpdateIdInput,
-    parseRequestId, type DocumentId,
+    parseRequestId,
+    type DocumentId,
     parseRelativePath,
     parseDocumentId,
     parseVaultUpdateId,
@@ -247,7 +250,9 @@ export class SyncClient {
         return entries.sort((a, b) => b.timestamp - a.timestamp);
     }
 
-    public async restoreRecoveryCopy(id: RecoveryIdInput): Promise<RelativePath> {
+    public async restoreRecoveryCopy(
+        id: RecoveryIdInput
+    ): Promise<RelativePath> {
         this.session.assertNotDestroyed();
         const path = await restoreCopy(this.fs, parseRecoveryId(id));
         this.syncLocallyUpdatedFiles([path]);

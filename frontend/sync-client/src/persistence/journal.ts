@@ -1,6 +1,7 @@
 import {
     type ContentHash,
-    type PublicationId, type DocumentId,
+    type PublicationId,
+    type DocumentId,
     type RelativePath,
     type StateTag,
     type VaultUpdateId,

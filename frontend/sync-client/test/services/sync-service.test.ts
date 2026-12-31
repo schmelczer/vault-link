@@ -1,4 +1,6 @@
-import {parseDeviceId, parseRequestId, 
+import {
+    parseDeviceId,
+    parseRequestId,
     parseStateTag,
     parseVaultUpdateId,
     parseRelativePath,
@@ -51,10 +53,13 @@ test("history requires a digest and downloaded bytes must match it", async () =>
         stateTag: parseStateTag("1:head"),
         contentSize: 3
     };
-    const service = new SyncService(parseDeviceId("device"), getSettings, async (url) =>
-        url.includes("/history")
-            ? Response.json([version])
-            : new Response("abc")
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async (url) =>
+            url.includes("/history")
+                ? Response.json([version])
+                : new Response("abc")
     );
     service.session = new AbortController().signal;
 
@@ -200,10 +205,14 @@ test("uploads distinguish empty bytes from a rename without content", async () =
 test("paused sync sends no requests, while connection checks still work", async (): Promise<void> => {
     let requests = 0;
 
-    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
-        requests++;
-        return Response.json(requests === 1 ? validConfig : emptySnapshot);
-    });
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async () => {
+            requests++;
+            return Response.json(requests === 1 ? validConfig : emptySnapshot);
+        }
+    );
 
     await assert.rejects(service.getVaultSnapshot(), SyncResetError);
     assert.equal(requests, 0);
@@ -219,13 +228,17 @@ test("paused sync sends no requests, while connection checks still work", async 
 test("configuration shares one validated request, retries failures, and fences reset", async () => {
     let calls = 0;
 
-    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
-        if (++calls === 1) {
-            throw new Error("offline");
-        }
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async () => {
+            if (++calls === 1) {
+                throw new Error("offline");
+            }
 
-        return Response.json(validConfig);
-    });
+            return Response.json(validConfig);
+        }
+    );
 
     service.session = new AbortController().signal;
     await assert.rejects(service.getConfig(), /offline/);
@@ -244,13 +257,17 @@ test("configuration shares one validated request, retries failures, and fences r
 
 test("a fresh connection test leaves the failed session result available until retry", async () => {
     let requests = 0;
-    const service = new SyncService(parseDeviceId("device"), getSettings, async () => {
-        if (++requests === 1) {
-            throw new Error("offline");
-        }
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async () => {
+            if (++requests === 1) {
+                throw new Error("offline");
+            }
 
-        return Response.json(validConfig);
-    });
+            return Response.json(validConfig);
+        }
+    );
     service.session = new AbortController().signal;
     await assert.rejects(service.getConfig(), /offline/u);
 
@@ -282,8 +299,10 @@ test("malformed config fields report a protocol failure", async () => {
         { ...validConfig, mergeableFileExtensions: ["md", 1] },
         { ...validConfig, isAuthenticated: "true" }
     ]) {
-        const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
-            Response.json(config)
+        const service = new SyncService(
+            parseDeviceId("device"),
+            getSettings,
+            async () => Response.json(config)
         );
 
         const result = await service.checkConnection();
@@ -299,8 +318,10 @@ test("malformed config fields report a protocol failure", async () => {
 
 test("connection checks are independent and validate authentication and version", async () => {
     let response = validConfig;
-    const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
-        Response.json(response)
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async () => Response.json(response)
     );
     service.session = new AbortController().signal;
 
@@ -349,8 +370,11 @@ for (const fail of [false, true]) {
     test(`resetConfig fences a late ${fail ? "failed" : "successful"} configuration request`, async () => {
         const first = Promise.withResolvers<Response>();
         let calls = 0;
-        const service = new SyncService(parseDeviceId("device"), getSettings, async () =>
-            ++calls === 1 ? first.promise : Response.json(validConfig)
+        const service = new SyncService(
+            parseDeviceId("device"),
+            getSettings,
+            async () =>
+                ++calls === 1 ? first.promise : Response.json(validConfig)
         );
 
         service.session = new AbortController().signal;
@@ -486,17 +510,27 @@ test("content reads use the original checkpoint and retry after history reset", 
         )
     };
 
-    const service = new SyncService(parseDeviceId("device"), getSettings, async (input) => {
-        const url = new URL(input);
+    const service = new SyncService(
+        parseDeviceId("device"),
+        getSettings,
+        async (input) => {
+            const url = new URL(input);
 
-        assert.equal(
-            url.pathname,
-            `/vaults/test/documents/${testId("doc")}/versions/2/content`
-        );
-        assert.equal(url.searchParams.get("baseStateTag"), version.stateTag);
+            assert.equal(
+                url.pathname,
+                `/vaults/test/documents/${testId("doc")}/versions/2/content`
+            );
+            assert.equal(
+                url.searchParams.get("baseStateTag"),
+                version.stateTag
+            );
 
-        return Response.json({ errorType: "HistoryReset" }, { status: 409 });
-    });
+            return Response.json(
+                { errorType: "HistoryReset" },
+                { status: 409 }
+            );
+        }
+    );
 
     service.session = new AbortController().signal;
 

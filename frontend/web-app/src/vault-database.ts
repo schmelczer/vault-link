@@ -5,7 +5,8 @@ import type {
     FileSnapshot,
     RecoveryBin,
     FolderChanges,
-    RecoveryEntry, PublicationId
+    RecoveryEntry,
+    PublicationId
 } from "sync-client";
 import type { ClientRecord } from "./checkpoint";
 

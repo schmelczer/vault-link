@@ -90,8 +90,14 @@ impl CursorPositionFromClient {
         for document in documents {
             anyhow::ensure!(
                 !document.relative_path.contains('\\')
-                    && !matches!(document.relative_path.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..])
-                    && document.relative_path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+                    && !matches!(
+                        document.relative_path.as_bytes(),
+                        [b'a'..=b'z' | b'A'..=b'Z', b':', ..]
+                    )
+                    && document
+                        .relative_path
+                        .split('/')
+                        .all(|p| !matches!(p, "" | "." | ".."))
                     && document.relative_path.len() <= MAX_CURSOR_PATH_BYTES
                     && !document.relative_path.chars().any(char::is_control),
                 "Cursor relativePath must be a nonempty path within the length limit"

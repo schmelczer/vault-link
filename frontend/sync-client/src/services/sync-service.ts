@@ -17,7 +17,9 @@ import type { UploadSource } from "../file-operations/streams";
 import { systemClock, type SyncClock } from "./clock";
 import { MIN_STREAMING_TIMEOUT_MS } from "../consts";
 import {
-    type DeviceId, type RequestId, type ContentHash,
+    type DeviceId,
+    type RequestId,
+    type ContentHash,
     type DocumentId,
     type RelativePath,
     type StateTag,

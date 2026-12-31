@@ -1,9 +1,13 @@
-import {type DeviceId} from "../domain";
+import type { DeviceId } from "../domain";
 import { systemClock, type SyncClock } from "./clock";
 import { SyncError, SyncResetError } from "../errors/errors";
 import type { Logger } from "../tracing/logger";
 import { getVaultUrl, type SyncSettings } from "../persistence/settings";
-import { isClientMessage, isServerMessage, MAX_MESSAGE_BYTES } from "./websocket-message";
+import {
+    isClientMessage,
+    isServerMessage,
+    MAX_MESSAGE_BYTES
+} from "./websocket-message";
 import type { WebSocketServerMessage } from "./types/WebSocketServerMessage";
 import type { WebSocketClientMessage } from "./types/WebSocketClientMessage";
 import type { CursorPositionFromClient } from "./types/CursorPositionFromClient";
@@ -165,7 +169,10 @@ export class WebSocketManager {
     private send(socket: ClientSocket, message: WebSocketClientMessage): void {
         const text = JSON.stringify(message);
 
-        if (!isClientMessage(message) || new TextEncoder().encode(text).length > MAX_MESSAGE_BYTES) {
+        if (
+            !isClientMessage(message) ||
+            new TextEncoder().encode(text).length > MAX_MESSAGE_BYTES
+        ) {
             throw SyncError.protocol("Invalid WebSocket message", "manual");
         }
 

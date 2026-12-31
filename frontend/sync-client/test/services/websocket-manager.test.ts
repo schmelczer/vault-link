@@ -161,7 +161,11 @@ it(
             remoteUri: `http://127.0.0.1:${address.port}`,
             webSocketRetryIntervalMs: 10
         };
-        const manager = new WebSocketManager(parseDeviceId("test"), logger, () => settings);
+        const manager = new WebSocketManager(
+            parseDeviceId("test"),
+            logger,
+            () => settings
+        );
         const statuses: boolean[] = [];
         manager.onWebSocketStatusChanged.add((status) => statuses.push(status));
 

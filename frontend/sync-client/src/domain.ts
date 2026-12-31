@@ -17,7 +17,16 @@ export type StateTag = Domain<string, "StateTag">;
 // Hosts and serialized checkpoints supply plain primitives. They can enter
 // the corresponding parser, but a value from a different domain cannot.
 type DomainInput<
-    T extends DocumentId | RequestId | RecoveryId | PublicationId | DeviceId | RelativePath | ContentHash | VaultUpdateId | StateTag
+    T extends
+        | DocumentId
+        | RequestId
+        | RecoveryId
+        | PublicationId
+        | DeviceId
+        | RelativePath
+        | ContentHash
+        | VaultUpdateId
+        | StateTag
 > = (T extends number ? number : string) & {
     readonly [domain]?: T[typeof domain];
 };
@@ -53,7 +62,9 @@ export function isRecoveryId(value: unknown): value is RecoveryId {
     return isUuid(value);
 }
 
-export function parsePublicationId(value: DomainInput<PublicationId>): PublicationId {
+export function parsePublicationId(
+    value: DomainInput<PublicationId>
+): PublicationId {
     if (!isPublicationId(value)) {
         throw SyncError.protocol("Invalid publication ID", "manual");
     }
@@ -62,7 +73,9 @@ export function parsePublicationId(value: DomainInput<PublicationId>): Publicati
 }
 
 export function isPublicationId(value: unknown): value is PublicationId {
-    return typeof value === "string" && value.length > 0 && !value.includes("\0");
+    return (
+        typeof value === "string" && value.length > 0 && !value.includes("\0")
+    );
 }
 
 export function parseDeviceId(value: DomainInput<DeviceId>): DeviceId {
@@ -179,7 +192,10 @@ export function isStateTag(value: unknown): value is StateTag {
     return isVaultUpdateId(Number(value.slice(0, value.indexOf(":"))));
 }
 
-export function matchesEvent(tag: unknown, event: VaultUpdateId): tag is StateTag {
+export function matchesEvent(
+    tag: unknown,
+    event: VaultUpdateId
+): tag is StateTag {
     return isStateTag(tag) && tag.startsWith(String(event) + ":");
 }
 
@@ -216,4 +232,3 @@ function isUuid(value: unknown): value is string {
         /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(value)
     );
 }
-

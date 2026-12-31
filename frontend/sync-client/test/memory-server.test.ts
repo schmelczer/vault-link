@@ -1,4 +1,6 @@
-import {parseDeviceId, parseRequestId, 
+import {
+    parseDeviceId,
+    parseRequestId,
     parseDocumentId,
     parseStateTag,
     type VaultUpdateId,

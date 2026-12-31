@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SyncError, type PublicationId, type RecordPublication } from "sync-client";
+import {
+    SyncError,
+    type PublicationId,
+    type RecordPublication
+} from "sync-client";
 import {
     entryAtSync,
     flush,
@@ -193,7 +197,8 @@ async function publish(
         throw SyncError.localChange(relative);
     }
 
-    const publication: { copied?: PublicationId; restored?: PublicationId } = {};
+    const publication: { copied?: PublicationId; restored?: PublicationId } =
+        {};
 
     const install = (): void => {
         if (

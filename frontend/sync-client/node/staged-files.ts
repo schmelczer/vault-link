@@ -271,7 +271,9 @@ export function recoverCapture(
     const held = temporary(directory, "hold", id);
     const marker = temporary(directory, "origin", id);
     const entry = entryAtSync(held);
-    const rollback: { copied?: { stagedId: string; restoredId: PublicationId } } = {};
+    const rollback: {
+        copied?: { stagedId: string; restoredId: PublicationId };
+    } = {};
 
     if (entry) {
         const meta = entryAtSync(marker);

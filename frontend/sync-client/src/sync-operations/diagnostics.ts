@@ -1,6 +1,8 @@
-import {parseDeviceId, 
+import {
+    parseDeviceId,
     type ContentHash,
-    type PublicationId, type DocumentId,
+    type PublicationId,
+    type DocumentId,
     type RelativePath,
     type VaultUpdateId,
     documentKeys,
