@@ -68,7 +68,9 @@ def downloaded_hashes(directory, container):
 
     for path in directory.rglob("*"):
         relative = path.relative_to(directory)
-        if relative.parts[0] == ".vaultlink" or not path.is_file():
+
+        # SQLite state and offline recovery copies stay local to each client.
+        if relative.parts[0] in {".vaultlink", ".vault-link-sync"} or not path.is_file():
             continue
 
         digest = hashlib.sha256()
@@ -215,7 +217,7 @@ def wait_for(pattern, log, processes, timeout, peaks=None, require_commit=False)
                     raise RuntimeError(f"sync failed in {log.name}")
 
                 # Reconciliation can briefly go idle before retrying a fork.
-                if "Document committed (create)" in line:
+                if re.search(r"History entry: local .+ \(create\)$", line):
                     committed = True
 
                 match = re.search(pattern, line)
@@ -308,15 +310,21 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
                 expected[siblings.pop()] = saved
                 verify_download(actual, expected)
 
-            # A dense word diff grows the WASM heap. Exercise the next large
-            # transfer before this CLI exits and releases that memory.
-            words = MERGE_BYTES // 2
-            text_fixture(upload, b"a ", words, container)
+            # Interleave 256 substitutions per side. Each substitution costs
+            # two edits, reaching the diff limit without forcing a conflict.
+            chunk = b"a " * 16
+            pairs = MERGE_BYTES // (2 * len(chunk))
+            left = b"b " + chunk[2:]
+            right = b"c " + chunk[2:]
+
+            text_fixture(upload, chunk + chunk, pairs, container)
             sync("upload", "merge-base")
             sync("download", "merge-checkpoint")
 
-            text_fixture(upload, b"b ", words, container)
-            text_fixture(download, b"c ", words, container)
+            text_fixture(upload, left + chunk, pairs, container)
+            text_fixture(download, chunk + right, pairs, container)
+
+            # Exercise the large transfer in the same CLI process as the merge.
             expected.update(seed_vault(upload, 1, ATTACHMENT_BYTES))
             if container:
                 docker("cp", str(upload / "file-0.bin"), container + ":/work/upload/")
@@ -324,7 +332,7 @@ def run_case(directory, count, size, timeout, peaks, container, conflicts=False)
             sync("upload", "merge-edit", require_commit=True)
             sync("download", "merge-and-download")
 
-            merged = (b"b " * words).rstrip() + b"c " * words
+            merged = (left + right) * pairs
             expected["note.md"] = hashlib.sha256(merged).digest()
             verify_download(downloaded_hashes(download, container), expected)
 
