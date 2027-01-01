@@ -21,7 +21,7 @@
     "devDependencies": {
         "@eslint/js": "9.38.0",
         "@kjanat/actionlint": "^1.17.1",
-        "concurrently": "^9.2.1",
+        "concurrently": "^10.0.0",
         "dependency-cruiser": "^18.9.1",
         "eslint": "9.38.0",
         "eslint-plugin-svelte": "^3.25.0",
