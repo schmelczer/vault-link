@@ -19,7 +19,7 @@
         "test:lint": "node --test lint/*.test.mjs"
     },
     "devDependencies": {
-        "@eslint/js": "9.38.0",
+        "@eslint/js": "10.0.1",
         "@kjanat/actionlint": "^1.17.1",
         "concurrently": "^9.2.1",
         "dependency-cruiser": "^18.9.1",
