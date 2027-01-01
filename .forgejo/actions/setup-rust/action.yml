@@ -23,7 +23,7 @@ runs:
         toolchain: ${{ steps.rust.outputs.version }}
         components: ${{ inputs.components }}
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       with:
         path: |
           ~/.cargo/registry/index
@@ -32,7 +32,7 @@ runs:
         key: cargo-${{ runner.os }}-${{ hashFiles('sync-server/Cargo.lock') }}
         restore-keys: cargo-${{ runner.os }}-
 
-    - uses: actions/cache@v4
+    - uses: actions/cache@v6
       if: inputs.cache-debug == 'true'
       with:
         path: |
