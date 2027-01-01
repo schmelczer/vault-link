@@ -93,7 +93,6 @@ test("a selection needs a matching identity, version and valid UTF-16 offsets", 
 
 test("unresolved work must never be presented as complete", () => {
     checkStatus("SYNCING", "pending");
-    checkStatus("AWAITING_CONFIRMATION", "pending");
 
     assert.throws(
         () => checkStatus("UP_TO_DATE", "pending"),

@@ -8,7 +8,6 @@ import { systemClock, type SyncClock } from "./services/clock";
 import type { ClientStore } from "./persistence/store";
 import {
     settingsEffects,
-    supportedSettings,
     validateSettings,
     type SyncSettings
 } from "./persistence/settings";
@@ -18,6 +17,7 @@ import { SyncHistory } from "./tracing/sync-history";
 import { SyncService } from "./services/sync-service";
 import { WebSocketManager } from "./services/websocket-manager";
 import type { SyncClientOptions } from "./sync-client";
+import { Deferrals } from "./sync-operations/deferrals";
 import { TransferTracker } from "./sync-operations/transfer-progress";
 import type { SyncContext } from "./sync-operations/reconcile";
 import { matchesSnapshot } from "./sync-operations/document-policy";
@@ -31,7 +31,6 @@ import { createClientId } from "./utils/create-client-id";
 export enum DocumentSyncStatus {
     UP_TO_DATE = "UP_TO_DATE",
     SYNCING = "SYNCING",
-    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION",
     BLOCKED = "BLOCKED",
     SYNCING_IS_DISABLED = "SYNCING_IS_DISABLED"
 }
@@ -173,7 +172,7 @@ export class SyncSession {
         change: Partial<SyncSettings>,
         { waitForSync = true } = {}
     ): Promise<void> {
-        const update = supportedSettings(change);
+        const update = { ...change };
 
         const saved = await this.lifecycle.withLock(async () => {
             this.assertNotDestroyed();
@@ -274,10 +273,7 @@ export class SyncSession {
             return DocumentSyncStatus.SYNCING;
         }
 
-        // A reverted edit can match the snapshot while its upload is in transit.
-        return (doc.unconfirmed?.length ?? 0) > 0
-            ? DocumentSyncStatus.AWAITING_CONFIRMATION
-            : DocumentSyncStatus.UP_TO_DATE;
+        return DocumentSyncStatus.UP_TO_DATE;
     }
 
     public assertNotDestroyed(): void {
@@ -306,6 +302,7 @@ export class SyncSession {
             service: this.service,
             history: this.history,
             transfers: this.transfers,
+            deferred: new Deferrals(),
             signal,
             mergeableFileExtensions,
             onScan: (lastScan): void => {

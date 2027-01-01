@@ -25,6 +25,7 @@ import type {
 import { createEmptySyncState, type SyncState } from "../src/persistence/state";
 import { getVaultKey } from "../src/persistence/settings";
 import { SyncJournal } from "../src/persistence/journal";
+import { Deferrals } from "../src/sync-operations/deferrals";
 import { TransferTracker } from "../src/sync-operations/transfer-progress";
 import type { DownloadContext } from "../src/sync-operations/content";
 import type { Manifest } from "../src/sync-operations/manifest";
@@ -422,6 +423,7 @@ export function fileFixture(
         fs,
         signal: new AbortController().signal,
         transfers: new TransferTracker(),
+        deferred: new Deferrals(),
         mergeableFileExtensions: ["md"],
         service: {
             getDocumentVersionContent: async ({
@@ -508,6 +510,7 @@ export async function createClientFixture(
         await disk.userWrite(path, raw);
 
         initial.docs[id] = {
+            kind: "present",
             path: parseRelativePath(path),
             observedHash: await hash(raw)
         };

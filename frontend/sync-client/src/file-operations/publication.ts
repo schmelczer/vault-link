@@ -2,6 +2,7 @@ import type { DocumentId } from "../domain";
 import { SyncError } from "../errors/errors";
 import type { FileBatch } from "./file-apply";
 import {
+    ABSENT,
     observedFile,
     withFile,
     type DownloadedContent
@@ -13,20 +14,19 @@ import type {
     FileSystemOperations,
     RecordPublication
 } from "./filesystem-operations";
-import { deferStorageError } from "./storage-errors";
 
 type Replacement = Extract<PlannedContentWrite, { kind: "replace" }>;
 
 export async function publishContent(
-    { context: { fs }, journal, files }: FileBatch,
+    { context: { fs, deferred }, journal }: FileBatch,
     id: DocumentId,
     destination: Destination,
     write: Replacement,
     content: DownloadedContent
 ): Promise<boolean> {
     const { path } = destination;
-    const before = journal.state.docs[id] ?? {};
-    const creating = before.observedHash === undefined;
+    const before = journal.state.docs[id] ?? ABSENT;
+    const creating = before.kind !== "present";
 
     await journal.beginFile(id, { kind: "write", path, ...content });
 
@@ -63,7 +63,7 @@ export async function publishContent(
 
         // A write can fail after becoming visible. Keep its receipt unless
         // the old file is intact or we never reached the write.
-        deferStorageError(files, error, path);
+        deferred.storage(id, path, error);
 
         if (
             !attempted ||

@@ -102,18 +102,8 @@ export async function settle(
                     view.remoteDocs,
                     name + ": durable remote documents"
                 );
-                assert(
-                    !Object.keys(sync.inFlight ?? {}).length,
-                    name + ": unacknowledged work"
-                );
-
                 checkRecoveryMetadata(sync, view.tree, name);
-                await checkSettledCheckpoint(
-                    sync,
-                    ledger,
-                    name,
-                    client(name).root
-                );
+                await checkSettledCheckpoint(sync, name, client(name).root);
 
                 const publications = new Map<string, string>();
 

@@ -19,7 +19,7 @@ test("a move chain stages all new bytes before deleting the file at the destinat
     state.docs[a.documentId] = observedFile(b.path, testHash("edited A"), {});
     state.docs[b.documentId] = observedFile(c.path, testHash("edited B"), {});
 
-    const { steps, destination } = planUploads(state, []);
+    const { steps, destination } = planUploads(state, new Map());
 
     assert.deepEqual(
         steps.map((step) => [step.kind, step.path, destination(step, state)]),
@@ -41,12 +41,15 @@ test("a blocked move holds its dependents but leaves unrelated uploads free", ()
         baseContent: { version: b.contentVersion, hash: b.contentHash }
     };
     state.docs[c.documentId] = observedFile(c.path, testHash("edited C"), {});
-    const blocked = new Set([b.documentId]);
+    const deferred = new Map([[b.documentId, { kind: "protected" }]] as const);
 
-    const { steps, skipped } = planUploads(state, blocked);
+    const { steps, blocked } = planUploads(state, deferred);
 
-    assert.deepEqual(blocked, new Set([b.documentId]));
-    assert.deepEqual(skipped, new Set([a.documentId, b.documentId]));
+    assert.deepEqual([...deferred.keys()], [b.documentId]);
+    assert.deepEqual(
+        new Set([...blocked].map((move) => move.id)),
+        new Set([a.documentId, b.documentId])
+    );
     assert.deepEqual(
         steps.map((step) => step.path),
         ["c.md"]

@@ -22,7 +22,7 @@ const executable = path.resolve(__dirname, "../dist/cli.js");
 
 const serverConfig = {
     cursorHeartbeatMs: 15_000,
-    supportedApiVersion: 10,
+    supportedApiVersion: 11,
     serverVersion: "test",
     isAuthenticated: true,
     mergeableFileExtensions: ["md"]
@@ -132,6 +132,7 @@ test("built CLI retries, watches, reports live health, protects missing mounts a
                 documents: [...docs.values()]
             });
         } else if (url.pathname.endsWith("/upload-status")) {
+            assert.equal(req.method, "POST");
             assert.ok(attachmentUpload);
             assert.equal(
                 url.pathname,

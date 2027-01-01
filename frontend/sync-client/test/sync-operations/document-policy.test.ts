@@ -17,6 +17,7 @@ const original = vaultDoc("note", "draft.md", 1, "Monday");
 const edited = vaultDoc("note", "draft.md", 2, "Friday");
 const renamed = vaultDoc("note", "plan.md", 2, "Monday", 1);
 const deleted = {
+    kind: "absent" as const,
     basePath: original.path,
     baseVersion: original.version,
     baseContent: {
@@ -26,12 +27,14 @@ const deleted = {
 };
 const clean = {
     ...deleted,
+    kind: "present" as const,
     path: original.path,
     observedHash: original.contentHash
 };
 const localEdit = { ...clean, observedHash: testHash("Tuesday") };
 const localMove = { ...clean, path: parseRelativePath("local.md") };
 const localCreate = {
+    kind: "present" as const,
     path: localMove.path,
     observedHash: localEdit.observedHash
 };
@@ -90,5 +93,8 @@ test("only differences left after applying the snapshot are uploaded", () => {
     assert.equal(upload(localMove), "rename");
     assert.equal(upload(deleted), "delete");
     assert.equal(upload({ ...localEdit, path: localMove.path }), "write");
-    assert.equal(upload({ ...deleted, path: original.path }), undefined);
+    assert.equal(
+        upload({ ...deleted, kind: "reserved", path: original.path }),
+        undefined
+    );
 });

@@ -5,6 +5,7 @@ import type {
     StateTag
 } from "../domain";
 import type { FileSystemOperations } from "../file-operations/filesystem-operations";
+import type { Deferrals } from "./deferrals";
 import { chooseContent } from "./document-policy";
 import { mergeChanges } from "./merge-text";
 import type { TransferTracker } from "./transfer-progress";
@@ -82,27 +83,9 @@ export async function planContentWrite(
         throw new Error("A text merge requires a buffered download.");
     }
 
-    const fallback: PlannedContentWrite = {
-        kind: "preserve",
-        expected: local,
-        cached
-    };
-    const remoteText = mergeText(cached.content);
-
-    if (remoteText === undefined) {
-        return fallback;
-    }
-
-    // Only concurrent text edits need a historical download.
-    const original = base?.read ? await readMergeBase(base.read) : "";
-
-    if (original === undefined) {
-        return fallback;
-    }
-
-    const text = mergeChanges(original, localText, remoteText);
+    const text = await mergeDownload(localText, cached.content, base);
     if (text === undefined) {
-        return fallback;
+        return { kind: "preserve", expected: local, cached };
     }
 
     const replacement = await toHashedSnapshot({
@@ -115,6 +98,7 @@ export async function planContentWrite(
 }
 
 export interface DownloadContext {
+    deferred: Deferrals;
     transfers: TransferTracker;
     fs: FileSystemOperations;
     signal: AbortSignal;
@@ -274,22 +258,31 @@ function mergeText(content: Uint8Array): string | undefined {
     return content.length <= MERGE_LIMIT ? tryDecodeText(content) : undefined;
 }
 
-async function readMergeBase(
-    read: () => Promise<Uint8Array>
+async function mergeDownload(
+    localText: string,
+    content: Uint8Array,
+    base?: MergeBase
 ): Promise<string | undefined> {
+    const remoteText = mergeText(content);
+    if (remoteText === undefined) {
+        return undefined;
+    }
+
+    // Initial imports have no shared content. A known ancestor must be readable.
     try {
-        return mergeText(await read());
-    } catch (error) {
-        // Missing history starts from empty text. Oversized history cannot be merged.
-        if (
-            error instanceof SyncError &&
-            error.failure.action === "checkServer" &&
-            error.failure.status === 404
-        ) {
-            return "";
+        const original = base?.read ? mergeText(await base.read()) : "";
+        if (original === undefined) {
+            return undefined;
         }
 
-        if (error instanceof ContentLimitExceeded) {
+        return mergeChanges(original, localText, remoteText);
+    } catch (error) {
+        if (
+            error instanceof ContentLimitExceeded ||
+            (error instanceof SyncError &&
+                error.failure.action === "checkServer" &&
+                error.failure.status === 404)
+        ) {
             return undefined;
         }
 

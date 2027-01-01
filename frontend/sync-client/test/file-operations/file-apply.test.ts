@@ -31,6 +31,7 @@ describe("applyFilePlan", () => {
         for (const doc of [first, second]) {
             await disk.userWrite(doc.path, bytes("old"));
             initial.docs[doc.documentId] = {
+                kind: "present",
                 path: doc.path,
                 observedHash: doc.contentHash
             };
@@ -76,6 +77,7 @@ describe("applyFilePlan", () => {
         initial.headEventId = parseVaultUpdateId(1);
 
         initial.docs[testId("a")] = {
+            kind: "present",
             path: parseRelativePath("note.md"),
             basePath: parseRelativePath("note.md"),
             baseVersion: parseVaultUpdateId(1),
@@ -172,6 +174,7 @@ describe("applyFilePlan", () => {
 
             const initial = createEmptySyncState(defaultKey);
             initial.docs[testId("a")] = {
+                kind: "present",
                 path: parseRelativePath("file.bin"),
                 basePath: parseRelativePath("file.bin"),
                 baseVersion: parseVaultUpdateId(1),
@@ -243,8 +246,11 @@ describe("applyFilePlan", () => {
             if (outcome === "failed") {
                 await assert.rejects(applied, /Publication failed/u);
             } else {
-                const { deferred } = await applied;
-                assert.equal(deferred.has(testId("a")), outcome === "deferred");
+                await applied;
+                assert.equal(
+                    context.deferred.reasons.has(testId("a")),
+                    outcome === "deferred"
+                );
             }
 
             assert.deepEqual(
@@ -293,17 +299,16 @@ describe("applyFilePlan", () => {
             }
         );
 
-        const { changes, deferred } = await applyFilePlan(
-            context,
-            journal,
-            manifest
-        );
+        const { changes } = await applyFilePlan(context, journal, manifest);
 
         assert.deepEqual(
             [...changes.values()],
             [{ type: SyncType.CREATE, relativePath: "small.md" }]
         );
-        assert.deepEqual([...deferred], [[testId("a"), "folder/large.md"]]);
+        assert.deepEqual(
+            [...context.deferred.reasons],
+            [[testId("a"), { kind: "full", path: "folder/large.md" }]]
+        );
         assert.equal(store.state.inFlight, undefined);
         assert.equal(store.state.docs[testId("a")]?.observedHash, undefined);
         assert.equal(store.state.docs[testId("a")]?.baseVersion, undefined);
@@ -354,6 +359,7 @@ describe("applyFilePlan", () => {
         const initial = createEmptySyncState(defaultKey);
 
         initial.docs[testId("a")] = {
+            kind: "present",
             path: parseRelativePath("note.md"),
             observedHash: base.hash,
             baseContent: { version: parseVaultUpdateId(1), hash: base.hash }
@@ -421,6 +427,7 @@ describe("applyFilePlan", () => {
             [testId("note")]: vaultDoc("note", path, 2, "theirs")
         });
         journal.setDoc(testId("note"), {
+            kind: "present",
             path,
             observedHash: testHash("old hash"),
             localId: "local",
@@ -453,11 +460,13 @@ describe("applyFilePlan", () => {
 
         initial.docs = {
             [testId("del")]: {
+                kind: "present",
                 path: parseRelativePath("delete-me.md"),
                 basePath: parseRelativePath("delete-me.md"),
                 observedHash: gone.hash
             },
             [testId("note")]: {
+                kind: "present",
                 path: parseRelativePath("note.md"),
                 basePath: parseRelativePath("note.md"),
                 baseVersion: parseVaultUpdateId(1),

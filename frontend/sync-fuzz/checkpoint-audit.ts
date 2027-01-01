@@ -75,7 +75,6 @@ export class CheckpointAudit {
                     remote.contentVersion === doc.baseContent?.version &&
                     remote.contentHash === doc.observedHash &&
                     remote.contentHash === doc.baseContent?.hash &&
-                    !doc.unconfirmed?.length &&
                     !checkpointEntry(sync.inFlight, id) &&
                     !sync.pendingStateTag,
                 "premature success for " + doc.path

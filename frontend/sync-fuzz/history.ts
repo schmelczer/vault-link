@@ -48,7 +48,6 @@ export async function checkHistory(
     const committed = new Map<string, number>();
     const firstContent = new Map<string, number>();
     const versions = new Set<number>();
-    const queries = new Map<string, URLSearchParams>();
 
     async function resolveAttempts() {
         for (const [id, sends] of attempts ?? []) {
@@ -60,24 +59,6 @@ export async function checkHistory(
                 requestId: id,
                 baseStateTag: stateTag
             });
-
-            // The server records metadata-only requests separately from content.
-            // Use the original parent and destination to resolve a lost reply.
-            if (request.hash === undefined) {
-                assert(
-                    request.parentVersionId !== null,
-                    "missing metadata parent"
-                );
-                query.set("parentVersionId", String(request.parentVersionId));
-
-                if (request.path !== null) {
-                    query.set("renamePath", request.path);
-                }
-            }
-
-            if (probeReceipts) {
-                queries.set(id, query);
-            }
 
             const status: UploadStatus = await (
                 await server.get(
@@ -308,7 +289,6 @@ export async function checkHistory(
 
         for (const [requestId, version] of committed) {
             const { documentId, request } = attempts!.get(requestId)![0]!;
-            const query = queries.get(requestId)!;
             const before = tags.get(version - 1) ?? request.baseStateTag;
             const at = tags.get(version);
 
@@ -317,7 +297,10 @@ export async function checkHistory(
                     continue;
                 }
 
-                query.set("baseStateTag", tag);
+                const query = new URLSearchParams({
+                    requestId,
+                    baseStateTag: tag
+                });
 
                 const result: UploadStatus = await (
                     await server.get(

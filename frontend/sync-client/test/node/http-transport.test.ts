@@ -32,6 +32,7 @@ test("the Node transport counts file payloads without multipart framing or respo
 
     await nodeTransport(url, {
         ...options,
+        method: "PUT",
         body: {
             metadata: "{}",
             file: {
@@ -49,6 +50,7 @@ test("the Node transport counts file payloads without multipart framing or respo
     });
     const reply = await nodeTransport(url, {
         ...options,
+        method: "GET",
         body: undefined,
         onProgress: (size) => {
             received.push(size);
@@ -85,6 +87,7 @@ for (const connection of ["keep-alive", "close"]) {
             headers: {},
             signal: AbortSignal.timeout(3000),
             consume: undefined,
+            method: "PUT",
             body: {
                 metadata: "{}",
                 file: {
@@ -113,7 +116,7 @@ for (const connection of ["keep-alive", "close"]) {
     });
 }
 
-for (const mode of ["refuse", "unsupported", "late", "abort"]) {
+for (const mode of ["refuse", "unsupported", "accept", "abort"]) {
     test(`large Node uploads wait for 100 Continue (${mode})`, async () => {
         const controller = new AbortController();
         const content = Buffer.alloc(2 * 1024 * 1024);
@@ -140,11 +143,8 @@ for (const mode of ["refuse", "unsupported", "late", "abort"]) {
 
             if (mode === "abort") {
                 controller.abort();
-            } else if (mode === "late") {
-                // No interim response until the client starts its fallback.
-                request.once("data", () => {
-                    response.writeContinue();
-                });
+            } else if (mode === "accept") {
+                response.writeContinue();
                 request.on("data", (chunk: Buffer) => {
                     received += chunk.length;
                 });
@@ -170,6 +170,7 @@ for (const mode of ["refuse", "unsupported", "late", "abort"]) {
                 AbortSignal.timeout(5000)
             ]),
             consume: undefined,
+            method: "PUT",
             body: {
                 metadata: "{}",
                 file: {
@@ -186,11 +187,14 @@ for (const mode of ["refuse", "unsupported", "late", "abort"]) {
         if (mode === "abort") {
             await assert.rejects(reply, { name: "AbortError" });
         } else {
-            assert.equal((await reply).status, mode === "refuse" ? 413 : 200);
+            assert.equal(
+                (await reply).status,
+                mode === "refuse" ? 413 : mode === "unsupported" ? 417 : 200
+            );
         }
 
-        assert.equal(attempts, mode === "unsupported" ? 2 : 1);
-        assert.equal(pumps, mode === "unsupported" || mode === "late" ? 1 : 0);
+        assert.equal(attempts, 1);
+        assert.equal(pumps, mode === "accept" ? 1 : 0);
         assert.equal(received > content.length, pumps === 1);
     });
 }

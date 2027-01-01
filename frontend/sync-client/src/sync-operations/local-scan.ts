@@ -84,11 +84,7 @@ export async function scanEdits(
 
         const doc = journal.state.docs[id];
         const remote = journal.state.remoteDocs[id];
-        if (
-            !matchesSnapshot(doc, remote, path) ||
-            doc.basePath !== path ||
-            doc.unconfirmed
-        ) {
+        if (!matchesSnapshot(doc, remote, path) || doc.basePath !== path) {
             return undefined;
         }
 

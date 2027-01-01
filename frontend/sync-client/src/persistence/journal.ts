@@ -14,6 +14,8 @@ import {
 import {
     createEmptySyncState,
     hasPendingOperations,
+    ABSENT,
+    atPath,
     observedFile,
     withFile,
     withoutFile,
@@ -99,10 +101,8 @@ export class SyncJournal {
         const doc = docs[id];
 
         if (
-            doc &&
-            doc.path === undefined &&
+            doc?.kind === "absent" &&
             doc.basePath === undefined &&
-            doc.unconfirmed === undefined &&
             !remoteDocs[id] &&
             !inFlight?.[id]
         ) {
@@ -138,7 +138,7 @@ export class SyncJournal {
 
     public requireFile(id: DocumentId): MaterializedFile {
         const doc = this.next.docs[id];
-        if (doc?.observedHash === undefined) {
+        if (doc?.kind !== "present") {
             throw SyncError.localChange(doc?.path);
         }
 
@@ -183,7 +183,7 @@ export class SyncJournal {
 
             if (other !== undefined) {
                 const doc = next.docs[other];
-                if (doc?.observedHash !== undefined) {
+                if (doc?.kind === "present") {
                     throw SyncError.localChange(operation.path);
                 }
 
@@ -193,10 +193,7 @@ export class SyncJournal {
             }
 
             if (operation.kind === "write") {
-                this.setDoc(id, {
-                    ...next.docs[id],
-                    path: operation.path
-                });
+                this.setDoc(id, atPath(next.docs[id], operation.path));
             }
         }
 
@@ -237,7 +234,7 @@ export class SyncJournal {
 
         // The adapter has already verified and flushed this copy. Commit its
         // actual base now. Even a subsequent in-place save can change its ID.
-        const before = this.next.docs[id] ?? {};
+        const before = this.next.docs[id] ?? ABSENT;
         const download = outcome === "restored" ? undefined : operation;
         const hash = download?.resultHash ?? this.requireFile(id).observedHash;
         const file = observedFile(

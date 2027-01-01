@@ -26,6 +26,7 @@ async function createStore(digest = "hash-v1"): Promise<ClientStore> {
     const state = createEmptySyncState(getVaultKey(undefined));
 
     state.docs[testId("document")] = {
+        kind: "present",
         path: parseRelativePath("note.md"),
         basePath: parseRelativePath("note.md"),
         observedHash: testHash(digest),
@@ -271,11 +272,12 @@ it("hides cursors ahead of local version until sync catches up and refreshes", a
 
     assert.equal(received.length, 0);
 
-    assert.ok(store.state.docs[testId("document")]);
+    const document = store.state.docs[testId("document")];
+    assert.ok(document);
 
     const journal = new SyncJournal(store);
     journal.setDoc(testId("document"), {
-        ...store.state.docs[testId("document")],
+        ...document,
         baseContent: {
             version: parseVaultUpdateId(3),
             hash: testHash("hash-v1")
@@ -421,11 +423,13 @@ it("marks remote cursors outdated when the local document diverges or advances",
     assert.equal(outdated, true);
 
     dirty = false;
-    assert.ok(store.state.docs[testId("document")]);
+    const document = store.state.docs[testId("document")];
+    assert.ok(document);
 
     const journal = new SyncJournal(store);
     journal.setDoc(testId("document"), {
-        ...store.state.docs[testId("document")],
+        ...document,
+        kind: "present",
         path: parseRelativePath("note.md"),
         baseContent: {
             version: parseVaultUpdateId(2),

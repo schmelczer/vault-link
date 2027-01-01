@@ -83,10 +83,6 @@ export class VaultSync {
             return "Syncing…";
         }
 
-        if (this.file?.status === DocumentSyncStatus.AWAITING_CONFIRMATION) {
-            return "Awaiting server confirmation";
-        }
-
         return (this.workspace.current?.dirty ?? false) ||
             this.changedPaths.size
             ? "Sync pending"
@@ -102,10 +98,6 @@ export class VaultSync {
 
         if (this.file.status === DocumentSyncStatus.BLOCKED) {
             return local + " · Sync blocked";
-        }
-
-        if (this.file.status === DocumentSyncStatus.AWAITING_CONFIRMATION) {
-            return local + " · Awaiting server confirmation";
         }
 
         if (this.file.synced) {

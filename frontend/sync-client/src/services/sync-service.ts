@@ -64,6 +64,7 @@ export interface DocumentVersion {
 export class ContentLimitExceeded extends Error {}
 
 interface RequestOptions {
+    method?: "GET" | "POST" | "PUT";
     uploadPath?: RelativePath;
     onProgress?: ReportProgress;
     body?: DocumentBody;
@@ -176,6 +177,7 @@ export class SyncService {
             `/documents/${documentId}`,
             (value) => documentUpdate(value, documentId, metadata.path, file),
             {
+                method: "PUT",
                 body: { metadata: JSON.stringify(upload), file },
                 ...(file &&
                     metadata.path !== null && { uploadPath: metadata.path }),
@@ -210,28 +212,20 @@ export class SyncService {
         );
     }
 
-    public async getUploadStatus(
+    public async resolveUpload(
         documentId: DocumentId,
         requestId: RequestId,
-        baseStateTag: StateTag,
-        metadata?: { path: RelativePath | null; parent: VaultUpdateId }
-    ): Promise<UploadStatus> {
+        baseStateTag: StateTag
+    ): Promise<UploadStatus | undefined> {
         const query = new URLSearchParams({ requestId, baseStateTag });
 
-        if (metadata) {
-            // Validate the protocol before relying on a missing metadata receipt.
-            await this.getConfig();
-
-            if (metadata.path !== null) {
-                query.set("renamePath", metadata.path);
-            }
-
-            query.set("parentVersionId", String(metadata.parent));
-        }
-
-        return this.json(
+        return this.request(
             `/documents/${documentId}/upload-status?${query.toString()}`,
-            uploadStatus
+            { method: "POST" },
+            async (response) =>
+                response.status === 204
+                    ? undefined
+                    : uploadStatus(await response.json())
         );
     }
 
@@ -322,6 +316,7 @@ export class SyncService {
     private async request<T>(
         path: string,
         {
+            method = "GET",
             body,
             uploadPath,
             consume,
@@ -366,6 +361,7 @@ export class SyncService {
             signal.throwIfAborted();
 
             const response = await this.transport(url, {
+                method,
                 headers: {
                     ...headers,
                     Authorization: `Bearer ${token}`
@@ -399,11 +395,7 @@ export class SyncService {
                 });
             }
 
-            throw asSyncError(error, {
-                kind: "connectivity",
-                action: "checkConnection",
-                retry: "automatic"
-            });
+            throw asSyncError(error, "network");
         } finally {
             deadline?.dispose();
 

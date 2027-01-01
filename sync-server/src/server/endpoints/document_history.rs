@@ -4,6 +4,8 @@ use anyhow::anyhow;
 use axum::{
     Json,
     extract::{FromRequestParts, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use tracing::debug;
@@ -13,10 +15,10 @@ use crate::{
     consts::MAX_HISTORY_PAGE_SIZE,
     errors::{ErrorKind, SyncServerError},
     server::{auth::VaultContext, extractors::DocumentParam},
+    storage::VaultRead,
     vault::{
         document::{HistoryVersion, TrashPage, UploadStatus},
-        ids::{VaultUpdateId, deserialize_uuid},
-        update::request_fingerprint,
+        ids::{DocumentId, VaultUpdateId, deserialize_uuid},
     },
 };
 
@@ -108,8 +110,6 @@ pub struct UploadStatusQuery {
     #[serde(deserialize_with = "deserialize_uuid")]
     request_id: uuid::Uuid,
     base_state_tag: String,
-    rename_path: Option<String>,
-    parent_version_id: Option<VaultUpdateId>,
 }
 
 pub async fn upload_status(
@@ -122,29 +122,63 @@ pub async fn upload_status(
         .database
         .create_readonly_transaction(&ctx.vault_id)
         .await?;
-    let mut read = tx.queries();
-
-    let through = read
-        .resolve_state_tag(&query.base_state_tag, 0)
-        .await?
-        .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
-
-    // Metadata-only receipts have no documents row, even after a later delete.
-    let fingerprint = match (query.rename_path, query.parent_version_id) {
-        (path, Some(parent)) => Some(request_fingerprint(
-            document_id,
-            Some(parent),
-            path.as_deref(),
-            None,
-            None,
-        )?),
-        (None, None) => None,
-        _ => return Err(ErrorKind::ClientError.error(anyhow!("A rename needs a parent."))),
-    };
-
-    let status = read
-        .get_upload_status(&document_id, query.request_id, through, fingerprint)
-        .await?;
+    let (status, _) = query.read(tx.queries(), document_id).await?;
 
     Ok(Json(status))
+}
+
+// The same writer lock guards both this decision and the final PUT precondition.
+// An accepted PUT after the snapshot needs a fresh scan before we apply its base.
+pub async fn resolve_upload(
+    ctx: VaultContext,
+    DocumentParam { document_id }: DocumentParam,
+    query: UploadStatusQuery,
+    State(state): State<Arc<AppState>>,
+) -> Result<Response, SyncServerError> {
+    let mut tx = state
+        .database
+        .create_write_transaction(&ctx.vault_id)
+        .await?;
+    let (status, through) = query.read(tx.queries(), document_id).await?;
+
+    if status.version.is_none() {
+        if let Some((event, _)) = tx
+            .queries()
+            .find_event_by_request_id(query.request_id)
+            .await?
+        {
+            if event.event_id > through {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+
+            return Err(
+                ErrorKind::ClientError.error(anyhow!("Request belongs to a different operation"))
+            );
+        }
+
+        tx.cancel_upload(query.request_id).await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(Json(status).into_response())
+}
+
+impl UploadStatusQuery {
+    async fn read(
+        &self,
+        mut read: VaultRead<'_>,
+        document_id: DocumentId,
+    ) -> Result<(UploadStatus, VaultUpdateId), SyncServerError> {
+        let through = read
+            .resolve_state_tag(&self.base_state_tag, 0)
+            .await?
+            .ok_or_else(|| ErrorKind::HistoryReset.error(anyhow!("Refresh the vault snapshot.")))?;
+
+        let status = read
+            .get_upload_status(&document_id, self.request_id, through)
+            .await?;
+
+        Ok((status, through))
+    }
 }

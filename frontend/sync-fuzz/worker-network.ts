@@ -69,7 +69,7 @@ export function createNetwork(
             searchParams.get("baseStateTag") ?? undefined,
             options.headers["If-None-Match"]?.replace(/^"|"$/gu, "")
         );
-        const label = "http " + (body ? "PUT" : "GET") + " " + path;
+        const label = "http " + options.method + " " + path;
         let put: CapturedWrite | undefined;
 
         // Capture the connection at dispatch so reconnecting cannot revive an old request.
@@ -183,7 +183,7 @@ export function createNetwork(
             }
 
             const status = /^documents\/([^/]+)\/upload-status$/.exec(path);
-            if (res.ok && status?.[1]) {
+            if (res.status === 200 && status?.[1]) {
                 const requestId = searchParams.get("requestId");
                 const tag = searchParams.get("baseStateTag");
                 assert(requestId && tag);

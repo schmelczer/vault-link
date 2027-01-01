@@ -1,17 +1,8 @@
-import {
-    parseRequestId,
-    type DocumentId,
-    type RelativePath,
-    documentKeys
-} from "../domain";
+import { parseRequestId, type DocumentId, type RelativePath } from "../domain";
 import { FileKind } from "../file-operations/filesystem-operations";
 import { inspectFile, type LocalFile } from "../file-operations/streams";
 import type { SyncJournal } from "../persistence/journal";
-import {
-    requireCheckpoint,
-    type InFlightDoc,
-    type SyncSnapshot
-} from "../persistence/state";
+import { requireCheckpoint, type UploadReceipt } from "../persistence/state";
 import type { DocumentUpdateResponse } from "../services/http-response";
 import { SyncError } from "../errors/errors";
 import {
@@ -29,37 +20,40 @@ import {
     type UploadStep
 } from "./upload-plan";
 
-interface UploadOptions {
-    blockedIds?: Iterable<DocumentId>;
-    edits?: ReadonlySet<DocumentId>;
-    retryIncoming?: boolean;
-}
-
 export async function uploadChanges(
     context: SyncContext,
     journal: SyncJournal,
-    { blockedIds = [], edits, retryIncoming = false }: UploadOptions = {}
+    edits?: ReadonlySet<DocumentId>
 ): Promise<PassResult> {
-    const { steps, skipped, destination } = planUploads(
+    const { deferred, history } = context;
+    const { steps, blocked, destination } = planUploads(
         journal.state,
-        blockedIds,
+        deferred.reasons,
         edits
     );
+
+    for (const move of blocked) {
+        deferred.dependent(move.id);
+    }
+
     context.transfers.plan(steps.filter(hasContent).length);
 
     const occupied = new PathIndex();
     let replacement: ReturnType<typeof deletionDependencies> | undefined =
         undefined;
-    let rejected: SyncError | undefined = undefined;
 
     // A skipped move leaves its source occupied for dependent moves.
-    function defer(id: DocumentId): void {
+    function defer(id: DocumentId, error?: SyncError): void {
         const source = journal.state.remoteDocs[id]?.path;
         if (source !== undefined) {
             occupied.reserve(source);
         }
 
-        skipped.add(id);
+        if (error) {
+            deferred.reject(id, error);
+        } else {
+            deferred.dependent(id);
+        }
     }
 
     for (const step of steps) {
@@ -69,18 +63,19 @@ export async function uploadChanges(
         }
 
         const { id, path, kind } = step;
-        if (skipped.has(id)) {
+        if (deferred.reasons.has(id)) {
             continue;
         }
 
         if (kind === "delete") {
-            replacement ??= deletionDependencies(journal.state, skipped);
+            replacement ??= deletionDependencies(
+                journal.state,
+                deferred.reasons.keys()
+            );
             const upload = replacement(step);
 
             if (upload !== undefined) {
-                const held = heldDeletion(context.history, path, upload);
-                rejected ??= held;
-                defer(id);
+                defer(id, heldDeletion(history, path, upload));
                 continue;
             }
         } else if (kind !== "park" && occupied.conflicts(path)) {
@@ -95,8 +90,7 @@ export async function uploadChanges(
             destination(step, journal.state)
         );
         if (result instanceof SyncError) {
-            rejected ??= result;
-            defer(id);
+            defer(id, result);
             continue;
         }
 
@@ -106,18 +100,8 @@ export async function uploadChanges(
         }
     }
 
-    for (const id of documentKeys(journal.state.inFlight ?? {})) {
-        if (!skipped.has(id)) {
-            journal.setOperation(id, undefined);
-        }
-    }
-
     await journal.commit();
-
-    // Deferred downloads need a retry. The size rejection is already in history.
-    if (rejected && !retryIncoming) {
-        throw rejected;
-    }
+    deferred.finish();
 
     return "complete";
 }
@@ -135,8 +119,20 @@ async function uploadOne(
         ? await readVerifiedFile(fs, journal, step, signal)
         : undefined;
 
-    const previous = journal.state.inFlight?.[id];
-    const receipt = uploadReceipt(journal.state, id, destination, snapshot);
+    // Every upload starts from the snapshot we just applied. A parked
+    // file uses the version acknowledged by its previous step.
+    const metadata = {
+        requestId: parseRequestId(crypto.randomUUID()),
+        baseStateTag: requireCheckpoint(journal.state).stateTag,
+        parentVersionId: journal.state.remoteDocs[id]?.version ?? null,
+        path: destination
+    };
+    const receipt: UploadReceipt = {
+        kind: "upload",
+        ...metadata,
+        ...(snapshot && { hash: snapshot.hash })
+    };
+
     journal.setOperation(id, receipt);
     await journal.commit();
 
@@ -146,17 +142,10 @@ async function uploadOne(
         !journal.hasOwner(path) &&
         (await fs.stat(path))?.kind === FileKind.File
     ) {
-        journal.setOperation(id, previous);
+        journal.setOperation(id, undefined);
         await journal.commit();
         throw SyncError.localChange(path);
     }
-
-    const metadata = {
-        requestId: receipt.requestId,
-        baseStateTag: receipt.baseStateTag,
-        parentVersionId: receipt.parentVersion,
-        path: receipt.path
-    };
 
     const request = snapshot
         ? transfers.track("upload", path, snapshot.size, async (report) =>
@@ -168,7 +157,7 @@ async function uploadOne(
     );
 
     if (reply instanceof SyncError) {
-        journal.setOperation(id, previous);
+        journal.setOperation(id, undefined);
         return reply;
     }
 
@@ -262,37 +251,6 @@ function heldDeletion(
     return recordRejection(history, path, error);
 }
 
-function uploadReceipt(
-    state: SyncSnapshot,
-    id: DocumentId,
-    destination: RelativePath | null,
-    snapshot?: LocalFile
-): InFlightDoc {
-    const remote = state.remoteDocs[id];
-    const parentVersion = remote
-        ? (state.docs[id]?.baseVersion ?? remote.version)
-        : null;
-    const saved = state.inFlight?.[id];
-
-    if (
-        saved?.kind === "upload" &&
-        saved.parentVersion === parentVersion &&
-        saved.path === destination &&
-        saved.hash === snapshot?.hash
-    ) {
-        return saved;
-    }
-
-    return {
-        kind: "upload",
-        requestId: parseRequestId(crypto.randomUUID()),
-        baseStateTag: requireCheckpoint(state).stateTag,
-        parentVersion,
-        path: destination,
-        ...(snapshot && { hash: snapshot.hash })
-    };
-}
-
 function acknowledge(
     journal: SyncJournal,
     step: UploadStep,
@@ -309,9 +267,15 @@ function acknowledge(
         return { conflict: path, stateTag };
     }
 
-    journal.setOperation(id, undefined);
     const version =
         reply.type === "Deleted" ? reply.vaultUpdateId : reply.document.version;
+
+    // Each PUT has a fresh request ID, so its event must advance the head.
+    if (version <= headEventId) {
+        throw SyncError.protocol("Upload returned an old event.", "automatic");
+    }
+
+    journal.setOperation(id, undefined);
 
     if (reply.type === "Deleted") {
         journal.setRemote(id, undefined);
@@ -330,8 +294,7 @@ function acknowledge(
 
         const { document } = reply;
 
-        // Winning the parent rules out any earlier timed-out attempts.
-        const { unconfirmed: _unconfirmed, ...confirmed } = doc;
+        const confirmed = { ...doc };
         confirmed.basePath = document.path;
         confirmed.baseVersion = version;
 
@@ -341,12 +304,6 @@ function acknowledge(
         }
 
         journal.setDoc(id, confirmed);
-
-        if (version <= headEventId) {
-            // Incorporate the replayed base without replacing a newer snapshot.
-            journal.setPendingStateTag(stateTag);
-            return "rescan";
-        }
 
         journal.setRemote(id, remoteDocMeta(document));
 
@@ -367,9 +324,7 @@ function acknowledge(
     }
 
     // A gap means another document changed before this acknowledgement.
-    if (version > headEventId) {
-        journal.setPendingStateTag(reply.stateTag);
-    }
+    journal.setPendingStateTag(reply.stateTag);
 
     return "rescan";
 }

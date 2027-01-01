@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import type { StoredClient } from "sync-client/persistence";
-import type { Attempt, Ledger } from "./types.ts";
+import type { Attempt } from "./types.ts";
 
 // A request ID alone cannot recover a pending edit. Check the exact
 // document and all fields needed to resume or supersede the operation.
@@ -20,7 +20,7 @@ export function checkPrepared(
         "request was not durable before delivery: " + request.requestId
     );
     assert.deepEqual(
-        [row.baseStateTag, row.parentVersion, row.path, row.hash],
+        [row.baseStateTag, row.parentVersionId, row.path, row.hash],
         [
             request.baseStateTag,
             request.parentVersionId,
@@ -98,7 +98,6 @@ export function checkpointEntry<T>(
 
 export async function checkSettledCheckpoint(
     sync: NonNullable<StoredClient["sync"]>,
-    ledger: Ledger,
     actor: string,
     root: string
 ) {
@@ -107,42 +106,13 @@ export async function checkSettledCheckpoint(
         undefined,
         actor + ": incomplete pending checkpoint"
     );
-    const pending = new Set<string>();
+    assert.equal(
+        Object.keys(sync.inFlight ?? {}).length,
+        0,
+        actor + ": unacknowledged work"
+    );
 
-    for (const [id, doc] of Object.entries(sync.docs)) {
-        for (const receipt of doc.unconfirmed ?? []) {
-            const attempt = ledger.attempts?.get(receipt.requestId)?.[0];
-            assert(
-                attempt &&
-                    attempt.actor === actor &&
-                    attempt.documentId === id &&
-                    !pending.has(receipt.requestId),
-                actor + ": unexplained unconfirmed receipt " + receipt.requestId
-            );
-            pending.add(receipt.requestId);
-
-            const { request } = attempt;
-            assert.deepEqual(
-                [
-                    receipt.path,
-                    receipt.parentVersion,
-                    receipt.baseStateTag,
-                    receipt.hash
-                ],
-                [
-                    request.path,
-                    request.parentVersionId,
-                    request.baseStateTag,
-                    request.hash
-                ],
-                "superseded receipt changed"
-            );
-            assert(
-                !receipt.noHistoryAt || receipt.parentVersion === null,
-                "non-creation has no-history marker"
-            );
-        }
-
+    for (const doc of Object.values(sync.docs)) {
         if (!doc.path) {
             continue;
         }

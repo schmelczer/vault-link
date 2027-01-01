@@ -97,19 +97,15 @@ it("publishes saved settings and allows listeners to update them again", async (
     await client.destroy();
 });
 
-it("drops obsolete settings when loading and saving a checkpoint", async () => {
+it("rejects unsupported settings before saving or applying them", async () => {
     const settings = { token: "test", obsolete: ["private/**"] };
     const persistence = new MemoryPersistence({ settings });
 
-    const store = await ClientStore.load(persistence);
-    await store.saveSettings({ ...store.settings, requestTimeoutMs: 1 });
-
-    assert.equal(store.settings.token, "test");
-    assert.equal(Object.hasOwn(store.settings, "obsolete"), false);
-    assert.equal(
-        Object.hasOwn(persistence.snapshot().settings ?? {}, "obsolete"),
-        false
+    await assert.rejects(
+        ClientStore.load(persistence),
+        /Unknown sync setting/u
     );
+    assert.deepEqual(persistence.snapshot().settings, settings);
 });
 
 it("protects local state and the active config across settings updates and reloads", async () => {

@@ -22,6 +22,32 @@ import { SyncType } from "../../src/tracing/sync-history";
 import { SyncError } from "../../src/errors/errors";
 
 describe("Publishing local changes", () => {
+    it("keeps the receipt when the server acknowledges a new PUT with an old event", async (context) => {
+        const { client, persistence } = await fixture(
+            { "a.md": { id: "a", text: "new" } },
+            {
+                getVaultSnapshot: async () => ({
+                    headEventId: 2,
+                    stateTag: "2:head",
+                    documents: []
+                }),
+                putDocument: async (id) => ({
+                    type: "Accepted",
+                    document: vaultDoc(id, "a.md", 1, "new"),
+                    stateTag: "1:old"
+                })
+            }
+        );
+        context.after(async () => client.destroy());
+
+        await assert.rejects(client.start(), /Upload returned an old event/u);
+
+        const saved = persistence.snapshot().sync;
+        assert.equal(saved?.stateTag, "2:head");
+        assert.equal(saved.inFlight?.[testId("a")]?.kind, "upload");
+        assert.deepEqual(saved.remoteDocs, {});
+    });
+
     it("continues independent uploads after a 413 and retries a corrected file", async (context) => {
         const uploads: string[] = [];
         let reject = true;
@@ -617,6 +643,7 @@ describe("Publishing local changes", () => {
                         }
                     },
                     [testId("c")]: {
+                        kind: "absent",
                         basePath: parking,
                         baseVersion: parseVaultUpdateId(3),
                         baseContent: {

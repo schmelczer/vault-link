@@ -411,6 +411,7 @@ test("settled recovery metadata is anchored to each live identity, path, version
     };
     const hash = createHash("sha256").update("a").digest("hex");
     const doc = {
+        kind: "present" as const,
         path: first.path,
         basePath: first.path,
         baseVersion: 2,

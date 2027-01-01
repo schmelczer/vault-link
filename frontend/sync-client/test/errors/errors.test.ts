@@ -3,7 +3,7 @@ import { test } from "node:test";
 import {
     asSyncError,
     classifySyncError,
-    rethrowUnlessStorageFull,
+    isStorageFull,
     SyncError
 } from "../../src/errors/errors";
 
@@ -27,12 +27,8 @@ test("classification follows structured causes, never wording", () => {
     assert.equal(classifySyncError(cycle).kind, "unexpected");
     assert.equal(classifySyncError("Permission denied").kind, "unexpected");
 
-    assert.doesNotThrow(() => {
-        rethrowUnlessStorageFull(full);
-    });
-    assert.throws(() => {
-        rethrowUnlessStorageFull(wrapped);
-    }, wrapped);
+    assert.equal(isStorageFull(full), true);
+    assert.equal(isStorageFull(wrapped), false);
 });
 
 test("normalizing a native timeout preserves the original exception and policy", () => {

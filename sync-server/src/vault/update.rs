@@ -20,7 +20,7 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn request_fingerprint(
+fn request_fingerprint(
     document_id: DocumentId,
     parent: Option<VaultUpdateId>,
     path: Option<&str>,
@@ -276,6 +276,10 @@ impl ValidatedUpload {
             return conflict(&mut tx).await;
         }
 
+        if tx.is_cancelled(self.request_id).await? {
+            return conflict(&mut tx).await;
+        }
+
         if let Some(reply) = self.replay_response(&mut tx).await? {
             return Ok(Precondition::Reply(reply));
         }
@@ -359,7 +363,7 @@ impl ValidatedUpload {
         retention_days: u16,
     ) -> Result<(VaultUpdateId, DocumentUpdateResponse), SyncServerError> {
         let event = tx
-            .allocate_event(self.request_id, &self.fingerprint)
+            .allocate_event(self.document_id, self.request_id, &self.fingerprint)
             .await?;
         let vault_update_id = event.event_id;
         let state_tag = event.state_tag;
@@ -371,7 +375,6 @@ impl ValidatedUpload {
                     ContentSource::Upload(upload) => (upload.size, hex::encode(upload.hash())),
                     ContentSource::Restore(deleted) => {
                         tx.restore_version(
-                            &self.document_id,
                             *deleted,
                             vault_update_id,
                             updated_date,

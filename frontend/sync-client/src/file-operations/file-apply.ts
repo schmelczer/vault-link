@@ -1,22 +1,15 @@
 import { MERGE_LIMIT } from "../consts";
-import { documentEntries, type DocumentId, type RelativePath } from "../domain";
-import type { SyncError } from "../errors/errors";
+import type { DocumentId, RelativePath } from "../domain";
 import type { SyncJournal } from "../persistence/journal";
-import {
-    documentIds,
-    sharedContentHash,
-    withFile,
-    type SyncSnapshot
-} from "../persistence/state";
+import { ABSENT, withFile } from "../persistence/state";
 import {
     prepareDownload,
     type DownloadContext,
     type DownloadTarget,
     type PlannedContentWrite
 } from "../sync-operations/content";
-import { chooseContent } from "../sync-operations/document-policy";
+import { planFiles } from "../sync-operations/file-plan";
 import {
-    reconcileManifest,
     recordManifest,
     type FileManifestEntries,
     type Manifest
@@ -26,12 +19,9 @@ import type { HashedSnapshot } from "../utils/content-utils";
 import { applyPathChanges } from "./apply-paths";
 import { resolveIncoming } from "./file-paths";
 import { publishContent } from "./publication";
-import { deferStorageError } from "./storage-errors";
 
 interface FileChanges {
     changes: Map<DocumentId, SyncDetails>;
-    deferred: Map<DocumentId, RelativePath>;
-    failure?: SyncError;
     movedDirectories: Map<RelativePath, RelativePath>;
 }
 
@@ -50,93 +40,56 @@ export async function applyFilePlan(
 ): Promise<FileChanges> {
     context.signal.throwIfAborted();
 
-    const paths = await reconcileManifest(journal.state, manifest);
+    context.deferred.protect(manifest.blockedIds, manifest.blockedDownload);
+    let plan = await planFiles(journal.state, manifest);
     const files: FileChanges = {
         changes,
-        deferred: new Map(),
         movedDirectories: new Map()
     };
-    const batch = { context, journal, paths, files };
+    const batch = { context, journal, paths: plan.paths, files };
 
     if (manifest.stateTag !== journal.state.stateTag) {
         journal.setPendingStateTag(manifest.stateTag);
     }
 
-    const { updates, transfers } = planDownloads(
-        journal.state,
-        manifest,
-        paths
-    );
-    context.transfers.plan(transfers);
+    context.transfers.plan(plan.transfers);
 
-    // Merge at the old paths. A conflict adds a document and needs a new name.
-    const conflicts = await updateExisting(batch, updates);
+    const conflicts = await updateExisting(batch, plan.updates);
     context.signal.throwIfAborted();
 
-    if (conflicts.size) {
-        for (const id of conflicts.keys()) {
+    // A surviving edit of a deleted ID and an unmergeable conflict both
+    // need a new identity. Allocate their names together.
+    if (plan.forks.size || conflicts.size) {
+        for (const id of [...plan.forks, ...conflicts.keys()]) {
             journal.fork(id);
         }
 
         await journal.commit();
-        batch.paths = await reconcileManifest(journal.state, manifest);
+        plan = await planFiles(journal.state, manifest);
+        batch.paths = plan.paths;
     }
 
     // Free names before creating any files, including conflict copies.
-    const applied = await applyPathChanges(batch, manifest);
-    await createMissing(batch, applied, conflicts);
+    const applied = await applyPathChanges(batch, plan, manifest);
+    for (const target of plan.creates) {
+        context.signal.throwIfAborted();
+
+        if (!applied.blockedIds.has(target.id)) {
+            await applyContent(batch, target, conflicts.get(target.id));
+        }
+    }
 
     context.signal.throwIfAborted();
     recordManifest(
         journal,
         applied,
         batch.paths,
-        files.deferred,
+        context.deferred.reasons,
         files.movedDirectories
     );
     await journal.commit();
 
     return files;
-}
-
-function planDownloads(
-    state: SyncSnapshot,
-    { remoteDocs, blockedIds, stateTag }: Manifest,
-    paths: Readonly<FileManifestEntries>
-): { updates: DownloadTarget[]; transfers: number } {
-    const updates: DownloadTarget[] = [];
-    let transfers = 0;
-
-    // Resolve name collisions by ID, but apply edits in local scan order.
-    for (const id of documentIds(state, remoteDocs)) {
-        const path = paths[id];
-        const remote = remoteDocs[id];
-        if (path === undefined || !remote || blockedIds.has(id)) {
-            continue;
-        }
-
-        const doc = state.docs[id];
-        if (doc?.observedHash === undefined) {
-            transfers++;
-            continue;
-        }
-
-        if (doc.baseContent?.version === remote.contentVersion) {
-            continue;
-        }
-
-        updates.push({ id, path, remote, stateTag });
-
-        const shared = sharedContentHash(doc);
-        if (
-            chooseContent(doc.observedHash, remote.contentHash, shared) !==
-            "keep"
-        ) {
-            transfers++;
-        }
-    }
-
-    return { updates, transfers };
 }
 
 async function updateExisting(
@@ -167,31 +120,6 @@ async function updateExisting(
     return conflicts;
 }
 
-async function createMissing(
-    batch: FileBatch,
-    { remoteDocs, blockedIds, stateTag }: Manifest,
-    conflicts: ReadonlyMap<DocumentId, HashedSnapshot | undefined>
-): Promise<void> {
-    for (const [id, path] of documentEntries(batch.paths)) {
-        batch.context.signal.throwIfAborted();
-
-        const remote = remoteDocs[id];
-        if (
-            !remote ||
-            blockedIds.has(id) ||
-            batch.journal.state.docs[id]?.observedHash !== undefined
-        ) {
-            continue;
-        }
-
-        await applyContent(
-            batch,
-            { id, path, remote, stateTag },
-            conflicts.get(id)
-        );
-    }
-}
-
 async function applyContent(
     batch: FileBatch,
     target: DownloadTarget,
@@ -200,12 +128,11 @@ async function applyContent(
     const { context, journal, paths, files } = batch;
     const { fs, signal } = context;
     const { id, path } = target;
-    const before = journal.state.docs[id] ?? {};
-    const current = before.observedHash === undefined ? undefined : before;
+    const before = journal.state.docs[id] ?? ABSENT;
+    const current = before.kind !== "present" ? undefined : before;
 
     const defer = (error: unknown): void => {
-        deferStorageError(files, error, current?.path ?? path);
-        files.deferred.set(id, path);
+        context.deferred.storage(id, current?.path ?? path, error);
     };
 
     const download = await prepareDownload(
@@ -262,8 +189,6 @@ async function applyContent(
                 id,
                 describeWrite(current?.path, destination.path)
             );
-        } else {
-            files.deferred.set(id, destination.path);
         }
     } finally {
         if (write?.kind === "replace" && "dispose" in write.replacement) {

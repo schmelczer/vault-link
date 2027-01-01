@@ -11,10 +11,10 @@ import { ClientStore } from "../../src/persistence/store";
 import { MemoryPersistence, vaultDoc } from "../test-helpers";
 import { getVaultKey } from "../../src/persistence/settings";
 import { createEmptySyncState } from "../../src/persistence/state";
+import { planFiles } from "../../src/sync-operations/file-plan";
 import {
     type Manifest,
     planScan,
-    reconcileManifest,
     recordManifest
 } from "../../src/sync-operations/manifest";
 
@@ -26,6 +26,7 @@ describe("manifest reconciliation", () => {
             [testId("shared")]: {
                 basePath: parseRelativePath("shared.md"),
                 baseVersion: parseVaultUpdateId(1),
+                kind: "present",
                 path: parseRelativePath("local-rename.md"),
                 observedHash: testHash("h1"),
                 baseContent: {
@@ -34,12 +35,13 @@ describe("manifest reconciliation", () => {
                 }
             },
             [testId("localOnly")]: {
+                kind: "present",
                 path: parseRelativePath("clash.md"),
                 observedHash: testHash("h2")
             }
         };
 
-        const next = await reconcileManifest(state, {
+        const { paths: next } = await planFiles(state, {
             remoteDocs: {
                 [testId("shared")]: vaultDoc("shared", "shared.md", 1, "hello"),
                 [testId("remoteNew")]: vaultDoc(
@@ -80,6 +82,7 @@ describe("manifest reconciliation", () => {
             [testId("secret")]: {
                 basePath: parseRelativePath("private/secret.md"),
                 baseVersion: parseVaultUpdateId(1),
+                kind: "present",
                 path: parseRelativePath("private/secret.md"),
                 observedHash: testHash("h-secret"),
                 baseContent: {
@@ -90,6 +93,7 @@ describe("manifest reconciliation", () => {
             [testId("note")]: {
                 basePath: parseRelativePath("note.md"),
                 baseVersion: parseVaultUpdateId(2),
+                kind: "present",
                 path: parseRelativePath("renamed.md"),
                 observedHash: testHash("h-note"),
                 baseContent: {
@@ -125,7 +129,7 @@ describe("manifest reconciliation", () => {
             stateTag: parseStateTag("3:h")
         };
 
-        const paths = await reconcileManifest(state, manifest);
+        const { paths } = await planFiles(state, manifest);
         recordManifest(journal, manifest, paths, new Map());
 
         assert.equal(paths[testId("secret")], "private/secret.md");
@@ -144,6 +148,7 @@ describe("manifest reconciliation", () => {
     it("blocks conflicting aliases and descendants of inaccessible paths", async () => {
         const state = createEmptySyncState("test");
         state.docs[testId("local")] = {
+            kind: "present",
             path: parseRelativePath("large/x"),
             observedHash: testHash("local")
         };
@@ -166,7 +171,7 @@ describe("manifest reconciliation", () => {
             new Set(["small", "large", "local"].map(testId))
         );
 
-        const next = await reconcileManifest(state, {
+        const { paths: next } = await planFiles(state, {
             remoteDocs: remote,
             headEventId: parseVaultUpdateId(3),
             stateTag: parseStateTag("3:h"),
@@ -184,10 +189,12 @@ describe("manifest reconciliation", () => {
         const a = testId("a");
         const b = testId("b");
         const first = {
+            kind: "present" as const,
             path: parseRelativePath("a*b.txt"),
             observedHash: testHash("first")
         };
         const second = {
+            kind: "present" as const,
             path: parseRelativePath("a?b.txt"),
             observedHash: testHash("second")
         };
@@ -202,9 +209,9 @@ describe("manifest reconciliation", () => {
         };
 
         state.docs = { [a]: first, [b]: second };
-        const forward = await reconcileManifest(state, manifest);
+        const { paths: forward } = await planFiles(state, manifest);
         state.docs = { [a]: second, [b]: first };
-        const reverse = await reconcileManifest(state, manifest);
+        const { paths: reverse } = await planFiles(state, manifest);
 
         assert.equal(forward[a], "a_b.txt");
         assert.match(
@@ -218,19 +225,22 @@ describe("manifest reconciliation", () => {
     it("reserves blocked paths and breaks local ties by ID regardless of scan order", async () => {
         const state = createEmptySyncState("test");
         state.docs[testId("z")] = {
+            kind: "present",
             path: parseRelativePath("Note.md"),
             observedHash: testHash("z")
         };
         state.docs[testId("a")] = {
+            kind: "present",
             path: parseRelativePath("note.md"),
             observedHash: testHash("a")
         };
         state.docs[testId("b")] = {
+            kind: "present",
             path: parseRelativePath("blocked.md"),
             observedHash: testHash("b")
         };
 
-        const resolved = await reconcileManifest(state, {
+        const { paths: resolved } = await planFiles(state, {
             remoteDocs: {},
             headEventId: parseVaultUpdateId(0),
             stateTag: parseStateTag("0:h"),

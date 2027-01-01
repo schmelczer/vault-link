@@ -1,4 +1,4 @@
-export const SUPPORTED_API_VERSION = 10;
+export const SUPPORTED_API_VERSION = 11;
 
 export const INTERNAL_DIRECTORY = ".vault-link-sync";
 

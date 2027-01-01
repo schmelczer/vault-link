@@ -30,7 +30,10 @@ async fn insert_document(
     let mut tx = database.create_write_transaction(vault).await.unwrap();
     let request_id = uuid::Uuid::new_v4();
 
-    let event = tx.allocate_event(request_id, b"test").await.unwrap();
+    let event = tx
+        .allocate_event(document_id, request_id, b"test")
+        .await
+        .unwrap();
 
     let doc = VaultDocument {
         document_id,
@@ -174,7 +177,7 @@ async fn reopened_vault_reads_renamed_path_original_content_and_receipt() {
     let request_id = uuid::Uuid::new_v4();
 
     let mut tx = database.create_write_transaction(&vault).await.unwrap();
-    let rename = tx.allocate_event(request_id, b"rename").await.unwrap();
+    let rename = tx.allocate_event(id, request_id, b"rename").await.unwrap();
     original.path = "New.bin".to_owned();
     original.version = rename.event_id;
 
@@ -247,7 +250,7 @@ async fn snapshot_returns_current_documents_and_byte_lengths() {
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
     let head = tx
-        .allocate_event(uuid::Uuid::new_v4(), b"delete")
+        .allocate_event(deleted_id, uuid::Uuid::new_v4(), b"delete")
         .await
         .unwrap();
 
@@ -622,7 +625,7 @@ async fn explicit_write_transaction_rollback_discards_writes_and_unblocks_next_w
 
     let mut tx = database.create_write_transaction(&v).await.unwrap();
 
-    tx.allocate_event(uuid::Uuid::new_v4(), b"aborted")
+    tx.allocate_event(uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), b"aborted")
         .await
         .unwrap();
     tx.rollback().await.unwrap();
@@ -649,7 +652,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
     // Same document renaming only case keeps the same path_key and must succeed.
     let mut tx = database.create_write_transaction(&v).await.unwrap();
     let event_2 = tx
-        .allocate_event(uuid::Uuid::new_v4(), b"rename")
+        .allocate_event(doc_a, uuid::Uuid::new_v4(), b"rename")
         .await
         .unwrap();
     renamed.path = "NOTE.md".to_owned();
@@ -663,7 +666,7 @@ async fn path_key_unique_constraint_allows_self_case_rename_and_rejects_other_do
     // A distinct document inserting a case alias violates UNIQUE(path_key) even if it bypasses neighbor checks.
     let mut tx = database.create_write_transaction(&v).await.unwrap();
     let event_3 = tx
-        .allocate_event(uuid::Uuid::new_v4(), b"alias")
+        .allocate_event(doc_b, uuid::Uuid::new_v4(), b"alias")
         .await
         .unwrap();
 

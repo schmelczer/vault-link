@@ -9,7 +9,10 @@ export class SyncResetError extends Error {
     }
 }
 
-export function classifySyncError(error: unknown): SyncFailure {
+export function classifySyncError(
+    error: unknown,
+    origin: "client" | "network" = "client"
+): SyncFailure {
     // Wrappers around a failed metadata commit may carry the only evidence
     // of a full disk. Keep the original exception out of serializable results.
     const seen = new Set<Error>();
@@ -28,19 +31,26 @@ export function classifySyncError(error: unknown): SyncFailure {
         error = error.cause;
     }
 
-    return { kind: "unexpected", action: "inspectLogs", retry: "automatic" };
+    return origin === "network"
+        ? {
+              kind: "connectivity",
+              action: "checkConnection",
+              retry: "automatic"
+          }
+        : { kind: "unexpected", action: "inspectLogs", retry: "automatic" };
 }
 
-export function asSyncError(error: unknown, fallback?: SyncFailure): SyncError {
+export function asSyncError(
+    error: unknown,
+    origin: "client" | "network" = "client"
+): SyncError {
     if (error instanceof SyncError) {
         return error;
     }
 
-    const failure = classifySyncError(error);
-
     return new SyncError(
         error instanceof Error ? error.message : String(error),
-        failure.kind === "unexpected" && fallback ? fallback : failure,
+        classifySyncError(error, origin),
         { cause: error }
     );
 }
@@ -52,14 +62,6 @@ export function isStorageFull(error: unknown): boolean {
             ("code" in error &&
                 (error.code === "ENOSPC" || error.code === "EDQUOT")))
     );
-}
-
-export function rethrowUnlessStorageFull(error: unknown): void {
-    // Only a direct file operation can be deferred. A failed journal commit
-    // must stop the pass even when its underlying cause is a full disk.
-    if (!isStorageFull(error)) {
-        throw error;
-    }
 }
 
 export function isStoragePermissionError(error: unknown): boolean {

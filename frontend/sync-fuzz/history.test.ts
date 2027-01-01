@@ -481,21 +481,12 @@ function history(count: number) {
                 }
 
                 const id = searchParams.get("requestId");
-                const parent = searchParams.get("parentVersionId");
-                const path = searchParams.get("renamePath");
-                let version: number | null;
-
-                if (id === "delete") {
-                    version =
-                        parent === String(deletion.deletedVersion - 1) &&
-                        path === null
-                            ? deletion.deletedVersion
-                            : null;
-                } else if (id === "rename") {
-                    version = parent === "2" && path === "moved.bin" ? 3 : null;
-                } else {
-                    version = Number(id);
-                }
+                const version =
+                    id === "delete"
+                        ? deletion.deletedVersion
+                        : id === "rename"
+                          ? 3
+                          : Number(id);
 
                 return Response.json({ hasHistory: true, version });
             }

@@ -82,8 +82,9 @@ With the former 12-connection SQLite pool, the kernel OOM-killed the server in b
 of the 12-client, 256 KiB workload under the 30 MB container limit. Both
 coincided with the image's first health check. The two-connection profile in the table used the same memory limit.
 
-## API v10
+## API v11
 
+Use a fresh database and client checkpoints for API v11. There is no migration.
 Clients require an exact API version match. Each snapshot document and history
 entry includes a SHA-256 `contentHash` and a byte count in `contentSize`.
 Downloads require a checkpoint, including restores and merge bases.
@@ -100,7 +101,8 @@ WebSocket authenticates its first message.
 | `GET /trash?page_size=S`                                                    | List recent deletions, newest first. Use `&before=N` for older entries.              |
 | `PUT /documents/:document_id`                                               | Atomically create, edit, rename, or delete a document against its `parentVersionId`. |
 | `GET /documents/:document_id/history?page_size=S`                           | Read version metadata. `S` is required (1–256). Add `&before=N` for older versions.  |
-| `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a content upload committed by the given checkpoint.                    |
+| `GET /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`   | Check whether a request committed by the given checkpoint.                           |
+| `POST /documents/:document_id/upload-status?requestId=ID&baseStateTag=TAG`  | Confirm a committed upload or permanently cancel the request ID.                     |
 | `GET /documents/:document_id/versions/:version_id/content?baseStateTag=TAG` | Read the content version covered by this checkpoint.                                 |
 | `GET /ws`                                                                   | Receive vault-change hints and ephemeral cursor positions.                           |
 
@@ -141,19 +143,25 @@ since a restore can assign the same numeric version to different bytes.
 
 ### Recovering a lost upload response
 
-Call `upload-status` with the original `requestId` and pass the snapshot's
-`stateTag` as `baseStateTag`. The response contains two fields, both evaluated
-at that checkpoint. A stale checkpoint returns HTTP 409 (`HistoryReset`).
+Send `POST` to `upload-status` with the original `requestId` and the snapshot's
+`stateTag` as `baseStateTag`. The server serializes this decision with the
+final write of a `PUT`. The response contains two fields.
 
-- `version` is the content version committed by that request for this document,
-  even after later edits or deletion. It is `null` if no such upload committed.
+- `version` is the event version committed by that request for this document,
+  even after later edits or deletion. A `null` version means the server has
+  cancelled the request. A delayed `PUT` with that ID now returns `Conflict`.
 - `hasHistory` is true if any upload created this document by the checkpoint.
   If the document is missing from the snapshot, this distinguishes a deleted
   document from an unused ID.
 
-For a metadata-only update, also send the original parent as `parentVersionId`.
-Include `renamePath` for a rename and omit it for a deletion. The server checks
-the request fingerprint before returning the committed event version.
+If the request committed after the checkpoint, HTTP 204 asks the client to
+refresh the snapshot and try again. An invalidated checkpoint returns HTTP 409
+(`HistoryReset`). Cancellation stores the ID in the vault without advancing its
+event history. Use `GET` for read-only inspection at a checkpoint. A `null`
+version from `GET` leaves the request free to commit later.
+
+Creates, edits, renames and deletions use the same lookup. The server
+records the document ID on every event and checks it against the URL.
 
 ### Unified document updates
 
@@ -351,7 +359,7 @@ the public browser origin in the allowlist. Native clients can omit `Origin`.
 
 Incoming WebSocket messages are limited to 64 KiB. A cursor update may contain
 up to 128 documents and 1,024 cursor spans. The server rate-limits updates per
-connection. API v10 identifies documents by ID. Each receiver looks up the
+connection. API v11 identifies documents by ID. Each receiver looks up the
 current local path. Upgrade the server and clients together.
 
 Logs are written to `stderr` (respecting `NO_COLOR` and terminal detection).

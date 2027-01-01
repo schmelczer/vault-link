@@ -3,6 +3,7 @@ import { SyncError } from "../errors/errors";
 import type { FileListing } from "../file-operations/filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
 import {
+    ABSENT,
     observedFile,
     withFile,
     withoutFile,
@@ -28,7 +29,7 @@ export function recordScan(
     for (const [id, doc] of documentEntries(journal.state.docs)) {
         latest = Math.max(latest, doc.changeGeneration ?? 0);
 
-        if (doc.path === undefined) {
+        if (doc.kind === "absent") {
             journal.pruneDocument(id);
         }
     }
@@ -40,7 +41,7 @@ export function recordScan(
     }
 
     for (const [id, doc] of removed) {
-        if (doc.path !== undefined && doc.publicationId !== undefined) {
+        if (doc.publicationId !== undefined) {
             verifyRemoval?.(doc.path, doc.publicationId);
         }
 
@@ -51,7 +52,7 @@ export function recordScan(
     }
 
     for (const [id, file] of files) {
-        const doc = journal.state.docs[id] ?? {};
+        const doc = journal.state.docs[id] ?? ABSENT;
         const recovery = recoverWrite(
             journal.state.inFlight?.[id],
             doc,
@@ -85,7 +86,7 @@ export function recordScan(
         }
 
         const doc = journal.state.docs[id];
-        if (doc && (doc.path === undefined || !isBlocked(doc.path))) {
+        if (doc && (doc.kind === "absent" || !isBlocked(doc.path))) {
             journal.setOperation(id, undefined);
         }
     }
@@ -106,7 +107,7 @@ function possibleReplacement(doc: DocState, file: MaterializedFile): boolean {
     if (
         doc.localId !== undefined &&
         file.localId !== undefined &&
-        doc.observedHash !== undefined
+        doc.kind === "present"
     ) {
         return doc.localId !== file.localId;
     }
@@ -138,7 +139,7 @@ function recoverWrite(
         return operation;
     }
 
-    if (doc.observedHash === undefined) {
+    if (doc.kind !== "present") {
         return "preserve";
     }
 

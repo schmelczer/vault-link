@@ -1,6 +1,7 @@
 import type { DocumentId, RelativePath } from "../domain";
 import { documentIds, type SyncSnapshot } from "../persistence/state";
 import { PathIndex, pathsConflict } from "../utils/portable-path";
+import type { Deferral } from "./deferrals";
 import { pendingUpload, type PendingMove } from "./document-policy";
 import { planMoves } from "./moves";
 
@@ -14,23 +15,22 @@ export interface UploadStep {
 
 interface UploadPlan {
     steps: UploadStep[];
-    skipped: Set<DocumentId>;
+    blocked: ReadonlySet<PendingMove>;
     destination: (step: UploadStep, state: SyncSnapshot) => RelativePath | null;
 }
 
 export function planUploads(
     state: SyncSnapshot,
-    blocked: Iterable<DocumentId>,
+    deferred: ReadonlyMap<DocumentId, Deferral>,
     ids: ReadonlySet<DocumentId> = documentIds(state)
 ): UploadPlan {
-    const skipped = new Set(blocked);
     const pending: PendingMove[] = [];
     const deletes: UploadStep[] = [];
 
     for (const id of ids) {
         const change = pendingUpload(state, id);
         if (change?.kind === "delete") {
-            if (!skipped.has(id)) {
+            if (!deferred.has(id)) {
                 deletes.push(change);
             }
         } else if (change) {
@@ -40,7 +40,7 @@ export function planUploads(
 
     const moves = planMoves(pending);
     for (const move of pending) {
-        if (skipped.has(move.id)) {
+        if (deferred.has(move.id)) {
             moves.block(move);
         }
     }
@@ -53,7 +53,6 @@ export function planUploads(
     for (const { move, park } of moves.steps) {
         const { id, from, to, kind } = move;
         if (moves.blocked.has(move)) {
-            skipped.add(id);
             continue;
         }
 
@@ -88,14 +87,14 @@ export function planUploads(
     }
 
     const steps = [...before, ...deletes, ...after];
-    return { steps, skipped, destination: destinations(steps) };
+    return { steps, blocked: moves.blocked, destination: destinations(steps) };
 }
 
 // At the deletion barrier every write has either succeeded or been skipped.
 // Index the remaining writes once to protect possible replacements.
 export function deletionDependencies(
     state: SyncSnapshot,
-    skipped: ReadonlySet<DocumentId>
+    skipped: Iterable<DocumentId>
 ): (step: UploadStep) => RelativePath | undefined {
     interface Candidate {
         path: RelativePath;
@@ -110,7 +109,7 @@ export function deletionDependencies(
     for (const id of skipped) {
         const doc = state.docs[id];
         if (
-            doc?.observedHash === undefined ||
+            doc?.kind !== "present" ||
             pendingUpload(state, id)?.kind !== "write"
         ) {
             continue;

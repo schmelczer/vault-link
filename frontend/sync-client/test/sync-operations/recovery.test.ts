@@ -220,7 +220,7 @@ describe("Recovering interrupted syncs", () => {
                         documents: [vaultDoc("a", "a.md", serverVersion, v2)]
                     };
                 },
-                getUploadStatus: async (query) => {
+                resolveUpload: async (query) => {
                     assert.deepEqual(query, {
                         documentId: testId("a"),
                         requestId: parseRequestId(
@@ -266,6 +266,7 @@ describe("Recovering interrupted syncs", () => {
                 initial.docs[testId("a")] = {
                     basePath: parseRelativePath("a.md"),
                     baseVersion: parseVaultUpdateId(1),
+                    kind: "present",
                     path: parseRelativePath("a.md"),
                     observedHash: h3,
                     baseContent: { version: parseVaultUpdateId(1), hash: h1 }
@@ -280,7 +281,7 @@ describe("Recovering interrupted syncs", () => {
                         requestId: parseRequestId(
                             "00000000-0000-0000-0000-000000000002"
                         ),
-                        parentVersion: parseVaultUpdateId(1),
+                        parentVersionId: parseVaultUpdateId(1),
                         path: parseRelativePath("a.md"),
                         hash: h2
                     }
@@ -580,7 +581,7 @@ describe("Recovering interrupted syncs", () => {
         );
     });
 
-    it("retries the original request ID and checkpoint after unrelated commits", async (context) => {
+    it("cancels timed-out IDs and retries at the latest checkpoint", async (context) => {
         const docRequestIds: string[] = [];
         let failDoc = 2;
 
@@ -599,7 +600,10 @@ describe("Recovering interrupted syncs", () => {
                     };
                 },
                 putDocument: async (id, request) => {
-                    assert.equal(request.baseStateTag, "0:empty");
+                    assert.equal(
+                        request.baseStateTag,
+                        failDoc === 2 ? "0:empty" : "2:peer"
+                    );
 
                     docRequestIds.push(request.requestId);
 
@@ -623,7 +627,7 @@ describe("Recovering interrupted syncs", () => {
         );
         context.after(async () => f.client.destroy());
 
-        // First two document attempts fail; requestId is persisted and reused.
+        // Each attempt is durable before the server sees it.
         await assert.rejects(f.client.start(), /offline/);
 
         const pending = f.persistence.snapshot().sync?.inFlight?.[testId("a")];
@@ -635,14 +639,14 @@ describe("Recovering interrupted syncs", () => {
 
         await assert.rejects(f.client.waitUntilFinished(), /offline/);
         assert.equal(docRequestIds.length, 2);
-        assert.equal(docRequestIds[0], docRequestIds[1]);
+        assert.notEqual(docRequestIds[0], docRequestIds[1]);
 
         // Third pass commits document and clears inFlight.
         f.client.requestSync();
         await f.client.waitUntilFinished();
 
         assert.equal(docRequestIds.length, 3);
-        assert.equal(docRequestIds[0], docRequestIds[2]);
+        assert.equal(new Set(docRequestIds).size, 3);
         assert.equal(f.persistence.snapshot().sync?.inFlight, undefined);
     });
 });

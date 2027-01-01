@@ -38,6 +38,19 @@ impl VaultRead<'_> {
             .any(|neighbor| paths_conflict(path, neighbor)))
     }
 
+    pub async fn is_cancelled(&mut self, request_id: uuid::Uuid) -> Result<bool> {
+        let Some(tx) = self.0.as_deref_mut() else {
+            return Ok(false);
+        };
+
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cancelled_uploads WHERE request_id = ?)",
+        )
+        .bind(request_id.hyphenated())
+        .fetch_one(tx)
+        .await?)
+    }
+
     pub async fn find_event_by_request_id(
         &mut self,
         request_id: uuid::Uuid,
@@ -117,7 +130,7 @@ impl VaultRead<'_> {
         };
 
         Ok(
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM documents WHERE document_id = ?)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM events WHERE document_id = ?)")
                 .bind(id.hyphenated())
                 .fetch_one(tx)
                 .await?,
@@ -156,7 +169,6 @@ impl VaultRead<'_> {
         id: &DocumentId,
         request_id: uuid::Uuid,
         through: VaultUpdateId,
-        fingerprint: Option<[u8; 32]>,
     ) -> Result<UploadStatus> {
         let Some(tx) = self.0.as_deref_mut() else {
             return Ok(UploadStatus::default());
@@ -165,18 +177,13 @@ impl VaultRead<'_> {
         Ok(sqlx::query_as(
             "SELECT
                 (SELECT event_id FROM events
-                 WHERE request_id = ?1 AND event_id <= ?3 AND
-                       CASE WHEN ?4 IS NULL THEN EXISTS(
-                           SELECT 1 FROM documents
-                           WHERE vault_update_id = events.event_id AND document_id = ?2
-                       ) ELSE request_fingerprint = ?4 END) AS version,
-                EXISTS(SELECT 1 FROM documents
-                       WHERE document_id = ?2 AND vault_update_id <= ?3) AS has_history",
+                 WHERE request_id = ?1 AND document_id = ?2 AND event_id <= ?3) AS version,
+                EXISTS(SELECT 1 FROM events
+                       WHERE document_id = ?2 AND event_id <= ?3) AS has_history",
         )
         .bind(request_id.hyphenated())
         .bind(id.hyphenated())
         .bind(through)
-        .bind(fingerprint.as_ref().map(<[u8; 32]>::as_slice))
         .fetch_one(tx)
         .await?)
     }
@@ -239,7 +246,7 @@ impl VaultRead<'_> {
         .await?;
 
         page.documents = sqlx::query_as::<_, DeletedDocument>(
-            "SELECT d.document_id, t.path, t.deleted_version,
+            "SELECT e.document_id, t.path, t.deleted_version,
                     e.event_id || ':' || e.event_token AS state_tag,
                     t.content_version, d.content_size, t.deleted_date, t.user_id, t.device_id
              FROM deleted_documents t
@@ -293,7 +300,8 @@ impl VaultRead<'_> {
 
         Ok(sqlx::query_as(
             "SELECT content_size, chunk_version
-             FROM documents WHERE vault_update_id = ? AND document_id = ?",
+             FROM documents JOIN events ON event_id = vault_update_id
+             WHERE vault_update_id = ? AND document_id = ?",
         )
         .bind(version)
         .bind(document_id.hyphenated())

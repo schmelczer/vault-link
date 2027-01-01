@@ -115,8 +115,7 @@ function localUploadPath(
             : undefined;
     }
 
-    const removed =
-        doc?.localId !== undefined && doc.observedHash !== undefined;
+    const removed = doc?.localId !== undefined && doc.kind === "present";
     return state.remoteDocs[id] && (removed || change?.kind === "delete")
         ? doc?.basePath
         : undefined;

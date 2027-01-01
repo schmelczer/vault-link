@@ -65,7 +65,7 @@ export function matchFiles(
         } else if (observed.has(doc.path)) {
             // A stable identity displaced this path's previous owner.
             removed.set(id, doc);
-        } else if (doc.observedHash !== undefined && !isBlocked(doc.path)) {
+        } else if (doc.kind === "present" && !isBlocked(doc.path)) {
             missing.set(id, doc);
         }
     }
@@ -138,7 +138,7 @@ function matchStableIds(
     for (const [id, doc] of entries) {
         const key = stableId(doc);
         const file = key === undefined ? undefined : byId.get(key);
-        if (!file || doc.observedHash === undefined) {
+        if (!file || doc.kind !== "present") {
             continue;
         }
 

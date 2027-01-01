@@ -17,8 +17,8 @@ test("upload status requires an explicit nullable version and a history flag", a
     const requestId = parseRequestId(crypto.randomUUID());
     const read = async (
         reply: unknown
-    ): ReturnType<SyncService["getUploadStatus"]> =>
-        serviceFor(reply).getUploadStatus(id, requestId, tag);
+    ): ReturnType<SyncService["resolveUpload"]> =>
+        serviceFor(reply).resolveUpload(id, requestId, tag);
 
     for (const reply of [
         null,

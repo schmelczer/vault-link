@@ -111,12 +111,10 @@ Each positional argument specifies a file count and bytes per file, e.g. `1x3355
 
 The [E2E workflow](./.forgejo/workflows/e2e.yml) checks memory use, replays known failures, exercises race schedules and runs one generated scenario per worker. Nightly runs also sweep crash boundaries and generate new cases for eight hours. The [sync fault scenario runner](./frontend/sync-fuzz/README.md) explains how to replay a failure from the `e2e-logs` artifact.
 
-With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run the generated scenarios locally. Set `E2E_SEED` to repeat a run, `E2E_ITERATIONS` to choose the number of rounds per case or `E2E_DURATION_SECONDS=28800` for the nightly duration. Each worker finishes its last case before exiting.
+With Node 26 and a Linux Docker engine with Buildx and cgroup v2, run the generated scenarios locally. The runner builds the client and server from the same checkout. Set `E2E_SEED` to repeat a run, `E2E_ITERATIONS` to choose the number of rounds per case or `E2E_DURATION_SECONDS=28800` for the nightly duration. Each worker finishes its last case before exiting.
 
 ```sh
 npm ci --prefix frontend -w sync-client -w local-client-cli -w sync-fuzz
-export SYNC_FUZZ_IMAGE=git.schmelczer.dev/andras/vault-link:latest
-docker pull "$SYNC_FUZZ_IMAGE"
 E2E_WORKERS=8 node scripts/e2e-runner.mjs
 ```
 

@@ -1,8 +1,11 @@
-# Sync client (API v10)
+# Sync client (API v11)
 
 `SyncClient` owns the connection and reports document status. The
 [scheduler](src/sync-operations/scheduler.ts) combines local edits,
 WebSocket notifications and polling into one pass at a time.
+
+Use a v11 server and fresh client checkpoints. This version changes the
+server schema and the checkpoint format without a migration.
 
 ## Workspace imports
 
@@ -51,11 +54,12 @@ after a successful commit.
    [scan the disk](src/sync-operations/local-scan.ts). Match files to IDs
    before recording changes. If the server replies 304 and all known edits
    are in place, the client can skip straight to uploading those edits.
-2. **Apply remote changes.** [Assign names](src/sync-operations/manifest.ts)
-   across the folder. [Update existing files](src/file-operations/file-apply.ts)
-   at their old paths, merging concurrent text edits when possible. If an
-   edit needs a separate copy, assign names again. Free occupied paths
-   before creating missing files.
+2. **Plan and apply remote changes.** [`planFiles`](src/sync-operations/file-plan.ts)
+   takes the two snapshots and produces a [folder plan](test/sync-operations/file-plan.test.ts)
+   without touching disk. [Apply the plan](src/file-operations/file-apply.ts)
+   by updating existing files at their old paths first. If an edit survives
+   a remote deletion or a merge needs a separate copy, give it a new ID and
+   plan again. Moves and deletions free names before new files are created.
 3. **Upload.** [Order the remaining changes](src/sync-operations/upload-plan.ts)
    so replacement bytes reach the server before a deletion can remove the
    old copy. [Send each request](src/sync-operations/upload.ts) after checking
@@ -69,9 +73,10 @@ If the same local path changes again or the server rejects the same path
 twice at an unchanged checkpoint, the attempt reports `FAILED`. The scheduler
 keeps the dirty paths and retries after `networkRetryIntervalMs`.
 
-When storage fills or permissions prevent a download or rename, the client
-defers the operation and any transfers waiting for it to free a path. Independent
-transfers can still finish before the client reports the storage error.
+[`Deferrals`](src/sync-operations/deferrals.ts) records why each document
+had to wait. When storage fills or permissions prevent a rename, the client
+defers transfers waiting for that path. Independent transfers can still
+finish before the client reports the storage error.
 A failed metadata save stops the pass so the client can recover safely.
 
 If the server rejects an upload as too large (HTTP 413), sync records the
@@ -93,7 +98,7 @@ also provide an `HttpTransport` directly.
 
 Node hosts can use `NodeFileSystemOperations` to read whole files. Pair
 `StreamingFiles` with `nodeTransport` to hash, transfer and stage content
-incrementally. The browser entry point stays independent of the Node APIs.
+incrementally. Streamed uploads over 1 MiB wait for HTTP `100 Continue`.
 
 Each PUT uses `multipart/form-data` with the client's `deviceId` in the
 JSON `metadata` field. Creates and edits include the
@@ -103,8 +108,8 @@ Concurrent text edits are merged only when each input fits in 16 KiB.
 When two writers insert distinct text at the same unambiguous position in
 a nonempty base, the client sorts the insertions in UTF-16 code unit order
 and includes each once. Both clients get the same result.
-An oversized local file, remote version or common ancestor causes the
-client to keep both conflicting edits under separate names.
+If an input is oversized or a known common ancestor is missing, the client
+keeps both edits under separate names.
 Hosts need Web Crypto with `crypto.randomUUID()` and either a global
 `WebSocket` or a `webSocket` constructor passed to `SyncClient.create`.
 
@@ -221,21 +226,21 @@ up a newer local edit and associate it with the wrong content hash.
 
 ## Main boundaries
 
-| Boundary         | Start here                                                                                     | Responsibility                                                          |
-| ---------------- | ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
-| Client           | [SyncClient](src/sync-client.ts), [session](src/sync-session.ts)                               | Public API, session cancellation, transport and cursor lifecycle.       |
-| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                                  | Dirty paths, sync status, polling and retries.                          |
-| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                                       | Snapshot, recovery, scan, file application and upload ordering.         |
-| Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)                       | Serialize saves and publish committed snapshots and path ownership.     |
-| Data             | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)                     | Document states, receipts and settings changes.                         |
-| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)           | Protocol, deadlines, configuration and reconnection.                    |
-| Decisions        | [Policy](src/sync-operations/document-policy.ts), [manifest](src/sync-operations/manifest.ts)  | Reconcile one document, then resolve competing names across the folder. |
-| Local scan       | [Match](src/sync-operations/match-files.ts), [record](src/sync-operations/record-scan.ts)      | Infer moves and verify pending writes against disk.                     |
-| Content          | [Download](src/sync-operations/content.ts), [merge](src/sync-operations/merge-text.ts)         | Fetch the necessary versions and merge text edits.                      |
-| File application | [Paths](src/file-operations/apply-paths.ts), [publication](src/file-operations/publication.ts) | Move files and guard against edits during a write.                      |
-| Uploads          | [Plan](src/sync-operations/upload-plan.ts), [send](src/sync-operations/upload.ts)              | Order uploads, verify bytes and record acknowledgements.                |
-| Restores         | [Restore](src/sync-operations/restore.ts)                                                      | Restore a deleted document or an earlier version.                       |
-| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                        | Track cursors in memory and refresh active selections.                  |
+| Boundary         | Start here                                                                                        | Responsibility                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| Client           | [SyncClient](src/sync-client.ts), [session](src/sync-session.ts)                                  | Public API, session cancellation, transport and cursor lifecycle.       |
+| Scheduling       | [Scheduler](src/sync-operations/scheduler.ts)                                                     | Dirty paths, sync status, polling and retries.                          |
+| Reconciliation   | [Pass](src/sync-operations/reconcile.ts)                                                          | Snapshot, recovery, scan, file application and upload ordering.         |
+| Persistence      | [Store](src/persistence/store.ts), [journal](src/persistence/journal.ts)                          | Serialize saves and publish committed snapshots and path ownership.     |
+| Data             | [State](src/persistence/state.ts), [settings](src/persistence/settings.ts)                        | Document states, receipts and settings changes.                         |
+| Network          | [HTTP](src/services/sync-service.ts), [WebSocket](src/services/websocket-manager.ts)              | Protocol, deadlines, configuration and reconnection.                    |
+| Decisions        | [Policy](src/sync-operations/document-policy.ts), [folder plan](src/sync-operations/file-plan.ts) | Reconcile one document, then resolve competing names across the folder. |
+| Local scan       | [Match](src/sync-operations/match-files.ts), [record](src/sync-operations/record-scan.ts)         | Infer moves and verify pending writes against disk.                     |
+| Content          | [Download](src/sync-operations/content.ts), [merge](src/sync-operations/merge-text.ts)            | Fetch the necessary versions and merge text edits.                      |
+| File application | [Paths](src/file-operations/apply-paths.ts), [publication](src/file-operations/publication.ts)    | Move files and guard against edits during a write.                      |
+| Uploads          | [Plan](src/sync-operations/upload-plan.ts), [send](src/sync-operations/upload.ts)                 | Order uploads, verify bytes and record acknowledgements.                |
+| Restores         | [Restore](src/sync-operations/restore.ts)                                                         | Restore a deleted document or an earlier version.                       |
+| Presence         | [Cursor tracker](src/sync-operations/cursor-tracker.ts)                                           | Track cursors in memory and refresh active selections.                  |
 
 ## Recovery and path handling
 
@@ -247,6 +252,12 @@ a failed save. Committed snapshots are immutable.
 A checkpoint records the last committed sync state, including pending
 operations that must survive a restart. The client owns the format,
 validation, row counts and recovery.
+
+Each [document](src/persistence/state.ts) is `present` (a path and a hash),
+`reserved` (a path held for a download) or `absent` (no path). An absent
+file can retain its identity so the next scan can recognize an undo.
+The shared name and content have separate versions because a rename can
+commit without changing any bytes.
 
 - The web app uses `objectStorePersistence` from `sync-client/persistence`.
   The host reads the metadata and document records together and commits
@@ -267,18 +278,13 @@ hashes with the last shared hash. Matching bytes can advance the checkpoint
 without a content request. For divergent binary files, the client preserves
 the local file first and fetches the remote version once for its final path.
 
-The client keeps a receipt on `Conflict`, including for a metadata-only
-rename. A peer may have changed or deleted the document after the original
-request committed and before its retry arrived. When a
-local edit supersedes a timed-out request, `unconfirmed` keeps its receipt
-until the server advances past the request's parent.
-[Upload recovery](src/sync-operations/recovery.ts) checks the saved request ID
-with `upload-status` at the new snapshot. If the upload committed, the client
-uses the returned version and the saved upload hash as its merge base without
-downloading the uploaded bytes. For a missing file, the server also reports
-whether the document ID has any history so the client can retry a new create
-or preserve local edits under a fresh ID. A failed download after a server
-restore retains the old branch's content hash until reconciliation.
+After a lost reply or `Conflict`, [upload recovery](src/sync-operations/recovery.ts)
+sends the saved request ID and snapshot to `POST /documents/{id}/upload-status`.
+The server either confirms the committed version or cancels the request so a
+delayed upload cannot undo a newer edit. A commit newer than the snapshot
+requires another scan. A confirmed content upload establishes the merge base
+from the returned version and saved hash. If a missing document ID has
+already been used and deleted, surviving edits get a new ID.
 
 The scanner collects file observations before matching identities. It matches
 stable local IDs first, then existing paths. A unique non-empty hash can link

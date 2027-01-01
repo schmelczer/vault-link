@@ -180,7 +180,7 @@ async fn http_rejects_noncanonical_document_and_request_ids() {
 }
 
 #[tokio::test]
-async fn upload_status_matches_only_this_documents_content_writes_at_the_checkpoint() {
+async fn upload_status_matches_only_this_documents_events_at_the_checkpoint() {
     let directory = tempfile::tempdir().unwrap();
     let router = app(&directory).await;
     let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
@@ -215,43 +215,18 @@ async fn upload_status_matches_only_this_documents_content_writes_at_the_checkpo
         parent = reply["document"]["version"].clone();
     }
 
-    for (through, parent, name, expected) in [
-        (2, 2, "new.md", None),
-        (4, 2, "new.md", Some(3)),
-        (4, 1, "new.md", None),
-        (4, 2, "other.md", None),
-    ] {
-        let tag = tags[through].as_str().unwrap();
-        let uri = format!(
-            "{path}/upload-status?requestId={rename}&baseStateTag={tag}&renamePath={name}&parentVersionId={parent}"
-        );
-
-        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply["version"], json!(expected));
-    }
-
-    for (through, parent, expected) in [(3, 3, None), (4, 3, Some(4)), (4, 2, None)] {
-        let tag = tags[through].as_str().unwrap();
-        let uri = format!(
-            "{path}/upload-status?requestId={delete}&baseStateTag={tag}&parentVersionId={parent}"
-        );
-
-        let (status, reply) = request(router.clone(), &uri, "admin", None).await;
-
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(reply["version"], json!(expected));
-    }
-
     for (doc, request_id, through, version, has_history) in [
         (&path, create, 0, None, false),
         (&path, create, 4, Some(1), true),
         (&path, edit, 1, None, true),
         (&path, edit, 2, Some(2), true),
         (&path, edit, 4, Some(2), true),
-        (&path, rename, 4, None, true),
-        (&path, delete, 4, None, true),
+        (&path, rename, 2, None, true),
+        (&path, rename, 4, Some(3), true),
+        (&path, delete, 3, None, true),
+        (&path, delete, 4, Some(4), true),
+        (&other, rename, 4, None, false),
+        (&other, delete, 4, None, false),
         (&path, unknown, 4, None, true),
         (&other, create, 4, None, false),
     ] {
@@ -829,4 +804,62 @@ async fn portable_collisions_match_client_in_both_insertion_orders() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn resolving_an_upload_fences_late_writes_without_advancing_the_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let router = app(&directory).await;
+    let path = format!("/vaults/test/documents/{}", uuid::Uuid::new_v4());
+    let [cancelled, committed] = std::array::from_fn(|_| uuid::Uuid::new_v4());
+
+    let resolve = |router: &Router, id, tag: &str| {
+        let req = Request::post(format!(
+            "{path}/upload-status?requestId={id}&baseStateTag={tag}"
+        ))
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .body(Body::empty())
+        .unwrap();
+
+        router.clone().oneshot(req)
+    };
+
+    let create = |id| {
+        json!({
+            "requestId": id, "baseStateTag": "0:empty", "deviceId": "device",
+            "parentVersionId": null, "path": "note.md", "content": "hello"
+        })
+    };
+
+    for _ in 0..2 {
+        let response = resolve(&router, cancelled, "0:empty").await.unwrap();
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"version": null, "hasHistory": false})
+        );
+    }
+
+    // Reopen the vault before the delayed PUT reaches the server.
+    drop(router);
+    let router = app(&directory).await;
+
+    let (_, late) = request(router.clone(), &path, "admin", Some(create(cancelled))).await;
+    let (_, accepted) = request(router.clone(), &path, "admin", Some(create(committed))).await;
+
+    assert_eq!(late["type"], "Conflict");
+    assert_eq!(accepted["document"]["version"], 1);
+
+    let stale = resolve(&router, committed, "0:empty").await.unwrap();
+    let current = resolve(&router, committed, accepted["stateTag"].as_str().unwrap())
+        .await
+        .unwrap();
+    let body = to_bytes(current.into_body(), 4096).await.unwrap();
+
+    assert_eq!(stale.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"version": 1, "hasHistory": true})
+    );
 }

@@ -202,7 +202,7 @@ test("a create that collides with a deleted UUID keeps identical bytes under a n
     const checkpoint = await v.persistence.load();
 
     // Force a UUID collision for the new local document.
-    checkpoint.sync.docs[deleted] = { path: "x.md" };
+    checkpoint.sync.docs[deleted] = { kind: "reserved", path: "x.md" };
     await v.persistence.save(checkpoint);
 
     v.edit("x.md", "local edit");

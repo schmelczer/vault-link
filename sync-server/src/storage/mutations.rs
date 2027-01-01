@@ -11,16 +11,28 @@ use crate::{
 };
 
 impl WriteTransaction {
+    pub async fn cancel_upload(&mut self, request_id: uuid::Uuid) -> Result<()> {
+        sqlx::query("INSERT INTO cancelled_uploads(request_id) VALUES (?) ON CONFLICT DO NOTHING")
+            .bind(request_id.hyphenated())
+            .execute(&mut *self.tx)
+            .await?;
+
+        Ok(())
+    }
+
     pub async fn allocate_event(
         &mut self,
+        document_id: DocumentId,
         request_id: uuid::Uuid,
         fingerprint: &[u8],
     ) -> Result<VaultHead> {
         let token = uuid::Uuid::new_v4().simple().to_string();
 
         let event_id = sqlx::query(
-            "INSERT INTO events(request_id, request_fingerprint, event_token) VALUES (?, ?, ?)",
+            "INSERT INTO events(document_id, request_id, request_fingerprint, event_token)
+             VALUES (?, ?, ?, ?)",
         )
+        .bind(document_id.hyphenated())
         .bind(request_id.hyphenated())
         .bind(fingerprint)
         .bind(&token)
@@ -40,11 +52,10 @@ impl WriteTransaction {
         let size = i64::try_from(document.content_size)?;
 
         sqlx::query(
-            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO documents(vault_update_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(version)
-        .bind(document.document_id.hyphenated())
         .bind(document.updated_date)
         .bind(&document.user_id)
         .bind(&document.device_id)
@@ -136,7 +147,6 @@ impl WriteTransaction {
 
     pub async fn restore_version(
         &mut self,
-        document_id: &DocumentId,
         deleted_version: VaultUpdateId,
         version: VaultUpdateId,
         updated_date: time::OffsetDateTime,
@@ -145,13 +155,12 @@ impl WriteTransaction {
     ) -> Result<(usize, String)> {
         // Point directly at the original chunks, even on a second restore.
         let (size, hash): (i64, String) = sqlx::query_as(
-            "INSERT INTO documents(vault_update_id, document_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
-             SELECT ?, ?, ?, ?, ?, content_size, content_hash, chunk_version
+            "INSERT INTO documents(vault_update_id, updated_date, user_id, device_id, content_size, content_hash, chunk_version)
+             SELECT ?, ?, ?, ?, content_size, content_hash, chunk_version
              FROM deleted_documents JOIN documents ON vault_update_id = content_version
              WHERE deleted_version = ? RETURNING content_size, content_hash",
         )
         .bind(version)
-        .bind(document_id.hyphenated())
         .bind(updated_date)
         .bind(user_id)
         .bind(device_id)

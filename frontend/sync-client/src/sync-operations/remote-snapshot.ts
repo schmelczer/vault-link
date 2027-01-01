@@ -88,19 +88,19 @@ export function resetHistory(
     journal.reset();
 
     for (const [id, doc] of documentEntries(previous.docs)) {
-        if (doc.path === undefined) {
+        if (doc.kind === "absent") {
             continue;
         }
 
         const file =
-            doc.observedHash === undefined
-                ? { path: doc.path }
+            doc.kind === "reserved"
+                ? { kind: "reserved" as const, path: doc.path }
                 : observedFile(doc.path, doc.observedHash, doc);
 
         if (!remoteDocs[id]) {
             // A different document may now own this name. Keep surviving
             // local files separate and never reuse a deleted server ID.
-            if (doc.observedHash !== undefined) {
+            if (doc.kind === "present") {
                 journal.setDoc(parseDocumentId(crypto.randomUUID()), file);
             }
 
@@ -120,8 +120,7 @@ export function resetHistory(
         // The last shared name distinguishes an offline rename from a remote
         // move. A first download may only have reserved its destination.
         const basePath =
-            doc.basePath ??
-            (doc.observedHash === undefined ? doc.path : undefined);
+            doc.basePath ?? (doc.kind === "reserved" ? doc.path : undefined);
 
         journal.setDoc(id, {
             ...file,

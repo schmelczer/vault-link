@@ -43,6 +43,14 @@ export function validateServerUrl(value: string): URL {
 }
 
 export function validateSettings(settings: Partial<SyncSettings>): void {
+    if (
+        Object.keys(settings).some(
+            (key) => !Object.hasOwn(DEFAULT_SETTINGS, key)
+        )
+    ) {
+        throw SyncError.settings("Unknown sync setting.");
+    }
+
     if (settings.vaultName?.includes("\uFEFF") === true) {
         throw SyncError.settings(
             "Remove the invisible byte order mark from the vault name."
@@ -83,18 +91,7 @@ export function resolveSettings(
 ): SyncSettings {
     validateSettings(partial);
 
-    return { ...DEFAULT_SETTINGS, ...supportedSettings(partial) };
-}
-
-// Persist only supported settings, even when loading an older checkpoint.
-export function supportedSettings(
-    settings: Partial<SyncSettings>
-): Partial<SyncSettings> {
-    return Object.fromEntries(
-        Object.entries(settings).filter(([key]) =>
-            Object.hasOwn(DEFAULT_SETTINGS, key)
-        )
-    );
+    return { ...DEFAULT_SETTINGS, ...partial };
 }
 
 export function getVaultKey(

@@ -32,36 +32,38 @@ export interface DocumentBase {
     baseContent?: ContentBase;
 
     // Order local disappearances and possible replacements across restarts.
-    // Only pending changes need this evidence. Older checkpoints start at 0.
+    // Only pending changes need this evidence.
     changeGeneration?: number;
 
-    // Earlier requests can still commit against the same parent after a
-    // timeout, even if a new edit (or a revert) superseded their payload.
-    unconfirmed?: readonly InFlightDoc[];
-
-    // A restore invalidates server versions. Keep the last shared digest and,
+    // A restore invalidates server versions. Keep the last shared digest and
     // the possible result of an interrupted clean write.
     discardedBranchHash?: ContentHash;
     discardedWriteHash?: ContentHash;
 }
 
 export interface MaterializedFile extends FileRevision {
+    kind: "present";
     path: RelativePath;
     observedHash: ContentHash;
 }
 
-// A missing file can still reserve a path for a pending download.
-interface MissingFile {
-    path?: RelativePath;
+// A reserved path protects a deferred download. An absent file may
+// retain its stable identity so that a later scan can recognize an undo.
+type MissingFile = {
     localId?: string;
     observedHash?: never;
     fingerprint?: never;
     publicationId?: never;
-}
+} & (
+    | { kind: "absent"; path?: never }
+    | { kind: "reserved"; path: RelativePath }
+);
 
 export type DocState = DocumentBase & (MaterializedFile | MissingFile);
 
-export type PendingOperation = InFlightDoc | LocalOperation;
+export const ABSENT: DocState = { kind: "absent" };
+
+export type PendingOperation = UploadReceipt | LocalOperation;
 
 // The same content metadata is used when a write completes immediately
 // and when a later scan verifies its result after a restart.
@@ -89,14 +91,13 @@ export type LocalOperation =
           recoverable: boolean;
       };
 
-export interface InFlightDoc {
+export interface UploadReceipt {
     kind: "upload";
     requestId: RequestId;
     baseStateTag: StateTag;
-    parentVersion: VaultUpdateId | null;
+    parentVersionId: VaultUpdateId | null;
     path: RelativePath | null;
     hash?: ContentHash;
-    noHistoryAt?: StateTag;
 }
 
 export interface Checkpoint {
@@ -131,6 +132,7 @@ export function observedFile(
     { localId, fingerprint, publicationId }: FileRevision
 ): MaterializedFile {
     return {
+        kind: "present",
         path,
         observedHash,
         ...(localId !== undefined && { localId }),
@@ -174,7 +176,7 @@ export function withFile(
     return next;
 }
 
-export function withoutFile(doc: DocState): DocState {
+export function withoutFile(doc: DocState): DocumentBase & MissingFile {
     const {
         path: _path,
         observedHash: _hash,
@@ -183,7 +185,18 @@ export function withoutFile(doc: DocState): DocState {
         ...base
     } = doc;
 
-    return base;
+    return { ...base, kind: "absent" };
+}
+
+export function atPath(
+    doc: DocState | undefined,
+    path: RelativePath
+): DocState {
+    if (doc?.kind === "present") {
+        return { ...doc, path };
+    }
+
+    return { ...doc, kind: "reserved", path };
 }
 
 export function documentIds(

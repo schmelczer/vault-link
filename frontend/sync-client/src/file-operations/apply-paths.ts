@@ -1,11 +1,11 @@
 import { posix } from "path";
 import {
-    documentEntries,
     parseRelativePath,
     type DocumentId,
     type RelativePath
 } from "../domain";
 import { SyncError } from "../errors/errors";
+import type { FilePlan } from "../sync-operations/file-plan";
 import type { Manifest } from "../sync-operations/manifest";
 import { planMoves } from "../sync-operations/moves";
 import { describeWrite, SyncType } from "../tracing/sync-history";
@@ -18,7 +18,6 @@ import {
 } from "./file-paths";
 import { FileKind } from "./filesystem-operations";
 import { moveFile } from "./rename";
-import { deferStorageError } from "./storage-errors";
 import { deleteFile } from "./streams";
 
 interface PendingMove {
@@ -29,9 +28,10 @@ interface PendingMove {
 
 export async function applyPathChanges(
     batch: FileBatch,
+    { pathChanges, creates }: FilePlan,
     manifest: Manifest
 ): Promise<Manifest> {
-    const { context, journal, paths, files } = batch;
+    const { context, journal, files } = batch;
     const { fs, signal } = context;
     const moves: PendingMove[] = [];
     const retained = new PathIndex();
@@ -40,22 +40,13 @@ export async function applyPathChanges(
     function retain(id: DocumentId, path: RelativePath): void {
         retained.reserve(path);
         blockedIds.add(id);
-        files.deferred.set(id, path);
     }
 
-    for (const [id, doc] of documentEntries(journal.state.docs)) {
+    for (const change of pathChanges) {
         signal.throwIfAborted();
 
-        const to = paths[id];
-        if (
-            doc.observedHash === undefined ||
-            doc.path === to ||
-            blockedIds.has(id)
-        ) {
-            continue;
-        }
-
-        if (files.deferred.has(id)) {
+        const { id, file: doc } = change;
+        if (context.deferred.reasons.has(id)) {
             retain(id, doc.path);
             continue;
         }
@@ -67,8 +58,8 @@ export async function applyPathChanges(
             throw SyncError.localChange(doc.path);
         }
 
-        if (to !== undefined) {
-            moves.push({ id, from: doc.path, to });
+        if (change.kind === "move") {
+            moves.push({ id, from: doc.path, to: change.to });
             continue;
         }
 
@@ -78,7 +69,7 @@ export async function applyPathChanges(
             await deleteFile(fs, doc.path, doc.observedHash);
             await removeEmptyParents(fs, doc.path);
         } catch (error) {
-            deferStorageError(files, error, doc.path);
+            context.deferred.storage(id, doc.path, error);
             retain(id, doc.path);
             continue;
         }
@@ -95,13 +86,8 @@ export async function applyPathChanges(
     }
 
     // A failed move can also block a new download at its source.
-    for (const [id, to] of documentEntries(paths)) {
-        if (
-            !blockedIds.has(id) &&
-            journal.state.docs[id]?.observedHash === undefined
-        ) {
-            moves.push({ id, from: undefined, to });
-        }
+    for (const { id, path } of creates) {
+        moves.push({ id, from: undefined, to: path });
     }
 
     const plan = planMoves(moves, true);
@@ -127,16 +113,16 @@ export async function applyPathChanges(
         }
     }
 
-    for (const { id, to } of plan.blocked) {
+    for (const { id } of plan.blocked) {
         blockedIds.add(id);
-        files.deferred.set(id, to);
+        context.deferred.dependent(id);
     }
 
     return { ...manifest, blockedIds };
 }
 
 async function applyMove(
-    { context: { fs, signal }, journal, paths, files }: FileBatch,
+    { context: { fs, signal, deferred }, journal, paths, files }: FileBatch,
     { id, from, to }: PendingMove,
     park: boolean,
     incoming: boolean
@@ -146,7 +132,7 @@ async function applyMove(
     }
 
     const defer = (error: unknown): void => {
-        deferStorageError(files, error, to);
+        deferred.storage(id, to, error);
     };
 
     const destination =

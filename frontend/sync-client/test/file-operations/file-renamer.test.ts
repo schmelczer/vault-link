@@ -28,11 +28,13 @@ test("a path swap uses a conflict path only as a temporary destination", async (
 
     initial.docs = {
         [testId("a")]: {
+            kind: "present",
             path: parseRelativePath("a.md"),
             observedHash: hashA,
             baseContent: { version: parseVaultUpdateId(1), hash: hashA }
         },
         [testId("b")]: {
+            kind: "present",
             path: parseRelativePath("b.md"),
             observedHash: hashB,
             baseContent: { version: parseVaultUpdateId(2), hash: hashB }
@@ -95,6 +97,7 @@ test("a case-only remote move retains its spelling when the source occupies the 
     const initial = createEmptySyncState(getVaultKey(undefined));
 
     initial.docs[testId("one")] = {
+        kind: "present",
         path: parseRelativePath("note.md"),
         baseContent: {
             version: parseVaultUpdateId(1),

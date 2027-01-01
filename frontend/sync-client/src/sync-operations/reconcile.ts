@@ -1,9 +1,4 @@
-import {
-    type DocumentId,
-    type RelativePath,
-    type StateTag,
-    documentEntries
-} from "../domain";
+import type { DocumentId, RelativePath, StateTag } from "../domain";
 import { SyncError } from "../errors/errors";
 import { applyFilePlan } from "../file-operations/file-apply";
 import {
@@ -20,7 +15,6 @@ import {
     type SyncHistory
 } from "../tracing/sync-history";
 import type { DownloadContext } from "./content";
-import { resolvePath } from "./document-policy";
 import { scanEdits, scanLocal } from "./local-scan";
 import { planScan, type Manifest, type Scan } from "./manifest";
 import { recoverUploads } from "./recovery";
@@ -52,7 +46,12 @@ export async function reconcile(
 ): Promise<PassResult> {
     const { store, fs, service, signal } = context;
     const journal = new SyncJournal(store);
-    const recovery = await recoverPathChanges(fs, journal, signal);
+    const recovery = await recoverPathChanges(
+        fs,
+        journal,
+        signal,
+        context.deferred
+    );
     const snapshot = await readSnapshot(service, store.state);
 
     // A 304 and a known set of in-place edits let us skip folder planning.
@@ -60,7 +59,7 @@ export async function reconcile(
         const edits = await scanEdits(context, journal, dirtyPaths);
         if (edits) {
             await journal.commit();
-            return uploadChanges(context, journal, { edits });
+            return uploadChanges(context, journal, edits);
         }
     }
 
@@ -71,6 +70,10 @@ export async function reconcile(
         recovery,
         dirtyPaths
     );
+    if (!manifest) {
+        return "rescan";
+    }
+
     const files = await applyRemoteChanges(context, journal, manifest);
 
     if (signal.aborted) {
@@ -82,25 +85,7 @@ export async function reconcile(
         return "rescan";
     }
 
-    for (const [id, path] of recovery.deferred) {
-        files.deferred.set(id, path);
-    }
-
-    const failure =
-        files.failure ??
-        recovery.failure ??
-        deferredFailure(manifest.blockedDownload, files.deferred);
-    const result = await uploadChanges(context, journal, {
-        blockedIds: [...manifest.blockedIds, ...files.deferred.keys()],
-        retryIncoming: failure !== undefined
-    });
-
-    // Independent uploads may finish even if one download has to wait.
-    if (result === "complete" && failure) {
-        throw failure;
-    }
-
-    return result;
+    return uploadChanges(context, journal);
 }
 
 async function scanVault(
@@ -109,7 +94,7 @@ async function scanVault(
     snapshot: RemoteSnapshot,
     { protectedPaths, pendingMoves }: PathRecovery,
     dirtyPaths: ReadonlySet<RelativePath>
-): Promise<Manifest> {
+): Promise<Manifest | undefined> {
     const { store, service, signal } = context;
     const { remoteDocs, stateTag, headEventId } = snapshot;
     const reset = snapshot.source === "restore";
@@ -161,15 +146,8 @@ async function scanVault(
     };
 
     // A lost upload reply can change the base used to resolve a deletion.
-    await recoverUploads(journal, manifest, service);
-
-    for (const [id, doc] of documentEntries(journal.state.docs)) {
-        if (
-            !scan.blockedIds.has(id) &&
-            resolvePath(doc, remoteDocs[id]).kind === "fork"
-        ) {
-            journal.fork(id);
-        }
+    if ((await recoverUploads(journal, manifest, service)) === "rescan") {
+        return undefined;
     }
 
     signal.throwIfAborted();
@@ -211,37 +189,4 @@ async function applyRemoteChanges(
     }
 
     return files;
-}
-
-function deferredFailure(
-    blocked: RelativePath | undefined,
-    deferred: ReadonlyMap<DocumentId, RelativePath>
-): SyncError | undefined {
-    if (blocked !== undefined) {
-        return new SyncError(
-            `A protected local path blocks the incoming file “${blocked}”.`,
-            {
-                kind: "conflict",
-                action: "reviewConflict",
-                retry: "automatic",
-                path: blocked
-            }
-        );
-    }
-
-    const path = deferred.values().next().value;
-    if (path === undefined) {
-        return undefined;
-    }
-
-    return new SyncError(
-        `Insufficient storage for “${path}” (${deferred.size} deferred). Free space to retry.`,
-        {
-            kind: "storage",
-            action: "freeSpace",
-            retry: "automatic",
-            path,
-            deferred: deferred.size
-        }
-    );
 }

@@ -11,10 +11,16 @@ import { createEmptySyncState } from "../../src/persistence/state";
 
 test("full replacement emits removals while a delta visits only changed IDs", () => {
     const previous = createEmptySyncState("vault");
-    previous.docs[testId("removed")] = { path: parseRelativePath("old.md") };
+    previous.docs[testId("removed")] = {
+        kind: "reserved",
+        path: parseRelativePath("old.md")
+    };
 
     const next = createEmptySyncState("vault");
-    next.docs[testId("added")] = { path: parseRelativePath("new.md") };
+    next.docs[testId("added")] = {
+        kind: "reserved",
+        path: parseRelativePath("new.md")
+    };
 
     const rows = [...checkpointRows(next, undefined, previous)];
     const delta = [
@@ -32,7 +38,10 @@ test("full replacement emits removals while a delta visits only changed IDs", ()
 test("a loaded index tracks additions, replacements and cleared receipts", () => {
     const state = createEmptySyncState("vault");
     const id = testId("note");
-    const doc = { path: parseRelativePath("note.md") };
+    const doc = {
+        kind: "reserved" as const,
+        path: parseRelativePath("note.md")
+    };
     state.docs[id] = doc;
     state.inFlight = { [id]: { kind: "delete" } };
 
@@ -46,7 +55,7 @@ test("a loaded index tracks additions, replacements and cleared receipts", () =>
     index.update({ id, doc });
     index.update({
         id: testId("other"),
-        doc: { path: parseRelativePath("other.md") }
+        doc: { kind: "reserved", path: parseRelativePath("other.md") }
     });
 
     assert.deepEqual(index.counts, { docs: 2, remoteDocs: 0, inFlight: 0 });
@@ -86,11 +95,15 @@ test("checkpoint decoding rejects malformed rows even when the counts match", ()
     const state = createEmptySyncState("vault");
     const header = checkpointHeader(state);
     const counts = { docs: 1, remoteDocs: 0, inFlight: 1 };
-    const doc = { path: "note.md" };
+    const doc = { kind: "reserved", path: "note.md" };
     const row = { id, doc, operation: { kind: "delete" } };
 
     for (const invalid of [
         { ...row, doc: new Map() },
+        { ...row, doc: { path: "note.md" } },
+        { ...row, doc: { ...doc, kind: "absent" } },
+        { ...row, doc: { ...doc, kind: "present" } },
+        { ...row, doc: { kind: "reserved" } },
         { ...row, doc: { ...doc, publicationId: "unexpected" } },
         { ...row, operation: { kind: "delete", path: "other.md" } },
         {

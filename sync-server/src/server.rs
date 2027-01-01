@@ -56,7 +56,8 @@ fn build_router(app_state: Arc<AppState>) -> Router {
         )
         .route(
             "/documents/{document_id}/upload-status",
-            get(endpoints::document_history::upload_status),
+            get(endpoints::document_history::upload_status)
+                .post(endpoints::document_history::resolve_upload),
         )
         .route(
             "/documents/{document_id}/versions/{vault_update_id}/content",

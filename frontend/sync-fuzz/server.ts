@@ -17,15 +17,7 @@ export function serverImage() {
     const selected = process.env.SYNC_FUZZ_IMAGE;
 
     if (selected) {
-        const inspect = () =>
-            docker("image", "inspect", "-f", "{{.Id}}", selected);
-
-        try {
-            return inspect();
-        } catch {
-            docker("pull", selected);
-            return inspect();
-        }
+        return docker("image", "inspect", "-f", "{{.Id}}", selected);
     }
 
     return execFileSync(

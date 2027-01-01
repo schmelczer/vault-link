@@ -23,7 +23,7 @@ export interface FakeServerHandlers {
         signal: AbortSignal
     ) => Promise<VaultSnapshot | Response | undefined>;
 
-    getUploadStatus?: (params: {
+    resolveUpload?: (params: {
         documentId: string;
         requestId: string | null;
         baseStateTag: string | null;
@@ -55,6 +55,7 @@ export function memoryServer(
     let currentStateTag: string = initial.stateTag ?? parseStateTag("0:empty");
     const serverDocs = new Map<string, VaultDocument>();
     const firstVersion = new Map<string, number>();
+    const cancelled = new Set<string>();
     const receipts = new Map<string, number>();
     const checkpoints = new Map([
         ["0:empty", 0],
@@ -90,6 +91,7 @@ export function memoryServer(
         const { path, parentVersionId, content } = request;
 
         if (
+            cancelled.has(request.requestId) ||
             (existing?.version ?? null) !== parentVersionId ||
             (!existing && firstVersion.has(id))
         ) {
@@ -171,6 +173,7 @@ export function memoryServer(
             ) {
                 firstVersion.clear();
                 receipts.clear();
+                cancelled.clear();
                 checkpoints.clear();
                 checkpoints.set("0:empty", 0);
             }
@@ -202,7 +205,7 @@ export function memoryServer(
               } satisfies VaultSnapshot);
     }
 
-    return async (input, { signal, body, headers, consume }) => {
+    return async (input, { method, signal, body, headers, consume }) => {
         const { pathname, searchParams } = new URL(input);
         const [, , , route, id, operation, version] = pathname.split("/");
         const baseStateTag = searchParams.get("baseStateTag");
@@ -231,11 +234,13 @@ export function memoryServer(
         assert(route === "documents" && id !== undefined, input);
 
         if (operation === "upload-status") {
+            assert.equal(method, "POST");
             const requestId = searchParams.get("requestId");
+            assert(requestId !== null);
 
-            if (handlers.getUploadStatus) {
+            if (handlers.resolveUpload) {
                 return Response.json(
-                    await handlers.getUploadStatus({
+                    await handlers.resolveUpload({
                         documentId: id,
                         requestId,
                         baseStateTag
@@ -256,12 +261,14 @@ export function memoryServer(
 
             const written = receipts.get(id + "/" + requestId);
             const first = firstVersion.get(id);
+            if (written === undefined) {
+                cancelled.add(requestId);
+            } else if (written > through) {
+                return new Response(null, { status: 204 });
+            }
 
             return Response.json({
-                version:
-                    written !== undefined && written <= through
-                        ? written
-                        : null,
+                version: written ?? null,
                 hasHistory: first !== undefined && first <= through
             } satisfies UploadStatus);
         }
@@ -309,15 +316,12 @@ export function memoryServer(
             if (result.type === "Accepted") {
                 rememberDocument(result.document);
                 lastEventId = result.document.version;
-
-                if (request.content !== undefined) {
-                    receipts.set(id + "/" + request.requestId, lastEventId);
-                }
             } else {
                 serverDocs.delete(id);
                 lastEventId = result.vaultUpdateId;
             }
 
+            receipts.set(id + "/" + request.requestId, lastEventId);
             currentStateTag = result.stateTag;
             checkpoints.set(currentStateTag, lastEventId);
         }

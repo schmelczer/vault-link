@@ -114,10 +114,7 @@ export async function checkObservation(
 
 export function checkStatus(actual: string | undefined, expected: Status) {
     if (expected === "pending") {
-        assert(
-            actual === "SYNCING" || actual === "AWAITING_CONFIRMATION",
-            "unresolved upload reported " + actual
-        );
+        assert(actual === "SYNCING", "unresolved upload reported " + actual);
     } else {
         assert.equal(actual, expected, "incorrect document status");
     }

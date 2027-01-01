@@ -12,7 +12,8 @@ import { SyncJournal } from "../../src/persistence/journal";
 import { ClientStore } from "../../src/persistence/store";
 import {
     createEmptySyncState,
-    hasPendingOperations
+    hasPendingOperations,
+    type DocState
 } from "../../src/persistence/state";
 import { getVaultKey } from "../../src/persistence/settings";
 
@@ -62,7 +63,7 @@ describe("ClientStore", () => {
         const id = testId("pending");
 
         for (const changeGeneration of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]) {
-            sync.docs[id] = { changeGeneration };
+            sync.docs[id] = { kind: "absent", changeGeneration };
 
             await assert.rejects(
                 ClientStore.load(new MemoryPersistence({ sync })),
@@ -89,12 +90,14 @@ describe("ClientStore", () => {
         const journal = new SyncJournal(store);
 
         journal.setDoc(testId("dead"), {
+            kind: "absent",
             baseContent: {
                 version: parseVaultUpdateId(1),
                 hash: testHash("h1")
             }
         });
         journal.setDoc(testId("live"), {
+            kind: "present",
             path: parseRelativePath("live.md"),
             observedHash: testHash("h2")
         });
@@ -112,8 +115,8 @@ describe("ClientStore", () => {
     it("receipt commits preserve prior snapshots and isolate subsequent draft edits", async () => {
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
-        journal.setDoc(testId("keep"), { path: parseRelativePath("keep.md") });
-        journal.setDoc(testId("edit"), { path: parseRelativePath("edit.md") });
+        journal.setDoc(testId("keep"), reserved("keep.md"));
+        journal.setDoc(testId("edit"), reserved("edit.md"));
 
         await journal.commit();
 
@@ -127,7 +130,7 @@ describe("ClientStore", () => {
             baseStateTag: parseStateTag("0:empty"),
             requestId,
             path: parseRelativePath("edit.md"),
-            parentVersion: null
+            parentVersionId: null
         });
 
         await journal.commit();
@@ -141,7 +144,7 @@ describe("ClientStore", () => {
         assert.equal(initial.inFlight, undefined);
 
         journal.setOperation(testId("edit"), undefined);
-        journal.setDoc(testId("edit"), {});
+        journal.setDoc(testId("edit"), { kind: "absent" });
         journal.advance(parseVaultUpdateId(1), parseStateTag("1:test"));
 
         await journal.commit();
@@ -161,7 +164,7 @@ describe("ClientStore", () => {
         const ids = Array.from({ length: 1024 }, (_, i) => "note-" + i);
 
         for (const id of ids) {
-            sync.docs[testId(id)] = { path: parseRelativePath(id) };
+            sync.docs[testId(id)] = reserved(id);
         }
 
         let fail = false;
@@ -174,13 +177,13 @@ describe("ClientStore", () => {
             }
         });
         const journal = new SyncJournal(store);
-        journal.setDoc(testId("extra"), { path: parseRelativePath("one") });
+        journal.setDoc(testId("extra"), reserved("one"));
         await journal.commit();
         const before = store.state;
 
-        journal.setDoc(testId("extra"), { path: parseRelativePath("two") });
+        journal.setDoc(testId("extra"), reserved("two"));
         journal.setDoc(testId("note-31"), undefined);
-        journal.setDoc(testId("added"), { path: parseRelativePath("three") });
+        journal.setDoc(testId("added"), reserved("three"));
         fail = true;
 
         await assert.rejects(journal.commit(), /Interrupted save/u);
@@ -237,6 +240,7 @@ describe("ClientStore", () => {
         };
 
         journal.setDoc(testId("a"), {
+            kind: "reserved",
             path: parseRelativePath("a.md"),
             baseContent
         });
@@ -272,15 +276,15 @@ describe("ClientStore", () => {
             }
         });
         const abandoned = new SyncJournal(store);
-        abandoned.setDoc(testId("first"), { path: parseRelativePath("a.md") });
+        abandoned.setDoc(testId("first"), reserved("a.md"));
 
         await assert.rejects(abandoned.commit(), /lost commit/u);
 
         const retry = new SyncJournal(store);
-        retry.setDoc(testId("retry"), { path: parseRelativePath("a.md") });
+        retry.setDoc(testId("retry"), reserved("a.md"));
         await retry.commit();
 
-        retry.setDoc(testId("other"), { path: parseRelativePath("b.md") });
+        retry.setDoc(testId("other"), reserved("b.md"));
         await retry.commit();
 
         assert.deepEqual(batches, [
@@ -298,7 +302,7 @@ describe("ClientStore", () => {
         const persistence = new MemoryPersistence();
         const store = await ClientStore.load(persistence);
         const journal = new SyncJournal(store);
-        journal.setDoc(testId("old"), { path: parseRelativePath("old.md") });
+        journal.setDoc(testId("old"), reserved("old.md"));
         journal.advance(parseVaultUpdateId(1), parseStateTag("1:old"));
         await journal.commit();
 
@@ -325,7 +329,7 @@ describe("ClientStore", () => {
         );
         assert.deepEqual(persistence.snapshot().sync?.docs, {});
 
-        journal.setDoc(testId("new"), { path: parseRelativePath("new.md") });
+        journal.setDoc(testId("new"), reserved("new.md"));
         await journal.commit();
 
         assert.deepEqual(
@@ -338,8 +342,8 @@ describe("ClientStore", () => {
         const persistence = new MemoryPersistence();
         const store = await ClientStore.load(persistence);
         const journal = new SyncJournal(store);
-        journal.setDoc(testId("a"), { path: parseRelativePath("a") });
-        journal.setDoc(testId("b"), { path: parseRelativePath("b") });
+        journal.setDoc(testId("a"), reserved("a"));
+        journal.setDoc(testId("b"), reserved("b"));
         await journal.commit();
 
         const committed = store.state;
@@ -347,8 +351,8 @@ describe("ClientStore", () => {
             throw new Error("storage full");
         };
 
-        journal.setDoc(testId("a"), { path: parseRelativePath("b") });
-        journal.setDoc(testId("b"), { path: parseRelativePath("a") });
+        journal.setDoc(testId("a"), reserved("b"));
+        journal.setDoc(testId("b"), reserved("a"));
 
         await assert.rejects(journal.commit(), /storage full/u);
 
@@ -370,17 +374,18 @@ describe("ClientStore", () => {
         const journal = new SyncJournal(store);
 
         journal.setDoc(testId("first"), {
+            kind: "present",
             path: parseRelativePath("x"),
             observedHash: testHash("h")
         });
         await journal.commit();
 
-        journal.setDoc(testId("second"), { path: parseRelativePath("x") });
+        journal.setDoc(testId("second"), reserved("x"));
         await assert.rejects(journal.commit(), /Multiple documents/u);
 
         journal.reset();
-        journal.setDoc(testId("first"), { path: parseRelativePath("x") });
-        journal.setDoc(testId("second"), { path: parseRelativePath("x") });
+        journal.setDoc(testId("first"), reserved("x"));
+        journal.setDoc(testId("second"), reserved("x"));
 
         await assert.rejects(journal.commit(), /Multiple documents/u);
 
@@ -434,3 +439,7 @@ describe("ClientStore", () => {
         );
     });
 });
+
+function reserved(path: string): DocState {
+    return { kind: "reserved", path: parseRelativePath(path) };
+}

@@ -11,7 +11,6 @@ import type {
 const MAX_ERROR_RESPONSE_BYTES = 64 * 1024;
 
 type HttpReply = Awaited<ReturnType<HttpTransport>>;
-type RequestOptions = Parameters<HttpTransport>[1];
 
 interface MultipartUpload {
     contentType: string;
@@ -26,30 +25,19 @@ export const nodeTransport: HttpTransport = async (url, options) => {
     const expectContinue =
         file !== undefined && "pump" in file && file.size > 1024 * 1024;
 
-    return sendRequest(url, options, expectContinue);
-};
-
-// Use the socket write callback as the ownership boundary for the reusable
-// upload buffer. File responses go directly to the synchronous disk sink.
-async function sendRequest(
-    url: string,
-    options: RequestOptions,
-    expectContinue: boolean
-): Promise<HttpReply> {
     const { body, headers, signal, consume, onProgress } = options;
     const request = url.startsWith("https:") ? https.request : http.request;
     const upload = body && multipart(body, onProgress);
 
     let sending = Promise.resolve();
     const reply = new Promise<HttpReply>((resolve, reject) => {
-        let started = false;
         let refusal: Error | undefined = undefined;
         let cancelWrite: ((error: Error) => void) | undefined = undefined;
 
         const req = request(
             url,
             {
-                method: body === undefined ? "GET" : "PUT",
+                method: options.method,
                 signal,
                 headers: {
                     ...headers,
@@ -115,13 +103,6 @@ async function sendRequest(
                         return;
                     }
 
-                    // Some intermediaries explicitly refuse Expect. Only
-                    // retry if the original source has never been touched.
-                    if (expectContinue && !started && status === 417) {
-                        resolve(sendRequest(url, options, false));
-                        return;
-                    }
-
                     const data = Buffer.concat(chunks);
 
                     resolve({
@@ -150,7 +131,6 @@ async function sendRequest(
         }
 
         const send = (): void => {
-            started = true;
             sending = upload
                 .pump(async (chunk) => {
                     if (refusal) {
@@ -189,7 +169,8 @@ async function sendRequest(
         };
 
         if (expectContinue) {
-            waitForContinue(req, send);
+            req.once("continue", send);
+            req.flushHeaders();
         } else {
             send();
         }
@@ -201,32 +182,7 @@ async function sendRequest(
         // Release the file descriptor before the next pass.
         await sending;
     }
-}
-
-function waitForContinue(req: http.ClientRequest, send: () => void): void {
-    // Older servers may ignore the expectation. A late 100 must not start
-    // a second pump after the fallback or a final response.
-    const timeout = setTimeout(start, 1000);
-
-    function cancel(): void {
-        clearTimeout(timeout);
-        req.off("continue", start);
-        req.off("response", cancel);
-        req.off("error", cancel);
-        req.off("close", cancel);
-    }
-
-    function start(): void {
-        cancel();
-        send();
-    }
-
-    req.once("continue", start);
-    req.once("response", cancel);
-    req.once("error", cancel);
-    req.once("close", cancel);
-    req.flushHeaders();
-}
+};
 
 // Frame the file without buffering it. Only fixed field names appear in part headers.
 function multipart(

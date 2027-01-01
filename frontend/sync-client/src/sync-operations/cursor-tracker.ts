@@ -256,11 +256,13 @@ export class CursorTracker {
             for (const document of client.documentsWithCursors) {
                 const { documentId, vaultUpdateId } = document;
                 const doc = this.store.state.docs[documentId];
-                const relativePath = doc?.path;
+                if (doc?.kind !== "present") {
+                    continue;
+                }
+
+                const relativePath = doc.path;
 
                 if (
-                    relativePath === undefined ||
-                    doc?.observedHash === undefined ||
                     this.store.findDocumentId(relativePath) !== documentId ||
                     this.isBlocked(documentId, relativePath)
                 ) {
@@ -299,7 +301,7 @@ export class CursorTracker {
         const doc = this.store.state.docs[documentId];
 
         return (
-            doc?.path !== undefined &&
+            doc?.kind === "present" &&
             doc.baseContent?.version === version &&
             doc.observedHash === doc.baseContent.hash &&
             !this.isPathDirty(doc.path)

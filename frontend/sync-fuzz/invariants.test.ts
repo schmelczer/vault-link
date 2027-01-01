@@ -176,25 +176,15 @@ test("a correct final rename cannot hide a corrupt snapshot, cache response or d
     );
 });
 
-test("settled metadata must match native file identity and a dispatched request", async (t) => {
+test("settled metadata must match native file identity and have no outstanding requests", async (t) => {
     const root = await mkdtemp(join(tmpdir(), "settled-"));
     t.after(() => rm(root, { recursive: true, force: true }));
     await writeFile(join(root, path), "base");
 
-    const ledger: Ledger = { acks: new Map() };
-    const receipt = {
-        kind: "upload",
-        requestId: firstRequest,
-        parentVersion: null,
-        baseStateTag: base,
-        path,
-        hash
-    } as const;
-    const doc = { path, observedHash: hash };
+    const doc = { kind: "present" as const, path, observedHash: hash };
     const check = (fields: {
         fingerprint?: string;
         publicationId?: ReturnType<typeof parsePublicationId>;
-        unconfirmed?: (typeof receipt)[];
     }) =>
         checkSettledCheckpoint(
             {
@@ -202,7 +192,6 @@ test("settled metadata must match native file identity and a dispatched request"
                 docs: { [documentId]: { ...doc, ...fields } },
                 remoteDocs: {}
             },
-            ledger,
             "A",
             root
         );
@@ -214,15 +203,17 @@ test("settled metadata must match native file identity and a dispatched request"
         /stale native identity/
     );
     await assert.rejects(
-        check({ unconfirmed: [receipt] }),
-        /unexplained unconfirmed/
-    );
-
-    ledger.attempts = new Map([[firstRequest, [creation]]]);
-    await check({ unconfirmed: [receipt] });
-    await assert.rejects(
-        check({ unconfirmed: [receipt, receipt] }),
-        /unexplained unconfirmed/
+        checkSettledCheckpoint(
+            {
+                vaultKey: "v",
+                docs: {},
+                remoteDocs: {},
+                inFlight: { [documentId]: { kind: "delete" } }
+            },
+            "A",
+            root
+        ),
+        /unacknowledged work/
     );
 });
 
@@ -242,7 +233,13 @@ test("a failed save may commit or roll back, but cannot mix the two checkpoints"
         sync: {
             ...sync,
             stateTag: tag,
-            docs: { [documentId]: { path, observedHash: hash } }
+            docs: {
+                [documentId]: {
+                    kind: "present" as const,
+                    path,
+                    observedHash: hash
+                }
+            }
         }
     };
 
@@ -296,7 +293,7 @@ test("SQLite preserves pending uploads across incompatible checkpoints and serve
                 kind: "upload" as const,
                 requestId: firstRequest,
                 path,
-                parentVersion: version,
+                parentVersionId: version,
                 baseStateTag: tag,
                 hash
             }
@@ -331,7 +328,7 @@ test("changing IDs and advancing unrelated files cannot mask a retry cycle", () 
                     [documentId]: {
                         kind: "upload",
                         requestId: parseRequestId(crypto.randomUUID()),
-                        parentVersion: null,
+                        parentVersionId: null,
                         baseStateTag: base,
                         path,
                         hash

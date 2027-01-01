@@ -685,6 +685,7 @@ test("pending transfers compare local revisions and server versions without relo
         (state) => {
             state.docs[testId("a")] = {
                 localId: "local",
+                kind: "present",
                 path: parseRelativePath("a.md"),
                 basePath: parseRelativePath("a.md"),
                 fingerprint: "1",

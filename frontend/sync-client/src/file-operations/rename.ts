@@ -9,7 +9,7 @@ import type { FileSystemOperations } from "./filesystem-operations";
 import type { SyncJournal } from "../persistence/journal";
 import type { DocState, LocalOperation } from "../persistence/state";
 import { SyncError } from "../errors/errors";
-import { deferStorageError } from "./storage-errors";
+import type { Deferrals } from "../sync-operations/deferrals";
 import { inspectFile } from "./streams";
 import {
     createParentDirectory,
@@ -20,10 +20,8 @@ import {
 type Move = Extract<LocalOperation, { kind: "move" }>;
 
 export interface PathRecovery {
-    deferred: Map<DocumentId, RelativePath>;
     protectedPaths: Set<RelativePath>;
     pendingMoves: Set<RequestId>;
-    failure?: SyncError;
 }
 
 export async function moveFile(
@@ -90,10 +88,10 @@ export async function moveFile(
 export async function recoverPathChanges(
     fs: FileSystemOperations,
     journal: SyncJournal,
-    signal: AbortSignal
+    signal: AbortSignal,
+    deferred: Deferrals
 ): Promise<PathRecovery> {
     const recovery: PathRecovery = {
-        deferred: new Map(),
         protectedPaths: new Set(),
         pendingMoves: new Set()
     };
@@ -114,10 +112,9 @@ export async function recoverPathChanges(
                     ? await publishMove(fs, op, true)
                     : await wasMoved(fs, op, doc);
             } catch (error) {
-                deferStorageError(recovery, error, op.path);
+                deferred.storage(id, op.path, error);
 
                 // Either name can still hold the file until the move completes.
-                recovery.deferred.set(id, op.path);
                 recovery.protectedPaths.add(op.from);
                 recovery.protectedPaths.add(op.path);
                 recovery.pendingMoves.add(op.requestId);
@@ -161,9 +158,12 @@ async function finishMove(
     fingerprint?: string
 ): Promise<void> {
     const doc = journal.state.docs[id];
-    const next = doc && { ...doc };
+    if (doc?.kind !== "present") {
+        throw new Error(`Missing source for pending move: ${op.from}`);
+    }
 
-    if (published && next) {
+    const next = { ...doc };
+    if (published) {
         next.path = op.path;
         if (op.recoverable) {
             const moved = await fs.stat(op.path);

@@ -14,8 +14,8 @@ import { Vault, type Schema } from "../src/storage";
 const base: NonNullable<StoredClient["sync"]> = {
     vaultKey: "workspace",
     docs: {
-        [testId("a")]: { path: parseRelativePath("A.md") },
-        [testId("b")]: { path: parseRelativePath("B.md") }
+        [testId("a")]: { kind: "reserved", path: parseRelativePath("A.md") },
+        [testId("b")]: { kind: "reserved", path: parseRelativePath("B.md") }
     },
     remoteDocs: {},
     inFlight: { [testId("b")]: { kind: "delete" } },
@@ -28,7 +28,10 @@ test("the first save commits the header and all rows atomically", async (t) => {
     const { persistence } = vault;
     const sync = structuredClone(base);
     const ids = new Set([testId("a")]);
-    sync.docs[testId("a")] = { path: parseRelativePath("new.md") };
+    sync.docs[testId("a")] = {
+        kind: "reserved",
+        path: parseRelativePath("new.md")
+    };
 
     assert.equal((await persistence.load())?.sync, undefined);
 
@@ -71,7 +74,10 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     const sync = structuredClone(base);
 
     for (let i = 0; i < 1000; i++) {
-        sync.docs[testId(String(i))] = { path: parseRelativePath(i + ".md") };
+        sync.docs[testId(String(i))] = {
+            kind: "reserved",
+            path: parseRelativePath(i + ".md")
+        };
     }
 
     await persistence.save({ sync });
@@ -82,7 +88,10 @@ test("a commit updates only changed rows and replaces cleared operations and hea
     Reflect.deleteProperty(sync.docs, testId("a"));
     delete sync.pendingStateTag;
     delete sync.inFlight;
-    sync.docs[testId("b")] = { path: parseRelativePath("moved.md") };
+    sync.docs[testId("b")] = {
+        kind: "reserved",
+        path: parseRelativePath("moved.md")
+    };
 
     await persistence.save({ sync }, new Set([testId("a"), testId("b")]));
 
@@ -114,7 +123,7 @@ test("a retry after an aborted delta rebuilds the index and replaces all rows", 
     );
 
     const retry = structuredClone(base);
-    retry.docs[a] = { path: parseRelativePath("renamed.md") };
+    retry.docs[a] = { kind: "reserved", path: parseRelativePath("renamed.md") };
     delete retry.inFlight;
 
     await persistence.save({ sync: retry }, new Set([b]));

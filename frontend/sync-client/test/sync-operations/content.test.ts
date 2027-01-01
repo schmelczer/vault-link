@@ -284,7 +284,7 @@ describe("content reconciliation without file timestamps", () => {
         assert.equal(result?.kind, "preserve");
     });
 
-    it("merges from empty text only when history is missing", async () => {
+    it("preserves both copies if the server cannot supply a known ancestor", async () => {
         const local = await createSnapshot("Due Tuesday");
         const remote = await createSnapshot("Due Friday");
 
@@ -300,7 +300,9 @@ describe("content reconciliation without file timestamps", () => {
             }
         });
 
-        assert.deepEqual(missing, await planContentWrite(local, remote, true));
+        assert.equal(missing?.kind, "preserve");
+        assert.equal(missing.expected, local);
+        assert.equal(missing.cached, remote);
     });
 
     it("still merges independent text edits from both sides", async () => {

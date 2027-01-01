@@ -8,7 +8,7 @@ import { vault } from "./fixtures.mjs";
 async function timeOutUpload(v) {
     let deliver;
     v.beforePut = (url, options) => {
-        deliver = () => fetch(url, options);
+        deliver = () => fetch(url, { ...options, signal: undefined });
         throw Error("Injected timeout");
     };
 
@@ -17,21 +17,13 @@ async function timeOutUpload(v) {
     return deliver;
 }
 
-async function retryWithLateCommit(v, deliver) {
-    v.beforePut = async () => {
-        v.beforePut = undefined;
-        const response = await deliver();
-        assert.equal((await response.json()).type, "Accepted");
-    };
-
+async function retryBeforeLateDelivery(v, deliver) {
     await v.sync();
 
-    if (v.beforePut) {
-        // A revert needs no new PUT. The old request can still arrive
-        // after the scan and its receipt must survive a restart.
-        await v.beforePut();
-        await v.restart();
-    }
+    const response = await deliver();
+    assert.equal((await response.json()).type, "Conflict");
+
+    await v.restart();
 }
 
 for (const draft of ["a.md", "c.md"]) {
@@ -44,7 +36,7 @@ for (const draft of ["a.md", "c.md"]) {
             const deliver = await timeOutUpload(v);
 
             v.move("b.md", draft);
-            await retryWithLateCommit(v, deliver);
+            await retryBeforeLateDelivery(v, deliver);
 
             assert.deepEqual(await v.paths(), [draft]);
         }
@@ -65,13 +57,20 @@ for (const delayed of [false, true]) {
         }
 
         const response = await deliver();
-        assert.equal((await response.json()).type, "Deleted");
+        assert.equal(
+            (await response.json()).type,
+            delayed ? "Conflict" : "Deleted"
+        );
 
         await v.restart();
 
         assert.equal(v.read("note.md"), "Hello");
         assert.deepEqual(await v.paths(), ["note.md"]);
-        assert.notEqual(await v.id("note.md"), original);
+        if (delayed) {
+            assert.equal(await v.id("note.md"), original);
+        } else {
+            assert.notEqual(await v.id("note.md"), original);
+        }
     });
 }
 
@@ -89,32 +88,39 @@ for (const draft of ["Hello world!", "Hello", null]) {
             v.edit("note.md", draft);
         }
 
-        await retryWithLateCommit(v, deliver);
+        await retryBeforeLateDelivery(v, deliver);
 
         if (draft === null) {
             assert.deepEqual(await v.paths(), []);
         } else {
             assert.equal(v.read("note.md"), draft);
-            assert.equal((await v.snapshot()).headEventId, 3);
+            assert.equal(
+                (await v.snapshot()).headEventId,
+                draft === "Hello" ? 1 : 2
+            );
         }
 
         const { sync } = await v.persistence.load();
-        assert.equal(sync.docs[id]?.unconfirmed, undefined);
+        assert.equal(
+            sync.remoteDocs[id]?.path,
+            draft === null ? undefined : "note.md"
+        );
         assert.equal(sync.inFlight, undefined);
     });
 }
 
-test("recovery checks every superseded write against the same parent", async (t) => {
+test("each superseded write is cancelled before dispatching its replacement", async (t) => {
     const v = await vault(t, { "note.md": "Hello" });
     await v.client.start();
     v.edit("note.md", "Hello ");
-    await timeOutUpload(v);
+    const first = await timeOutUpload(v);
     v.edit("note.md", "Hello world");
     const deliver = await timeOutUpload(v);
 
     v.edit("note.md", "Hello world!");
-    await retryWithLateCommit(v, deliver);
+    await retryBeforeLateDelivery(v, deliver);
 
+    assert.equal((await (await first()).json()).type, "Conflict");
     assert.equal(v.statusRequests.length, 2);
     assert.equal(v.read("note.md"), "Hello world!");
 });
@@ -186,7 +192,7 @@ test("a verified exclusive copy establishes the base before a later replacement 
     assert.equal((await v.snapshot()).headEventId, 3);
 });
 
-test("a conflicted retry recovers an edit that committed after the retry snapshot", async (t) => {
+test("an upload committed between the snapshot and resolution forces a fresh scan", async (t) => {
     const v = await vault(t, { "a.md": "Due Monday" });
     await v.client.start();
 
@@ -203,9 +209,11 @@ test("a conflicted retry recovers an edit that committed after the retry snapsho
 
     const { requestId } = (await v.persistence.load()).sync.inFlight[id];
 
-    // The retry sees the original parent. Both edits land before its PUT.
-    v.beforePut = async () => {
-        v.beforePut = undefined;
+    v.beforePut = undefined;
+    v.intercept = async (url) => {
+        if (!url.includes("/upload-status")) return;
+
+        v.intercept = undefined;
 
         const response = await deliverOriginal();
 
@@ -216,9 +224,9 @@ test("a conflicted retry recovers an edit that committed after the retry snapsho
 
     await v.sync();
 
-    assert.equal(v.statusRequests.length, 1);
+    assert.equal(v.statusRequests.length, 2);
     assert.equal(v.statusRequests[0].searchParams.get("requestId"), requestId);
-    assert.equal(v.writes.length, 3);
+    assert.equal(v.writes.length, 2);
     assert.equal(v.read("a.md"), "Due Tuesday");
     assert.equal((await v.snapshot()).headEventId, 3);
     assert.equal((await v.persistence.load()).sync.inFlight, undefined);
@@ -288,8 +296,10 @@ test("a peer deletion after a late committed rename must win over a conflicting 
     v.move("a.md", "b.md");
     const deliver = await timeOutUpload(v);
 
-    v.beforePut = async () => {
-        v.beforePut = undefined;
+    v.intercept = async (url) => {
+        if (!url.includes("/upload-status")) return;
+
+        v.intercept = undefined;
         const reply = await (await deliver()).json();
         assert.equal(reply.type, "Accepted");
 

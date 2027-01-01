@@ -143,8 +143,8 @@ export const mutations: Mutation[] = [
     },
     {
         label: "stale-base",
-        original: "const text = mergeChanges(original, localText, remoteText);",
-        replacement: 'const text = mergeChanges("", localText, remoteText);',
+        original: "return mergeChanges(original, localText, remoteText);",
+        replacement: 'return mergeChanges("", localText, remoteText);',
         expected: /unauthored upload/,
         trace: merge
     },
@@ -216,17 +216,16 @@ export const mutations: Mutation[] = [
     },
     {
         label: "restore-ancestor",
-        original: "const text = mergeChanges(original, localText, remoteText);",
-        replacement: "const text = original;",
+        original: "return mergeChanges(original, localText, remoteText);",
+        replacement: "return original;",
         expected: /unauthored upload/,
         trace: merge
     },
     {
         label: "early-checkpoint",
-        original:
-            "const paths = await reconcileManifest(journal.state, manifest);",
+        original: "let plan = await planFiles(journal.state, manifest);",
         replacement:
-            "const paths = await reconcileManifest(journal.state, manifest); journal.advance(manifest.headEventId, manifest.stateTag); await journal.commit();",
+            "let plan = await planFiles(journal.state, manifest); journal.advance(manifest.headEventId, manifest.stateTag); await journal.commit();",
         expected: /durable head advanced before download/,
         trace: {
             version: 1,
@@ -297,9 +296,9 @@ export const mutations: Mutation[] = [
     },
     {
         label: "duplicate-paragraph",
-        original: "const text = mergeChanges(original, localText, remoteText);",
+        original: "return mergeChanges(original, localText, remoteText);",
         replacement:
-            "const text = mergeChanges(original, localText, remoteText) + original;",
+            "return mergeChanges(original, localText, remoteText) + original;",
         expected: /unauthored upload/,
         trace: merge
     },

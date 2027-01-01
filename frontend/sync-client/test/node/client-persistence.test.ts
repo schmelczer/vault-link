@@ -57,7 +57,12 @@ test("one writer owns durable receipts and releases its lock on close", async (t
     const state = open();
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
-        docs: { [noteId]: { path: parseRelativePath("x") } },
+        docs: {
+            [noteId]: {
+                kind: "reserved",
+                path: parseRelativePath("x")
+            }
+        },
         remoteDocs: {},
         inFlight: {
             [noteId]: {
@@ -65,7 +70,7 @@ test("one writer owns durable receipts and releases its lock on close", async (t
                 baseStateTag: parseStateTag("0:empty"),
                 requestId,
                 path: parseRelativePath("x"),
-                parentVersion: null
+                parentVersionId: null
             }
         }
     };
@@ -115,7 +120,12 @@ test("acknowledging a receipt leaves unchanged SQLite documents alone", async (t
     const initial = open();
     const sync = {
         vaultKey: "v",
-        docs: { [noteId]: { path: parseRelativePath("note.md") } },
+        docs: {
+            [noteId]: {
+                kind: "reserved" as const,
+                path: parseRelativePath("note.md")
+            }
+        },
         remoteDocs: {}
     };
 
@@ -228,14 +238,19 @@ test("a failed receipt transaction rolls back its document and can be retried", 
 
     const sync: NonNullable<StoredClient["sync"]> = {
         vaultKey: "v",
-        docs: { [noteId]: { path: parseRelativePath("note") } },
+        docs: {
+            [noteId]: {
+                kind: "reserved",
+                path: parseRelativePath("note")
+            }
+        },
         remoteDocs: {},
         inFlight: {
             [noteId]: {
                 kind: "upload",
                 baseStateTag: parseStateTag("0:empty"),
                 requestId,
-                parentVersion: null,
+                parentVersionId: null,
                 path: parseRelativePath("note")
             }
         }
@@ -289,7 +304,12 @@ test("a lost SQLite commit result cannot leave an abandoned row after retry", as
     const empty = { vaultKey: "v", docs: {}, remoteDocs: {} };
     const draft = {
         ...empty,
-        docs: { [noteId]: { path: parseRelativePath("x") } }
+        docs: {
+            [noteId]: {
+                kind: "reserved" as const,
+                path: parseRelativePath("x")
+            }
+        }
     };
 
     try {
@@ -343,6 +363,7 @@ for (const damage of [
             headEventId: version,
             docs: {
                 [noteId]: {
+                    kind: "present" as const,
                     path,
                     basePath: path,
                     baseVersion: version,

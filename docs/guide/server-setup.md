@@ -75,7 +75,7 @@ The server defaults to one transfer at a time with no file size limit. To cap up
 
 Open `http://127.0.0.1:3000/` on the server computer to use the bundled web app. Choose a vault name and use it on every device that should share those files. The examples use `notes`.
 
-To check the server from a terminal, run the following command. Look for `"supportedApiVersion":10` in the response. An unauthenticated request returns `"isAuthenticated":false`.
+To check the server from a terminal, run the following command. Look for `"supportedApiVersion":11` in the response. An unauthenticated request returns `"isAuthenticated":false`.
 
 ```sh
 curl -fsS http://127.0.0.1:3000/vaults/notes/config

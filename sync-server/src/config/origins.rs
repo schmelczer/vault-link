@@ -56,7 +56,7 @@ impl CorsAllowedOrigins {
 
         CorsLayer::new()
             .allow_origin(allow_origin)
-            .allow_methods([Method::GET, Method::PUT])
+            .allow_methods([Method::GET, Method::PUT, Method::POST])
             .allow_headers([
                 header::CONTENT_TYPE,
                 header::AUTHORIZATION,

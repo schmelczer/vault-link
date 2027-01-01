@@ -213,6 +213,7 @@ describe("Server history resets", () => {
                 (state) => {
                     state.pendingStateTag = parseStateTag("2:discarded");
                     state.docs[testId("peer")] = {
+                        kind: "reserved",
                         path: parseRelativePath("note.md")
                     };
                     state.inFlight = {

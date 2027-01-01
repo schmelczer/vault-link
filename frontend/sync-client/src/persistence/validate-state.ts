@@ -123,25 +123,24 @@ export function validateDoc(value: unknown): asserts value is DocState {
         throw invalid("local filename");
     }
 
-    if (
-        value.observedHash === undefined
-            ? value.publicationId !== undefined ||
-              value.fingerprint !== undefined
-            : !isContentHash(value.observedHash) || value.path === undefined
-    ) {
-        throw invalid("local file revision");
+    if (value.kind === "present") {
+        if (value.path === undefined || !isContentHash(value.observedHash)) {
+            throw invalid("local file revision");
+        }
+    } else {
+        const expected = value.path === undefined ? "absent" : "reserved";
+        if (
+            value.kind !== expected ||
+            value.observedHash !== undefined ||
+            value.publicationId !== undefined ||
+            value.fingerprint !== undefined
+        ) {
+            throw invalid("local file revision");
+        }
     }
 
     if (!optional(value.changeGeneration, count)) {
         throw invalid("local change generation");
-    }
-
-    if (
-        value.unconfirmed !== undefined &&
-        (!Array.isArray(value.unconfirmed) ||
-            !value.unconfirmed.every(validUpload))
-    ) {
-        throw invalid("unconfirmed upload");
     }
 }
 
@@ -226,9 +225,8 @@ function validUpload(value: unknown): boolean {
         isRequestId(value.requestId) &&
         isStateTag(value.baseStateTag) &&
         optional(value.hash, isContentHash) &&
-        optional(value.noHistoryAt, isStateTag) &&
-        (value.parentVersion === null ||
-            isVaultUpdateId(value.parentVersion)) &&
+        (value.parentVersionId === null ||
+            isVaultUpdateId(value.parentVersionId)) &&
         (value.path === null || isRelativePath(value.path))
     );
 }

@@ -55,7 +55,7 @@ The vault's latest event, **41**, saved `draft.md`. Both devices have that copy.
 
 The server checks the parent version and path before it commits the event and the new path together. After commit, it acknowledges the laptop's write and can notify every connected client over WebSocket. If the acknowledgement gets lost, the request ID and a fingerprint of the write let the server recognise a retry.
 
-If a file disappears after a lost reply, the client can ask the server to verify the rename or deletion at a specific checkpoint with <code>GET /documents/{id}/upload-status</code>. The server checks the request ID, document, parent version and destination. If you undo an edit after a timeout, the file may already match the server while the earlier request could still arrive. The client shows “Awaiting server confirmation” until it can resolve that request against a later version.
+After a lost reply the client sends the request ID and checkpoint to <code>POST /documents/{id}/upload-status</code>. The server confirms the committed version or cancels the request. If you undo an edit after a timeout, a cancelled upload can no longer arrive late and put the edit back. If the upload committed after the checkpoint, the client refreshes its snapshot first.
 
 The CLI stores its checkpoint in SQLite. The web app stores it in IndexedDB. Each backend commits the changed document rows and the checkpoint header in a single transaction.
 
@@ -109,7 +109,7 @@ After the rename, both devices have `plan.md` at version **42**. Its text, `Due 
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the edit</strong><span><code>Due Friday</code><br>Parent version 42</span></li>
         <li class="arch-hop arch-right"><span class="visually-hidden">Server to phone.</span><strong>Reject the upload</strong><span><code>Conflict</code> · head 43</span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Refresh the file list</strong><span><code>GET /vault-snapshot</code></span></li>
-        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Check whether the upload committed</strong><span><code>GET /documents/{id}/upload-status</code></span></li>
+        <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Confirm or cancel the upload</strong><span><code>POST /documents/{id}/upload-status</code></span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Fetch both versions</strong><span>Latest text 43 · shared text 41</span></li>
         <li class="arch-hop arch-right arch-back"><span class="visually-hidden">Phone to server.</span><strong>Upload the merged text</strong><span><code>Due Friday Tuesday</code><br>Parent version 43</span></li>
         <li class="arch-commit"><strong>Server commits event 44</strong></li>
@@ -120,22 +120,20 @@ After the rename, both devices have `plan.md` at version **42**. Its text, `Due 
 
 The server returns `Conflict` without writing an event because the phone's parent version, 42, is out of date. If the phone sees version 43 in its first snapshot, it can merge the edits before uploading.
 
-A retry can return `Conflict` even when the original upload succeeded. The reply may have been lost and another device may have edited the file before the retry. The phone checks the original request ID with `upload-status` to find out whether the upload committed. If it did, the phone uses the returned content version as the merge base.
+The phone resolves a `Conflict` the same way it resolves a lost reply. It checks the saved request ID before choosing the merge base. Here, the server cancels the unsuccessful request, so the merge base stays at version **41**. If the request had already committed, the phone would use the confirmed content version instead.
 
-In the diagram, the phone could skip this check because it's making its first attempt. The extra request keeps the client simple by letting it use the same recovery logic for first attempts and retries. Here, the upload didn't commit, so the merge base remains version **41**.
-
-| Concurrent change                                           | Outcome                                                                                                                                                  |
-| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Both devices edit mergeable text                            | The client automatically merges both edits into one file, including overlapping replacements. It uses an empty base when no shared version is available. |
-| Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path.                 |
-| Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                        |
-| A local folder blocks an incoming file or rename            | VaultLink renames the folder to `Name (conflict …)` along with its contents. The incoming file keeps its server path.                                    |
+| Concurrent change                                           | Outcome                                                                                                                                            |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Both devices edit mergeable text                            | The client combines independent edits and can keep both replacements of the same word. If it cannot safely combine the edits, it keeps both files. |
+| Both change a binary attachment or other non-mergeable file | The accepted version keeps its path. The local edit syncs as a conflict sibling, including on first sync when two versions share a path.           |
+| Two tracked files move to the same path                     | One gets a name containing `(conflict …)` so both files can sync.                                                                                  |
+| A local folder blocks an incoming file or rename            | VaultLink renames the folder to `Name (conflict …)` along with its contents. The incoming file keeps its server path.                              |
 
 On first sync, VaultLink uses an empty base to merge notes that share a path. Overlapping edits can put both values on the same line, including in note properties. Rename one note before connecting to keep the two separate.
 
 When two edits change separate ranges inside one word, the client applies both changes to the original text once. For example, adding a prefix and a suffix to the same link target keeps the target intact.
 
-By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. If the local, remote or common version exceeds 16 KiB, the client preserves concurrent edits in separate files. The client also keeps separate copies if repeated copies of the shared text make the order of two insertions ambiguous. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
+By default, `.md`, `.markdown`, and `.txt` files qualify for text merging if they contain UTF-8 text without null bytes. The client preserves concurrent edits in separate files if any input exceeds 16 KiB, the server cannot find a known common version, or repeated text makes the order of two insertions ambiguous. A clean update still replaces the original. [Configure mergeable extensions](../config/server#common-settings)
 
 ## How a cursor reaches another device
 

@@ -144,10 +144,7 @@ test("a failed delete must be canceled when the same file returns", async (t) =>
     await v.sync();
 
     assert.equal(await v.id("a.md"), id);
-    assert.equal(
-        v.client.getDocumentSyncingStatus("a.md"),
-        "AWAITING_CONFIRMATION"
-    );
+    assert.equal(v.client.getDocumentSyncingStatus("a.md"), "UP_TO_DATE");
 
     await v.put(id, null);
     await v.restart();

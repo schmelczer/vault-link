@@ -171,7 +171,10 @@ export function injectStorageFault(
         for (const id of Object.keys(inFlight) as DocumentId[]) {
             const receipt = inFlight[id];
 
-            if (receipt?.kind !== "upload" || receipt.parentVersion === null) {
+            if (
+                receipt?.kind !== "upload" ||
+                receipt.parentVersionId === null
+            ) {
                 continue;
             }
 

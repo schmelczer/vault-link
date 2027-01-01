@@ -22,7 +22,7 @@ test("a durable upload receipt must match every field used during recovery", () 
         kind: "upload" as const,
         requestId: "0",
         baseStateTag: "0",
-        parentVersion: null,
+        parentVersionId: null,
         path: "a.md",
         hash: "initial"
     };
@@ -42,7 +42,7 @@ test("a durable upload receipt must match every field used during recovery", () 
 
     for (const wrong of [
         { baseStateTag: "1" },
-        { parentVersion: 1 },
+        { parentVersionId: 1 },
         { path: "b.md" },
         { hash: "other" }
     ]) {

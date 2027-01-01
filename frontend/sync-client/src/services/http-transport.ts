@@ -15,6 +15,7 @@ export interface DocumentBody {
 export type HttpTransport = (
     url: string,
     options: {
+        method: "GET" | "POST" | "PUT";
         headers: Record<string, string>;
         signal: AbortSignal;
         body: DocumentBody | undefined;
@@ -32,7 +33,10 @@ export function fetchTransport(
     // WebKit can drop the file bytes from a delayed PUT if the form is collected.
     const pendingUploads = new Set<FormData>();
 
-    return async (url, { headers, signal, body, consume, onProgress }) => {
+    return async (
+        url,
+        { method, headers, signal, body, consume, onProgress }
+    ) => {
         if (body) {
             const form = documentForm(body);
 
@@ -68,7 +72,7 @@ export function fetchTransport(
             }
         }
 
-        const response = await fetch(url, { method: "GET", signal, headers });
+        const response = await fetch(url, { method, signal, headers });
 
         let received = 0;
         const report = (chunk: Uint8Array): void => {

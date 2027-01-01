@@ -37,6 +37,7 @@ describe("scanLocal", () => {
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
         journal.setDoc(testId("hidden"), {
+            kind: "present",
             path: parseRelativePath("Private/note.md"),
             observedHash: testHash("old")
         });
@@ -61,7 +62,7 @@ describe("scanLocal", () => {
         const id = testId("stale");
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
-        journal.setDoc(id, { changeGeneration: 1 });
+        journal.setDoc(id, { kind: "absent", changeGeneration: 1 });
 
         await scanLocal(disk, journal);
 
@@ -88,6 +89,7 @@ describe("scanLocal", () => {
 
         for (const id of ["hidden", "visible"]) {
             journal.setDoc(testId(id), {
+                kind: "present",
                 path: parseRelativePath(id + ".md"),
                 localId: "shared",
                 observedHash
@@ -216,6 +218,7 @@ describe("scanLocal", () => {
         };
         journal.setDoc(testId("one"), {
             ...info,
+            kind: "present",
             path: parseRelativePath("a.bin"),
             observedHash: testHash("before")
         });
@@ -238,12 +241,14 @@ describe("scanLocal", () => {
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
         journal.setDoc(testId("one"), {
+            kind: "present",
             path: parseRelativePath("a.md"),
             localId: "1",
             fingerprint: "revision",
             observedHash: testHash("old-a")
         });
         journal.setDoc(testId("two"), {
+            kind: "present",
             path: parseRelativePath("b.md"),
             localId: "2",
             fingerprint: "revision",
@@ -293,10 +298,12 @@ describe("scanLocal", () => {
         const store = await ClientStore.load(new MemoryPersistence());
         const journal = new SyncJournal(store);
         journal.setDoc(testId("old"), {
+            kind: "present",
             path: parseRelativePath("old.md"),
             observedHash: await hash(bytes("note"))
         });
         journal.setDoc(testId("empty"), {
+            kind: "present",
             path: parseRelativePath("empty.md"),
             observedHash: await hash(bytes(""))
         });
@@ -339,6 +346,7 @@ describe("scanLocal", () => {
         };
 
         journal.setDoc(testId("a"), {
+            kind: "present",
             path: parseRelativePath("a.md"),
             observedHash: testHash("old")
         });

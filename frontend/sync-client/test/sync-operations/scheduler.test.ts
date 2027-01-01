@@ -261,7 +261,7 @@ describe("Scheduling and status", () => {
             await client.waitUntilFinished();
 
             assert.equal(requests.length, 3);
-            assert.equal(new Set(requests).size, 1);
+            assert.equal(new Set(requests).size, 3);
             assert.equal(client.syncAttemptStatus, SyncAttemptStatus.IDLE);
         });
     }
@@ -749,7 +749,7 @@ describe("Scheduling and status", () => {
                         kind: "upload",
                         baseStateTag: parseStateTag("2:h"),
                         requestId: parseRequestId(crypto.randomUUID()),
-                        parentVersion: parseVaultUpdateId(2),
+                        parentVersionId: parseVaultUpdateId(2),
                         path: parseRelativePath("a.md")
                     }
                 };

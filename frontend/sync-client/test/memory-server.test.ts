@@ -15,7 +15,7 @@ import { memoryServer } from "./memory-server";
 import { toHashedSnapshot } from "../src/utils/content-utils";
 import { bytes } from "./test-helpers";
 
-test("upload status only reports content writes through the requested checkpoint", async () => {
+test("upload resolution asks for a new snapshot if a request committed later", async () => {
     const service = new SyncService(
         parseDeviceId("device"),
         () => resolveSettings({ remoteUri: "http://test" }),
@@ -62,48 +62,42 @@ test("upload status only reports content writes through the requested checkpoint
             reply.type === "Deleted" ? null : reply.document.version;
     }
 
-    assert.deepEqual(
-        await service.getUploadStatus(id, create, parseStateTag("0:empty")),
-        {
-            version: null,
-            hasHistory: false
-        }
+    assert.equal(
+        await service.resolveUpload(id, create, parseStateTag("0:empty")),
+        undefined
     );
-    assert.deepEqual(
-        await service.getUploadStatus(id, edit, parseStateTag("1:h")),
-        {
-            version: null,
-            hasHistory: true
-        }
+    assert.equal(
+        await service.resolveUpload(id, edit, parseStateTag("1:h")),
+        undefined
     );
-    assert.deepEqual(await service.getUploadStatus(id, edit, baseStateTag), {
+    assert.deepEqual(await service.resolveUpload(id, edit, baseStateTag), {
         version: 2,
         hasHistory: true
     });
 
-    for (const request of [rename, remove]) {
+    for (const [request, version] of [
+        [rename, 3],
+        [remove, 4]
+    ] as const) {
         assert.deepEqual(
-            await service.getUploadStatus(id, request, baseStateTag),
-            {
-                version: null,
-                hasHistory: true
-            }
+            await service.resolveUpload(id, request, baseStateTag),
+            { version, hasHistory: true }
         );
     }
 
     await assert.rejects(
-        service.getUploadStatus(id, edit, parseStateTag("2:wrong")),
+        service.resolveUpload(id, edit, parseStateTag("2:wrong")),
         /HTTP 409/u
     );
 
     await service.getVaultSnapshot();
 
     await assert.rejects(
-        service.getUploadStatus(id, edit, baseStateTag),
+        service.resolveUpload(id, edit, baseStateTag),
         /HTTP 409/u
     );
     assert.deepEqual(
-        await service.getUploadStatus(id, edit, parseStateTag("4:restored")),
+        await service.resolveUpload(id, edit, parseStateTag("4:restored")),
         {
             version: null,
             hasHistory: false

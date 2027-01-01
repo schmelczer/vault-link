@@ -4,6 +4,8 @@ CREATE TABLE events (
     event_id INTEGER PRIMARY KEY CHECK(event_id <= 9007199254740991),
     -- Fresh UUID per committed event; combined with event_id to form the vault ETag/stateTag.
     event_token TEXT NOT NULL,
+    -- Every event belongs to one document, including renames and deletions.
+    document_id TEXT NOT NULL,
     -- Client-chosen UUID reused when retrying a write so the server can return the original acknowledgement.
     request_id TEXT NOT NULL UNIQUE,
     -- SHA-256 of the operation and payload, including the document ID for document writes.
@@ -11,9 +13,15 @@ CREATE TABLE events (
     request_fingerprint BLOB NOT NULL
 );
 
+CREATE INDEX events_by_document ON events(document_id);
+
+-- Cancellation and publication are serialized by the vault writer.
+CREATE TABLE cancelled_uploads (
+    request_id TEXT PRIMARY KEY
+) WITHOUT ROWID;
+
 CREATE TABLE documents (
     vault_update_id INTEGER PRIMARY KEY REFERENCES events(event_id),
-    document_id TEXT NOT NULL,
     updated_date TEXT NOT NULL,
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
@@ -22,8 +30,6 @@ CREATE TABLE documents (
     -- Restores reference the original immutable chunks. Uploads reference themselves.
     chunk_version INTEGER NOT NULL REFERENCES documents(vault_update_id)
 );
-
-CREATE INDEX documents_by_id ON documents(document_id);
 
 CREATE TABLE document_chunks (
     version INTEGER NOT NULL REFERENCES documents(vault_update_id),

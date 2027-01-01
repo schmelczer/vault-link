@@ -6,10 +6,13 @@ import {
     documentKeys,
     documentEntries
 } from "../domain";
+import type { Deferral } from "./deferrals";
 import { resolvePath } from "./document-policy";
 import type { ClientStore } from "../persistence/store";
 import type { SyncJournal } from "../persistence/journal";
 import {
+    ABSENT,
+    atPath,
     documentIds,
     withoutFile,
     type Checkpoint,
@@ -75,7 +78,7 @@ export function planScan(
     for (const [id, remote] of documentEntries(remoteDocs)) {
         const doc = state.docs[id];
         if (
-            (doc?.observedHash !== undefined && doc.path === remote.path) ||
+            (doc?.kind === "present" && doc.path === remote.path) ||
             resolvePath(doc, remote).path !== remote.path
         ) {
             continue;
@@ -97,7 +100,7 @@ export function planScan(
         for (const [id, doc] of documentEntries(state.docs)) {
             if (
                 remoteDocs[id] ||
-                doc.observedHash === undefined ||
+                doc.kind !== "present" ||
                 doc.basePath !== undefined ||
                 state.inFlight?.[id] ||
                 blockedIds.has(id)
@@ -121,82 +124,13 @@ export function planScan(
     };
 }
 
-export async function reconcileManifest(
-    state: SyncSnapshot,
-    {
-        remoteDocs,
-        blockedIds,
-        blockedPaths,
-        displaced,
-        firstSync = false,
-        stateTag
-    }: Manifest
-): Promise<FileManifestEntries> {
-    const paths: FileManifestEntries = {};
-    const occupied = new PathIndex(blockedPaths);
-    const retained: [DocumentId, RelativePath][] = [];
-    const local: [DocumentId, RelativePath][] = [];
-
-    // Established document IDs provide a stable order after the first scan.
-    for (const id of [...documentIds(state, remoteDocs)].sort()) {
-        const doc = state.docs[id];
-        const remote = remoteDocs[id];
-
-        if (blockedIds.has(id)) {
-            // Reserve both names unless the parent directory is moving.
-            if (doc?.path !== undefined) {
-                paths[id] = doc.path;
-                if (displaced?.has(doc.path) !== true) {
-                    occupied.reserve(doc.path);
-                }
-            }
-
-            if (remote && remote.path !== doc?.path) {
-                occupied.reserve(remote.path);
-            }
-
-            continue;
-        }
-
-        const { path } = resolvePath(doc, remote);
-        if (path !== undefined) {
-            const group = path === remote?.path ? retained : local;
-            group.push([id, path]);
-        }
-    }
-
-    // Server names take priority over local renames and new files.
-    for (const [id, path] of retained) {
-        paths[id] = occupied.allocate(path, id);
-        occupied.reserve(paths[id]);
-    }
-
-    // Local IDs are random on the first pass. Use the name and snapshot
-    // instead so a restart gives the same file the same conflict name.
-    if (firstSync) {
-        local.sort(([, left], [, right]) =>
-            left < right ? -1 : left > right ? 1 : 0
-        );
-    }
-
-    for (const [id, path] of local) {
-        const candidate = firstSync
-            ? occupied.allocateInitial(path, stateTag)
-            : occupied.allocate(path, id);
-        paths[id] = typeof candidate === "string" ? candidate : await candidate;
-        occupied.reserve(paths[id]);
-    }
-
-    return paths;
-}
-
 // Only acknowledge the remote namespace once every file is at its final path.
 // Deferred downloads keep their previous content base.
 export function recordManifest(
     journal: SyncJournal,
     { remoteDocs, blockedIds, displaced, headEventId, stateTag }: Manifest,
     paths: Readonly<FileManifestEntries>,
-    deferred: ReadonlyMap<DocumentId, RelativePath>,
+    deferred: ReadonlyMap<DocumentId, Deferral>,
     movedDirectories?: ReadonlyMap<RelativePath, RelativePath>
 ): void {
     const { state } = journal;
@@ -273,7 +207,7 @@ function recordDocument(
 ): void {
     const doc = journal.state.docs[id];
     const version = deferred ? doc?.baseVersion : remote?.version;
-    const reserved = deferred && doc?.observedHash === undefined;
+    const reserved = deferred && doc?.kind !== "present";
 
     if (
         (!reserved || !doc?.baseContent) &&
@@ -284,9 +218,10 @@ function recordDocument(
         return;
     }
 
-    const next = path === undefined ? withoutFile(doc ?? {}) : { ...doc, path };
+    const next =
+        path === undefined ? withoutFile(doc ?? ABSENT) : atPath(doc, path);
 
-    if (deferred && next.observedHash === undefined) {
+    if (deferred && next.kind !== "present") {
         // A reserved destination is not evidence of shared local bytes.
         delete next.baseContent;
         delete next.discardedBranchHash;

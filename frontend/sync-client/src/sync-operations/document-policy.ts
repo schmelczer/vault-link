@@ -20,14 +20,14 @@ type PathDecision =
     | { kind: "remove" | "fork"; path?: never };
 
 // The server cannot reuse a deleted ID. A surviving edit or rename gets
-// a new ID before we allocate paths for the whole folder.
+// a new ID and takes part in the next round of name allocation.
 export function resolvePath(
     local: DocState | undefined,
     remote: RemoteDocMeta | undefined
 ): PathDecision {
     if (!remote && local?.basePath !== undefined) {
         const changed =
-            local.observedHash !== undefined &&
+            local.kind === "present" &&
             (local.path !== local.basePath ||
                 local.observedHash !== sharedContentHash(local));
 
@@ -38,7 +38,7 @@ export function resolvePath(
         return { kind: "keep", path: remote.path };
     }
 
-    if (local?.path !== undefined) {
+    if (local && local.kind !== "absent") {
         return { kind: "keep", path: local.path };
     }
 
@@ -73,7 +73,8 @@ export function matchesSnapshot(
     path: RelativePath
 ): doc is DocumentBase & MaterializedFile {
     return (
-        doc?.path === path &&
+        doc?.kind === "present" &&
+        doc.path === path &&
         remote?.path === path &&
         doc.baseVersion === remote.version &&
         doc.baseContent?.version === remote.contentVersion &&
@@ -96,14 +97,14 @@ export function pendingUpload(
     // remoteDocs still describes the previous checkpoint.
     const pathsCurrent = state.pendingStateTag === undefined;
 
-    if (doc?.path === undefined) {
+    if (!doc || doc.kind === "absent") {
         return pathsCurrent && remote
             ? { kind: "delete", id, path: remote.path }
             : undefined;
     }
 
     const needsContent =
-        doc.observedHash !== undefined &&
+        doc.kind === "present" &&
         (doc.observedHash !== doc.baseContent?.hash ||
             (pathsCurrent && !remote));
     const needsRename =
