@@ -17,7 +17,7 @@
         "@codemirror/search": "^6.5.10",
         "@codemirror/state": "^6.5.2",
         "@codemirror/view": "^6.36.5",
-        "@fontsource-variable/dm-sans": "^5.3.1",
+        "@fontsource-variable/dm-sans": "^6.0.0",
         "@fontsource/instrument-serif": "^5.3.1",
         "@lezer/common": "^1.5.7",
         "@lezer/highlight": "^1.2.1",
