@@ -11,7 +11,7 @@ COPY frontend/sync-client/ ./sync-client/
 COPY frontend/web-app/ ./web-app/
 RUN npm run build -w vaultlink-web
 
-FROM --platform=$BUILDPLATFORM rust:1.100.1-slim-trixie AS builder
+FROM --platform=$BUILDPLATFORM rust:1.101.0-slim-trixie AS builder
 
 WORKDIR /usr/src/backend
 
